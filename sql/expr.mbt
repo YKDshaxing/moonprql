@@ -1786,7 +1786,26 @@ fn render_builtin_call(
             Ok(_) => Ok(atom_expr("COUNT(*)"))
             Err(e) => Err(e)
           }
-        [x] => render_sql_func("COUNT", [x], span, arg_ctx)
+        [x] => {
+          // PRQL 0.13.14 `std.count` counts rows (including NULLs), so 1-arg `count expr`
+          // compiles to `COUNT(*)` under both `Generic` and `Sqlite`. Still render `x`
+          // with `arg_ctx` (`allow_aggregates: false`) to keep fail-closed argument
+          // diagnostics across `Sqlite`/`Generic` (nested aggregates, out-of-range `cid`,
+          // invalid or dialect-unsupported expressions), then restore `estimated_bytes`
+          // to avoid dead-byte accumulation from discarded SQL while preserving
+          // `remaining_nodes` decrements against DAG expansion bombs.
+          let saved_bytes = ctx.budget.estimated_bytes
+          match render_expr(x, arg_ctx) {
+            Ok(_) => {
+              ctx.budget.estimated_bytes = saved_bytes
+              match ctx.budget.charge_bytes(8, span) {
+                Ok(_) => Ok(atom_expr("COUNT(*)"))
+                Err(e) => Err(e)
+              }
+            }
+            Err(e) => Err(e)
+          }
+        }
         _ =>
           Err(
             SqlError::new(

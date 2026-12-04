@@ -1881,7 +1881,8 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
     options=@sql.CompileOptions::for_dialect(Generic),
   )
   assert_true(gen_sql.contains("COUNT(*) AS n_all"))
-  assert_true(gen_sql.contains("COUNT(bonus) AS n_col"))
+  assert_true(gen_sql.contains("COUNT(*) AS n_col"))
+  assert_true(!gen_sql.contains("COUNT(bonus)"))
   assert_true(gen_sql.contains("SUM(salary) AS total"))
   assert_true(gen_sql.contains("AVG(salary) AS avg_sal"))
   assert_true(gen_sql.contains("MIN(salary) AS lo"))
@@ -1898,6 +1899,7 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
     #|from employees
     #|aggregate {
     #|  n_all = count this,
+    #|  n_col = count bonus,
     #|  has_high = any (salary > 100000),
     #|  has_act = any active,
     #|  all_act = every active,
@@ -1909,6 +1911,8 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
     options=@sql.CompileOptions::for_dialect(Sqlite),
   )
   assert_true(sq_sql.contains("COUNT(*) AS n_all"))
+  assert_true(sq_sql.contains("COUNT(*) AS n_col"))
+  assert_true(!sq_sql.contains("COUNT(bonus)"))
   assert_true(sq_sql.contains("MAX((salary > 100000) <> 0) AS has_high"))
   assert_true(sq_sql.contains("MAX(active <> 0) AS has_act"))
   assert_true(sq_sql.contains("MIN(active <> 0) AS all_act"))
@@ -2580,4 +2584,490 @@ test "Commit 4 hand-constructed RQ IR: B5 GROUP BY int-literal CAST fallback, or
     fail("expected Err")
   }
   assert_eq(e_ms.code, UnsupportedFeature)
+}
+
+///|
+fn assert_semantic_err(
+  src : String,
+  expected : @semantic.SemanticErrorCode,
+) -> Unit raise {
+  match @semantic.resolve(src) {
+    Ok(_) =>
+      fail(
+        "expected SemanticErrorCode \{expected.as_str()}, but semantic.resolve succeeded",
+      )
+    Err(e) => assert_eq(e.code, expected)
+  }
+}
+
+///|
+test "Commit 4 regression: PRQL 0.13.14 std.count NULL-row counting semantics across Generic and SQLite" {
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let dialects : Array[@sql.CompileOptions] = [gen_opts, sq_opts]
+
+  // 1. Exact repro query: LEFT JOIN + group + `count o.amount` + sort -> COUNT(*) AS n on Generic & SQLite
+  let repro_src =
+    #|from c=customers
+    #|join side:left o=orders (c.id == o.customer_id && o.active == 1)
+    #|group {c.id} (aggregate {n = count o.amount})
+    #|sort id
+  let repro_expected =
+    #|SELECT
+    #|  c.id,
+    #|  COUNT(*) AS n
+    #|FROM
+    #|  customers AS c
+    #|  LEFT JOIN orders AS o ON c.id = o.customer_id AND o.active = 1
+    #|GROUP BY
+    #|  c.id
+    #|ORDER BY
+    #|  c.id
+  for opts in dialects {
+    let sql_out = compile_prql_ok(repro_src, options=opts)
+    assert_eq(sql_out, repro_expected)
+    assert_true(sql_out.contains("COUNT(*) AS n"))
+    assert_true(!sql_out.contains("COUNT(o.amount)"))
+    assert_true(sql_out.contains("LEFT JOIN"))
+    assert_true(sql_out.contains("GROUP BY"))
+    assert_true(sql_out.contains("ORDER BY\n  c.id"))
+  }
+
+  // 2. Post-group filter `n >= 2` -> HAVING COUNT(*) >= 2 on Generic & SQLite
+  let having_src =
+    #|from c=customers
+    #|join side:left o=orders (c.id == o.customer_id && o.active == 1)
+    #|group {c.id} (aggregate {n = count o.amount})
+    #|filter n >= 2
+    #|sort id
+  let having_expected =
+    #|SELECT
+    #|  c.id,
+    #|  COUNT(*) AS n
+    #|FROM
+    #|  customers AS c
+    #|  LEFT JOIN orders AS o ON c.id = o.customer_id AND o.active = 1
+    #|GROUP BY
+    #|  c.id
+    #|HAVING
+    #|  COUNT(*) >= 2
+    #|ORDER BY
+    #|  c.id
+  for opts in dialects {
+    let sql_out = compile_prql_ok(having_src, options=opts)
+    assert_eq(sql_out, having_expected)
+    assert_true(sql_out.contains("HAVING\n  COUNT(*) >= 2"))
+    assert_true(!sql_out.contains("COUNT(o.amount)"))
+  }
+
+  // 3a. 0-arg `count this` and 1-arg `count o.amount` side-by-side
+  let both_src =
+    #|from c=customers
+    #|join side:left o=orders (c.id == o.customer_id)
+    #|group {c.id} (aggregate { n_all = count this, n_amt = count o.amount })
+    #|sort id
+  for opts in dialects {
+    let sql_out = compile_prql_ok(both_src, options=opts)
+    assert_true(sql_out.contains("COUNT(*) AS n_all"))
+    assert_true(sql_out.contains("COUNT(*) AS n_amt"))
+    assert_true(!sql_out.contains("COUNT(o.amount)"))
+  }
+
+  // 3b. Zero-row global count (`count this` + `count val`) emits direct COUNT(*) without spurious guard CTE
+  let empty_global_src =
+    #|from empty_tbl
+    #|aggregate { n_all = count this, n_col = count val }
+  let empty_global_expected =
+    #|SELECT
+    #|  COUNT(*) AS n_all,
+    #|  COUNT(*) AS n_col
+    #|FROM
+    #|  empty_tbl
+  for opts in dialects {
+    assert_eq(
+      compile_prql_ok(empty_global_src, options=opts),
+      empty_global_expected,
+    )
+  }
+
+  // 3c. 0-key global count followed by `filter` splits B4.1 CTE + outer WHERE (never bare HAVING)
+  let global_filter_src =
+    #|from employees
+    #|aggregate { n = count bonus }
+    #|filter n >= 2
+  let global_filter_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    COUNT(*) AS n
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  n
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  n >= 2
+  for opts in dialects {
+    let sql_out = compile_prql_ok(global_filter_src, options=opts)
+    assert_eq(sql_out, global_filter_expected)
+    assert_true(!sql_out.contains("HAVING"))
+    assert_true(!sql_out.contains("COUNT(bonus)"))
+  }
+
+  // 3d. `take 5 | aggregate { n = count bonus }` preserves CTE liveness for `bonus`
+  let take_count_src =
+    #|from employees
+    #|take 5
+    #|aggregate { n = count bonus }
+  let take_count_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    bonus
+    #|  FROM
+    #|    employees
+    #|  LIMIT 5
+    #|)
+    #|SELECT
+    #|  COUNT(*) AS n
+    #|FROM
+    #|  table_0
+  for opts in dialects {
+    let sql_out = compile_prql_ok(take_count_src, options=opts)
+    assert_eq(sql_out, take_count_expected)
+  }
+
+  // 4. SString `COUNT(DISTINCT ...)` and all other aggregates (`sum`/`average`/`min`/`max`/`any`/`every`/`stddev`) stay unaffected
+  let other_aggs_gen_src =
+    #|from employees
+    #|aggregate {
+    #|  n_distinct = s"COUNT(DISTINCT {dept_id})",
+    #|  total = sum bonus,
+    #|  avg_b = average bonus,
+    #|  lo = min bonus,
+    #|  hi = max bonus,
+    #|  any_b = any (bonus > 0),
+    #|  all_b = every (bonus > 0),
+    #|  sd = stddev bonus,
+    #|}
+  let other_gen_sql = compile_prql_ok(other_aggs_gen_src, options=gen_opts)
+  assert_true(other_gen_sql.contains("COUNT(DISTINCT dept_id) AS n_distinct"))
+  assert_true(other_gen_sql.contains("SUM(bonus) AS total"))
+  assert_true(other_gen_sql.contains("AVG(bonus) AS avg_b"))
+  assert_true(other_gen_sql.contains("MIN(bonus) AS lo"))
+  assert_true(other_gen_sql.contains("MAX(bonus) AS hi"))
+  assert_true(other_gen_sql.contains("BOOL_OR(bonus > 0) AS any_b"))
+  assert_true(other_gen_sql.contains("BOOL_AND(bonus > 0) AS all_b"))
+  assert_true(other_gen_sql.contains("STDDEV(bonus) AS sd"))
+
+  let other_aggs_sq_src =
+    #|from employees
+    #|aggregate {
+    #|  n_distinct = s"COUNT(DISTINCT {dept_id})",
+    #|  total = sum bonus,
+    #|  avg_b = average bonus,
+    #|  lo = min bonus,
+    #|  hi = max bonus,
+    #|  any_b = any (bonus > 0),
+    #|  all_b = every (bonus > 0),
+    #|}
+  let other_sq_sql = compile_prql_ok(other_aggs_sq_src, options=sq_opts)
+  assert_true(other_sq_sql.contains("COUNT(DISTINCT dept_id) AS n_distinct"))
+  assert_true(other_sq_sql.contains("SUM(bonus) AS total"))
+  assert_true(other_sq_sql.contains("AVG(bonus) AS avg_b"))
+  assert_true(other_sq_sql.contains("MIN(bonus) AS lo"))
+  assert_true(other_sq_sql.contains("MAX(bonus) AS hi"))
+  assert_true(other_sq_sql.contains("MAX((bonus > 0) <> 0) AS any_b"))
+  assert_true(other_sq_sql.contains("MIN((bonus > 0) <> 0) AS all_b"))
+  let _ = compile_prql_err(
+    "from employees | aggregate { sd = stddev bonus }",
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+
+  // 5a. Semantic argument diagnostics remain intact
+  assert_semantic_err(
+    "from [{ id = 1 }] | aggregate { n = count nonexistent }",
+    UndefinedIdent,
+  )
+  assert_semantic_err(
+    "from employees | select { id } | aggregate { n = count nonexistent }",
+    UndefinedIdent,
+  )
+  assert_semantic_err(
+    "from employees | aggregate { n = count nope.x }",
+    UndefinedIdent,
+  )
+  assert_semantic_err(
+    "from c=customers | join side:left o=orders (c.id == o.customer_id) | group {c.id} (aggregate { n = count amount })",
+    AmbiguousColumn,
+  )
+  assert_semantic_err(
+    "from employees | aggregate { n = count a b }",
+    InvalidArity,
+  )
+  assert_semantic_err(
+    "from employees | aggregate { n = count (sum salary) }",
+    NestedAggregation,
+  )
+
+  // 5b. Fail-closed dialect argument check on SQLite (`math.floor` rejected inside `count (...)` on SQLite, allowed on Generic)
+  let _ = compile_prql_err(
+    "from employees | aggregate { n = count (math.floor salary) }",
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+  assert_eq(
+    compile_prql_ok(
+      "from employees | aggregate { n = count (math.floor salary) }",
+      options=gen_opts,
+    ),
+    "SELECT\n  COUNT(*) AS n\nFROM\n  employees",
+  )
+
+  // 5c. Hand-constructed RQ validation for `std.count`: nested agg, out-of-range `cid`, and 2-arg arity -> InvalidIr
+  let z = @syntax.Span::empty(0)
+  let t0 : @rq.TableDecl = {
+    id: 0,
+    name: Some("e"),
+    relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let tref0 : @rq.TableRef = {
+    id: 0,
+    source: 0,
+    columns: [(Wildcard, 0), (Single(Some("id")), 1), (Single(Some("x")), 2)],
+    name: Some("e"),
+  }
+  let mk_count_rq = fn(count_args : Array[@rq.Expr]) -> @rq.Query {
+    let expr : @rq.Expr = {
+      kind: BuiltinCall("std.count", count_args),
+      span: z,
+    }
+    let cols : Array[@rq.ColumnMeta] = [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      { id: 2, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+      { id: 3, name: Some("n"), origin: Computed(expr, Aggregated), span: z, },
+    ]
+    {
+      def: @rq.QueryDef::empty(),
+      tables: [t0],
+      columns: cols,
+      relation: {
+        kind: Pipeline([
+          From(tref0),
+          Compute({
+            id: 3,
+            expr,
+            window: None,
+            is_aggregation: true,
+            name: Some("n"),
+            span: z,
+          }),
+          Aggregate([], [3]),
+          Select([3]),
+        ]),
+        columns: [Single(Some("n"))],
+        span: z,
+      },
+    }
+  }
+  let q_count_nested = mk_count_rq([
+    {
+      kind: BuiltinCall("std.sum", [{ kind: ColumnRef(2), span: z, }]),
+      span: z,
+    },
+  ])
+  let q_count_oob = mk_count_rq([{ kind: ColumnRef(999), span: z, }])
+  let q_count_arity = mk_count_rq([
+    { kind: ColumnRef(1), span: z, },
+    { kind: ColumnRef(2), span: z, },
+  ])
+  for opts in dialects {
+    guard @sql.compile_query(q_count_nested, options=opts) is Err(e1) else {
+      fail("expected Err for nested std.count([std.sum([c])])")
+    }
+    assert_eq(e1.code, InvalidIr)
+    guard @sql.compile_query(q_count_oob, options=opts) is Err(e2) else {
+      fail("expected Err for out-of-range std.count([ColumnRef(999)])")
+    }
+    assert_eq(e2.code, InvalidIr)
+    guard @sql.compile_query(q_count_arity, options=opts) is Err(e3) else {
+      fail("expected Err for 2-arg std.count")
+    }
+    assert_eq(e3.code, InvalidIr)
+  }
+
+  // 5d. Tight `max_output_bytes` with long expressions in `count (...)` must NOT falsely trigger `OutputTooLarge`
+  //     (a) Single long expression whose rendered argument would exceed `max_output_bytes: 50`, while `COUNT(*)` fits
+  let single_tight_gen : @sql.CompileOptions = {
+    ..gen_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 50, },
+  }
+  let single_tight_sq : @sql.CompileOptions = {
+    ..sq_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 50, },
+  }
+  let long_single_src =
+    #|from employees
+    #|aggregate { n = count (salary + bonus + commission + allowance + overtime + stipend) }
+  for opts in [single_tight_gen, single_tight_sq] {
+    assert_eq(
+      compile_prql_ok(long_single_src, options=opts),
+      "SELECT\n  COUNT(*) AS n\nFROM\n  employees",
+    )
+  }
+
+  //     (b) Multiple `count (...)` calls whose discarded arguments total > fast_cap (256 * 2 + 4096 = 4608 bytes)
+  //         while actual output SQL is < 256 bytes: verifies `estimated_bytes` restoration avoids dead-byte overflow
+  let long_lit = String::make(1000, 'a')
+  let multi_long_src = "from employees | aggregate {\n" +
+    "  n0 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n1 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n2 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n3 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n4 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n5 = count \"" +
+    long_lit +
+    "\",\n" +
+    "}"
+  let multi_tight_gen : @sql.CompileOptions = {
+    ..gen_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 256, },
+  }
+  let multi_tight_sq : @sql.CompileOptions = {
+    ..sq_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 256, },
+  }
+  for opts in [multi_tight_gen, multi_tight_sq] {
+    let sql_out = compile_prql_ok(multi_long_src, options=opts)
+    assert_true(sql_out.contains("COUNT(*) AS n0"))
+    assert_true(sql_out.contains("COUNT(*) AS n5"))
+  }
+
+  //     (c) `remaining_nodes` budget is NOT restored across `count (...)`, blocking DAG expansion bombs
+  //         even when `max_output_bytes` is huge and each single `count` fits within the node cap
+  let mut dag12 : @rq.Expr = { kind: ColumnRef(2), span: z, }
+  for _ in 0..<12 {
+    dag12 = { kind: Binary(Add, dag12, dag12), span: z, }
+  }
+  let dag_expr : @rq.Expr = {
+    kind: BuiltinCall("std.count", [dag12]),
+    span: z,
+  }
+  let dag_cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+    { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+    { id: 2, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+    {
+      id: 3,
+      name: Some("n0"),
+      origin: Computed(dag_expr, Aggregated),
+      span: z,
+    },
+    {
+      id: 4,
+      name: Some("n1"),
+      origin: Computed(dag_expr, Aggregated),
+      span: z,
+    },
+    {
+      id: 5,
+      name: Some("n2"),
+      origin: Computed(dag_expr, Aggregated),
+      span: z,
+    },
+    {
+      id: 6,
+      name: Some("n3"),
+      origin: Computed(dag_expr, Aggregated),
+      span: z,
+    },
+    {
+      id: 7,
+      name: Some("n4"),
+      origin: Computed(dag_expr, Aggregated),
+      span: z,
+    },
+  ]
+  let q_dag_bomb : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: dag_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Compute({
+          id: 3,
+          expr: dag_expr,
+          window: None,
+          is_aggregation: true,
+          name: Some("n0"),
+          span: z,
+        }),
+        Compute({
+          id: 4,
+          expr: dag_expr,
+          window: None,
+          is_aggregation: true,
+          name: Some("n1"),
+          span: z,
+        }),
+        Compute({
+          id: 5,
+          expr: dag_expr,
+          window: None,
+          is_aggregation: true,
+          name: Some("n2"),
+          span: z,
+        }),
+        Compute({
+          id: 6,
+          expr: dag_expr,
+          window: None,
+          is_aggregation: true,
+          name: Some("n3"),
+          span: z,
+        }),
+        Compute({
+          id: 7,
+          expr: dag_expr,
+          window: None,
+          is_aggregation: true,
+          name: Some("n4"),
+          span: z,
+        }),
+        Aggregate([], [3, 4, 5, 6, 7]),
+        Select([3, 4, 5, 6, 7]),
+      ]),
+      columns: [
+        Single(Some("n0")),
+        Single(Some("n1")),
+        Single(Some("n2")),
+        Single(Some("n3")),
+        Single(Some("n4")),
+      ],
+      span: z,
+    },
+  }
+  let huge_bytes_opts : @sql.CompileOptions = {
+    ..gen_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 100_000_000, },
+  }
+  guard @sql.compile_query(q_dag_bomb, options=huge_bytes_opts) is Err(e_dag) else {
+    fail("expected OutputTooLarge for DAG bomb across std.count arguments")
+  }
+  assert_eq(e_dag.code, OutputTooLarge)
+  assert_true(e_dag.message.contains("inline node budget"))
 }
