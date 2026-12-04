@@ -99,12 +99,16 @@ priv struct StageState {
   active_tref_quals : Map[Int32, String]
   /// Transitive map from inlined `let` `TableRef.id` -> underlying target `TableRef.id`.
   inlined_tref_map : Map[Int32, Int32]
+  /// Outer `TableRef` column IDs remapped when inlining `let` `TableDecl`s (excluded from base-table shadowing checks).
+  inlined_remapped_cids : Map[Int32, Bool]
   /// Explicit `cid` -> `SourceColInfo` mappings exposed by `FROM`/`JOIN` sources.
   source_cols : Map[Int32, SourceColInfo]
   /// `cid`s representing wildcards exposed by `FROM`/`JOIN` sources, mapped to their owning `TableRef.id`.
   wildcard_cids : Map[Int32, Int32]
   /// Pre-aggregate scalar `Compute`s defined in (or deferred into) this stage.
   stage_computes : Map[Int32, @rq.Compute]
+  /// Atomic window `Compute`s (`window: Some(_)`) defined in this stage.
+  window_computes : Map[Int32, @rq.Compute]
   /// Pre-aggregate `WHERE` predicates accumulated in this stage.
   wheres : Array[@rq.Expr]
   /// True once `Transform::Aggregate` has been applied in this stage.
@@ -134,6 +138,7 @@ fn StageState::new_from_cte(
   source_cols : Map[Int32, SourceColInfo],
   active_tref_quals : Map[Int32, String],
   inlined_tref_map : Map[Int32, Int32],
+  inlined_remapped_cids : Map[Int32, Bool],
   wildcard_cids : Map[Int32, Int32],
   stage_computes : Map[Int32, @rq.Compute],
   order_by : Array[@rq.ColumnSort],
@@ -146,9 +151,11 @@ fn StageState::new_from_cte(
     used_stage_aliases: used_aliases,
     active_tref_quals,
     inlined_tref_map,
+    inlined_remapped_cids,
     source_cols,
     wildcard_cids,
     stage_computes,
+    window_computes: Map([]),
     wheres: [],
     has_aggregate: false,
     group_by: [],
@@ -229,6 +236,8 @@ priv struct Planner {
   ctes : Array[SqlCte]
   mut next_cte_idx : Int32
   mut next_expr_idx : Int32
+  /// Monotonically decreasing negative synthetic column IDs (`-1`, `-2`, ...) for internal rank columns.
+  mut next_synth_cid : Int32
   /// Cached CTEs for `TableDecl.id` when `force_alias_extra_singles == false`.
   materialized_open : Map[Int32, MaterializedTable]
   /// Cached CTEs for `TableDecl.id` when `force_alias_extra_singles == true` (closed consumers).
@@ -263,6 +272,7 @@ fn Planner::new(
     ctes: [],
     next_cte_idx: 0,
     next_expr_idx: 0,
+    next_synth_cid: -1,
     materialized_open: Map([]),
     materialized_closed: Map([]),
     active_table_decls: [],
@@ -313,6 +323,14 @@ fn Planner::alloc_internal_col_name(
     }
   }
   "_expr_0"
+}
+
+///|
+/// Allocate a fresh negative synthetic column id (`-1`, `-2`, ...) for internal CTE rank projections.
+fn Planner::alloc_synth_cid(self : Planner) -> Int32 {
+  let cid = self.next_synth_cid
+  self.next_synth_cid -= 1
+  cid
 }
 
 ///|
@@ -453,6 +471,7 @@ fn Planner::build_literal_union_all(
     bindings: Map([]),
     qualify_source_cols: false,
     allow_aggregates: false,
+    allow_windows: false,
     order_by_aliases: None,
     order_by_has_wildcard: false,
     expanding_cids: [],
@@ -514,6 +533,7 @@ fn Planner::build_sstring_body(
     bindings: Map([]),
     qualify_source_cols: false,
     allow_aggregates: false,
+    allow_windows: false,
     order_by_aliases: None,
     order_by_has_wildcard: false,
     expanding_cids: [],
@@ -584,16 +604,34 @@ fn Planner::validate_pipeline(
             span,
           ),
         )
-      Compute(comp) =>
-        if comp.window is Some(_) {
+      Compute(comp) => {
+        if comp.is_aggregation && comp.window is Some(_) {
           return Err(
             SqlError::new(
-              UnsupportedFeature,
-              "window functions are not supported yet in SQL backend",
+              InvalidIr,
+              "compute cid \{comp.id} cannot be both an aggregation and a window computation",
               comp.span,
             ),
           )
         }
+        match comp.window {
+          Some(win) => {
+            for pcid in win.partition {
+              match self.require_column_meta(pcid, comp.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+            for cs in win.sort {
+              match self.require_column_meta(cs.column, comp.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+          }
+          None => ()
+        }
+      }
       Aggregate(part_cids, agg_cids) => {
         if part_cids.is_empty() && agg_cids.is_empty() {
           return Err(
@@ -630,16 +668,30 @@ fn Planner::validate_pipeline(
             sspan,
           ),
         )
-      Take(take) =>
-        if !take.partition.is_empty() {
+      Take(take) => {
+        for pcid in take.partition {
+          match self.require_column_meta(pcid, span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        for cs in take.sort {
+          match self.require_column_meta(cs.column, span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        if !take.partition.is_empty() && take.sort.is_empty() {
           return Err(
             SqlError::new(
               UnsupportedFeature,
-              "partitioned `take` (top-N per group) is not supported yet in SQL backend",
+              "partitioned `take` without an explicit `sort` is not supported in SQL backend",
               span,
+              hint="add `sort ...` inside `group` before `take` (e.g. `group dept (sort -salary | take 2)`)",
             ),
           )
         }
+      }
       Select(cids) => {
         if cids.is_empty() {
           return Err(
@@ -780,6 +832,44 @@ fn Planner::collect_live_cids(
         for cid in refs {
           add_if_live(cid)
         }
+        match comp.window {
+          Some(win) => {
+            for pcid in win.partition {
+              add_if_live(pcid)
+            }
+            for cs in win.sort {
+              add_if_live(cs.column)
+            }
+            match win.frame {
+              Some(wf) => {
+                match wf.start {
+                  Some(se) => {
+                    let srefs : Array[Int32] = []
+                    let sseen : Map[Int32, Bool] = Map([])
+                    collect_expr_cids(se, srefs, sseen)
+                    for cid in srefs {
+                      add_if_live(cid)
+                    }
+                  }
+                  None => ()
+                }
+                match wf.end {
+                  Some(ee) => {
+                    let erefs : Array[Int32] = []
+                    let eseen : Map[Int32, Bool] = Map([])
+                    collect_expr_cids(ee, erefs, eseen)
+                    for cid in erefs {
+                      add_if_live(cid)
+                    }
+                  }
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          }
+          None => ()
+        }
       }
       Join(_, _, cond, _) => {
         let refs : Array[Int32] = []
@@ -802,6 +892,9 @@ fn Planner::collect_live_cids(
           add_if_live(cs.column)
         }
       Take(take) => {
+        for pcid in take.partition {
+          add_if_live(pcid)
+        }
         for cs in take.sort {
           add_if_live(cs.column)
         }
@@ -930,6 +1023,45 @@ fn remap_sorts(
 }
 
 ///|
+fn remap_cid_array(
+  cids : Array[Int32],
+  remap : Map[Int32, Int32],
+) -> Array[Int32] {
+  let out : Array[Int32] = []
+  for cid in cids {
+    match remap.get(cid) {
+      Some(m) => out.push(m)
+      None => out.push(cid)
+    }
+  }
+  out
+}
+
+///|
+fn remap_window(win : @rq.Window, remap : Map[Int32, Int32]) -> @rq.Window {
+  let next_frame : @rq.WindowFrame? = match win.frame {
+    Some(wf) =>
+      Some({
+        kind: wf.kind,
+        start: match wf.start {
+          Some(s) => Some(remap_expr(s, remap))
+          None => None
+        },
+        end: match wf.end {
+          Some(e) => Some(remap_expr(e, remap))
+          None => None
+        },
+      })
+    None => None
+  }
+  {
+    frame: next_frame,
+    partition: remap_cid_array(win.partition, remap),
+    sort: remap_sorts(win.sort, remap),
+  }
+}
+
+///|
 fn remap_transform(
   tr : @rq.Transform,
   remap : Map[Int32, Int32],
@@ -939,7 +1071,10 @@ fn remap_transform(
       Compute({
         id: comp.id,
         expr: remap_expr(comp.expr, remap),
-        window: comp.window,
+        window: match comp.window {
+          Some(w) => Some(remap_window(w, remap))
+          None => None
+        },
         is_aggregation: comp.is_aggregation,
         name: comp.name,
         span: comp.span,
@@ -956,7 +1091,7 @@ fn remap_transform(
           Some(e) => Some(remap_expr(e, remap))
           None => None
         },
-        partition: take.partition,
+        partition: remap_cid_array(take.partition, remap),
         sort: remap_sorts(take.sort, remap),
       })
     Select(cids) => {
@@ -1063,6 +1198,21 @@ fn Planner::open_consumer_must_inline_table_decl(
                 return true
               }
             }
+            match comp.window {
+              Some(win) => {
+                for pcid in win.partition {
+                  if cid_shadows_extra(pcid) {
+                    return true
+                  }
+                }
+                for cs in win.sort {
+                  if cid_shadows_extra(cs.column) {
+                    return true
+                  }
+                }
+              }
+              None => ()
+            }
           }
           Filter(pred) => {
             let refs : Array[Int32] = []
@@ -1080,12 +1230,18 @@ fn Planner::open_consumer_must_inline_table_decl(
                 return true
               }
             }
-          Take(take) =>
+          Take(take) => {
+            for pcid in take.partition {
+              if cid_shadows_extra(pcid) {
+                return true
+              }
+            }
             for cs in take.sort {
               if cid_shadows_extra(cs.column) {
                 return true
               }
             }
+          }
           Join(_, _, cond, _) => {
             let refs : Array[Int32] = []
             let seen : Map[Int32, Bool] = Map([])
@@ -1135,6 +1291,21 @@ fn Planner::open_consumer_must_inline_table_decl(
             return true
           }
         }
+        match comp.window {
+          Some(win) => {
+            for pcid in win.partition {
+              if extra_single_cids.contains(pcid) {
+                return true
+              }
+            }
+            for cs in win.sort {
+              if extra_single_cids.contains(cs.column) {
+                return true
+              }
+            }
+          }
+          None => ()
+        }
       }
       Sort(sorts) =>
         for cs in sorts {
@@ -1142,12 +1313,18 @@ fn Planner::open_consumer_must_inline_table_decl(
             return true
           }
         }
-      Take(take) =>
+      Take(take) => {
+        for pcid in take.partition {
+          if extra_single_cids.contains(pcid) {
+            return true
+          }
+        }
         for cs in take.sort {
           if extra_single_cids.contains(cs.column) {
             return true
           }
         }
+      }
       Join(_, _, cond, _) => {
         let refs : Array[Int32] = []
         let seen : Map[Int32, Bool] = Map([])
@@ -1212,15 +1389,21 @@ fn Planner::table_decl_has_trailing_untaken_sort_inner(
             has_active_sort = true
             stage_has_take = false
           }
-          Take(take) => {
-            if !take.sort.is_empty() {
-              has_active_sort = true
+          Take(take) =>
+            if !take.partition.is_empty() {
+              // Partitioned `take` uses internal `ROW_NUMBER() OVER (... ORDER BY take.sort)`
+              // + outer `WHERE` (not `LIMIT`), so `take.sort` does NOT set `has_active_sort`,
+              // and any prior stage `LIMIT` is closed by the CTE boundary.
+              stage_has_take = false
+            } else {
+              if !take.sort.is_empty() {
+                has_active_sort = true
+              }
+              match eval_take_clause(take, decl.relation.span) {
+                Ok(NoOp) => ()
+                _ => stage_has_take = true
+              }
             }
-            match eval_take_clause(take, decl.relation.span) {
-              Ok(NoOp) => ()
-              _ => stage_has_take = true
-            }
-          }
           Aggregate(_, _) => {
             has_active_sort = false
             stage_has_take = false
@@ -1483,6 +1666,7 @@ fn Planner::plan_pipeline(
   // 2. the consumer is open on `tref`'s wildcard and materializing the CTE would cause shadowing or `_expr_N` leakage.
   let mut transforms = raw_transforms
   let inlined_tref_map : Map[Int32, Int32] = Map([])
+  let inlined_remapped_cids : Map[Int32, Bool] = Map([])
   let inlined_decls : Array[Int32] = []
   let mut inline_steps : Int32 = 0
   while true {
@@ -1550,6 +1734,7 @@ fn Planner::plan_pipeline(
         let (rel_col, outer_cid) = tref.columns[i]
         let inner_cid = inner_sel_cids[i]
         remap.set(outer_cid, inner_cid)
+        inlined_remapped_cids.set(outer_cid, true)
         match rel_col {
           Wildcard =>
             match self.query.column_meta(inner_cid) {
@@ -1631,7 +1816,8 @@ fn Planner::plan_pipeline(
   )
   let stage = match
     self.init_stage_from_tref(
-      initial_tref, initial_decl, consumer_is_closed, inlined_tref_map, span,
+      initial_tref, initial_decl, consumer_is_closed, inlined_tref_map, inlined_remapped_cids,
+      span,
     ) {
     Ok(s) => s
     Err(e) => return Err(e)
@@ -1657,16 +1843,16 @@ fn Planner::plan_pipeline(
     let tr = transforms[i]
     match tr {
       Compute(comp) => {
-        if comp.window is Some(_) {
-          return Err(
-            SqlError::new(
-              UnsupportedFeature,
-              "window functions are not supported yet in SQL backend",
-              comp.span,
-            ),
-          )
-        }
         if comp.is_aggregation {
+          if comp.window is Some(_) {
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "compute cid \{comp.id} cannot be both an aggregation and a window computation",
+                comp.span,
+              ),
+            )
+          }
           if pending_agg_computes.is_empty() {
             pending_agg_start_idx = i
           }
@@ -1682,42 +1868,67 @@ fn Planner::plan_pipeline(
           i,
           cur.order_by,
         )
-        if !cur.has_aggregate {
-          if cur.has_take {
-            cur = match
-              self.split_stage_into_cte(
-                cur, transforms, i, open_after, true, span,
-              ) {
-              Ok(next) => next
-              Err(e) => return Err(e)
+        match comp.window {
+          Some(win) => {
+            let need_split = cur.has_take ||
+              cur.has_aggregate ||
+              window_compute_depends_on_window(cur, comp, win)
+            if need_split {
+              cur = match
+                self.split_stage_into_cte(
+                  cur, transforms, i, open_after, true, span,
+                ) {
+                Ok(next) => next
+                Err(e) => return Err(e)
+              }
             }
-          } else if !open_after && self.expr_uses_stage_compute(comp.expr, cur) {
-            cur = match
-              self.split_stage_into_cte(cur, transforms, i, false, true, span) {
-              Ok(next) => next
-              Err(e) => return Err(e)
+            cur.window_computes.set(comp.id, comp)
+          }
+          None =>
+            if !cur.has_aggregate {
+              if cur.has_take {
+                cur = match
+                  self.split_stage_into_cte(
+                    cur, transforms, i, open_after, true, span,
+                  ) {
+                  Ok(next) => next
+                  Err(e) => return Err(e)
+                }
+              } else if !open_after &&
+                (
+                  self.expr_uses_stage_compute(comp.expr, cur) ||
+                  self.expr_uses_named_window_compute(comp.expr, cur)
+                ) {
+                cur = match
+                  self.split_stage_into_cte(
+                    cur, transforms, i, false, true, span,
+                  ) {
+                  Ok(next) => next
+                  Err(e) => return Err(e)
+                }
+              }
+              cur.stage_computes.set(comp.id, comp)
+              // Post-aggregate scalar `Compute` (e.g. `derive` / `select` after `aggregate`).
+            } else if cur.has_take {
+              cur = match
+                self.split_stage_into_cte(
+                  cur, transforms, i, open_after, true, span,
+                ) {
+                Ok(next) => next
+                Err(e) => return Err(e)
+              }
+              cur.stage_computes.set(comp.id, comp)
+            } else if !open_after &&
+              self.expr_uses_post_agg_compute(comp.expr, cur) {
+              cur = match
+                self.split_stage_into_cte(cur, transforms, i, false, true, span) {
+                Ok(next) => next
+                Err(e) => return Err(e)
+              }
+              cur.stage_computes.set(comp.id, comp)
+            } else {
+              cur.post_agg_computes.set(comp.id, comp)
             }
-          }
-          cur.stage_computes.set(comp.id, comp)
-          // Post-aggregate scalar `Compute` (e.g. `derive` / `select` after `aggregate`).
-        } else if cur.has_take {
-          cur = match
-            self.split_stage_into_cte(
-              cur, transforms, i, open_after, true, span,
-            ) {
-            Ok(next) => next
-            Err(e) => return Err(e)
-          }
-          cur.stage_computes.set(comp.id, comp)
-        } else if !open_after && self.expr_uses_post_agg_compute(comp.expr, cur) {
-          cur = match
-            self.split_stage_into_cte(cur, transforms, i, false, true, span) {
-            Ok(next) => next
-            Err(e) => return Err(e)
-          }
-          cur.stage_computes.set(comp.id, comp)
-        } else {
-          cur.post_agg_computes.set(comp.id, comp)
         }
       }
       Aggregate(partition_cids, agg_cids) => {
@@ -1765,7 +1976,9 @@ fn Planner::plan_pipeline(
           }
           seen_agg_cids.set(acid, true)
         }
-        let mut need_pre_cte = cur.has_take || cur.has_aggregate
+        let mut need_pre_cte = cur.has_take ||
+          cur.has_aggregate ||
+          !cur.window_computes.is_empty()
         if !need_pre_cte {
           for pcid in partition_cids {
             if cur.stage_computes.contains(pcid) {
@@ -1816,7 +2029,7 @@ fn Planner::plan_pipeline(
           cur.order_by,
         )
         if !cur.has_aggregate {
-          if cur.has_take {
+          if cur.has_take || !cur.window_computes.is_empty() {
             cur = match
               self.split_stage_into_cte(
                 cur, transforms, i, open_after, true, span,
@@ -1875,6 +2088,164 @@ fn Planner::plan_pipeline(
         match ensure_no_pending_agg(span) {
           Ok(_) => ()
           Err(e) => return Err(e)
+        }
+        if !take.partition.is_empty() {
+          if take.sort.is_empty() {
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "partitioned `take` without an explicit `sort` is not supported in SQL backend",
+                span,
+                hint="add `sort ...` inside `group` before `take` (e.g. `group dept (sort -salary | take 2)`)",
+              ),
+            )
+          }
+          let part_range = match eval_partition_take_range(take, span) {
+            Ok(r) => r
+            Err(e) => return Err(e)
+          }
+          let open_after = self.stage_has_live_wildcard_before(
+            transforms,
+            i + 1,
+            cur.order_by,
+          )
+          if open_after {
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "partitioned `take` is not supported while wildcard `*` remains open",
+                span,
+                hint="close the schema with an explicit `select { ... }`",
+              ),
+            )
+          }
+          if cur.has_take ||
+            cur.has_aggregate ||
+            !cur.window_computes.is_empty() {
+            cur = match
+              self.split_stage_into_cte(cur, transforms, i, false, true, span) {
+              Ok(next) => next
+              Err(e) => return Err(e)
+            }
+          }
+          let over_cids : Array[Int32] = []
+          for pcid in take.partition {
+            over_cids.push(pcid)
+          }
+          for cs in take.sort {
+            over_cids.push(cs.column)
+          }
+          let over_ctx = self.build_stage_expr_ctx(
+            cur,
+            over_cids,
+            None,
+            false,
+            !cur.joins.is_empty(),
+            false,
+            false,
+          )
+          let saved_bytes = self.budget.estimated_bytes
+          let over_sql = match
+            render_over_clause(take.partition, take.sort, None, span, over_ctx) {
+            Ok(s) => s
+            Err(e) => return Err(e)
+          }
+          match self.budget.charge_bytes(12, span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          match part_range {
+            NoOp => {
+              self.budget.estimated_bytes = saved_bytes
+              continue
+            }
+            _ => ()
+          }
+          let rn_sql = "ROW_NUMBER() " + over_sql
+          let carried_sort = cur.order_by.copy()
+          let after_live_cids = self.collect_live_cids(
+            transforms,
+            i + 1,
+            carried_sort,
+          )
+          let rank_cid = self.alloc_synth_cid()
+          let cte_name = match self.alloc_cte_name(span) {
+            Ok(n) => n
+            Err(e) => return Err(e)
+          }
+          let q_cte = match quote_ident(cte_name, span) {
+            Ok(q) => q
+            Err(e) => return Err(e)
+          }
+          let (cte_select, pos_cols, rank_phys_opt) = match
+            self.render_stage_select(
+              cur,
+              after_live_cids,
+              cur.has_take,
+              true,
+              false,
+              false,
+              Some((rn_sql, rank_cid)),
+              span,
+            ) {
+            Ok(triple) => triple
+            Err(e) => return Err(e)
+          }
+          let rank_phys = match rank_phys_opt {
+            Some(p) => p
+            None =>
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "missing physical CTE column name for partitioned `take` rank",
+                  span,
+                ),
+              )
+          }
+          self.ctes.push({ name: cte_name, body: Select(cte_select), })
+          let next_source_cols : Map[Int32, SourceColInfo] = Map([])
+          for idx in 0..<after_live_cids.length() {
+            let cid = after_live_cids[idx]
+            match pos_cols[idx] {
+              Some(pcol) =>
+                next_source_cols.set(cid, {
+                  phys_name: pcol.phys_name,
+                  table_qualifier: q_cte,
+                  skip_when_wildcard_selected: false,
+                  owner_tref_id: None,
+                })
+              None =>
+                return Err(
+                  SqlError::new(
+                    InvalidIr,
+                    "missing physical CTE column name for live cid \{cid}",
+                    span,
+                  ),
+                )
+            }
+          }
+          next_source_cols.set(rank_cid, {
+            phys_name: rank_phys,
+            table_qualifier: q_cte,
+            skip_when_wildcard_selected: false,
+            owner_tref_id: None,
+          })
+          let next_stage = StageState::new_from_cte(
+            cte_name,
+            q_cte,
+            next_source_cols,
+            Map([]),
+            Map([]),
+            Map([]),
+            Map([]),
+            Map([]),
+            carried_sort,
+          )
+          next_stage.wheres.push(
+            build_partition_take_pred(rank_cid, part_range, span),
+          )
+          cur = next_stage
+          continue
         }
         let clause = match eval_take_clause(take, span) {
           Ok(c) => c
@@ -1999,7 +2370,7 @@ fn Planner::plan_pipeline(
         }
       }
     }
-    let (inner_sel, inner_pos_cols) = match
+    let (inner_sel, inner_pos_cols, _) = match
       self.render_stage_select(
         cur,
         inner_cids,
@@ -2007,9 +2378,10 @@ fn Planner::plan_pipeline(
         true,
         false,
         true,
+        None,
         span,
       ) {
-      Ok(pair) => pair
+      Ok(triple) => triple
       Err(e) => return Err(e)
     }
     self.ctes.push({ name: cte_name, body: Select(inner_sel), })
@@ -2047,23 +2419,37 @@ fn Planner::plan_pipeline(
       Map([]),
       Map([]),
       Map([]),
+      Map([]),
       outer_order,
     )
-    let (outer_sel, outer_pos_cols) = match
+    let (outer_sel, outer_pos_cols, _) = match
       self.render_stage_select(
-        outer_stage, final_cids, emit_order_by, is_cte, force_alias_extra_singles,
-        false, span,
+        outer_stage,
+        final_cids,
+        emit_order_by,
+        is_cte,
+        force_alias_extra_singles,
+        false,
+        None,
+        span,
       ) {
-      Ok(pair) => pair
+      Ok(triple) => triple
       Err(e) => return Err(e)
     }
     return Ok((Select(outer_sel), outer_pos_cols))
   }
-  let (sel, pos_cols) = match
+  let (sel, pos_cols, _) = match
     self.render_stage_select(
-      cur, final_cids, emit_order_by, is_cte, force_alias_extra_singles, false, span,
+      cur,
+      final_cids,
+      emit_order_by,
+      is_cte,
+      force_alias_extra_singles,
+      false,
+      None,
+      span,
     ) {
-    Ok(pair) => pair
+    Ok(triple) => triple
     Err(e) => return Err(e)
   }
   Ok((Select(sel), pos_cols))
@@ -2096,6 +2482,7 @@ fn Planner::init_stage_from_tref(
   decl : @rq.TableDecl,
   consumer_is_closed : Bool,
   inlined_tref_map : Map[Int32, Int32],
+  inlined_remapped_cids : Map[Int32, Bool],
   span : @syntax.Span,
 ) -> Result[StageState, SqlError] {
   let source_cols : Map[Int32, SourceColInfo] = Map([])
@@ -2158,9 +2545,11 @@ fn Planner::init_stage_from_tref(
         used_stage_aliases,
         active_tref_quals,
         inlined_tref_map,
+        inlined_remapped_cids,
         source_cols,
         wildcard_cids,
         stage_computes: Map([]),
+        window_computes: Map([]),
         wheres: [],
         has_aggregate: false,
         group_by: [],
@@ -2254,9 +2643,11 @@ fn Planner::init_stage_from_tref(
         used_stage_aliases,
         active_tref_quals,
         inlined_tref_map,
+        inlined_remapped_cids,
         source_cols,
         wildcard_cids,
         stage_computes: Map([]),
+        window_computes: Map([]),
         wheres: [],
         has_aggregate: false,
         group_by: [],
@@ -2297,17 +2688,30 @@ fn Planner::apply_join_transform(
   let is_right_or_full = side == Right || side == Full
   // B3a: left-side pre-split check
   if left_open && is_right_or_full && !cur.stage_computes.is_empty() {
-    return Err(
-      SqlError::new(
-        UnsupportedFeature,
-        "cannot apply `\{side.as_str()}` join after `derive` while left-hand wildcard `*` remains open",
-        jspan,
-        hint="close the left schema with an explicit `select { ... }` before `join side:\{side.as_str()}`",
-      ),
-    )
+    let mut has_deferred_scalar = cur.window_computes.is_empty()
+    if !has_deferred_scalar {
+      let join_live = self.collect_live_cids(transforms, join_idx, cur.order_by)
+      for cid in join_live {
+        if cur.stage_computes.contains(cid) && !depends_on_window(cur, cid) {
+          has_deferred_scalar = true
+          break
+        }
+      }
+    }
+    if has_deferred_scalar {
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "cannot apply `\{side.as_str()}` join after `derive` while left-hand wildcard `*` remains open",
+          jspan,
+          hint="close the left schema with an explicit `select { ... }` before `join side:\{side.as_str()}`",
+        ),
+      )
+    }
   }
   let need_left_split = cur.has_take ||
     cur.has_aggregate ||
+    !cur.window_computes.is_empty() ||
     (is_right_or_full && !cur.wheres.is_empty()) ||
     (!left_open && !cur.stage_computes.is_empty())
   if need_left_split {
@@ -2513,6 +2917,7 @@ fn Planner::apply_join_transform(
     false,
     true,
     false,
+    false,
   )
   let on_r = match render_expr(cond, on_ctx) {
     Ok(r) => r
@@ -2520,6 +2925,129 @@ fn Planner::apply_join_transform(
   }
   cur.joins.push({ side, table_sql: right_table_sql, on_sql: on_r.sql, })
   Ok(cur)
+}
+
+///|
+/// Recursively check (with cycle protection) whether `cid` belongs to `stage.window_computes`
+/// or transitively references `stage.window_computes` through `stage.stage_computes`.
+fn cid_depends_on_window_inner(
+  stage : StageState,
+  cid : Int32,
+  visited : Map[Int32, Bool],
+) -> Bool {
+  if stage.window_computes.contains(cid) {
+    return true
+  }
+  if visited.contains(cid) {
+    return false
+  }
+  match stage.stage_computes.get(cid) {
+    Some(comp) => {
+      visited.set(cid, true)
+      expr_depends_on_window_inner(stage, comp.expr, visited)
+    }
+    None => false
+  }
+}
+
+///|
+fn expr_depends_on_window_inner(
+  stage : StageState,
+  expr : @rq.Expr,
+  visited : Map[Int32, Bool],
+) -> Bool {
+  if stage.window_computes.is_empty() {
+    return false
+  }
+  let refs : Array[Int32] = []
+  let seen : Map[Int32, Bool] = Map([])
+  collect_expr_cids(expr, refs, seen)
+  for rcid in refs {
+    if cid_depends_on_window_inner(stage, rcid, visited) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn depends_on_window(stage : StageState, cid : Int32) -> Bool {
+  if stage.window_computes.is_empty() {
+    return false
+  }
+  cid_depends_on_window_inner(stage, cid, Map([]))
+}
+
+///|
+fn expr_depends_on_window(stage : StageState, expr : @rq.Expr) -> Bool {
+  if stage.window_computes.is_empty() {
+    return false
+  }
+  expr_depends_on_window_inner(stage, expr, Map([]))
+}
+
+///|
+/// Check whether a new window `Compute` (its function expression, `partition`, `sort`, or `frame`)
+/// directly or indirectly references any existing window in `stage.window_computes`.
+fn window_compute_depends_on_window(
+  stage : StageState,
+  comp : @rq.Compute,
+  win : @rq.Window,
+) -> Bool {
+  if stage.window_computes.is_empty() {
+    return false
+  }
+  if expr_depends_on_window(stage, comp.expr) {
+    return true
+  }
+  for pcid in win.partition {
+    if depends_on_window(stage, pcid) {
+      return true
+    }
+  }
+  for cs in win.sort {
+    if depends_on_window(stage, cs.column) {
+      return true
+    }
+  }
+  match win.frame {
+    Some(wf) => {
+      match wf.start {
+        Some(se) => if expr_depends_on_window(stage, se) { return true }
+        None => ()
+      }
+      match wf.end {
+        Some(ee) => if expr_depends_on_window(stage, ee) { return true }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+///|
+/// Check whether `expr` references any **named** window compute (`name is Some(_)`)
+/// in `stage.window_computes` (Rec 2: splits CTE under closed schema to avoid re-evaluating windows).
+fn Planner::expr_uses_named_window_compute(
+  self : Planner,
+  expr : @rq.Expr,
+  stage : StageState,
+) -> Bool {
+  let _ = self
+  if stage.window_computes.is_empty() {
+    return false
+  }
+  let refs : Array[Int32] = []
+  let seen : Map[Int32, Bool] = Map([])
+  collect_expr_cids(expr, refs, seen)
+  for cid in refs {
+    match stage.window_computes.get(cid) {
+      Some(w) if w.name is Some(_) => return true
+      _ => ()
+    }
+  }
+  false
 }
 
 ///|
@@ -2587,6 +3115,7 @@ fn Planner::stage_needs_global_agg_wrapper(
     false,
     !stage.joins.is_empty(),
     true,
+    false,
   )
   for cid in select_cids {
     if expr_contains_aggregate_or_sstring(
@@ -2638,8 +3167,8 @@ fn Planner::lookup_stage_source_col(
 }
 
 ///|
-/// Build an `ExprRenderCtx` for `stage` binding source columns to `Source(phys_name, table_qual)`
-/// and stage/aggregate/post-aggregate computes to `Inline(comp.expr)`.
+/// Build an `ExprRenderCtx` for `stage` binding source columns to `Source(phys_name, table_qual)`,
+/// scalar/aggregate computes to `Inline(comp.expr)`, and atomic window computes to `InlineWindow(comp)`.
 fn Planner::build_stage_expr_ctx(
   self : Planner,
   stage : StageState,
@@ -2648,6 +3177,7 @@ fn Planner::build_stage_expr_ctx(
   order_by_has_wildcard : Bool,
   qualify_source_cols : Bool,
   allow_aggregates : Bool,
+  allow_windows : Bool,
 ) -> ExprRenderCtx {
   let bindings : Map[Int32, ColBinding] = Map([])
   for cid, info in stage.source_cols {
@@ -2655,6 +3185,9 @@ fn Planner::build_stage_expr_ctx(
   }
   for cid, comp in stage.stage_computes {
     bindings.set(cid, Inline(comp.expr))
+  }
+  for cid, comp in stage.window_computes {
+    bindings.set(cid, InlineWindow(comp))
   }
   if allow_aggregates {
     for cid, comp in stage.agg_computes {
@@ -2701,6 +3234,7 @@ fn Planner::build_stage_expr_ctx(
     bindings,
     qualify_source_cols,
     allow_aggregates,
+    allow_windows,
     order_by_aliases,
     order_by_has_wildcard,
     expanding_cids: [],
@@ -2744,6 +3278,7 @@ fn Planner::check_open_multi_table_split_safe(
   root_cids : Array[Int32],
   wc_cid : Int32,
   wc_tref_id : Int32,
+  skip_cids : Map[Int32, Bool],
   span : @syntax.Span,
 ) -> Result[Unit, SqlError] {
   if stage.joins.is_empty() {
@@ -2761,7 +3296,7 @@ fn Planner::check_open_multi_table_split_safe(
   while idx < worklist.length() {
     let cid = worklist[idx]
     idx += 1
-    if cid == wc_cid {
+    if cid == wc_cid || skip_cids.contains(cid) {
       continue
     }
     if self.is_wildcard_cid(cid) {
@@ -2773,6 +3308,71 @@ fn Planner::check_open_multi_table_split_safe(
           hint="close the schema with an explicit `select { ... }` without wildcards",
         ),
       )
+    }
+    match stage.window_computes.get(cid) {
+      Some(comp) => {
+        let refs : Array[Int32] = []
+        let rseen : Map[Int32, Bool] = Map([])
+        collect_expr_cids(comp.expr, refs, rseen)
+        for rcid in refs {
+          if !visited.contains(rcid) {
+            visited.set(rcid, true)
+            worklist.push(rcid)
+          }
+        }
+        match comp.window {
+          Some(win) => {
+            for pcid in win.partition {
+              if !visited.contains(pcid) {
+                visited.set(pcid, true)
+                worklist.push(pcid)
+              }
+            }
+            for cs in win.sort {
+              if !visited.contains(cs.column) {
+                visited.set(cs.column, true)
+                worklist.push(cs.column)
+              }
+            }
+            match win.frame {
+              Some(wf) => {
+                match wf.start {
+                  Some(se) => {
+                    let srefs : Array[Int32] = []
+                    let sseen : Map[Int32, Bool] = Map([])
+                    collect_expr_cids(se, srefs, sseen)
+                    for rcid in srefs {
+                      if !visited.contains(rcid) {
+                        visited.set(rcid, true)
+                        worklist.push(rcid)
+                      }
+                    }
+                  }
+                  None => ()
+                }
+                match wf.end {
+                  Some(ee) => {
+                    let erefs : Array[Int32] = []
+                    let eseen : Map[Int32, Bool] = Map([])
+                    collect_expr_cids(ee, erefs, eseen)
+                    for rcid in erefs {
+                      if !visited.contains(rcid) {
+                        visited.set(rcid, true)
+                        worklist.push(rcid)
+                      }
+                    }
+                  }
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          }
+          None => ()
+        }
+        continue
+      }
+      None => ()
     }
     match stage.stage_computes.get(cid) {
       Some(comp) => {
@@ -2912,11 +3512,217 @@ fn Planner::split_stage_into_cte(
           ),
         )
     }
-    // On multi-table stages, transitively verify no live column or deferred compute chain
-    // depends on a joined table other than `wc_tref_id` (otherwise projecting `wc.*` drops it).
+    // B3: Collect live window computations (and window-dependent stage computes) that MUST be
+    // materialized inside this CTE (never deferred past WHERE/LIMIT/JOIN/nested window!).
+    let mut must_materialize : Array[Int32] = []
+    let must_mat_set : Map[Int32, Bool] = Map([])
+    if !stage.window_computes.is_empty() {
+      for cid in live_cids {
+        if !self.is_wildcard_cid(cid) && depends_on_window(stage, cid) {
+          must_materialize.push(cid)
+          must_mat_set.set(cid, true)
+        }
+      }
+    }
+    if !must_materialize.is_empty() {
+      // 1. Extract final `Select(fcids)` and build position & occurrence-count maps.
+      let fcids = match transforms[transforms.length() - 1] {
+        Select(cids) => cids
+        _ =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "cannot split an open-wildcard CTE without a trailing `Select`",
+              span,
+              hint="close the schema with an explicit `select { ... }`",
+            ),
+          )
+      }
+      let fcid_pos : Map[Int32, Int32] = Map([])
+      let fcid_count : Map[Int32, Int32] = Map([])
+      for idx in 0..<fcids.length() {
+        let fcid = fcids[idx]
+        if !fcid_pos.contains(fcid) {
+          fcid_pos.set(fcid, idx)
+        }
+        let prev = fcid_count.get(fcid).unwrap_or(0)
+        fcid_count.set(fcid, prev + 1)
+      }
+      // 2. Verify `wc_cid` appears exactly once in `fcids`.
+      let wc_pos = match (fcid_pos.get(wc_cid), fcid_count.get(wc_cid)) {
+        (Some(p), Some(1)) => p
+        _ =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "cannot split an open-wildcard CTE when wildcard `*` is missing or duplicated in the final `Select`",
+              span,
+              hint="close the schema with an explicit `select { ... }`",
+            ),
+          )
+      }
+      // 3. Verify every initial `mcid` appears exactly once in `fcids` strictly after `wc_pos`,
+      //    and record the rightmost materialized index `max_mat_pos`.
+      let mut max_mat_pos : Int32 = wc_pos
+      for mcid in must_materialize {
+        match (fcid_pos.get(mcid), fcid_count.get(mcid)) {
+          (Some(p), Some(1)) if p > wc_pos =>
+            if p > max_mat_pos {
+              max_mat_pos = p
+            }
+          _ =>
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "cannot split an open-wildcard CTE when window column is dropped, duplicated, shadowed, or placed before wildcard `*`",
+                span,
+                hint="close the schema with an explicit `select { ... }`",
+              ),
+            )
+        }
+      }
+      let is_prior_baked = fn(cid : Int32) -> Bool {
+        match stage.source_cols.get(cid) {
+          Some(info) if info.skip_when_wildcard_selected =>
+            match info.owner_tref_id {
+              Some(tid) =>
+                resolve_inlined_tref_id(tid, stage.inlined_tref_map) ==
+                wc_tref_id
+              None => false
+            }
+          _ => false
+        }
+      }
+      // 4. Preserve exact output column order across `(wc_pos + 1)..<max_mat_pos`:
+      //    - Leading columns already baked into `table_prev.*` may appear only before any newly materialized column.
+      //    - Preceding `stage.stage_computes` between `wc_pos` and `max_mat_pos` are promoted into `must_mat_set`
+      //      so `[*, a, r]` keeps its exact order (and shadowing/anonymous `a` is caught below).
+      //    - Any other column between `wc_pos` and `max_mat_pos` (e.g. a downstream `JOIN` column) cannot preserve order.
+      let mut seen_new_mat = false
+      for idx in (wc_pos + 1)..<max_mat_pos {
+        let fcid = fcids[idx]
+        if must_mat_set.contains(fcid) {
+          seen_new_mat = true
+        } else if is_prior_baked(fcid) {
+          if seen_new_mat {
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "cannot split an open-wildcard CTE without reordering previously materialized columns relative to new window columns",
+                span,
+                hint="close the schema with an explicit `select { ... }`",
+              ),
+            )
+          }
+        } else if stage.stage_computes.contains(fcid) {
+          if fcid_count.get(fcid) != Some(1) {
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "cannot split an open-wildcard CTE when derived column between `*` and window column is duplicated in the final `Select`",
+                span,
+                hint="close the schema with an explicit `select { ... }`",
+              ),
+            )
+          }
+          must_mat_set.set(fcid, true)
+          seen_new_mat = true
+        } else {
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "cannot split an open-wildcard CTE without reordering columns placed between wildcard `*` and window columns",
+              span,
+              hint="close the schema with an explicit `select { ... }`",
+            ),
+          )
+        }
+      }
+      // Reject any prior-baked column placed after `max_mat_pos` (already inside `table_prev.*` before new columns).
+      for idx in (max_mat_pos + 1)..<fcids.length() {
+        if is_prior_baked(fcids[idx]) {
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "cannot split an open-wildcard CTE without reordering previously materialized columns relative to new window columns",
+              span,
+              hint="close the schema with an explicit `select { ... }`",
+            ),
+          )
+        }
+      }
+      // 5. Rebuild `must_materialize` in exact ascending `fcids` order.
+      let ordered_must_materialize : Array[Int32] = []
+      for idx in (wc_pos + 1)..<(max_mat_pos + 1) {
+        let fcid = fcids[idx]
+        if must_mat_set.contains(fcid) {
+          ordered_must_materialize.push(fcid)
+        }
+      }
+      must_materialize = ordered_must_materialize
+      // 6. Validate B3 non-anonymous, non-shadowing, and case-insensitive uniqueness on every materialized column.
+      let forbidden_lower : Map[String, Bool] = Map([])
+      for col_meta in self.query.columns {
+        if stage.inlined_remapped_cids.contains(col_meta.id) {
+          continue
+        }
+        match col_meta.origin {
+          TableColumn(_, tid, cname) if !cname.is_empty() &&
+            resolve_inlined_tref_id(tid, stage.inlined_tref_map) == wc_tref_id =>
+            forbidden_lower.set(ascii_to_lower(cname), true)
+          _ => ()
+        }
+      }
+      for _, info in stage.source_cols {
+        if !info.phys_name.is_empty() {
+          forbidden_lower.set(ascii_to_lower(info.phys_name), true)
+        }
+      }
+      let batch_lower : Map[String, Bool] = Map([])
+      for mcid in must_materialize {
+        let name_opt : String? = match stage.window_computes.get(mcid) {
+          Some(c) => c.name
+          None =>
+            match stage.stage_computes.get(mcid) {
+              Some(c) => c.name
+              None =>
+                match self.query.column_meta(mcid) {
+                  Some(m) => m.name
+                  None => None
+                }
+            }
+        }
+        let col_name = match name_opt {
+          Some(n) if !n.is_empty() => n
+          _ =>
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "cannot split an open-wildcard CTE with an anonymous window or derived expression",
+                span,
+                hint="name the column or close the schema with an explicit `select { ... }`",
+              ),
+            )
+        }
+        let key = ascii_to_lower(col_name)
+        if batch_lower.contains(key) || forbidden_lower.contains(key) {
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "cannot split an open-wildcard CTE when column `\{col_name}` conflicts with an existing column name",
+              span,
+              hint="choose a distinct column name or close the schema with an explicit `select { ... }`",
+            ),
+          )
+        }
+        batch_lower.set(key, true)
+      }
+    }
+    // On multi-table stages, transitively verify no non-materialized live column or deferred
+    // compute chain depends on a joined table other than `wc_tref_id`.
     match
       self.check_open_multi_table_split_safe(
-        stage, live_cids, wc_cid, wc_tref_id, span,
+        stage, live_cids, wc_cid, wc_tref_id, must_mat_set, span,
       ) {
       Ok(_) => ()
       Err(e) => return Err(e)
@@ -2929,17 +3735,22 @@ fn Planner::split_stage_into_cte(
       Ok(q) => q
       Err(e) => return Err(e)
     }
-    let (cte_select, _) = match
+    let cte_proj_cids : Array[Int32] = [wc_cid]
+    for mcid in must_materialize {
+      cte_proj_cids.push(mcid)
+    }
+    let (cte_select, cte_pos_cols, _) = match
       self.render_stage_select(
         stage,
-        [wc_cid],
+        cte_proj_cids,
         stage.has_take,
         true,
         false,
         false,
+        None,
         span,
       ) {
-      Ok(pair) => pair
+      Ok(triple) => triple
       Err(e) => return Err(e)
     }
     self.ctes.push({ name: cte_name, body: Select(cte_select), })
@@ -2959,6 +3770,26 @@ fn Planner::split_stage_into_cte(
         next_source_cols.set(cid, { ..info, table_qualifier: q_cte, })
       }
     }
+    for idx in 0..<must_materialize.length() {
+      let mcid = must_materialize[idx]
+      match cte_pos_cols[idx + 1] {
+        Some(pcol) =>
+          next_source_cols.set(mcid, {
+            phys_name: pcol.phys_name,
+            table_qualifier: q_cte,
+            skip_when_wildcard_selected: true,
+            owner_tref_id: Some(wc_tref_id),
+          })
+        None =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "missing physical CTE column name for materialized window cid \{mcid}",
+              span,
+            ),
+          )
+      }
+    }
     let next_active_tref_quals : Map[Int32, String] = Map([])
     if stage.joins.is_empty() {
       for id, _ in stage.active_tref_quals {
@@ -2971,6 +3802,10 @@ fn Planner::split_stage_into_cte(
     for k, v in stage.inlined_tref_map {
       next_inlined_map.set(k, v)
     }
+    let next_inlined_remapped : Map[Int32, Bool] = Map([])
+    for k, v in stage.inlined_remapped_cids {
+      next_inlined_remapped.set(k, v)
+    }
     let next_wcs : Map[Int32, Int32] = Map([])
     if stage.joins.is_empty() {
       for cid, tid in stage.wildcard_cids {
@@ -2981,12 +3816,14 @@ fn Planner::split_stage_into_cte(
     }
     let next_computes : Map[Int32, @rq.Compute] = Map([])
     for cid, comp in stage.stage_computes {
-      next_computes.set(cid, comp)
+      if !must_mat_set.contains(cid) && !depends_on_window(stage, cid) {
+        next_computes.set(cid, comp)
+      }
     }
     return Ok(
       StageState::new_from_cte(
         cte_name, q_cte, next_source_cols, next_active_tref_quals, next_inlined_map,
-        next_wcs, next_computes, carried_sort,
+        next_inlined_remapped, next_wcs, next_computes, carried_sort,
       ),
     )
   }
@@ -3000,7 +3837,7 @@ fn Planner::split_stage_into_cte(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  let (cte_select, pos_cols) = match
+  let (cte_select, pos_cols, _) = match
     self.render_stage_select(
       stage,
       live_cids,
@@ -3008,9 +3845,10 @@ fn Planner::split_stage_into_cte(
       true,
       false,
       true,
+      None,
       span,
     ) {
-    Ok(pair) => pair
+    Ok(triple) => triple
     Err(e) => return Err(e)
   }
   self.ctes.push({ name: cte_name, body: Select(cte_select), })
@@ -3040,6 +3878,7 @@ fn Planner::split_stage_into_cte(
       cte_name,
       q_cte,
       next_source_cols,
+      Map([]),
       Map([]),
       Map([]),
       Map([]),
@@ -3082,8 +3921,8 @@ fn Planner::split_intermediate_select(
     stage.order_by,
   )
   if mid_has_wc && open_after {
-    // Open intermediate Select: split using open `*` CTE if Take is present, else project `*` and carry computes.
-    if stage.has_take {
+    // Open intermediate Select: split using open `*` CTE if Take or window_computes is present, else project `*` and carry computes.
+    if stage.has_take || !stage.window_computes.is_empty() {
       return self.split_stage_into_cte(
         stage,
         transforms,
@@ -3111,7 +3950,12 @@ fn Planner::split_intermediate_select(
     }
     match
       self.check_open_multi_table_split_safe(
-        stage, check_roots, wc_cid, wc_tref_id, span,
+        stage,
+        check_roots,
+        wc_cid,
+        wc_tref_id,
+        Map([]),
+        span,
       ) {
       Ok(_) => ()
       Err(e) => return Err(e)
@@ -3124,9 +3968,18 @@ fn Planner::split_intermediate_select(
       Ok(q) => q
       Err(e) => return Err(e)
     }
-    let (cte_select, _) = match
-      self.render_stage_select(stage, [wc_cid], false, true, false, false, span) {
-      Ok(pair) => pair
+    let (cte_select, _, _) = match
+      self.render_stage_select(
+        stage,
+        [wc_cid],
+        false,
+        true,
+        false,
+        false,
+        None,
+        span,
+      ) {
+      Ok(triple) => triple
       Err(e) => return Err(e)
     }
     self.ctes.push({ name: cte_name, body: Select(cte_select), })
@@ -3161,6 +4014,10 @@ fn Planner::split_intermediate_select(
     for k, v in stage.inlined_tref_map {
       next_inlined_map.set(k, v)
     }
+    let next_inlined_remapped : Map[Int32, Bool] = Map([])
+    for k, v in stage.inlined_remapped_cids {
+      next_inlined_remapped.set(k, v)
+    }
     let next_wcs : Map[Int32, Int32] = Map([])
     if stage.joins.is_empty() {
       for cid, tid in stage.wildcard_cids {
@@ -3176,6 +4033,7 @@ fn Planner::split_intermediate_select(
         next_source_cols,
         next_active_tref_quals,
         next_inlined_map,
+        next_inlined_remapped,
         next_wcs,
         next_computes,
         stage.order_by.copy(),
@@ -3207,7 +4065,7 @@ fn Planner::split_intermediate_select(
     Err(e) => return Err(e)
   }
   let force_alias_extra = mid_has_wc && !open_after
-  let (cte_select, pos_cols) = match
+  let (cte_select, pos_cols, _) = match
     self.render_stage_select(
       stage,
       proj_cids,
@@ -3215,15 +4073,17 @@ fn Planner::split_intermediate_select(
       true,
       force_alias_extra,
       true,
+      None,
       span,
     ) {
-    Ok(pair) => pair
+    Ok(triple) => triple
     Err(e) => return Err(e)
   }
   self.ctes.push({ name: cte_name, body: Select(cte_select), })
   let next_source_cols : Map[Int32, SourceColInfo] = Map([])
   let next_active_tref_quals : Map[Int32, String] = Map([])
   let next_inlined_map : Map[Int32, Int32] = Map([])
+  let next_inlined_remapped : Map[Int32, Bool] = Map([])
   let next_wcs : Map[Int32, Int32] = Map([])
   if mid_has_wc {
     let wc_cid = mid_wc_cids[0]
@@ -3242,6 +4102,9 @@ fn Planner::split_intermediate_select(
         }
         for k, v in stage.inlined_tref_map {
           next_inlined_map.set(k, v)
+        }
+        for k, v in stage.inlined_remapped_cids {
+          next_inlined_remapped.set(k, v)
         }
       }
       None => ()
@@ -3267,6 +4130,7 @@ fn Planner::split_intermediate_select(
       next_source_cols,
       next_active_tref_quals,
       next_inlined_map,
+      next_inlined_remapped,
       next_wcs,
       Map([]),
       stage.order_by.copy(),
@@ -3294,8 +4158,9 @@ fn Planner::render_stage_select(
   is_cte : Bool,
   force_alias_extra_singles : Bool,
   append_global_agg_guard : Bool,
+  extra_rank_proj : (String, Int32)?,
   span : @syntax.Span,
-) -> Result[(SqlSelect, Array[CtePosCol?]), SqlError] {
+) -> Result[(SqlSelect, Array[CtePosCol?], String?), SqlError] {
   let is_multi_table = !stage.joins.is_empty()
   // Determine which owning `TableRef.id`s have a `Wildcard` selected in `select_cids`.
   let selected_wc_trefs : Map[Int32, Bool] = Map([])
@@ -3321,6 +4186,7 @@ fn Planner::render_stage_select(
       ),
     )
   }
+  let has_windows = !stage.window_computes.is_empty()
   let select_ctx = self.build_stage_expr_ctx(
     stage,
     select_cids,
@@ -3328,6 +4194,7 @@ fn Planner::render_stage_select(
     false,
     is_multi_table,
     stage.has_aggregate,
+    has_windows,
   )
   let items : Array[SqlSelectItem] = []
   let pos_cols : Array[CtePosCol?] = []
@@ -3362,7 +4229,7 @@ fn Planner::render_stage_select(
       cid_to_output_alias.set(cid, alias_name)
     }
   }
-  if is_cte && select_cids.is_empty() {
+  if is_cte && select_cids.is_empty() && extra_rank_proj is None {
     // Row-existence CTE split (e.g. `take 5 | aggregate { count this }` or nested `group | aggregate { count this }`).
     let guard_name = self.alloc_internal_col_name(
       used_cte_names, reserved_internal_names,
@@ -3406,20 +4273,32 @@ fn Planner::render_stage_select(
       pos_cols.push(None)
       continue
     }
-    // Check if `cid` is a post-aggregate, aggregate, or stage scalar `Compute`.
+    // Check if `cid` is a post-aggregate, aggregate, window, or stage scalar `Compute`.
     let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
       Some(c) => Some(c)
       None =>
         match stage.agg_computes.get(cid) {
           Some(c) => Some(c)
-          None => stage.stage_computes.get(cid)
+          None =>
+            match stage.window_computes.get(cid) {
+              Some(c) => Some(c)
+              None => stage.stage_computes.get(cid)
+            }
         }
     }
     match comp_opt {
       Some(comp) => {
-        let rendered = match render_expr(comp.expr, select_ctx) {
-          Ok(r) => r
-          Err(e) => return Err(e)
+        let rendered = match comp.window {
+          Some(_) =>
+            match render_window_compute(comp, select_ctx) {
+              Ok(r) => r
+              Err(e) => return Err(e)
+            }
+          None =>
+            match render_expr(comp.expr, select_ctx) {
+              Ok(r) => r
+              Err(e) => return Err(e)
+            }
         }
         let target_name : String? = if is_cte {
           if force_alias_extra_singles && select_has_wildcard {
@@ -3453,8 +4332,8 @@ fn Planner::render_stage_select(
               Err(e) => return Err(e)
             }
             // Omit redundant `AS` if `comp.expr` is a direct `ColumnRef` rendering identically.
-            let is_redundant_alias = match comp.expr.kind {
-              ColumnRef(_) => rendered.sql == q_alias
+            let is_redundant_alias = match (comp.window, comp.expr.kind) {
+              (None, ColumnRef(_)) => rendered.sql == q_alias
               _ => false
             }
             if is_redundant_alias {
@@ -3611,6 +4490,23 @@ fn Planner::render_stage_select(
       items.push(Expr("COUNT(*)", Some(q_guard)))
     }
   }
+  // Optional synthesized rank column (`ROW_NUMBER() OVER (...) AS _expr_k`) for partitioned `take`.
+  let mut extra_rank_phys : String? = None
+  match extra_rank_proj {
+    Some((rank_sql, rank_cid)) => {
+      let rank_name = self.alloc_internal_col_name(
+        used_cte_names, reserved_internal_names,
+      )
+      let q_rank = match quote_ident(rank_name, span) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      items.push(Expr(rank_sql, Some(q_rank)))
+      record_output_alias(rank_name, rank_cid)
+      extra_rank_phys = Some(rank_name)
+    }
+    None => ()
+  }
   if items.is_empty() {
     return Err(
       SqlError::new(
@@ -3634,6 +4530,7 @@ fn Planner::render_stage_select(
       None,
       false,
       is_multi_table,
+      false,
       false,
     )
     let multiple_wheres = stage.wheres.length() > 1
@@ -3659,6 +4556,7 @@ fn Planner::render_stage_select(
       Some(select_alias_map),
       select_has_wildcard,
       is_multi_table,
+      false,
       false,
     )
     let cast_int_ty = match self.dialect {
@@ -3701,6 +4599,7 @@ fn Planner::render_stage_select(
       select_has_wildcard,
       is_multi_table,
       true,
+      false,
     )
     let multiple_havings = stage.havings.length() > 1
     for pred in stage.havings {
@@ -3730,6 +4629,7 @@ fn Planner::render_stage_select(
       select_has_wildcard,
       is_multi_table,
       stage.has_aggregate,
+      has_windows,
     )
     for cs in stage.order_by {
       let meta = match self.require_column_meta(cs.column, span) {
@@ -3799,6 +4699,7 @@ fn Planner::render_stage_select(
         limit: limit_sql,
       },
       pos_cols,
+      extra_rank_phys,
     ),
   )
 }

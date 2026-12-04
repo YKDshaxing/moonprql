@@ -368,6 +368,7 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
       used_stage_aliases: Map([("e", true)]),
       active_tref_quals: Map([(0, "e")]),
       inlined_tref_map: Map([]),
+      inlined_remapped_cids: Map([]),
       source_cols: Map([]),
       wildcard_cids: Map([(0, 0)]),
       stage_computes: Map([
@@ -397,6 +398,7 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
           },
         ),
       ]),
+      window_computes: Map([]),
       wheres: [],
       has_aggregate: true,
       group_by: [1, 2],
@@ -428,9 +430,10 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
       false,
       false,
       false,
+      None,
       z,
     )
-    is Ok((sel_sq, _)) else {
+    is Ok((sel_sq, _, _)) else {
     fail("expected SQLite render_stage_select Ok")
   }
   assert_eq(sel_sq.group_by, ["CAST(1 AS INTEGER)", "CAST(-2 AS INTEGER)"])
@@ -443,9 +446,10 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
       false,
       false,
       false,
+      None,
       z,
     )
-    is Ok((sel_gen, _)) else {
+    is Ok((sel_gen, _, _)) else {
     fail("expected Generic render_stage_select Ok")
   }
   assert_eq(sel_gen.group_by, ["CAST(1 AS INT)", "CAST(-2 AS INT)"])
@@ -494,4 +498,190 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
       [],
     ),
   )
+}
+
+///|
+test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, and cycle-safe depends_on_window" {
+  let z = @syntax.Span::empty(0)
+  let int_e = fn(s : String) -> @rq.Expr { { kind: Literal(Int(s)), span: z, } }
+  let mk_ptake = fn(s : @rq.Expr?, e : @rq.Expr?) -> @rq.Take {
+    {
+      range_start: s,
+      range_end: e,
+      partition: [1],
+      sort: [{ direction: Desc, column: 2, }],
+    }
+  }
+
+  // PartitionTakeRange: Empty, AtMost, Between, NoOp, AtLeast, AtMostParam, INT64_MAX
+  guard eval_partition_take_range(mk_ptake(None, Some(int_e("0"))), z)
+    is Ok(Empty) else {
+    fail("expected Empty")
+  }
+  guard eval_partition_take_range(mk_ptake(None, Some(int_e("3"))), z)
+    is Ok(AtMost(3L)) else {
+    fail("expected AtMost(3)")
+  }
+  guard eval_partition_take_range(
+      mk_ptake(Some(int_e("1")), Some(int_e("9223372036854775807"))),
+      z,
+    )
+    is Ok(AtMost(9223372036854775807L)) else {
+    fail("expected AtMost(INT64_MAX)")
+  }
+  guard eval_partition_take_range(
+      mk_ptake(Some(int_e("2")), Some(int_e("9223372036854775807"))),
+      z,
+    )
+    is Ok(Between(2L, 9223372036854775807L)) else {
+    fail("expected Between(2, INT64_MAX)")
+  }
+  guard eval_partition_take_range(mk_ptake(Some(int_e("1")), None), z)
+    is Ok(NoOp) else {
+    fail("expected NoOp")
+  }
+  guard eval_partition_take_range(mk_ptake(Some(int_e("4")), None), z)
+    is Ok(AtLeast(4L)) else {
+    fail("expected AtLeast(4)")
+  }
+  guard eval_partition_take_range(
+      mk_ptake(None, Some({ kind: Param("k"), span: z, })),
+      z,
+    )
+    is Ok(AtMostParam("k")) else {
+    fail("expected AtMostParam")
+  }
+  // Invalid partitioned take bounds
+  guard eval_partition_take_range(mk_ptake(None, None), z) is Err(e_open) else {
+    fail("expected Err")
+  }
+  assert_eq(e_open.code, InvalidTakeRange)
+  guard eval_partition_take_range(
+      mk_ptake(Some(int_e("0")), Some(int_e("2"))),
+      z,
+    )
+    is Err(e_zero) else {
+    fail("expected Err")
+  }
+  assert_eq(e_zero.code, InvalidTakeRange)
+  guard eval_partition_take_range(
+      mk_ptake(Some(int_e("5")), Some(int_e("3"))),
+      z,
+    )
+    is Err(e_rev) else {
+    fail("expected Err")
+  }
+  assert_eq(e_rev.code, InvalidTakeRange)
+  guard eval_partition_take_range(
+      mk_ptake(Some({ kind: Param("a"), span: z, }), None),
+      z,
+    )
+    is Err(e_pstart) else {
+    fail("expected Err")
+  }
+  assert_eq(e_pstart.code, UnsupportedFeature)
+
+  // parse_window_frame_bound
+  assert_eq(
+    parse_window_frame_bound(None, true),
+    Ok((None, "UNBOUNDED PRECEDING")),
+  )
+  assert_eq(
+    parse_window_frame_bound(None, false),
+    Ok((None, "UNBOUNDED FOLLOWING")),
+  )
+  assert_eq(
+    parse_window_frame_bound(Some(int_e("0")), true),
+    Ok((Some(0L), "CURRENT ROW")),
+  )
+  assert_eq(
+    parse_window_frame_bound(
+      Some({ kind: Unary(Neg, int_e("3")), span: z, }),
+      true,
+    ),
+    Ok((Some(-3L), "3 PRECEDING")),
+  )
+  assert_eq(
+    parse_window_frame_bound(Some(int_e("5")), false),
+    Ok((Some(5L), "5 FOLLOWING")),
+  )
+  guard parse_window_frame_bound(
+      Some({ kind: Unary(Neg, int_e("9223372036854775808")), span: z, }),
+      true,
+    )
+    is Err(e_min) else {
+    fail("expected Err for INT64_MIN")
+  }
+  assert_eq(e_min.code, InvalidIr)
+  guard parse_window_frame_bound(
+      Some({ kind: Literal(Float("1.5")), span: z, }),
+      true,
+    )
+    is Err(e_flt) else {
+    fail("expected Err for float")
+  }
+  assert_eq(e_flt.code, UnsupportedFeature)
+
+  // depends_on_window handles direct, transitive, non-window, and cyclic computes without infinite recursion
+  let win_comp : @rq.Compute = {
+    id: 10,
+    expr: { kind: BuiltinCall("std.row_number", []), span: z, },
+    window: Some({ frame: None, partition: [], sort: [], }),
+    is_aggregation: false,
+    name: Some("r"),
+    span: z,
+  }
+  let dep_comp : @rq.Compute = {
+    id: 11,
+    expr: {
+      kind: Binary(Add, { kind: ColumnRef(10), span: z, }, int_e("1")),
+      span: z,
+    },
+    window: None,
+    is_aggregation: false,
+    name: Some("r1"),
+    span: z,
+  }
+  let cyc_a : @rq.Compute = {
+    id: 20,
+    expr: { kind: ColumnRef(21), span: z, },
+    window: None,
+    is_aggregation: false,
+    name: Some("a"),
+    span: z,
+  }
+  let cyc_b : @rq.Compute = {
+    id: 21,
+    expr: { kind: ColumnRef(20), span: z, },
+    window: None,
+    is_aggregation: false,
+    name: Some("b"),
+    span: z,
+  }
+  let stage : StageState = {
+    from_sql: "e",
+    joins: [],
+    used_stage_aliases: Map([("e", true)]),
+    active_tref_quals: Map([(0, "e")]),
+    inlined_tref_map: Map([]),
+    inlined_remapped_cids: Map([]),
+    source_cols: Map([]),
+    wildcard_cids: Map([]),
+    stage_computes: Map([(11, dep_comp), (20, cyc_a), (21, cyc_b)]),
+    window_computes: Map([(10, win_comp)]),
+    wheres: [],
+    has_aggregate: false,
+    group_by: [],
+    agg_computes: Map([]),
+    post_agg_computes: Map([]),
+    havings: [],
+    order_by: [],
+    take: None,
+    has_take: false,
+  }
+  assert_true(depends_on_window(stage, 10))
+  assert_true(depends_on_window(stage, 11))
+  assert_true(!depends_on_window(stage, 20))
+  assert_true(!depends_on_window(stage, 21))
+  assert_true(!depends_on_window(stage, 99))
 }

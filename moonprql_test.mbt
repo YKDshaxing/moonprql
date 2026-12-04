@@ -143,12 +143,14 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   // Unsupported transforms / features remain explicitly diagnosed (never silently dropped)
   let unsupported_cases : Array[(String, String)] = [
     (
-      "from employees | window rows:-2..0 (derive { s = sum salary })", "unsupported_feature",
+      "from employees | group dept (take 2) | select {dept, name}", "unsupported_feature",
     ),
-    ("from employees | derive { r = rank this }", "unsupported_feature"),
-    ("from employees | derive { total = sum salary }", "unsupported_feature"),
     (
-      "from employees | group dept (sort -salary | take 2)", "unsupported_feature",
+      "from employees | group dept (sort {-salary, id} | take 2)", "unsupported_feature",
+    ),
+    (
+      "from employees | window sort:{-salary, id} range:-10..0 (derive { s = sum salary }) | select {s}",
+      "unsupported_feature",
     ),
     ("from a | append b", "unsupported_transform"),
     (
@@ -156,6 +158,10 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
     ),
     (
       "prql target:sql.sqlite\nfrom employees | aggregate { sd = stddev salary }",
+      "unsupported_feature",
+    ),
+    (
+      "prql target:sql.sqlite\nfrom employees | derive { sd = stddev salary } | select {sd}",
       "unsupported_feature",
     ),
     (
@@ -194,6 +200,46 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   assert_true(join_agg_sql.contains("HAVING"))
   assert_true(join_agg_sql.contains("ORDER BY"))
   assert_true(join_agg_sql.contains("LIMIT 5"))
+
+  // Supported Commit 5 end-to-end window functions/frames + post-window CTE filter
+  let win_src =
+    #|prql target:sql.sqlite
+    #|from employees
+    #|group dept (
+    #|  window sort:{-salary, id} rows:-2..0 (
+    #|    derive { roll_sum = sum salary }
+    #|  )
+    #|  window sort:{-salary} (
+    #|    derive { r = rank this }
+    #|  )
+    #|)
+    #|filter r <= 2
+    #|select { id, dept, name, salary, roll_sum, r }
+    #|sort { dept, r, id }
+  guard @moonprql.compile(win_src) is Ok(win_sql) else {
+    fail("expected window + post-window filter compilation to succeed")
+  }
+  assert_true(win_sql.contains("WITH table_0 AS"))
+  assert_true(win_sql.contains("ROWS BETWEEN 2 PRECEDING AND CURRENT ROW"))
+  assert_true(win_sql.contains("RANK() OVER ("))
+  assert_true(win_sql.contains("WHERE"))
+
+  // Supported Commit 5 end-to-end sorted partitioned take (grouped Top-N)
+  let part_take_src =
+    #|prql target:sql.sqlite
+    #|from employees
+    #|group dept (
+    #|  sort {-salary, id}
+    #|  take 2
+    #|)
+    #|select { dept, name, salary }
+    #|sort { dept, -salary }
+  guard @moonprql.compile(part_take_src) is Ok(part_take_sql) else {
+    fail("expected sorted partitioned take compilation to succeed")
+  }
+  assert_true(part_take_sql.contains("WITH table_0 AS"))
+  assert_true(part_take_sql.contains("ROW_NUMBER() OVER (PARTITION BY"))
+  assert_true(part_take_sql.contains("WHERE"))
 
   // Propagates CompileLimits to both semantic and SQL stages
   let tight_cte : @moonprql.CompileOptions = {

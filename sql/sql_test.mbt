@@ -841,37 +841,23 @@ test "Explicit rejection of unsupported transforms and features (never silently 
     "from [{n = 1}] | loop (filter n < 5 | select { n = n + 1 })",
     UnsupportedTransform,
   )
-  // Explicit window transform and promoted aggregate-as-window computations
+  // Partitioned take without explicit sort or with open wildcard `*`
   let _ = compile_prql_err(
-    "from e | window rows:..0 (derive { running = sum salary })",
+    "from e | group dept_id (take 2) | select { dept_id }",
     UnsupportedFeature,
   )
-  let _ = compile_prql_err(
-    "from e | derive { total = sum salary }",
-    UnsupportedFeature,
-  )
-  let _ = compile_prql_err(
-    "from e | group dept_id (derive { dept_total = sum salary })",
-    UnsupportedFeature,
-  )
-  // All 7 window built-in functions
-  let window_cases = [
-    "from e | derive { x = row_number this }", "from e | derive { x = rank this }",
-    "from e | derive { x = rank_dense this }", "from e | sort id | derive { x = lag 1 salary }",
-    "from e | sort id | derive { x = lead 1 salary }", "from e | sort id | derive { x = first salary }",
-    "from e | sort id | derive { x = last salary }",
-  ]
-  for wsrc in window_cases {
-    let _ = compile_prql_err(wsrc, UnsupportedFeature)
-  }
-  // Partitioned take
   let _ = compile_prql_err(
     "from e | group dept_id (sort -salary | take 2)",
     UnsupportedFeature,
   )
-  // std.stddev is supported on Generic, explicitly rejected on SQLite
+  // std.stddev is supported on Generic, explicitly rejected on SQLite (both aggregate and window)
   let _ = compile_prql_err(
     "from e | aggregate { sd = stddev salary }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Sqlite),
+  )
+  let _ = compile_prql_err(
+    "from e | window partition:dept_id (derive { sd = stddev salary }) | select { dept_id, sd }",
     UnsupportedFeature,
     options=@sql.CompileOptions::for_dialect(Sqlite),
   )
@@ -2474,7 +2460,7 @@ test "Commit 4 hand-constructed RQ IR: B5 GROUP BY int-literal CAST fallback, or
   }
   assert_eq(e_lit.code, InvalidIr)
 
-  // 7. B6: Window builtin in Compute(window: None) -> UnsupportedFeature
+  // 7. B6 / Commit 5 B4: Window builtin in Compute(window: None) -> InvalidIr
   let q_win_builtin : @rq.Query = {
     def: @rq.QueryDef::empty(),
     tables: [t0],
@@ -2499,7 +2485,7 @@ test "Commit 4 hand-constructed RQ IR: B5 GROUP BY int-literal CAST fallback, or
   guard @sql.compile_query(q_win_builtin) is Err(e_win) else {
     fail("expected Err")
   }
-  assert_eq(e_win.code, UnsupportedFeature)
+  assert_eq(e_win.code, InvalidIr)
 
   // 8. Stage-2 regression: intermediate open-wildcard Select on a multi-table join
   //    rejects transitive other-table compute chains AND other-table carried `order_by` with UnsupportedFeature.
@@ -3070,4 +3056,1574 @@ test "Commit 4 regression: PRQL 0.13.14 std.count NULL-row counting semantics ac
   }
   assert_eq(e_dag.code, OutputTooLarge)
   assert_true(e_dag.message.contains("inline node budget"))
+}
+
+///|
+test "Commit 5: window functions, OVER frames, default vs ROWS/RANGE, and promoted aggregates across Generic & SQLite" {
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let dialects : Array[@sql.CompileOptions] = [gen_opts, sq_opts]
+
+  // 1. Default frame (omits frame clause), multi-partition, multi-sort, and all 7 window builtins
+  let all7_src =
+    #|from employees
+    #|window partition:{dept, team} sort:{-salary, id} (
+    #|  derive {
+    #|    rn = row_number this,
+    #|    rk = rank this,
+    #|    drk = rank_dense this,
+    #|    prev1 = lag salary,
+    #|    prev2 = lag 2 salary,
+    #|    prev0 = lag 0 salary,
+    #|    next1 = lead salary,
+    #|    next2 = lead 2 salary,
+    #|    fst = first salary,
+    #|    lst = last salary,
+    #|  }
+    #|)
+    #|select { id, dept, rn, rk, drk, prev1, prev2, prev0, next1, next2, fst, lst }
+  let all7_expected =
+    #|SELECT
+    #|  id,
+    #|  dept,
+    #|  ROW_NUMBER() OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS rn,
+    #|  RANK() OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS rk,
+    #|  DENSE_RANK() OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS drk,
+    #|  LAG(salary, 1) OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS prev1,
+    #|  LAG(salary, 2) OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS prev2,
+    #|  LAG(salary, 0) OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS prev0,
+    #|  LEAD(salary, 1) OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS next1,
+    #|  LEAD(salary, 2) OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS next2,
+    #|  FIRST_VALUE(salary) OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS fst,
+    #|  LAST_VALUE(salary) OVER (PARTITION BY dept, team ORDER BY salary DESC, id) AS lst
+    #|FROM
+    #|  employees
+  for opts in dialects {
+    assert_eq(compile_prql_ok(all7_src, options=opts), all7_expected)
+  }
+
+  // 2. Explicit frames: rows:..0, rows:-2..0, rows:.., rows:1..2, rows:-2..-1, expanding:true/false, rolling:3/1, range:..0, range:.., range:0..0, range:-10..10
+  let frames_src =
+    #|from sales
+    #|window sort:seq rows:..0 (derive { r_unb_cur = sum amt })
+    #|window sort:seq rows:-2..0 (derive { r_2p_cur = sum amt })
+    #|window sort:seq rows:.. (derive { r_all = sum amt })
+    #|window sort:seq rows:1..2 (derive { r_1f_2f = sum amt })
+    #|window sort:seq rows:-2..-1 (derive { r_2p_1p = sum amt })
+    #|window sort:seq expanding:true (derive { exp_sum = sum amt })
+    #|window sort:seq expanding:false (derive { def_sum = sum amt })
+    #|window sort:seq rolling:3 (derive { roll3 = average amt })
+    #|window sort:seq rolling:1 (derive { roll1 = min amt })
+    #|window sort:{seq, id} range:..0 (derive { rg_unb_cur = sum amt })
+    #|window sort:{seq, id} range:.. (derive { rg_all = last amt })
+    #|window sort:{seq, id} range:0..0 (derive { rg_cur = max amt })
+    #|window sort:seq range:-10..10 (derive { rg_10 = sum amt })
+    #|select { seq, r_unb_cur, r_2p_cur, r_all, r_1f_2f, r_2p_1p, exp_sum, def_sum, roll3, roll1, rg_unb_cur, rg_all, rg_cur, rg_10 }
+  for opts in dialects {
+    let out = compile_prql_ok(frames_src, options=opts)
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS r_unb_cur",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS r_2p_cur",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS r_all",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS r_1f_2f",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS r_2p_1p",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS exp_sum",
+      ),
+    )
+    assert_true(out.contains("SUM(amt) OVER (ORDER BY seq) AS def_sum"))
+    assert_true(
+      out.contains(
+        "AVG(amt) OVER (ORDER BY seq ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS roll3",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "MIN(amt) OVER (ORDER BY seq ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS roll1",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq, id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rg_unb_cur",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "LAST_VALUE(amt) OVER (ORDER BY seq, id RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rg_all",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "MAX(amt) OVER (ORDER BY seq, id RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS rg_cur",
+      ),
+    )
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS rg_10",
+      ),
+    )
+  }
+
+  // 3. Bare `OVER ()` (no partition, no sort, no frame) + `group` promoted window + tied-sort default RANGE vs explicit ROWS
+  assert_eq(
+    compile_prql_ok(
+      "from e | derive { tot = sum salary, n = count this } | select { id, tot, n }",
+    ),
+    "SELECT\n  id,\n  SUM(salary) OVER () AS tot,\n  COUNT(*) OVER () AS n\nFROM\n  e",
+  )
+  assert_eq(
+    compile_prql_ok(
+      "from e | group dept (derive { dept_tot = sum salary }) | select { id, dept, dept_tot }",
+    ),
+    "SELECT\n  id,\n  dept,\n  SUM(salary) OVER (PARTITION BY dept) AS dept_tot\nFROM\n  e",
+  )
+  let ties_src =
+    #|from scores
+    #|window sort:val (derive { rk = rank this, drk = rank_dense this, range_run = sum val })
+    #|window sort:val rows:..0 (derive { rows_run = sum val })
+    #|select { id, val, rk, drk, range_run, rows_run }
+  let ties_expected =
+    #|SELECT
+    #|  id,
+    #|  val,
+    #|  RANK() OVER (ORDER BY val) AS rk,
+    #|  DENSE_RANK() OVER (ORDER BY val) AS drk,
+    #|  SUM(val) OVER (ORDER BY val) AS range_run,
+    #|  SUM(val) OVER (ORDER BY val ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rows_run
+    #|FROM
+    #|  scores
+  for opts in dialects {
+    assert_eq(compile_prql_ok(ties_src, options=opts), ties_expected)
+  }
+
+  // 4. Promoted aggregates: `count col` (b5836c3 semantics + saved_bytes + SQLite fail-closed), `any`/`every`, `stddev`
+  let promo_gen_src =
+    #|from employees
+    #|window partition:dept (
+    #|  derive {
+    #|    c0 = count this,
+    #|    c1 = count bonus,
+    #|    s = sum salary,
+    #|    a = average salary,
+    #|    lo = min salary,
+    #|    hi = max salary,
+    #|    any_hi = any (salary > 100),
+    #|    all_hi = every (salary > 100),
+    #|    sd = stddev salary,
+    #|  }
+    #|)
+    #|select { id, c0, c1, s, a, lo, hi, any_hi, all_hi, sd }
+  let promo_gen_sql = compile_prql_ok(promo_gen_src, options=gen_opts)
+  assert_true(promo_gen_sql.contains("COUNT(*) OVER (PARTITION BY dept) AS c0"))
+  assert_true(promo_gen_sql.contains("COUNT(*) OVER (PARTITION BY dept) AS c1"))
+  assert_true(!promo_gen_sql.contains("COUNT(bonus)"))
+  assert_true(
+    promo_gen_sql.contains(
+      "BOOL_OR(salary > 100) OVER (PARTITION BY dept) AS any_hi",
+    ),
+  )
+  assert_true(
+    promo_gen_sql.contains(
+      "BOOL_AND(salary > 100) OVER (PARTITION BY dept) AS all_hi",
+    ),
+  )
+  assert_true(
+    promo_gen_sql.contains("STDDEV(salary) OVER (PARTITION BY dept) AS sd"),
+  )
+
+  let promo_sq_src =
+    #|from employees
+    #|window partition:dept (
+    #|  derive {
+    #|    c0 = count this,
+    #|    c1 = count bonus,
+    #|    any_hi = any (salary > 100),
+    #|    all_hi = every (salary > 100),
+    #|  }
+    #|)
+    #|select { id, c0, c1, any_hi, all_hi }
+  let promo_sq_sql = compile_prql_ok(promo_sq_src, options=sq_opts)
+  assert_true(promo_sq_sql.contains("COUNT(*) OVER (PARTITION BY dept) AS c0"))
+  assert_true(promo_sq_sql.contains("COUNT(*) OVER (PARTITION BY dept) AS c1"))
+  assert_true(
+    promo_sq_sql.contains(
+      "MAX((salary > 100) <> 0) OVER (PARTITION BY dept) AS any_hi",
+    ),
+  )
+  assert_true(
+    promo_sq_sql.contains(
+      "MIN((salary > 100) <> 0) OVER (PARTITION BY dept) AS all_hi",
+    ),
+  )
+  // SQLite rejects `stddev` as window; also fail-closed on dialect-unsupported `count` arg in window
+  let _ = compile_prql_err(
+    "from e | window partition:dept (derive { sd = stddev salary }) | select { sd }",
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+  let _ = compile_prql_err(
+    "from e | window partition:dept (derive { c = count (math.floor salary) }) | select { c }",
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+  assert_eq(
+    compile_prql_ok(
+      "from e | window partition:dept (derive { c = count (math.floor salary) }) | select { c }",
+      options=gen_opts,
+    ),
+    "SELECT\n  COUNT(*) OVER (PARTITION BY dept) AS c\nFROM\n  e",
+  )
+
+  // Window `count` restores `estimated_bytes` under tight `max_output_bytes` (b5836c3 parity)
+  let long_lit = String::make(1000, 'a')
+  let multi_win_count = "from e | window partition:dept (derive {\n" +
+    "  n0 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n1 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n2 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n3 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n4 = count \"" +
+    long_lit +
+    "\",\n" +
+    "  n5 = count \"" +
+    long_lit +
+    "\",\n" +
+    "}) | select { n0, n1, n2, n3, n4, n5 }"
+  let tight_sq : @sql.CompileOptions = {
+    ..sq_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 512, },
+  }
+  let tight_out = compile_prql_ok(multi_win_count, options=tight_sq)
+  assert_true(tight_out.contains("COUNT(*) OVER (PARTITION BY dept) AS n0"))
+  assert_true(tight_out.contains("COUNT(*) OVER (PARTITION BY dept) AS n5"))
+}
+
+///|
+test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec 2 reuse, nested windows, JOIN/GROUP/Take)" {
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let dialects : Array[@sql.CompileOptions] = [gen_opts, sq_opts]
+
+  // 1. B1: Filter referencing window column splits CTE
+  let f_ref_src =
+    #|from employees
+    #|window partition:dept sort:{-salary, id} (derive { r = row_number this })
+    #|filter r <= 2
+    #|filter salary > 50
+    #|select { dept, name, salary, r }
+  let f_ref_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    dept,
+    #|    name,
+    #|    salary,
+    #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS r
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  dept,
+    #|  name,
+    #|  salary,
+    #|  r
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  r <= 2
+    #|  AND salary > 50
+  for opts in dialects {
+    assert_eq(compile_prql_ok(f_ref_src, options=opts), f_ref_expected)
+  }
+
+  // 2. B1 CRITICAL: Filter NOT referencing window column STILL MUST split CTE (WHERE must not run before OVER)
+  let f_nonref_src =
+    #|from employees
+    #|window sort:id (derive { s = sum salary })
+    #|filter salary > 100
+    #|select { id, s }
+  let f_nonref_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    SUM(salary) OVER (ORDER BY id) AS s,
+    #|    salary
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  id,
+    #|  s
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  salary > 100
+  for opts in dialects {
+    assert_eq(compile_prql_ok(f_nonref_src, options=opts), f_nonref_expected)
+  }
+
+  // 3. Rec 1: Pure scalar `stage_computes` & expression partition/sort inline in same layer (no extra CTE)
+  let rec1_closed = compile_prql_ok(
+    "from e | derive { net = salary - tax } | window partition:(dept + 1) sort:net (derive { r = sum net }) | select { id, r }",
+  )
+  assert_true(!rec1_closed.contains("WITH "))
+  assert_true(
+    rec1_closed.contains(
+      "SUM(salary - tax) OVER (PARTITION BY dept + 1 ORDER BY salary - tax) AS r",
+    ),
+  )
+  let rec1_open = compile_prql_ok(
+    "from e | window partition:(dept + 1) sort:(salary * 2) (derive { r = row_number this })",
+  )
+  assert_true(!rec1_open.contains("WITH "))
+  assert_true(
+    rec1_open.contains(
+      "ROW_NUMBER() OVER (PARTITION BY dept + 1 ORDER BY salary * 2) AS r",
+    ),
+  )
+
+  // 4. Rec 2: Anonymous compound windows stay in same layer; closed reference to named window or window-dependent compute splits CTE
+  let rec2_anon = compile_prql_ok(
+    "from e | window sort:id (derive { diff = salary - (lag 1 salary), combo = (sum salary) - (lag 1 salary) }) | select { id, diff, combo }",
+  )
+  assert_true(!rec2_anon.contains("WITH "))
+  assert_true(
+    rec2_anon.contains("salary - LAG(salary, 1) OVER (ORDER BY id) AS diff"),
+  )
+  assert_true(
+    rec2_anon.contains(
+      "SUM(salary) OVER (ORDER BY id) - LAG(salary, 1) OVER (ORDER BY id) AS combo",
+    ),
+  )
+
+  let rec2_named_closed = compile_prql_ok(
+    "from e | window sort:id (derive { r = row_number this }) | derive { r2 = r + r } | select { id, r, r2 }",
+  )
+  let rec2_named_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    ROW_NUMBER() OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    e
+    #|)
+    #|SELECT
+    #|  id,
+    #|  r,
+    #|  r + r AS r2
+    #|FROM
+    #|  table_0
+  assert_eq(rec2_named_closed, rec2_named_expected)
+
+  let rec2_dep_closed = compile_prql_ok(
+    "from e | window sort:id (derive { diff = salary - (lag 1 salary) }) | derive { diff2 = diff * 2 } | select { id, diff, diff2 }",
+  )
+  assert_true(rec2_dep_closed.has_prefix("WITH table_0 AS ("))
+  assert_true(rec2_dep_closed.contains("diff * 2 AS diff2"))
+
+  // Open `*` referencing named window stays in same stage (no CTE)
+  let rec2_named_open = compile_prql_ok(
+    "from e | window sort:id (derive { r = row_number this }) | derive { r2 = r + r }",
+  )
+  assert_true(!rec2_named_open.contains("WITH "))
+  assert_true(
+    rec2_named_open.contains(
+      "ROW_NUMBER() OVER (ORDER BY id) + ROW_NUMBER() OVER (ORDER BY id) AS r2",
+    ),
+  )
+
+  // 5. Nested windows (named -> window, anonymous `sum (lag 1 salary)`, and window sort/partition depending on window)
+  let nested1 = compile_prql_ok(
+    "from e | window sort:id (derive { s = sum salary }) | window sort:id (derive { prev_s = lag 1 s }) | select { id, s, prev_s }",
+  )
+  let nested1_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    SUM(salary) OVER (ORDER BY id) AS s
+    #|  FROM
+    #|    e
+    #|)
+    #|SELECT
+    #|  id,
+    #|  s,
+    #|  LAG(s, 1) OVER (ORDER BY id) AS prev_s
+    #|FROM
+    #|  table_0
+  assert_eq(nested1, nested1_expected)
+
+  let nested2 = compile_prql_ok(
+    "from e | window sort:id (derive { x = sum (lag 1 salary) }) | select { id, x }",
+  )
+  assert_true(nested2.has_prefix("WITH table_0 AS ("))
+  assert_true(nested2.contains("LAG(salary, 1) OVER (ORDER BY id) AS _expr_0"))
+  assert_true(nested2.contains("SUM(_expr_0) OVER (ORDER BY id) AS x"))
+
+  let nested3 = compile_prql_ok(
+    "from e | window sort:id (derive { r = row_number this }) | window sort:-r (derive { r2 = sum salary }) | select { id, r, r2 }",
+  )
+  assert_true(nested3.has_prefix("WITH table_0 AS ("))
+  assert_true(nested3.contains("SUM(salary) OVER (ORDER BY r DESC) AS r2"))
+
+  // 6. Window + Aggregate (both directions), Window + JOIN (both directions), Window + Take, Window in ORDER BY
+  let agg_then_win = compile_prql_ok(
+    "from e | group dept (aggregate { tot = sum salary }) | sort -tot | derive { rk = rank this }",
+  )
+  let agg_then_win_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    dept,
+    #|    SUM(salary) AS tot
+    #|  FROM
+    #|    e
+    #|  GROUP BY
+    #|    dept
+    #|)
+    #|SELECT
+    #|  dept,
+    #|  tot,
+    #|  RANK() OVER (ORDER BY tot DESC) AS rk
+    #|FROM
+    #|  table_0
+    #|ORDER BY
+    #|  tot DESC
+  assert_eq(agg_then_win, agg_then_win_expected)
+
+  let win_then_agg = compile_prql_ok(
+    "from e | window partition:dept sort:id (derive { diff = salary - (lag 1 salary) }) | group dept (aggregate { avg_diff = average diff })",
+  )
+  assert_true(win_then_agg.has_prefix("WITH table_0 AS ("))
+  assert_true(win_then_agg.contains("AVG(diff) AS avg_diff"))
+  assert_true(win_then_agg.contains("GROUP BY\n  dept"))
+
+  let join_then_win = compile_prql_ok(
+    "from e=employees | join d=depts (e.dept_id == d.id) | window partition:d.name sort:-e.salary (derive { rk = rank this }) | select { d.name, e.salary, rk }",
+  )
+  assert_true(!join_then_win.contains("WITH "))
+  assert_true(
+    join_then_win.contains(
+      "RANK() OVER (PARTITION BY d.name ORDER BY e.salary DESC) AS rk",
+    ),
+  )
+
+  let win_then_join = compile_prql_ok(
+    "from e=employees | window sort:e.id (derive { r = row_number this }) | join side:right d=depts (e.dept_id == d.id) | select { d.name, r }",
+  )
+  assert_true(win_then_join.has_prefix("WITH table_0 AS ("))
+  assert_true(win_then_join.contains("RIGHT JOIN depts AS d"))
+
+  let win_then_take = compile_prql_ok(
+    "from e | window sort:id (derive { r = row_number this }) | sort -salary | take 5 | select { id, r }",
+  )
+  assert_true(!win_then_take.contains("WITH "))
+  assert_true(win_then_take.contains("ORDER BY\n  salary DESC\nLIMIT 5"))
+
+  let take_then_win = compile_prql_ok(
+    "from e | sort -salary | take 5 | window sort:id (derive { r = row_number this }) | select { id, r }",
+  )
+  assert_true(take_then_win.has_prefix("WITH table_0 AS ("))
+  assert_true(take_then_win.contains("LIMIT 5"))
+
+  // Window in ORDER BY when not selected in SELECT
+  let win_order_only = compile_prql_ok(
+    "from e | window sort:id (derive { r = row_number this }) | sort -r | select { name }",
+  )
+  assert_eq(
+    win_order_only, "SELECT\n  name\nFROM\n  e\nORDER BY\n  ROW_NUMBER() OVER (ORDER BY id) DESC",
+  )
+
+  // Anonymous window inside `window (filter ...)` with closed `select`
+  let anon_win_filter_closed = compile_prql_ok(
+    "from e | window partition:dept sort:{-salary, id} (filter (row_number this) <= 2) | select { dept, name, salary }",
+  )
+  let anon_win_filter_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    dept,
+    #|    name,
+    #|    salary,
+    #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS _expr_0
+    #|  FROM
+    #|    e
+    #|)
+    #|SELECT
+    #|  dept,
+    #|  name,
+    #|  salary
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  _expr_0 <= 2
+  assert_eq(anon_win_filter_closed, anon_win_filter_expected)
+}
+
+///|
+test "Commit 5: B3 open-wildcard window CTE boundaries (non-shadowing, anonymous, shadowing, dropped/overwritten, multi-stage, let)" {
+  // 1a. Named non-shadowing window + filter -> single CTE, ZERO duplicate `r`
+  let ok_open_1 = compile_prql_ok(
+    "from employees | window partition:dept sort:{-salary, id} (derive { r = row_number this }) | filter r <= 2",
+  )
+  let ok_open_1_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    *,
+    #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS r
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  *
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  r <= 2
+  assert_eq(ok_open_1, ok_open_1_expected)
+
+  // 1b. Named compound window (`diff = salary - (lag 1 salary)`) + filter under open `*`
+  let ok_open_2 = compile_prql_ok(
+    "from employees | window sort:id (derive { diff = salary - (lag 1 salary) }) | filter diff > 0",
+  )
+  let ok_open_2_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    *,
+    #|    salary - LAG(salary, 1) OVER (ORDER BY id) AS diff
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  *
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  diff > 0
+  assert_eq(ok_open_2, ok_open_2_expected)
+
+  // 1c. Named nested window under open `*` -> ZERO duplicate `s`
+  let ok_open_nested = compile_prql_ok(
+    "from employees | window sort:id (derive { s = sum salary }) | window sort:id (derive { prev_s = lag 1 s })",
+  )
+  let ok_open_nested_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    *,
+    #|    SUM(salary) OVER (ORDER BY id) AS s
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  *,
+    #|  LAG(s, 1) OVER (ORDER BY id) AS prev_s
+    #|FROM
+    #|  table_0
+  assert_eq(ok_open_nested, ok_open_nested_expected)
+
+  // 1d. Two-stage open `*` non-shadowing succeeds; two-stage shadowing (`r` then `r`) rejected
+  let ok_two_stage = compile_prql_ok(
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 5 | window sort:id (derive { s = sum salary }) | filter s > 100",
+  )
+  assert_true(ok_two_stage.contains("WITH table_0 AS ("))
+  assert_true(ok_two_stage.contains("table_1 AS ("))
+  assert_true(
+    ok_two_stage.has_suffix("SELECT\n  *\nFROM\n  table_1\nWHERE\n  s > 100"),
+  )
+
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 5 | window sort:id (derive { r = sum salary }) | filter r > 100",
+    UnsupportedFeature,
+  )
+
+  // 1e. Multi-table JOIN with single open `*` + materialized window column succeeds (skip_cids in check_open_multi_table_split_safe)
+  let ok_join_open = compile_prql_ok(
+    "from e=employees | join d=depts (e.dept_id == d.id) | window partition:e.dept_id sort:e.id (derive { r = sum d.budget }) | filter r > 0 | select { e.*, r }",
+  )
+  assert_true(
+    ok_join_open.contains(
+      "e.*,\n    SUM(d.budget) OVER (PARTITION BY e.dept_id ORDER BY e.id) AS r",
+    ),
+  )
+  assert_true(
+    ok_join_open.has_suffix("SELECT\n  *\nFROM\n  table_0\nWHERE\n  r > 0"),
+  )
+
+  // 2. Anonymous window requiring CTE under open `*` -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "from employees | window sort:id (filter (row_number this) <= 2)",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { nested = sum (lag 1 salary) })",
+    UnsupportedFeature,
+  )
+
+  // 3. Shadowing known base-table column (case-insensitive) under open `*` -> UnsupportedFeature (closed version succeeds)
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { salary = sum salary }) | filter salary > 100",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { SALARY = sum salary }) | filter SALARY > 100",
+    UnsupportedFeature,
+  )
+  let closed_shadow = compile_prql_ok(
+    "from employees | window sort:id (derive { salary = sum salary }) | filter salary > 100 | select { id, salary }",
+  )
+  assert_true(
+    closed_shadow.contains("SUM(salary) OVER (ORDER BY id) AS salary"),
+  )
+  assert_true(closed_shadow.contains("WHERE\n  salary > 100"))
+
+  // 4. Dropped (`select !{r}`) or overwritten (`derive { r = r * 10 }`) window column downstream under open `*` -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select !{r}",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | derive { r = r * 10 }",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { s = sum salary }) | window sort:id (derive { s = lag 1 s })",
+    UnsupportedFeature,
+  )
+
+  // 5. B2: `let` table with `window` referenced by open consumer (inlined + remapped cleanly)
+  let let_win_src =
+    #|let ranked = (
+    #|  from employees
+    #|  window sort:id (derive { r = row_number this })
+    #|)
+    #|from ranked
+    #|filter r <= 2
+  assert_eq(
+    compile_prql_ok(let_win_src),
+    "WITH table_0 AS (\n  SELECT\n    *,\n    ROW_NUMBER() OVER (ORDER BY id) AS r\n  FROM\n    employees\n)\nSELECT\n  *\nFROM\n  table_0\nWHERE\n  r <= 2",
+  )
+  // `let` table with `window` shadowing base column under open consumer -> rejected
+  let let_win_shadow =
+    #|let ranked = (
+    #|  from employees
+    #|  window sort:id (derive { salary = sum salary })
+    #|)
+    #|from ranked
+    #|filter salary > 100
+  let _ = compile_prql_err(let_win_shadow, UnsupportedFeature)
+
+  // 6. B3 column-order preservation & anti-reordering regressions (#53/#54)
+  // 6a. Repro 1: preceding non-shadowing `derive { a = salary * 2 }` promoted into CTE to preserve exact `[*, a, r]` order
+  let ord_repro1_src =
+    #|from employees
+    #|derive { a = salary * 2 }
+    #|window sort:id (derive { r = row_number this })
+    #|filter r <= 2
+  let ord_repro1_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    *,
+    #|    salary * 2 AS a,
+    #|    ROW_NUMBER() OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  *
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  r <= 2
+  for
+    opts in [
+      @sql.CompileOptions::for_dialect(Generic),
+      @sql.CompileOptions::for_dialect(Sqlite),
+    ] {
+    assert_eq(
+      compile_prql_ok(ord_repro1_src, options=opts),
+      ord_repro1_expected,
+    )
+  }
+
+  // 6b. Repro 1 shadowing variant: preceding `derive { salary = salary * 2 }` conflicts with base `salary` -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "from employees | derive { salary = salary * 2 } | window sort:id (derive { r = row_number this }) | filter r <= 2",
+    UnsupportedFeature,
+  )
+
+  // 6c. Repro 2: window column placed before `*` (`select { r, employees.* }`) -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select { r, employees.* }",
+    UnsupportedFeature,
+  )
+
+  // 6d. Repro 3: downstream JOIN column interleaved between `e.*` and `r` (`select { e.*, d.dept_name, r }`) -> UnsupportedFeature,
+  //     whereas non-interleaved `[e.*, r, d.dept_name]` preserves exact order cleanly
+  let _ = compile_prql_err(
+    "from e=employees | window sort:e.id (derive { r = row_number this }) | join d=departments (e.dept_id == d.id) | select { e.*, d.dept_name, r }",
+    UnsupportedFeature,
+  )
+  let ok_join_order = compile_prql_ok(
+    "from e=employees | window sort:e.id (derive { r = row_number this }) | join d=departments (e.dept_id == d.id) | select { e.*, r, d.dept_name }",
+  )
+  let ok_join_order_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    *,
+    #|    ROW_NUMBER() OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    employees AS e
+    #|)
+    #|SELECT
+    #|  table_0.*,
+    #|  d.dept_name
+    #|FROM
+    #|  table_0
+    #|  INNER JOIN departments AS d ON table_0.dept_id = d.id
+  assert_eq(ok_join_order, ok_join_order_expected)
+
+  // 6e. Multi-stage open `*` `[*, r1, a, r2]` preserves exact order across 2 CTEs
+  let ord_multistage_src =
+    #|from employees
+    #|window sort:id (derive { r1 = row_number this })
+    #|filter r1 <= 5
+    #|derive { a = salary * 2 }
+    #|window sort:id (derive { r2 = sum salary })
+    #|filter r2 > 100
+  let ord_multistage_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    *,
+    #|    ROW_NUMBER() OVER (ORDER BY id) AS r1
+    #|  FROM
+    #|    employees
+    #|),
+    #|table_1 AS (
+    #|  SELECT
+    #|    *,
+    #|    salary * 2 AS a,
+    #|    SUM(salary) OVER (ORDER BY id) AS r2
+    #|  FROM
+    #|    table_0
+    #|  WHERE
+    #|    r1 <= 5
+    #|)
+    #|SELECT
+    #|  *
+    #|FROM
+    #|  table_1
+    #|WHERE
+    #|  r2 > 100
+  assert_eq(compile_prql_ok(ord_multistage_src), ord_multistage_expected)
+
+  // 6f. Interleaving prior-baked `r1` after new `r2` (`[*, r2, r1]`) -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { r1 = row_number this }) | filter r1 <= 5 | window sort:id (derive { r2 = sum salary }) | filter r2 > 100 | select { employees.*, r2, r1 }",
+    UnsupportedFeature,
+  )
+
+  // 6g. Duplicate window column: PRQL `select { employees.*, r, r }` rejected at semantic (`DuplicateColumn`);
+  //     hand-constructed RQ `Select([wc, r, r])` & `Select([wc, wc, r])` rejected by SQL B3 (`UnsupportedFeature`);
+  //     whereas `select { employees.*, r, r2 = r }` succeeds preserving `[*, r, r2]` order.
+  assert_semantic_err(
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select { employees.*, r, r }",
+    DuplicateColumn,
+  )
+  let ok_alias_r2 = compile_prql_ok(
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select { employees.*, r, r2 = r }",
+  )
+  assert_true(
+    ok_alias_r2.has_suffix(
+      "SELECT\n  *,\n  r AS r2\nFROM\n  table_0\nWHERE\n  r <= 2",
+    ),
+  )
+  let z = @syntax.Span::empty(0)
+  let t0 : @rq.TableDecl = {
+    id: 0,
+    name: Some("employees"),
+    relation: { kind: ExternRef(["employees"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let tref0 : @rq.TableRef = {
+    id: 0,
+    source: 0,
+    columns: [(Wildcard, 0), (Single(Some("id")), 1)],
+    name: Some("employees"),
+  }
+  let rn_expr : @rq.Expr = { kind: BuiltinCall("std.row_number", []), span: z, }
+  let dup_cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+    { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+    { id: 2, name: Some("r"), origin: Computed(rn_expr, Windowed), span: z, },
+  ]
+  let mk_dup_q = fn(sel_cids : Array[Int32]) -> @rq.Query {
+    {
+      def: @rq.QueryDef::empty(),
+      tables: [t0],
+      columns: dup_cols,
+      relation: {
+        kind: Pipeline([
+          From(tref0),
+          Compute({
+            id: 2,
+            expr: rn_expr,
+            window: Some({
+              frame: None,
+              partition: [],
+              sort: [{ direction: Asc, column: 1, }],
+            }),
+            is_aggregation: false,
+            name: Some("r"),
+            span: z,
+          }),
+          Filter({
+            kind: Binary(Lte, { kind: ColumnRef(2), span: z, }, {
+              kind: Literal(Int("2")),
+              span: z,
+            }),
+            span: z,
+          }),
+          Select(sel_cids),
+        ]),
+        columns: [Wildcard, Single(Some("r")), Single(Some("r"))],
+        span: z,
+      },
+    }
+  }
+  guard @sql.compile_query(mk_dup_q([0, 2, 2])) is Err(e_dup) else {
+    fail("expected UnsupportedFeature for duplicate window cid in open Select")
+  }
+  assert_eq(e_dup.code, UnsupportedFeature)
+  guard @sql.compile_query(mk_dup_q([0, 0, 2])) is Err(e_dupwc) else {
+    fail(
+      "expected UnsupportedFeature for duplicate wildcard cid in open Select",
+    )
+  }
+  assert_eq(e_dupwc.code, UnsupportedFeature)
+}
+
+///|
+test "Commit 5: partitioned take (B5 + Rec 3: ranges, open-*, consecutive, JOIN, empty live_cids, outer sort, _expr_0 collision, let, max_cte_count)" {
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let dialects : Array[@sql.CompileOptions] = [gen_opts, sq_opts]
+
+  // 1. Basic `take 2`, `take 1..2`, `take 2..3`, `take 2..2`, `take 2..`, `take 0`, `take ..0`, `take 1..`, `take $n`, INT64_MAX
+  let top2_src =
+    #|from employees
+    #|group dept (sort {-salary, id} | take 2)
+    #|select { id, dept, name, salary }
+    #|sort { dept, -salary, id }
+  let top2_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    dept,
+    #|    name,
+    #|    salary,
+    #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS _expr_0
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  id,
+    #|  dept,
+    #|  name,
+    #|  salary
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  _expr_0 <= 2
+    #|ORDER BY
+    #|  dept,
+    #|  salary DESC,
+    #|  id
+  for opts in dialects {
+    assert_eq(compile_prql_ok(top2_src, options=opts), top2_expected)
+  }
+
+  let r23 = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 2..3) | select { dept, name }",
+  )
+  assert_true(r23.contains("WHERE\n  _expr_0 BETWEEN 2 AND 3"))
+
+  let r22 = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 2..2) | select { dept, name }",
+  )
+  assert_true(r22.contains("WHERE\n  _expr_0 = 2"))
+
+  let r2open = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 2..) | select { dept, name }",
+  )
+  assert_true(r2open.contains("WHERE\n  _expr_0 >= 2"))
+
+  let r0 = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 0) | select { dept, name }",
+  )
+  assert_true(r0.contains("WHERE\n  _expr_0 <= 0"))
+
+  let r_to_0 = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take ..0) | select { dept, name }",
+  )
+  assert_true(r_to_0.contains("WHERE\n  _expr_0 <= 0"))
+
+  // `take 1..` is NoOp (zero CTEs) AND still validates partition/sort expressions fail-closed on SQLite
+  let r1open = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 1..) | select { dept, name }",
+    options=sq_opts,
+  )
+  assert_eq(r1open, "SELECT\n  dept,\n  name\nFROM\n  e")
+  let _ = compile_prql_err(
+    "from e | group dept (sort (math.floor salary) | take 1..) | select { dept, name }",
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+  assert_eq(
+    compile_prql_ok(
+      "from e | group dept (sort (math.floor salary) | take 1..) | select { dept, name }",
+      options=gen_opts,
+    ),
+    "SELECT\n  dept,\n  name\nFROM\n  e",
+  )
+
+  let r_param = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take $n) | select { dept, name }",
+  )
+  assert_true(r_param.contains("WHERE\n  _expr_0 <= $n"))
+
+  // INT64_MAX upper bounds (no overflow!)
+  let r_max1 = compile_prql_ok(
+    "from e | group dept (sort id | take 1..9223372036854775807) | select { dept, id }",
+  )
+  assert_true(r_max1.contains("WHERE\n  _expr_0 <= 9223372036854775807"))
+  let r_max2 = compile_prql_ok(
+    "from e | group dept (sort id | take 2..9223372036854775807) | select { dept, id }",
+  )
+  assert_true(
+    r_max2.contains("WHERE\n  _expr_0 BETWEEN 2 AND 9223372036854775807"),
+  )
+
+  // 2. Unsorted partitioned take & ALL open-`*` partitioned take (including `take 0` and `take 1..`) -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "from e | group dept (take 2) | select { dept }",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from e | group dept (sort -salary | take 2)",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from e | group dept (sort -salary | take 0)",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from e | group dept (sort -salary | take 1..)",
+    UnsupportedFeature,
+  )
+
+  // Closed inline literal table works without extra `select`
+  let lit_ptake = compile_prql_ok(
+    "from [{ dept = 'a', v = 10 }, { dept = 'a', v = 20 }] | group dept (sort -v | take 1)",
+  )
+  assert_true(
+    lit_ptake.contains(
+      "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY v DESC) AS _expr_0",
+    ),
+  )
+  assert_true(lit_ptake.contains("WHERE\n  _expr_0 <= 1"))
+
+  // 3. Consecutive partitioned `take`
+  let consec = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 5) | group team (sort {-salary, id} | take 2) | select { dept, team, id, salary }",
+  )
+  assert_true(consec.contains("WITH table_0 AS ("))
+  assert_true(consec.contains("table_1 AS ("))
+  assert_true(consec.contains("WHERE\n    _expr_0 <= 5"))
+  assert_true(consec.contains("WHERE\n  _expr_1 <= 2"))
+
+  // 4. Partitioned `take` + RIGHT / FULL / LEFT JOIN (B5: RIGHT/FULL splits CTE before join; LEFT qualifies `table_0._expr_0`)
+  let ptake_right = compile_prql_ok(
+    "from e=employees | group e.dept_id (sort {-e.salary, e.id} | take 2) | join side:right d=depts (e.dept_id == d.id) | select { d.name, e.salary }",
+  )
+  assert_true(ptake_right.contains("WITH table_0 AS ("))
+  assert_true(ptake_right.contains("table_1 AS ("))
+  assert_true(ptake_right.contains("RIGHT JOIN depts AS d"))
+
+  let ptake_full = compile_prql_ok(
+    "from e=employees | group e.dept_id (sort {-e.salary, e.id} | take 2) | join side:full d=depts (e.dept_id == d.id) | select { d.name, e.salary }",
+  )
+  assert_true(ptake_full.contains("FULL OUTER JOIN depts AS d"))
+
+  let ptake_left = compile_prql_ok(
+    "from e=employees | group e.dept_id (sort {-e.salary, e.id} | take 2) | join side:left d=depts (e.dept_id == d.id) | select { e.dept_id, d.name, e.salary }",
+  )
+  assert_true(ptake_left.contains("LEFT JOIN depts AS d"))
+  assert_true(ptake_left.contains("WHERE\n  table_0._expr_0 <= 2"))
+
+  // 5. Partitioned `take` + `aggregate { n = count this }` (empty `after_live_cids`: NO redundant `1 AS _expr_0`!)
+  let ptake_empty_live = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 2) | aggregate { n = count this }",
+  )
+  let ptake_empty_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS _expr_0
+    #|  FROM
+    #|    e
+    #|)
+    #|SELECT
+    #|  COUNT(*) AS n
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  _expr_0 <= 2
+  assert_eq(ptake_empty_live, ptake_empty_expected)
+  assert_true(!ptake_empty_live.contains("1 AS "))
+
+  // 6. Outer `sort` preserved across partitioned `take`
+  let ptake_outer_sort = compile_prql_ok(
+    "from e | sort name | group dept (sort {-salary, id} | take 2) | select { dept, name }",
+  )
+  assert_true(
+    ptake_outer_sort.has_suffix(
+      "SELECT\n  dept,\n  name\nFROM\n  table_0\nWHERE\n  _expr_0 <= 2\nORDER BY\n  name",
+    ),
+  )
+
+  // 7. Source table column named `_expr_0` -> rank alias shifts to `_expr_1` (zero collision)
+  let expr0_col = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 2) | select { dept, _expr_0, salary }",
+  )
+  assert_true(
+    expr0_col.contains(
+      "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS _expr_1",
+    ),
+  )
+  assert_true(expr0_col.contains("WHERE\n  _expr_1 <= 2"))
+
+  // 8. B2: `let` partitioned `take` as JOIN right table (NOT falsely rejected for trailing sort!),
+  //    AND `let` with outer `sort` before partitioned `take` inlined for `from` & rejected for `join`
+  let let_ptake_join =
+    #|let top_emp = (
+    #|  from employees
+    #|  group dept_id (sort {-salary, id} | take 2)
+    #|  select { dept_id, name, salary }
+    #|)
+    #|from d=departments
+    #|join t=top_emp (d.id == t.dept_id)
+    #|select { d.dept_name, t.name, t.salary }
+  let let_ptake_join_sql = compile_prql_ok(let_ptake_join)
+  assert_true(
+    let_ptake_join_sql.contains(
+      "ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC, id) AS _expr_0",
+    ),
+  )
+  assert_true(
+    let_ptake_join_sql.contains("INNER JOIN table_1 AS t ON d.id = t.dept_id"),
+  )
+
+  let let_sorted_ptake_from =
+    #|let sorted_top = (
+    #|  from employees
+    #|  sort name
+    #|  group dept_id (sort {-salary, id} | take 2)
+    #|  select { dept_id, name }
+    #|)
+    #|from sorted_top
+  let let_sorted_sql = compile_prql_ok(let_sorted_ptake_from)
+  assert_true(let_sorted_sql.has_suffix("ORDER BY\n  name"))
+
+  let let_sorted_ptake_join =
+    #|let sorted_top = (
+    #|  from employees
+    #|  sort name
+    #|  group dept_id (sort {-salary, id} | take 2)
+    #|  select { dept_id, name }
+    #|)
+    #|from d=departments
+    #|join t=sorted_top (d.id == t.dept_id)
+    #|select { d.id, t.name }
+  let _ = compile_prql_err(let_sorted_ptake_join, UnsupportedFeature)
+
+  // 9. `max_cte_count` charging on partitioned `take`
+  let lim0 : @sql.CompileOptions = {
+    ..gen_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 0, },
+  }
+  let _ = compile_prql_err(
+    "from e | group dept (sort -salary | take 2) | select { dept, salary }",
+    CteLimitExceeded,
+    options=lim0,
+  )
+  // `take 1..` does NOT allocate a CTE when no pre-CTE is required
+  assert_eq(
+    compile_prql_ok(
+      "from e | group dept (sort -salary | take 1..) | select { dept, salary }",
+      options=lim0,
+    ),
+    "SELECT\n  dept,\n  salary\nFROM\n  e",
+  )
+
+  // 10. Rec 1: pure scalar compute / expression group key before partitioned `take` inlined cleanly (1 CTE)
+  let expr_group_ptake = compile_prql_ok(
+    "from e | filter active == true | derive { total = salary + bonus } | group (dept + 1) (sort {-total, id} | take 2) | select { id, total }",
+  )
+  assert_true(expr_group_ptake.contains("WITH table_0 AS ("))
+  assert_true(!expr_group_ptake.contains("table_1"))
+  assert_true(
+    expr_group_ptake.contains(
+      "ROW_NUMBER() OVER (PARTITION BY dept + 1 ORDER BY salary + bonus DESC, id) AS _expr_0",
+    ),
+  )
+  assert_true(expr_group_ptake.contains("WHERE\n    active = TRUE"))
+
+  // 11. Partitioned `take` followed by `OR` filter (parenthesized properly) and followed by `window`
+  let ptake_or_filter = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 2) | filter (salary > 100 || bonus > 50) | select { dept, salary }",
+  )
+  assert_true(
+    ptake_or_filter.contains(
+      "WHERE\n  _expr_0 <= 2\n  AND (salary > 100 OR bonus > 50)",
+    ),
+  )
+  let ptake_then_win = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 2) | window sort:id (derive { r = row_number this }) | select { dept, id, r }",
+  )
+  assert_true(ptake_then_win.contains("ROW_NUMBER() OVER (ORDER BY id) AS r"))
+  assert_true(ptake_then_win.contains("WHERE\n  _expr_0 <= 2"))
+}
+
+///|
+test "Commit 5: negative diagnostics and hand-constructed RQ IR guardrails (B4 frames/offsets/arity/contexts)" {
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let dialects : Array[@sql.CompileOptions] = [gen_opts, sq_opts]
+
+  // 1. PRQL-level negative diagnostics across BOTH Generic & SQLite
+  let unsupported_both = [
+    // RANGE numeric offset with 0 sort keys or >= 2 sort keys
+    "from e | window range:-10..0 (derive { s = sum salary }) | select { s }", "from e | window range:0..10 sort:{a, b} (derive { s = sum salary }) | select { s }",
+    // RANGE interval & float bounds rejected on both Generic & SQLite
+     "from e | window range:(-1days)..0days sort:ts (derive { s = sum salary }) | select { s }",
+    "from e | window range:-1.5..0 sort:val (derive { s = sum salary }) | select { s }",
+    // ROWS float bound rejected
+     "from e | window rows:-1.5..0 sort:id (derive { s = sum salary }) | select { s }",
+    // LAG / LEAD negative, float, dynamic, param offsets
+     "from e | window sort:id (derive { x = lag (-1) salary }) | select { x }", "from e | window sort:id (derive { x = lead (-2) salary }) | select { x }",
+    "from e | window sort:id (derive { x = lag 1.5 salary }) | select { x }", "from e | window sort:id (derive { x = lead $k salary }) | select { x }",
+    // 1-arg rank / rank_dense / row_number -> UnsupportedFeature (hint mentions `this`)
+     "from e | window sort:id (derive { r = rank salary }) | select { r }", "from e | window sort:id (derive { r = rank_dense salary }) | select { r }",
+    "from e | window sort:id (derive { r = row_number salary }) | select { r }",
+  ]
+  for src in unsupported_both {
+    for opts in dialects {
+      let _ = compile_prql_err(src, UnsupportedFeature, options=opts)
+    }
+  }
+  let rank_err = compile_prql_err(
+    "from e | window sort:id (derive { r = rank salary }) | select { r }",
+    UnsupportedFeature,
+  )
+  assert_true(rank_err.hint.unwrap_or("").contains("this"))
+
+  // ROWS with `-9223372036854775808` (INT64_MIN) -> InvalidIr
+  for opts in dialects {
+    let _ = compile_prql_err(
+      "from e | window rows:(-9223372036854775808)..0 sort:id (derive { s = sum salary }) | select { s }",
+      InvalidIr,
+      options=opts,
+    )
+  }
+
+  // 2. Hand-constructed RQ IR guardrails
+  let z = @syntax.Span::empty(0)
+  let t0 : @rq.TableDecl = {
+    id: 0,
+    name: Some("e"),
+    relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let tref0 : @rq.TableRef = {
+    id: 0,
+    source: 0,
+    columns: [(Wildcard, 0), (Single(Some("id")), 1), (Single(Some("x")), 2)],
+    name: Some("e"),
+  }
+  let base_cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+    { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+    { id: 2, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+    {
+      id: 3,
+      name: Some("w"),
+      origin: Computed({ kind: Literal(Int("0")), span: z, }, Windowed),
+      span: z,
+    },
+  ]
+  let mk_win_q = fn(comp : @rq.Compute) -> @rq.Query {
+    {
+      def: @rq.QueryDef::empty(),
+      tables: [t0],
+      columns: base_cols,
+      relation: {
+        kind: Pipeline([From(tref0), Compute(comp), Select([3])]),
+        columns: [Single(Some("w"))],
+        span: z,
+      },
+    }
+  }
+  let empty_win : @rq.Window = { frame: None, partition: [], sort: [], }
+  let rows_frame : @rq.WindowFrame = {
+    kind: Rows,
+    start: Some({ kind: Literal(Int("0")), span: z, }),
+    end: Some({ kind: Literal(Int("0")), span: z, }),
+  }
+
+  // 2a. is_aggregation && window != None -> InvalidIr
+  let q_both = mk_win_q({
+    id: 3,
+    expr: {
+      kind: BuiltinCall("std.sum", [{ kind: ColumnRef(2), span: z, }]),
+      span: z,
+    },
+    window: Some(empty_win),
+    is_aggregation: true,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_both) is Err(e_both) else { fail("expected Err") }
+  assert_eq(e_both.code, InvalidIr)
+
+  // 2b. Non-frameable window with explicit frame -> InvalidIr
+  for fname in ["std.row_number", "std.rank", "std.rank_dense"] {
+    let q_nf = mk_win_q({
+      id: 3,
+      expr: { kind: BuiltinCall(fname, []), span: z, },
+      window: Some({ frame: Some(rows_frame), partition: [], sort: [], }),
+      is_aggregation: false,
+      name: Some("w"),
+      span: z,
+    })
+    guard @sql.compile_query(q_nf) is Err(e_nf) else { fail("expected Err") }
+    assert_eq(e_nf.code, InvalidIr)
+  }
+  let q_lag_frame = mk_win_q({
+    id: 3,
+    expr: {
+      kind: BuiltinCall("std.lag", [
+        { kind: Literal(Int("1")), span: z, },
+        { kind: ColumnRef(2), span: z, },
+      ]),
+      span: z,
+    },
+    window: Some({ frame: Some(rows_frame), partition: [], sort: [], }),
+    is_aggregation: false,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_lag_frame) is Err(e_lf) else {
+    fail("expected Err")
+  }
+  assert_eq(e_lf.code, InvalidIr)
+
+  // 2c. Reversed frame `start > end` -> InvalidIr
+  let q_rev_frame = mk_win_q({
+    id: 3,
+    expr: {
+      kind: BuiltinCall("std.sum", [{ kind: ColumnRef(2), span: z, }]),
+      span: z,
+    },
+    window: Some({
+      frame: Some({
+        kind: Rows,
+        start: Some({ kind: Literal(Int("2")), span: z, }),
+        end: Some({ kind: Literal(Int("1")), span: z, }),
+      }),
+      partition: [],
+      sort: [],
+    }),
+    is_aggregation: false,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_rev_frame) is Err(e_rf) else {
+    fail("expected Err")
+  }
+  assert_eq(e_rf.code, InvalidIr)
+
+  // 2d. Non-BuiltinCall window compute expr -> InvalidIr
+  let q_non_call = mk_win_q({
+    id: 3,
+    expr: { kind: ColumnRef(2), span: z, },
+    window: Some(empty_win),
+    is_aggregation: false,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_non_call) is Err(e_nc) else {
+    fail("expected Err")
+  }
+  assert_eq(e_nc.code, InvalidIr)
+
+  // 2e. Wrong arities: row_number with 2 args, lag with 1 arg -> InvalidIr; unknown window builtin -> UnsupportedFeature
+  let q_rn2 = mk_win_q({
+    id: 3,
+    expr: {
+      kind: BuiltinCall("std.row_number", [
+        { kind: ColumnRef(1), span: z, },
+        { kind: ColumnRef(2), span: z, },
+      ]),
+      span: z,
+    },
+    window: Some(empty_win),
+    is_aggregation: false,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_rn2) is Err(e_rn2) else { fail("expected Err") }
+  assert_eq(e_rn2.code, InvalidIr)
+
+  let q_lag1 = mk_win_q({
+    id: 3,
+    expr: {
+      kind: BuiltinCall("std.lag", [{ kind: ColumnRef(2), span: z, }]),
+      span: z,
+    },
+    window: Some(empty_win),
+    is_aggregation: false,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_lag1) is Err(e_lag1) else { fail("expected Err") }
+  assert_eq(e_lag1.code, InvalidIr)
+
+  let q_unk_win = mk_win_q({
+    id: 3,
+    expr: {
+      kind: BuiltinCall("std.math.abs", [{ kind: ColumnRef(2), span: z, }]),
+      span: z,
+    },
+    window: Some(empty_win),
+    is_aggregation: false,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_unk_win) is Err(e_uw) else { fail("expected Err") }
+  assert_eq(e_uw.code, UnsupportedFeature)
+
+  // 2f. Nested window inside window arg (hand-constructed) -> InvalidIr
+  let q_nested_arg = mk_win_q({
+    id: 3,
+    expr: {
+      kind: BuiltinCall("std.sum", [
+        { kind: BuiltinCall("std.row_number", []), span: z, },
+      ]),
+      span: z,
+    },
+    window: Some(empty_win),
+    is_aggregation: false,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_nested_arg) is Err(e_na) else {
+    fail("expected Err")
+  }
+  assert_eq(e_na.code, InvalidIr)
+
+  // 2g. Out-of-bounds cid in `win.partition`, `win.sort`, `take.partition` -> InvalidIr
+  let q_oob_wp = mk_win_q({
+    id: 3,
+    expr: { kind: BuiltinCall("std.row_number", []), span: z, },
+    window: Some({ frame: None, partition: [999], sort: [], }),
+    is_aggregation: false,
+    name: Some("w"),
+    span: z,
+  })
+  guard @sql.compile_query(q_oob_wp) is Err(e_wp) else { fail("expected Err") }
+  assert_eq(e_wp.code, InvalidIr)
+
+  let q_oob_tp : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Take({
+          range_start: None,
+          range_end: Some({ kind: Literal(Int("2")), span: z, }),
+          partition: [999],
+          sort: [{ direction: Asc, column: 1, }],
+        }),
+        Select([1]),
+      ]),
+      columns: [Single(Some("id"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_oob_tp) is Err(e_tp) else { fail("expected Err") }
+  assert_eq(e_tp.code, InvalidIr)
+
+  // 2h. Window builtin inside WHERE -> InvalidIr
+  let q_win_where : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Filter({
+          kind: Binary(
+            Lte,
+            { kind: BuiltinCall("std.row_number", []), span: z, },
+            { kind: Literal(Int("2")), span: z, },
+          ),
+          span: z,
+        }),
+        Select([1]),
+      ]),
+      columns: [Single(Some("id"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_win_where) is Err(e_ww) else {
+    fail("expected Err")
+  }
+  assert_eq(e_ww.code, InvalidIr)
+
+  // 2i. Window `std.count` DAG expansion bomb triggers `OutputTooLarge` (remaining_nodes not restored)
+  let mut dag12 : @rq.Expr = { kind: ColumnRef(2), span: z, }
+  for _ in 0..<12 {
+    dag12 = { kind: Binary(Add, dag12, dag12), span: z, }
+  }
+  let win_dag_expr : @rq.Expr = {
+    kind: BuiltinCall("std.count", [dag12]),
+    span: z,
+  }
+  let win_dag_cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+    { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+    { id: 2, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+    {
+      id: 3,
+      name: Some("n0"),
+      origin: Computed(win_dag_expr, Windowed),
+      span: z,
+    },
+    {
+      id: 4,
+      name: Some("n1"),
+      origin: Computed(win_dag_expr, Windowed),
+      span: z,
+    },
+    {
+      id: 5,
+      name: Some("n2"),
+      origin: Computed(win_dag_expr, Windowed),
+      span: z,
+    },
+    {
+      id: 6,
+      name: Some("n3"),
+      origin: Computed(win_dag_expr, Windowed),
+      span: z,
+    },
+    {
+      id: 7,
+      name: Some("n4"),
+      origin: Computed(win_dag_expr, Windowed),
+      span: z,
+    },
+  ]
+  let q_win_dag : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: win_dag_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Compute({
+          id: 3,
+          expr: win_dag_expr,
+          window: Some(empty_win),
+          is_aggregation: false,
+          name: Some("n0"),
+          span: z,
+        }),
+        Compute({
+          id: 4,
+          expr: win_dag_expr,
+          window: Some(empty_win),
+          is_aggregation: false,
+          name: Some("n1"),
+          span: z,
+        }),
+        Compute({
+          id: 5,
+          expr: win_dag_expr,
+          window: Some(empty_win),
+          is_aggregation: false,
+          name: Some("n2"),
+          span: z,
+        }),
+        Compute({
+          id: 6,
+          expr: win_dag_expr,
+          window: Some(empty_win),
+          is_aggregation: false,
+          name: Some("n3"),
+          span: z,
+        }),
+        Compute({
+          id: 7,
+          expr: win_dag_expr,
+          window: Some(empty_win),
+          is_aggregation: false,
+          name: Some("n4"),
+          span: z,
+        }),
+        Select([3, 4, 5, 6, 7]),
+      ]),
+      columns: [
+        Single(Some("n0")),
+        Single(Some("n1")),
+        Single(Some("n2")),
+        Single(Some("n3")),
+        Single(Some("n4")),
+      ],
+      span: z,
+    },
+  }
+  let huge_bytes_opts : @sql.CompileOptions = {
+    ..gen_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 100_000_000, },
+  }
+  guard @sql.compile_query(q_win_dag, options=huge_bytes_opts) is Err(e_wdag) else {
+    fail("expected OutputTooLarge for window std.count DAG bomb")
+  }
+  assert_eq(e_wdag.code, OutputTooLarge)
+  assert_true(e_wdag.message.contains("inline node budget"))
 }

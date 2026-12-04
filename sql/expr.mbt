@@ -54,6 +54,8 @@ priv enum ColBinding {
   Source(String, String)
   /// Scalar or aggregate `Compute` expression inlined into the current SQL stage.
   Inline(@rq.Expr)
+  /// Atomic window `Compute` (`window: Some(_)`) inlined into the current SQL stage.
+  InlineWindow(@rq.Compute)
 }
 
 ///|
@@ -147,6 +149,9 @@ priv struct ExprRenderCtx {
   /// When `true`, aggregate builtins (`std.count`, `std.sum`, ...) are allowed.
   /// Recursively forced to `false` inside aggregate function arguments to block nested aggregates.
   allow_aggregates : Bool
+  /// When `true`, atomic window computations (`InlineWindow`) are allowed.
+  /// Recursively forced to `false` in `WHERE`/`GROUP BY`/`HAVING`/`ON`, window arguments, and `OVER (...)`.
+  allow_windows : Bool
   /// Present while rendering `ORDER BY`, `GROUP BY`, or `HAVING`:
   /// lowercased `SELECT` output alias -> owning `cid`s for Alias Capture protection.
   order_by_aliases : Map[String, Array[Int32]]?
@@ -755,6 +760,30 @@ fn render_column_ref(
       }
       ctx.expanding_cids.push(cid)
       let res = render_expr(inlined_expr, ctx)
+      let _ = ctx.expanding_cids.pop()
+      res
+    }
+    Some(InlineWindow(comp)) => {
+      if !ctx.allow_windows {
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "window computation cid \{cid} is not allowed in this SQL expression context (or nested inside another window)",
+            span,
+          ),
+        )
+      }
+      if ctx.expanding_cids.contains(cid) {
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "cyclic column compute reference detected for cid \{cid}",
+            span,
+          ),
+        )
+      }
+      ctx.expanding_cids.push(cid)
+      let res = render_window_compute(comp, ctx)
       let _ = ctx.expanding_cids.pop()
       res
     }
@@ -1947,8 +1976,8 @@ fn render_builtin_call(
     | "std.row_number" =>
       Err(
         SqlError::new(
-          UnsupportedFeature,
-          "window function `\{name}` is not supported yet in SQL backend",
+          InvalidIr,
+          "window function `\{name}` is only allowed at the top level of an atomic `Compute(window: Some(...))`",
           span,
         ),
       )
@@ -1980,7 +2009,501 @@ fn require_aggregate_ctx(
       ),
     )
   }
-  Ok({ ..ctx, allow_aggregates: false, })
+  Ok({ ..ctx, allow_aggregates: false, allow_windows: false, })
+}
+
+///|
+/// Parse one `ROWS`/`RANGE` window frame boundary into `(optional_signed_offset, sql_bound)`.
+/// Rejects non-integer constants (`UnsupportedFeature`) and `-9223372036854775808` (`InvalidIr`, prevents `-INT64_MIN` overflow).
+fn parse_window_frame_bound(
+  bound : @rq.Expr?,
+  is_start : Bool,
+) -> Result[(Int64?, String), SqlError] {
+  match bound {
+    None =>
+      Ok(
+        (
+          None,
+          if is_start {
+            "UNBOUNDED PRECEDING"
+          } else {
+            "UNBOUNDED FOLLOWING"
+          },
+        ),
+      )
+    Some(expr) =>
+      match eval_const_int64(expr) {
+        None =>
+          Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "window frame bound must be a static integer constant",
+              expr.span,
+              hint="use an integer offset such as `-2..0`, `..0`, or `0..`",
+            ),
+          )
+        Some(v) if v == -9223372036854775808L =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "window frame bound `-9223372036854775808` overflows 64-bit signed integer offset",
+              expr.span,
+            ),
+          )
+        Some(0L) => Ok((Some(0L), "CURRENT ROW"))
+        Some(v) if v < 0L => Ok((Some(v), (-v).to_string() + " PRECEDING"))
+        Some(v) => Ok((Some(v), v.to_string() + " FOLLOWING"))
+      }
+  }
+}
+
+///|
+/// Render an `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE BETWEEN ... AND ...])` clause.
+/// Enforces `allow_aggregates = false`, `allow_windows = false`, and clears `order_by_aliases`
+/// inside `OVER (...)` so window clauses never suffer alias capture or nested windows/aggregates.
+fn render_over_clause(
+  partition : Array[Int32],
+  sort : Array[@rq.ColumnSort],
+  frame : @rq.WindowFrame?,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[String, SqlError] {
+  let over_ctx : ExprRenderCtx = {
+    ..ctx,
+    allow_aggregates: false,
+    allow_windows: false,
+    order_by_aliases: None,
+    order_by_has_wildcard: false,
+  }
+  let parts : Array[String] = []
+  let mut overhead : Int32 = 8
+  if !partition.is_empty() {
+    let pb = StringBuilder()
+    pb.write_string("PARTITION BY ")
+    for i in 0..<partition.length() {
+      if i > 0 {
+        pb.write_string(", ")
+      }
+      let pcid = partition[i]
+      let pspan = match over_ctx.query.column_meta(pcid) {
+        Some(m) => m.span
+        None => span
+      }
+      let r = match
+        render_expr({ kind: ColumnRef(pcid), span: pspan, }, over_ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      pb.write_string(r.sql)
+    }
+    parts.push(pb.to_string())
+    overhead += 14 + partition.length() * 2
+  }
+  if !sort.is_empty() {
+    let ob = StringBuilder()
+    ob.write_string("ORDER BY ")
+    for i in 0..<sort.length() {
+      if i > 0 {
+        ob.write_string(", ")
+      }
+      let cs = sort[i]
+      let sspan = match over_ctx.query.column_meta(cs.column) {
+        Some(m) => m.span
+        None => span
+      }
+      let r = match
+        render_expr({ kind: ColumnRef(cs.column), span: sspan, }, over_ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      ob.write_string(r.sql)
+      match cs.direction {
+        Asc => ()
+        Desc => ob.write_string(" DESC")
+      }
+    }
+    parts.push(ob.to_string())
+    overhead += 10 + sort.length() * 7
+  }
+  match frame {
+    None => ()
+    Some(wf) => {
+      let (start_val, start_sql) = match
+        parse_window_frame_bound(wf.start, true) {
+        Ok(p) => p
+        Err(e) => return Err(e)
+      }
+      let (end_val, end_sql) = match parse_window_frame_bound(wf.end, false) {
+        Ok(p) => p
+        Err(e) => return Err(e)
+      }
+      match (start_val, end_val) {
+        (Some(sv), Some(ev)) if sv > ev =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "invalid window frame range: start (\{sv}) must be <= end (\{ev})",
+              span,
+            ),
+          )
+        _ => ()
+      }
+      if wf.kind == Range {
+        let start_nonzero = match start_val {
+          Some(v) => v != 0L
+          None => false
+        }
+        let end_nonzero = match end_val {
+          Some(v) => v != 0L
+          None => false
+        }
+        if (start_nonzero || end_nonzero) && sort.length() != 1 {
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "`RANGE` window frame with numeric offset requires exactly 1 `ORDER BY` expression, got \{sort.length()}",
+              span,
+              hint="specify a single sort key in `window sort:<col>` or use `rows:`",
+            ),
+          )
+        }
+      }
+      let kw = match wf.kind {
+        Rows => "ROWS"
+        Range => "RANGE"
+      }
+      let frame_sql = kw + " BETWEEN " + start_sql + " AND " + end_sql
+      overhead += 1 + utf8_byte_len(frame_sql)
+      parts.push(frame_sql)
+    }
+  }
+  let body = StringBuilder()
+  for i in 0..<parts.length() {
+    if i > 0 {
+      body.write_char(' ')
+    }
+    body.write_string(parts[i])
+  }
+  match ctx.budget.charge_bytes(overhead, span) {
+    Ok(_) => Ok("OVER (" + body.to_string() + ")")
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Render an atomic window `Compute(window: Some(win), is_aggregation: false)` as `<fn> OVER (...)`.
+fn render_window_compute(
+  comp : @rq.Compute,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  if !ctx.allow_windows {
+    return Err(
+      SqlError::new(
+        InvalidIr,
+        "window computation cid \{comp.id} is not allowed in this SQL expression context",
+        comp.span,
+      ),
+    )
+  }
+  match ctx.budget.charge_node(comp.span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if comp.is_aggregation {
+    return Err(
+      SqlError::new(
+        InvalidIr,
+        "window `Compute` cid \{comp.id} cannot also have `is_aggregation: true`",
+        comp.span,
+      ),
+    )
+  }
+  let win = match comp.window {
+    Some(w) => w
+    None =>
+      return Err(
+        SqlError::new(
+          InvalidIr,
+          "expected `window: Some(...)` for window computation cid \{comp.id}",
+          comp.span,
+        ),
+      )
+  }
+  let (name, args) = match comp.expr.kind {
+    BuiltinCall(n, a) => (n, a)
+    _ =>
+      return Err(
+        SqlError::new(
+          InvalidIr,
+          "window `Compute` expression must be an atomic `BuiltinCall`",
+          comp.expr.span,
+        ),
+      )
+  }
+  let span = comp.expr.span
+  let arg_ctx : ExprRenderCtx = {
+    ..ctx,
+    allow_aggregates: false,
+    allow_windows: false,
+  }
+  let fn_sql : String = match name {
+    "std.row_number" | "std.rank" | "std.rank_dense" => {
+      if win.frame is Some(_) {
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "window function `\{name}` does not support an explicit window frame",
+            comp.span,
+          ),
+        )
+      }
+      match args {
+        [] => {
+          let sql_fn = match name {
+            "std.row_number" => "ROW_NUMBER()"
+            "std.rank" => "RANK()"
+            _ => "DENSE_RANK()"
+          }
+          match ctx.budget.charge_bytes(utf8_byte_len(sql_fn), span) {
+            Ok(_) => sql_fn
+            Err(e) => return Err(e)
+          }
+        }
+        [_] =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "`\{name}` with a column argument is not supported in SQL window functions",
+              span,
+              hint="use the `this` placeholder (e.g. `rank this`) and specify ordering in `window sort:...`",
+            ),
+          )
+        _ =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "`\{name}` expects 0 arguments, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    }
+    "std.lag" | "std.lead" => {
+      if win.frame is Some(_) {
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "window function `\{name}` does not support an explicit window frame",
+            comp.span,
+          ),
+        )
+      }
+      match args {
+        [offset_expr, col_expr] => {
+          let offset_val = match eval_const_int64(offset_expr) {
+            Some(v) if v >= 0L => v
+            Some(v) =>
+              return Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "`\{name}` offset must be a non-negative integer constant, got \{v}",
+                  offset_expr.span,
+                  hint="use a non-negative integer offset (or switch between `lag` and `lead`)",
+                ),
+              )
+            None =>
+              return Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "`\{name}` offset must be a non-negative integer constant",
+                  offset_expr.span,
+                  hint="use a non-negative integer literal offset such as `lag 1 col`",
+                ),
+              )
+          }
+          let col_r = match render_expr(col_expr, arg_ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let sql_name = if name == "std.lag" { "LAG" } else { "LEAD" }
+          let off_str = offset_val.to_string()
+          match ctx.budget.charge_bytes(10 + utf8_byte_len(off_str), span) {
+            Ok(_) => sql_name + "(" + col_r.sql + ", " + off_str + ")"
+            Err(e) => return Err(e)
+          }
+        }
+        _ =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "`\{name}` expects 2 arguments `[offset, column]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    }
+    "std.first" =>
+      match expect_1_func("FIRST_VALUE", name, args, span, arg_ctx) {
+        Ok(r) => r.sql
+        Err(e) => return Err(e)
+      }
+    "std.last" =>
+      match expect_1_func("LAST_VALUE", name, args, span, arg_ctx) {
+        Ok(r) => r.sql
+        Err(e) => return Err(e)
+      }
+    "std.count" =>
+      match args {
+        [] =>
+          match ctx.budget.charge_bytes(8, span) {
+            Ok(_) => "COUNT(*)"
+            Err(e) => return Err(e)
+          }
+        [x] => {
+          // Matches `b5836c3` PRQL 0.13.14 `std.count` row-counting semantics:
+          // validate `x` with `arg_ctx` (keeping `remaining_nodes` decrements),
+          // restore `estimated_bytes` to avoid dead-byte overflow, then emit `COUNT(*)`.
+          let saved_bytes = ctx.budget.estimated_bytes
+          match render_expr(x, arg_ctx) {
+            Ok(_) => {
+              ctx.budget.estimated_bytes = saved_bytes
+              match ctx.budget.charge_bytes(8, span) {
+                Ok(_) => "COUNT(*)"
+                Err(e) => return Err(e)
+              }
+            }
+            Err(e) => return Err(e)
+          }
+        }
+        _ =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.count` expects 0 or 1 argument, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.sum" =>
+      match expect_1_func("SUM", name, args, span, arg_ctx) {
+        Ok(r) => r.sql
+        Err(e) => return Err(e)
+      }
+    "std.average" =>
+      match expect_1_func("AVG", name, args, span, arg_ctx) {
+        Ok(r) => r.sql
+        Err(e) => return Err(e)
+      }
+    "std.min" =>
+      match expect_1_func("MIN", name, args, span, arg_ctx) {
+        Ok(r) => r.sql
+        Err(e) => return Err(e)
+      }
+    "std.max" =>
+      match expect_1_func("MAX", name, args, span, arg_ctx) {
+        Ok(r) => r.sql
+        Err(e) => return Err(e)
+      }
+    "std.any" =>
+      match args {
+        [x] =>
+          match ctx.dialect {
+            Generic =>
+              match render_sql_func("BOOL_OR", [x], span, arg_ctx) {
+                Ok(r) => r.sql
+                Err(e) => return Err(e)
+              }
+            Sqlite => {
+              let r = match render_expr(x, arg_ctx) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+              let x_sql = if r.prec <= PREC_CMP {
+                "(" + r.sql + ")"
+              } else {
+                r.sql
+              }
+              match ctx.budget.charge_bytes(14, span) {
+                Ok(_) => "MAX(" + x_sql + " <> 0)"
+                Err(e) => return Err(e)
+              }
+            }
+          }
+        _ =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.any` expects 1 argument, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.every" =>
+      match args {
+        [x] =>
+          match ctx.dialect {
+            Generic =>
+              match render_sql_func("BOOL_AND", [x], span, arg_ctx) {
+                Ok(r) => r.sql
+                Err(e) => return Err(e)
+              }
+            Sqlite => {
+              let r = match render_expr(x, arg_ctx) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+              let x_sql = if r.prec <= PREC_CMP {
+                "(" + r.sql + ")"
+              } else {
+                r.sql
+              }
+              match ctx.budget.charge_bytes(14, span) {
+                Ok(_) => "MIN(" + x_sql + " <> 0)"
+                Err(e) => return Err(e)
+              }
+            }
+          }
+        _ =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.every` expects 1 argument, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.stddev" =>
+      match ctx.dialect {
+        Sqlite =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "`std.stddev` is not supported in `sql.sqlite` (SQLite has no built-in STDDEV window function)",
+              span,
+              hint="use `sql.generic`",
+            ),
+          )
+        Generic =>
+          match expect_1_func("STDDEV", name, args, span, arg_ctx) {
+            Ok(r) => r.sql
+            Err(e) => return Err(e)
+          }
+      }
+    _ =>
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "builtin function `\{name}` is not supported as a window function in SQL backend",
+          span,
+        ),
+      )
+  }
+  let over_sql = match
+    render_over_clause(win.partition, win.sort, win.frame, comp.span, ctx) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  Ok(atom_expr(fn_sql + " " + over_sql))
 }
 
 ///|
@@ -2393,5 +2916,200 @@ fn render_limit_clause(clause : LimitClause, dialect : Dialect) -> String? {
         Generic => Some("OFFSET " + off.to_string())
       }
     Static(None, None) => None
+  }
+}
+
+///|
+/// Compiled 1-based inclusive row-number filter derived directly from a partitioned `@rq.Take`
+/// without converting through `LIMIT`/`OFFSET` (immune to `INT64_MAX` overflow).
+priv enum PartitionTakeRange {
+  /// `take 0` / `take ..0` -> `_expr_k <= 0`
+  Empty
+  /// `take N` / `take 1..N` (`N >= 1`) -> `_expr_k <= N`
+  AtMost(Int64)
+  /// `take start..end` (`start >= 2`, `end >= start`) -> `_expr_k = start` or `_expr_k BETWEEN start AND end`
+  Between(Int64, Int64)
+  /// `take 1..` -> all rows retained
+  NoOp
+  /// `take start..` (`start >= 2`) -> `_expr_k >= start`
+  AtLeast(Int64)
+  /// `take $param` -> `_expr_k <= $param` (raw parameter name without leading `$`)
+  AtMostParam(String)
+}
+
+///|
+/// Validate and evaluate a 1-based inclusive partitioned `@rq.Take` directly into a `PartitionTakeRange`.
+fn eval_partition_take_range(
+  take : @rq.Take,
+  span : @syntax.Span,
+) -> Result[PartitionTakeRange, SqlError] {
+  match (take.range_start, take.range_end) {
+    (None, None) =>
+      Err(
+        SqlError::new(
+          InvalidTakeRange,
+          "unbounded `take` range `..` is invalid",
+          span,
+        ),
+      )
+    (None, Some(end_expr)) =>
+      match end_expr.kind {
+        Param(name) =>
+          match validate_param_name(name, end_expr.span) {
+            Ok(_) => Ok(AtMostParam(name))
+            Err(e) => Err(e)
+          }
+        _ =>
+          match eval_const_int64(end_expr) {
+            Some(0L) => Ok(Empty)
+            Some(n) if n > 0L => Ok(AtMost(n))
+            Some(n) =>
+              Err(
+                SqlError::new(
+                  InvalidTakeRange,
+                  "`take` count cannot be negative, got \{n}",
+                  end_expr.span,
+                ),
+              )
+            None =>
+              Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "non-static `take` end bound is not supported in SQL codegen",
+                  end_expr.span,
+                ),
+              )
+          }
+      }
+    (Some(start_expr), None) =>
+      match start_expr.kind {
+        Param(_) =>
+          Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "parameterized `take` start offset is not supported in SQL codegen",
+              start_expr.span,
+            ),
+          )
+        _ =>
+          match eval_const_int64(start_expr) {
+            Some(1L) => Ok(NoOp)
+            Some(s) if s >= 2L => Ok(AtLeast(s))
+            Some(s) =>
+              Err(
+                SqlError::new(
+                  InvalidTakeRange,
+                  "`take` range start must be >= 1 (1-based inclusive), got \{s}",
+                  start_expr.span,
+                ),
+              )
+            None =>
+              Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "non-static `take` start bound is not supported in SQL codegen",
+                  start_expr.span,
+                ),
+              )
+          }
+      }
+    (Some(start_expr), Some(end_expr)) => {
+      match (start_expr.kind, end_expr.kind) {
+        (Param(_), _) | (_, Param(_)) =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "parameterized `take` range bounds `start..end` are not supported in SQL codegen",
+              span,
+            ),
+          )
+        _ => ()
+      }
+      let start_val = match eval_const_int64(start_expr) {
+        Some(s) if s >= 1L => s
+        Some(s) =>
+          return Err(
+            SqlError::new(
+              InvalidTakeRange,
+              "`take` range start must be >= 1 (1-based inclusive), got \{s}",
+              start_expr.span,
+            ),
+          )
+        None =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "non-static `take` start bound is not supported in SQL codegen",
+              start_expr.span,
+            ),
+          )
+      }
+      let end_val = match eval_const_int64(end_expr) {
+        Some(e) if e >= 0L => e
+        Some(e) =>
+          return Err(
+            SqlError::new(
+              InvalidTakeRange,
+              "`take` range end cannot be negative, got \{e}",
+              end_expr.span,
+            ),
+          )
+        None =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "non-static `take` end bound is not supported in SQL codegen",
+              end_expr.span,
+            ),
+          )
+      }
+      if start_val > end_val {
+        return Err(
+          SqlError::new(
+            InvalidTakeRange,
+            "invalid `take` range: start (\{start_val}) must be <= end (\{end_val})",
+            span,
+          ),
+        )
+      }
+      if start_val == 1L {
+        Ok(AtMost(end_val))
+      } else {
+        Ok(Between(start_val, end_val))
+      }
+    }
+  }
+}
+
+///|
+/// Build a standard `@rq.Expr` predicate on synthetic `rank_cid` for a non-`NoOp` `PartitionTakeRange`.
+fn build_partition_take_pred(
+  rank_cid : Int32,
+  range : PartitionTakeRange,
+  span : @syntax.Span,
+) -> @rq.Expr {
+  let rank_ref : @rq.Expr = { kind: ColumnRef(rank_cid), span, }
+  let int_lit = fn(v : Int64) -> @rq.Expr {
+    { kind: Literal(Int(v.to_string())), span, }
+  }
+  match range {
+    Empty => { kind: Binary(Lte, rank_ref, int_lit(0L)), span, }
+    AtMost(n) => { kind: Binary(Lte, rank_ref, int_lit(n)), span, }
+    Between(lo, hi) =>
+      if lo == hi {
+        { kind: Binary(Eq, rank_ref, int_lit(lo)), span, }
+      } else {
+        {
+          kind: BuiltinCall("std.in", [
+            rank_ref,
+            { kind: Range(Some(int_lit(lo)), Some(int_lit(hi))), span, },
+          ]),
+          span,
+        }
+      }
+    AtLeast(lo) => { kind: Binary(Gte, rank_ref, int_lit(lo)), span, }
+    AtMostParam(name) =>
+      { kind: Binary(Lte, rank_ref, { kind: Param(name), span, }), span, }
+    NoOp => { kind: Binary(Gte, rank_ref, int_lit(1L)), span, }
   }
 }
