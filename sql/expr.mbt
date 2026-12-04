@@ -50,9 +50,9 @@ fn atom_expr(sql : String) -> RenderedExpr {
 ///|
 /// How a column ID (`cid`) resolves inside the active SQL stage.
 priv enum ColBinding {
-  /// Concrete column exposed by the current `FROM` relation (physical SQL column name).
-  Source(String)
-  /// Scalar `Compute` expression inlined into `WHERE` / `ORDER BY` / `SELECT` on open `*` stages.
+  /// Concrete column exposed by an active `FROM`/`JOIN` source: `(phys_name, pre_quoted_table_qualifier)`.
+  Source(String, String)
+  /// Scalar or aggregate `Compute` expression inlined into the current SQL stage.
   Inline(@rq.Expr)
 }
 
@@ -142,11 +142,15 @@ priv struct ExprRenderCtx {
   query : @rq.Query
   dialect : Dialect
   bindings : Map[Int32, ColBinding]
-  /// Pre-quoted table/CTE qualifier for resolving `ORDER BY` alias-capture conflicts.
-  table_qualifier : String?
-  /// Present only while rendering `ORDER BY`: lowercased `SELECT` output alias -> owning `cid`s.
+  /// When `true`, always qualify every `Source(phys_name, qual)` as `qual.col` (multi-table `JOIN` stages).
+  qualify_source_cols : Bool
+  /// When `true`, aggregate builtins (`std.count`, `std.sum`, ...) are allowed.
+  /// Recursively forced to `false` inside aggregate function arguments to block nested aggregates.
+  allow_aggregates : Bool
+  /// Present while rendering `ORDER BY`, `GROUP BY`, or `HAVING`:
+  /// lowercased `SELECT` output alias -> owning `cid`s for Alias Capture protection.
   order_by_aliases : Map[String, Array[Int32]]?
-  /// True while rendering `ORDER BY` on a `SELECT` clause containing `*`.
+  /// True while checking Alias Capture on a `SELECT` clause containing `*` / `t.*`.
   order_by_has_wildcard : Bool
   /// Active `cid` expansion stack preventing cyclic inline expansion.
   expanding_cids : Array[Int32]
@@ -460,8 +464,169 @@ fn is_null_literal(expr : @rq.Expr) -> Bool {
 }
 
 ///|
-/// Check whether referencing `phys_name` bare in `ORDER BY` would be captured by a
-/// different `SELECT` output alias (or collide under a wildcard `SELECT`).
+/// Check whether `name` is one of the PRQL SQL aggregate built-in functions.
+fn is_aggregate_builtin(name : String) -> Bool {
+  match name {
+    "std.count"
+    | "std.sum"
+    | "std.average"
+    | "std.min"
+    | "std.max"
+    | "std.any"
+    | "std.every"
+    | "std.stddev" => true
+    _ => false
+  }
+}
+
+///|
+/// Check whether `expr` (expanding any inlined bindings transitively with cycle detection)
+/// contains at least one SQL aggregate function call or raw `SString`.
+/// Used to detect 0-key global aggregates whose `SELECT` list lacks any aggregate call (B4.2).
+fn expr_contains_aggregate_or_sstring(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visiting : Array[Int32],
+) -> Bool {
+  match expr.kind {
+    ColumnRef(cid) =>
+      if visiting.contains(cid) {
+        false
+      } else {
+        match bindings.get(cid) {
+          Some(Inline(inlined)) => {
+            visiting.push(cid)
+            let found = expr_contains_aggregate_or_sstring(
+              inlined, bindings, visiting,
+            )
+            let _ = visiting.pop()
+            found
+          }
+          _ => false
+        }
+      }
+    Literal(_) | Param(_) => false
+    Unary(_, inner) | Cast(inner, _) =>
+      expr_contains_aggregate_or_sstring(inner, bindings, visiting)
+    Binary(_, lhs, rhs) =>
+      expr_contains_aggregate_or_sstring(lhs, bindings, visiting) ||
+      expr_contains_aggregate_or_sstring(rhs, bindings, visiting)
+    BuiltinCall(name, args) => {
+      if is_aggregate_builtin(name) {
+        return true
+      }
+      for a in args {
+        if expr_contains_aggregate_or_sstring(a, bindings, visiting) {
+          return true
+        }
+      }
+      false
+    }
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (cond, val) = br
+        if expr_contains_aggregate_or_sstring(cond, bindings, visiting) ||
+          expr_contains_aggregate_or_sstring(val, bindings, visiting) {
+          return true
+        }
+      }
+      match otherwise {
+        Some(o) => expr_contains_aggregate_or_sstring(o, bindings, visiting)
+        None => false
+      }
+    }
+    SString(_) => true
+    FString(parts) => {
+      for p in parts {
+        match p {
+          Literal(_) => ()
+          Expr(e, _) =>
+            if expr_contains_aggregate_or_sstring(e, bindings, visiting) {
+              return true
+            }
+        }
+      }
+      false
+    }
+    Array(items) => {
+      for it in items {
+        if expr_contains_aggregate_or_sstring(it, bindings, visiting) {
+          return true
+        }
+      }
+      false
+    }
+    Range(start_opt, end_opt) => {
+      let s_hit = match start_opt {
+        Some(s) => expr_contains_aggregate_or_sstring(s, bindings, visiting)
+        None => false
+      }
+      let e_hit = match end_opt {
+        Some(e) => expr_contains_aggregate_or_sstring(e, bindings, visiting)
+        None => false
+      }
+      s_hit || e_hit
+    }
+  }
+}
+
+///|
+/// Resolve whether `cid` expands to a static signed 64-bit integer constant
+/// (following transitive `Inline` bindings with cycle protection).
+fn resolve_inline_const_int64(
+  cid : Int32,
+  bindings : Map[Int32, ColBinding],
+  visiting : Array[Int32],
+) -> Int64? {
+  if visiting.contains(cid) {
+    return None
+  }
+  match bindings.get(cid) {
+    Some(Inline(expr)) =>
+      match eval_const_int64(expr) {
+        Some(v) => Some(v)
+        None =>
+          match expr.kind {
+            ColumnRef(next_cid) => {
+              visiting.push(cid)
+              let res = resolve_inline_const_int64(next_cid, bindings, visiting)
+              let _ = visiting.pop()
+              res
+            }
+            _ => None
+          }
+      }
+    _ => None
+  }
+}
+
+///|
+/// Check whether rendered SQL is a bare signed integer literal (`1`, `-1`, `+2`) that SQLite
+/// would misinterpret as a 1-based positional `SELECT` column ordinal in `GROUP BY`.
+fn is_bare_signed_int_sql(sql : String) -> Bool {
+  let trimmed = trim_ascii_ws(sql)
+  if trimmed.is_empty() {
+    return false
+  }
+  let mut idx : Int32 = 0
+  let mut saw_digit = false
+  for ch in trimmed {
+    if idx == 0 && (ch == '+' || ch == '-') {
+      idx += 1
+      continue
+    }
+    if !is_ascii_digit(ch) {
+      return false
+    }
+    saw_digit = true
+    idx += 1
+  }
+  saw_digit
+}
+
+///|
+/// Check whether referencing `phys_name` bare in `ORDER BY` / `GROUP BY` / `HAVING`
+/// would be captured by a different `SELECT` output alias (or collide under a wildcard `SELECT`).
 fn needs_order_by_qualification(
   ctx : ExprRenderCtx,
   phys_name : String,
@@ -559,16 +724,17 @@ fn render_column_ref(
   ctx : ExprRenderCtx,
 ) -> Result[RenderedExpr, SqlError] {
   match ctx.bindings.get(cid) {
-    Some(Source(phys_name)) => {
+    Some(Source(phys_name, table_qual)) => {
       let q_col = match quote_ident(phys_name, span) {
         Ok(q) => q
         Err(e) => return Err(e)
       }
-      let final_ref = if needs_order_by_qualification(ctx, phys_name, cid) {
-        match ctx.table_qualifier {
-          Some(qual) => qual + "." + q_col
-          None => q_col
-        }
+      let final_ref = if (
+          ctx.qualify_source_cols ||
+          needs_order_by_qualification(ctx, phys_name, cid)
+        ) &&
+        !table_qual.is_empty() {
+        table_qual + "." + q_col
       } else {
         q_col
       }
@@ -1609,15 +1775,193 @@ fn render_builtin_call(
             ),
           )
       }
+    "std.count" => {
+      let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
+        Ok(c) => c
+        Err(e) => return Err(e)
+      }
+      match args {
+        [] =>
+          match ctx.budget.charge_bytes(8, span) {
+            Ok(_) => Ok(atom_expr("COUNT(*)"))
+            Err(e) => Err(e)
+          }
+        [x] => render_sql_func("COUNT", [x], span, arg_ctx)
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.count` expects 0 or 1 argument, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    }
+    "std.sum" => {
+      let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
+        Ok(c) => c
+        Err(e) => return Err(e)
+      }
+      expect_1_func("SUM", name, args, span, arg_ctx)
+    }
+    "std.average" => {
+      let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
+        Ok(c) => c
+        Err(e) => return Err(e)
+      }
+      expect_1_func("AVG", name, args, span, arg_ctx)
+    }
+    "std.min" => {
+      let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
+        Ok(c) => c
+        Err(e) => return Err(e)
+      }
+      expect_1_func("MIN", name, args, span, arg_ctx)
+    }
+    "std.max" => {
+      let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
+        Ok(c) => c
+        Err(e) => return Err(e)
+      }
+      expect_1_func("MAX", name, args, span, arg_ctx)
+    }
+    "std.any" => {
+      let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
+        Ok(c) => c
+        Err(e) => return Err(e)
+      }
+      match args {
+        [x] =>
+          match ctx.dialect {
+            Generic => render_sql_func("BOOL_OR", [x], span, arg_ctx)
+            Sqlite => {
+              // SQLite boolean-OR aggregate: expects a boolean or numeric expression
+              // (non-zero => 1, zero => 0, NULL ignored, all-NULL/empty => NULL).
+              let r = match render_expr(x, arg_ctx) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+              let x_sql = if r.prec <= PREC_CMP {
+                "(" + r.sql + ")"
+              } else {
+                r.sql
+              }
+              let sql = "MAX(" + x_sql + " <> 0)"
+              match ctx.budget.charge_bytes(14, span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+          }
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.any` expects 1 argument, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    }
+    "std.every" => {
+      let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
+        Ok(c) => c
+        Err(e) => return Err(e)
+      }
+      match args {
+        [x] =>
+          match ctx.dialect {
+            Generic => render_sql_func("BOOL_AND", [x], span, arg_ctx)
+            Sqlite => {
+              // SQLite boolean-AND aggregate: expects a boolean or numeric expression
+              // (all non-zero => 1, any zero => 0, NULL ignored, all-NULL/empty => NULL).
+              let r = match render_expr(x, arg_ctx) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+              let x_sql = if r.prec <= PREC_CMP {
+                "(" + r.sql + ")"
+              } else {
+                r.sql
+              }
+              let sql = "MIN(" + x_sql + " <> 0)"
+              match ctx.budget.charge_bytes(14, span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+          }
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.every` expects 1 argument, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    }
+    "std.stddev" => {
+      let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
+        Ok(c) => c
+        Err(e) => return Err(e)
+      }
+      match ctx.dialect {
+        Sqlite =>
+          Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "`std.stddev` is not supported in `sql.sqlite` (SQLite has no built-in STDDEV aggregate)",
+              span,
+              hint="use `sql.generic`",
+            ),
+          )
+        Generic => expect_1_func("STDDEV", name, args, span, arg_ctx)
+      }
+    }
+    "std.lag"
+    | "std.lead"
+    | "std.first"
+    | "std.last"
+    | "std.rank"
+    | "std.rank_dense"
+    | "std.row_number" =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "window function `\{name}` is not supported yet in SQL backend",
+          span,
+        ),
+      )
     _ =>
       Err(
         SqlError::new(
           UnsupportedFeature,
-          "builtin function `\{name}` is not supported in Commit 3 SQL backend",
+          "builtin function `\{name}` is not supported in SQL backend",
           span,
         ),
       )
   }
+}
+
+///|
+/// Enforce B6 aggregate context guardrail and return a child context with
+/// `allow_aggregates: false` for rendering aggregate function arguments.
+fn require_aggregate_ctx(
+  prql_name : String,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[ExprRenderCtx, SqlError] {
+  if !ctx.allow_aggregates {
+    return Err(
+      SqlError::new(
+        InvalidIr,
+        "aggregate function `\{prql_name}` is not allowed in this SQL expression context (or nested inside another aggregate)",
+        span,
+      ),
+    )
+  }
+  Ok({ ..ctx, allow_aggregates: false, })
 }
 
 ///|
@@ -1863,7 +2207,7 @@ fn eval_take_clause(
     return Err(
       SqlError::new(
         UnsupportedFeature,
-        "partitioned `take` (top-N per group) is not supported in Commit 3 SQL backend",
+        "partitioned `take` (top-N per group) is not supported yet in SQL backend",
         span,
       ),
     )

@@ -131,7 +131,7 @@ test "root facade compiles PRQL end-to-end to Generic and SQLite SQL" {
 
 ///|
 test "root facade returns explicit diagnostics for unsupported dialects, transforms, and limits" {
-  // Unimplemented SQL dialect accepted by semantic but rejected by Commit 3 SQL backend
+  // Unimplemented SQL dialect accepted by semantic but rejected by the SQL backend
   let pg_src = "prql target:sql.postgres\nfrom employees | select {name}"
   guard @moonprql.compile(pg_src) is Err(err_pg) else {
     fail("expected UnsupportedDialect for sql.postgres")
@@ -140,20 +140,27 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   assert_true(err_pg.message().contains("sql.postgres"))
   assert_true(err_pg.to_json().contains("\"code\":\"unsupported_dialect\""))
 
-  // Unsupported transforms: join, aggregate, set op, loop, partitioned take
+  // Unsupported transforms / features remain explicitly diagnosed (never silently dropped)
   let unsupported_cases : Array[(String, String)] = [
     (
-      "from e=employees | join d=departments (==dept_id)", "unsupported_transform",
+      "from employees | window rows:-2..0 (derive { s = sum salary })", "unsupported_feature",
     ),
+    ("from employees | derive { r = rank this }", "unsupported_feature"),
+    ("from employees | derive { total = sum salary }", "unsupported_feature"),
     (
-      "from employees | group dept (aggregate { n = count this })", "unsupported_feature",
+      "from employees | group dept (sort -salary | take 2)", "unsupported_feature",
     ),
     ("from a | append b", "unsupported_transform"),
     (
       "from [{n = 1}] | loop (filter n < 5 | select {n = n + 1})", "unsupported_transform",
     ),
     (
-      "from employees | group dept (sort -salary | take 2)", "unsupported_feature",
+      "prql target:sql.sqlite\nfrom employees | aggregate { sd = stddev salary }",
+      "unsupported_feature",
+    ),
+    (
+      "from e=employees | join d=departments (==dept_id) | take 5 | filter e.salary > 100",
+      "unsupported_feature",
     ),
   ]
   for pair in unsupported_cases {
@@ -164,6 +171,29 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
     assert_eq(err.code_str(), expected_code)
     assert_true(err.render(src).contains(expected_code))
   }
+
+  // Supported Commit 4 end-to-end JOIN + GROUP/AGGREGATE + HAVING compilation via root facade
+  let join_agg_src =
+    #|prql target:sql.sqlite
+    #|from e=employees
+    #|join side:left d=(from departments | filter active == true) (==dept_id)
+    #|group {dept = d.name} (
+    #|  aggregate {
+    #|    headcount = count this,
+    #|    total_sal = sum e.salary,
+    #|  }
+    #|)
+    #|filter headcount >= 2
+    #|sort {-total_sal, dept}
+    #|take 5
+  guard @moonprql.compile(join_agg_src) is Ok(join_agg_sql) else {
+    fail("expected JOIN + GROUP/AGGREGATE compilation to succeed")
+  }
+  assert_true(join_agg_sql.contains("LEFT JOIN"))
+  assert_true(join_agg_sql.contains("GROUP BY"))
+  assert_true(join_agg_sql.contains("HAVING"))
+  assert_true(join_agg_sql.contains("ORDER BY"))
+  assert_true(join_agg_sql.contains("LIMIT 5"))
 
   // Propagates CompileLimits to both semantic and SQL stages
   let tight_cte : @moonprql.CompileOptions = {

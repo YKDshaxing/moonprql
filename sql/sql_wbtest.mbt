@@ -284,3 +284,214 @@ test "collect_expr_cids recursively traverses Case, SString, FString, Array, and
   collect_expr_cids(expr, out, seen)
   assert_eq(out, [1, 2, 3, 4, 5, 6, 7, 8, 9])
 }
+
+///|
+test "alloc_stage_alias deduplicates case-insensitively and suffixes raw names before quoting" {
+  let z = @syntax.Span::empty(0)
+  let used : Map[String, Bool] = Map([])
+  assert_eq(alloc_stage_alias(used, "e", z), Ok(("e", "e")))
+  assert_eq(alloc_stage_alias(used, "E", z), Ok(("E_1", "\"E_1\"")))
+  assert_eq(alloc_stage_alias(used, "e", z), Ok(("e_2", "e_2")))
+  assert_eq(alloc_stage_alias(used, "order", z), Ok(("order", "\"order\"")))
+  assert_eq(alloc_stage_alias(used, "order", z), Ok(("order_1", "order_1")))
+  assert_eq(alloc_stage_alias(used, "", z), Ok(("t", "t")))
+}
+
+///|
+test "resolve_inlined_tref_id follows transitive chains and terminates on cycles" {
+  let chain : Map[Int32, Int32] = Map([(3, 2), (2, 1)])
+  assert_eq(resolve_inlined_tref_id(3, chain), 1)
+  assert_eq(resolve_inlined_tref_id(2, chain), 1)
+  assert_eq(resolve_inlined_tref_id(1, chain), 1)
+  assert_eq(resolve_inlined_tref_id(9, chain), 9)
+
+  let cyc : Map[Int32, Int32] = Map([(1, 2), (2, 1)])
+  let r = resolve_inlined_tref_id(1, cyc)
+  assert_true(r == 1 || r == 2)
+}
+
+///|
+test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate_or_sstring" {
+  let z = @syntax.Span::empty(0)
+  // Bare signed integer SQL detection
+  assert_true(is_bare_signed_int_sql("1"))
+  assert_true(is_bare_signed_int_sql("-1"))
+  assert_true(is_bare_signed_int_sql("+2"))
+  assert_true(!is_bare_signed_int_sql("\"1\""))
+  assert_true(!is_bare_signed_int_sql("dept_id"))
+  assert_true(!is_bare_signed_int_sql("1 + 2"))
+
+  // Direct stage rendering of an inline integer-constant GROUP BY cid wraps in CAST
+  let q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [
+      {
+        id: 0,
+        name: Some("e"),
+        relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      {
+        id: 1,
+        name: Some("k1"),
+        origin: Computed({ kind: Literal(Int("1")), span: z, }, Derived),
+        span: z,
+      },
+      {
+        id: 2,
+        name: Some("k2"),
+        origin: Computed(
+          { kind: Unary(Neg, { kind: Literal(Int("2")), span: z, }), span: z, },
+          Derived,
+        ),
+        span: z,
+      },
+      {
+        id: 3,
+        name: Some("n"),
+        origin: Computed(
+          { kind: BuiltinCall("std.count", []), span: z, },
+          Aggregated,
+        ),
+        span: z,
+      },
+    ],
+    relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+  }
+  let mk_stage = fn() -> StageState {
+    {
+      from_sql: "e",
+      joins: [],
+      used_stage_aliases: Map([("e", true)]),
+      active_tref_quals: Map([(0, "e")]),
+      inlined_tref_map: Map([]),
+      source_cols: Map([]),
+      wildcard_cids: Map([(0, 0)]),
+      stage_computes: Map([
+        (
+          1,
+          {
+            id: 1,
+            expr: { kind: Literal(Int("1")), span: z, },
+            window: None,
+            is_aggregation: false,
+            name: Some("k1"),
+            span: z,
+          },
+        ),
+        (
+          2,
+          {
+            id: 2,
+            expr: {
+              kind: Unary(Neg, { kind: Literal(Int("2")), span: z, }),
+              span: z,
+            },
+            window: None,
+            is_aggregation: false,
+            name: Some("k2"),
+            span: z,
+          },
+        ),
+      ]),
+      wheres: [],
+      has_aggregate: true,
+      group_by: [1, 2],
+      agg_computes: Map([
+        (
+          3,
+          {
+            id: 3,
+            expr: { kind: BuiltinCall("std.count", []), span: z, },
+            window: None,
+            is_aggregation: true,
+            name: Some("n"),
+            span: z,
+          },
+        ),
+      ]),
+      post_agg_computes: Map([]),
+      havings: [],
+      order_by: [],
+      take: None,
+      has_take: false,
+    }
+  }
+  let p_sqlite = Planner::new(q, Sqlite, @rq.CompileLimits::default())
+  guard p_sqlite.render_stage_select(
+      mk_stage(),
+      [3],
+      false,
+      false,
+      false,
+      false,
+      z,
+    )
+    is Ok((sel_sq, _)) else {
+    fail("expected SQLite render_stage_select Ok")
+  }
+  assert_eq(sel_sq.group_by, ["CAST(1 AS INTEGER)", "CAST(-2 AS INTEGER)"])
+
+  let p_gen = Planner::new(q, Generic, @rq.CompileLimits::default())
+  guard p_gen.render_stage_select(
+      mk_stage(),
+      [3],
+      false,
+      false,
+      false,
+      false,
+      z,
+    )
+    is Ok((sel_gen, _)) else {
+    fail("expected Generic render_stage_select Ok")
+  }
+  assert_eq(sel_gen.group_by, ["CAST(1 AS INT)", "CAST(-2 AS INT)"])
+
+  // expr_contains_aggregate_or_sstring checks direct, transitive inline, and SString
+  let bindings : Map[Int32, ColBinding] = Map([
+    (10, Inline({ kind: Literal(Int("42")), span: z, })),
+    (11, Inline({ kind: BuiltinCall("std.count", []), span: z, })),
+    (
+      12,
+      Inline({
+        kind: Binary(Add, { kind: ColumnRef(11), span: z, }, {
+          kind: Literal(Int("1")),
+          span: z,
+        }),
+        span: z,
+      }),
+    ),
+    (13, Inline({ kind: SString([Literal("COUNT(*)")]), span: z, })),
+  ])
+  assert_true(
+    !expr_contains_aggregate_or_sstring(
+      { kind: ColumnRef(10), span: z, },
+      bindings,
+      [],
+    ),
+  )
+  assert_true(
+    expr_contains_aggregate_or_sstring(
+      { kind: ColumnRef(11), span: z, },
+      bindings,
+      [],
+    ),
+  )
+  assert_true(
+    expr_contains_aggregate_or_sstring(
+      { kind: ColumnRef(12), span: z, },
+      bindings,
+      [],
+    ),
+  )
+  assert_true(
+    expr_contains_aggregate_or_sstring(
+      { kind: ColumnRef(13), span: z, },
+      bindings,
+      [],
+    ),
+  )
+}

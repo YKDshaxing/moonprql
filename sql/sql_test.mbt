@@ -832,16 +832,6 @@ test "std.* argument reordering and Generic vs SQLite dialect matrix" {
 
 ///|
 test "Explicit rejection of unsupported transforms and features (never silently dropped)" {
-  // Aggregate / group
-  let _ = compile_prql_err(
-    "from e | group dept_id (aggregate { total = sum salary })",
-    UnsupportedFeature,
-  )
-  // Join
-  let _ = compile_prql_err(
-    "from e | join d=departments (==dept_id)",
-    UnsupportedTransform,
-  )
   // SetOp (append / remove / intersect)
   let _ = compile_prql_err("from a | append b", UnsupportedTransform)
   let _ = compile_prql_err("from a | remove b", UnsupportedTransform)
@@ -851,15 +841,39 @@ test "Explicit rejection of unsupported transforms and features (never silently 
     "from [{n = 1}] | loop (filter n < 5 | select { n = n + 1 })",
     UnsupportedTransform,
   )
-  // Windowed compute
+  // Explicit window transform and promoted aggregate-as-window computations
   let _ = compile_prql_err(
-    "from e | derive { rn = row_number this }",
+    "from e | window rows:..0 (derive { running = sum salary })",
     UnsupportedFeature,
   )
+  let _ = compile_prql_err(
+    "from e | derive { total = sum salary }",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from e | group dept_id (derive { dept_total = sum salary })",
+    UnsupportedFeature,
+  )
+  // All 7 window built-in functions
+  let window_cases = [
+    "from e | derive { x = row_number this }", "from e | derive { x = rank this }",
+    "from e | derive { x = rank_dense this }", "from e | sort id | derive { x = lag 1 salary }",
+    "from e | sort id | derive { x = lead 1 salary }", "from e | sort id | derive { x = first salary }",
+    "from e | sort id | derive { x = last salary }",
+  ]
+  for wsrc in window_cases {
+    let _ = compile_prql_err(wsrc, UnsupportedFeature)
+  }
   // Partitioned take
   let _ = compile_prql_err(
     "from e | group dept_id (sort -salary | take 2)",
     UnsupportedFeature,
+  )
+  // std.stddev is supported on Generic, explicitly rejected on SQLite
+  let _ = compile_prql_err(
+    "from e | aggregate { sd = stddev salary }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Sqlite),
   )
   // FString format specifier
   let _ = compile_prql_err(
@@ -1161,8 +1175,22 @@ test "Hand-constructed RQ IR: intermediate Select CTE split and InvalidIr valida
   }
   assert_eq(e5.code, InvalidIr)
 
-  // Aggregate transform directly -> UnsupportedTransform
-  let q_agg : @rq.Query = {
+  // Empty Aggregate([], []) -> InvalidIr
+  let q_empty_agg : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: cols,
+    relation: {
+      kind: Pipeline([From(tref0), Aggregate([], []), Select([1])]),
+      columns: [Single(Some("id"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_empty_agg) is Err(e6) else { fail("expected Err") }
+  assert_eq(e6.code, InvalidIr)
+
+  // Key-only Aggregate([1], []) compiles to GROUP BY id
+  let q_key_only_agg : @rq.Query = {
     def: @rq.QueryDef::empty(),
     tables: [t0],
     columns: cols,
@@ -1172,8 +1200,10 @@ test "Hand-constructed RQ IR: intermediate Select CTE split and InvalidIr valida
       span: z,
     },
   }
-  guard @sql.compile_query(q_agg) is Err(e6) else { fail("expected Err") }
-  assert_eq(e6.code, UnsupportedTransform)
+  guard @sql.compile_query(q_key_only_agg) is Ok(key_only_sql) else {
+    fail("expected key-only Aggregate to compile")
+  }
+  assert_eq(key_only_sql, "SELECT\n  id\nFROM\n  e\nGROUP BY\n  id")
 }
 
 ///|
@@ -1496,4 +1526,1058 @@ test "Stage-2 regression (B4 & NB1): chained let wildcard dedup, _expr_0 collisi
     #|WHERE
     #|  salary > 0
   assert_eq(compile_prql_ok(filter_shadow_src), filter_shadow_expected)
+}
+
+///|
+test "Commit 4 JOIN: INNER/LEFT/RIGHT/FULL, aliases, self-join, reserved-keyword & case-insensitive dedup" {
+  // 1. INNER JOIN pretty & compact + B1 ORDER BY disambiguation on duplicate column `name`
+  let inner_src =
+    #|from e=employees
+    #|join d=departments (e.dept_id == d.id)
+    #|select { e.name, dept_name = d.name }
+    #|sort -e.name
+  let inner_expected =
+    #|SELECT
+    #|  e.name,
+    #|  d.name AS dept_name
+    #|FROM
+    #|  employees AS e
+    #|  INNER JOIN departments AS d ON e.dept_id = d.id
+    #|ORDER BY
+    #|  e.name DESC
+  assert_eq(compile_prql_ok(inner_src), inner_expected)
+  assert_eq(
+    compile_prql_ok(inner_src, options={
+      ..@sql.CompileOptions::for_dialect(Sqlite),
+      format: false,
+    }),
+    "SELECT e.name, d.name AS dept_name FROM employees AS e INNER JOIN departments AS d ON e.dept_id = d.id ORDER BY e.name DESC",
+  )
+
+  // 2. LEFT JOIN anti-join (`d.id == null`), RIGHT JOIN, FULL OUTER JOIN
+  let left_src =
+    #|from e=employees
+    #|join side:left d=departments (e.dept_id == d.id)
+    #|filter d.id == null
+    #|select { e.name, dept = d.name }
+  let left_expected =
+    #|SELECT
+    #|  e.name,
+    #|  d.name AS dept
+    #|FROM
+    #|  employees AS e
+    #|  LEFT JOIN departments AS d ON e.dept_id = d.id
+    #|WHERE
+    #|  d.id IS NULL
+  assert_eq(compile_prql_ok(left_src), left_expected)
+
+  let right_sql = compile_prql_ok(
+    "from e=employees | join side:right d=departments (e.dept_id == d.id) | select { e.name, dept = d.name }",
+  )
+  assert_true(
+    right_sql.contains("RIGHT JOIN departments AS d ON e.dept_id = d.id"),
+  )
+
+  let full_sql = compile_prql_ok(
+    "from e=employees | join side:full d=departments (e.dept_id == d.id) | select { e.name, dept = d.name }",
+  )
+  assert_true(
+    full_sql.contains("FULL OUTER JOIN departments AS d ON e.dept_id = d.id"),
+  )
+
+  // 3. Aliased self-join & unaliased self-join (auto `_1` suffix)
+  let self_aliased = compile_prql_ok(
+    "from e1=employees | join side:left e2=employees (e1.manager_id == e2.id) | select { emp = e1.name, mgr = e2.name }",
+  )
+  let self_aliased_expected =
+    #|SELECT
+    #|  e1.name AS emp,
+    #|  e2.name AS mgr
+    #|FROM
+    #|  employees AS e1
+    #|  LEFT JOIN employees AS e2 ON e1.manager_id = e2.id
+  assert_eq(self_aliased, self_aliased_expected)
+
+  let self_unaliased = compile_prql_ok(
+    "from employees | join employees (this.manager_id == that.id)",
+  )
+  let self_unaliased_expected =
+    #|SELECT
+    #|  employees.*,
+    #|  employees_1.*
+    #|FROM
+    #|  employees
+    #|  INNER JOIN employees AS employees_1 ON employees.manager_id = employees_1.id
+  assert_eq(self_unaliased, self_unaliased_expected)
+
+  // 4. B3d: Reserved-keyword self-join appends `_1` BEFORE quoting (`order_1`, NOT `"order"_1`),
+  //    case-insensitive alias collision (`e` vs `E` -> `"E_1"`), and multi-segment table path.
+  let kw_self = compile_prql_ok(
+    "from `order` | join `order` (this.parent_id == that.id)",
+  )
+  assert_true(kw_self.contains("\"order\".*,"))
+  assert_true(kw_self.contains("order_1.*"))
+  assert_true(
+    kw_self.contains(
+      "FROM\n  \"order\"\n  INNER JOIN \"order\" AS order_1 ON \"order\".parent_id = order_1.id",
+    ),
+  )
+
+  let ci_alias = compile_prql_ok(
+    "from e=employees | join E=departments (e.dept_id == E.id) | select { e.name, dept = E.name }",
+  )
+  assert_true(
+    ci_alias.contains(
+      "INNER JOIN departments AS \"E_1\" ON e.dept_id = \"E_1\".id",
+    ),
+  )
+  assert_true(ci_alias.contains("\"E_1\".name AS dept"))
+
+  let multi_seg = compile_prql_ok(
+    "from public.employees | join hr.departments (this.dept_id == that.id) | select { employees.name, dept = departments.name }",
+  )
+  assert_true(multi_seg.contains("public.employees AS employees"))
+  assert_true(
+    multi_seg.contains(
+      "INNER JOIN hr.departments AS departments ON employees.dept_id = departments.id",
+    ),
+  )
+}
+
+///|
+test "Commit 4 JOIN: left/right CTE splits, 3-way chains, inlined join lets (B2), and B3 boundaries" {
+  // 1. B3a: Left filter before RIGHT/FULL splits CTE; left filter before LEFT stays single-stage
+  let left_filter_right_src =
+    #|from e=employees
+    #|filter e.salary > 50000
+    #|join side:right d=departments (e.dept_id == d.id)
+    #|select { e.name, dept = d.name }
+  let left_filter_right_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    name,
+    #|    dept_id
+    #|  FROM
+    #|    employees AS e
+    #|  WHERE
+    #|    salary > 50000
+    #|)
+    #|SELECT
+    #|  table_0.name,
+    #|  d.name AS dept
+    #|FROM
+    #|  table_0
+    #|  RIGHT JOIN departments AS d ON table_0.dept_id = d.id
+  assert_eq(compile_prql_ok(left_filter_right_src), left_filter_right_expected)
+
+  let left_filter_full = compile_prql_ok(
+    "from e=employees | filter e.active | join side:full d=departments (e.dept_id == d.id) | select { e.name, dept = d.name }",
+  )
+  assert_true(left_filter_full.has_prefix("WITH table_0 AS ("))
+  assert_true(
+    left_filter_full.contains(
+      "FULL OUTER JOIN departments AS d ON table_0.dept_id = d.id",
+    ),
+  )
+
+  let left_filter_left = compile_prql_ok(
+    "from e=employees | filter e.active | join side:left d=departments (e.dept_id == d.id) | select { e.name, dept = d.name }",
+  )
+  assert_true(!left_filter_left.has_prefix("WITH "))
+  assert_true(left_filter_left.contains("WHERE\n  e.active"))
+
+  // 2. B3a: Closed left derive + RIGHT JOIN splits closed CTE (preserving NULL extension + ON ref)
+  let closed_derive_right = compile_prql_ok(
+    "from e=employees | derive { tag = 1, key = e.dept_id + 0 } | join side:right d=departments (key == d.id) | select { e.name, tag, dept = d.name }",
+  )
+  let closed_derive_right_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    name,
+    #|    1 AS tag,
+    #|    dept_id + 0 AS "key"
+    #|  FROM
+    #|    employees AS e
+    #|)
+    #|SELECT
+    #|  table_0.name,
+    #|  table_0.tag,
+    #|  d.name AS dept
+    #|FROM
+    #|  table_0
+    #|  RIGHT JOIN departments AS d ON table_0."key" = d.id
+  assert_eq(closed_derive_right, closed_derive_right_expected)
+
+  // 3. B3a: Left take splits CTE before JOIN
+  let left_take_join = compile_prql_ok(
+    "from e=employees | sort -e.salary | take 3 | join d=departments (e.dept_id == d.id) | select { e.name, dept = d.name }",
+  )
+  assert_true(left_take_join.has_prefix("WITH table_0 AS ("))
+  assert_true(left_take_join.contains("LIMIT 3"))
+  assert_true(
+    left_take_join.contains(
+      "INNER JOIN departments AS d ON table_0.dept_id = d.id",
+    ),
+  )
+
+  // 4. Right-side complex subquery CTE, inline literal table, and 3-way chained join
+  let right_sub_src =
+    #|let active_d = (from departments | filter active | select { id, name })
+    #|from e=employees
+    #|join d=active_d (e.dept_id == d.id)
+    #|join side:left c=companies (d.id == c.dept_id)
+    #|select { e.name, dept = d.name, comp = c.title }
+  let right_sub_sql = compile_prql_ok(right_sub_src)
+  assert_true(right_sub_sql.has_prefix("WITH table_0 AS ("))
+  assert_true(
+    right_sub_sql.contains("INNER JOIN table_0 AS d ON e.dept_id = d.id"),
+  )
+  assert_true(
+    right_sub_sql.contains("LEFT JOIN companies AS c ON d.id = c.dept_id"),
+  )
+
+  let right_lit_sql = compile_prql_ok(
+    "from e=employees | join d=[{id = 10, label = \"Eng\"}, {id = 20, label = \"Sales\"}] (e.dept_id == d.id) | select { e.name, d.label }",
+  )
+  assert_true(right_lit_sql.contains("UNION ALL"))
+  assert_true(
+    right_lit_sql.contains("INNER JOIN table_0 AS d ON e.dept_id = d.id"),
+  )
+
+  // 5. B3c: Right-side `let` with shadowing `Wildcard + Single` works cleanly on closed outer select
+  let right_shadow_closed_src =
+    #|let d2 = (from departments | derive { name = text.upper name })
+    #|from e=employees
+    #|join d=d2 (e.dept_id == d.id)
+    #|select { e.name, d.name }
+  let right_shadow_closed_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    *,
+    #|    UPPER(name) AS _expr_0
+    #|  FROM
+    #|    departments
+    #|)
+    #|SELECT
+    #|  e.name,
+    #|  d._expr_0 AS name
+    #|FROM
+    #|  employees AS e
+    #|  INNER JOIN table_0 AS d ON e.dept_id = d.id
+  assert_eq(
+    compile_prql_ok(right_shadow_closed_src),
+    right_shadow_closed_expected,
+  )
+
+  // 6. B2: Inlining a `let` containing `Join` + trailing `sort` resolves wildcard to `d`, NOT `e`
+  let inlined_join_let_src =
+    #|let j = (
+    #|  from e=employees
+    #|  join d=departments (e.dept_id == d.id)
+    #|  sort -e.salary
+    #|  select { d.*, emp = e.name }
+    #|)
+    #|from j
+    #|filter name == "Eng"
+    #|take 3
+  let inlined_join_let_expected =
+    #|SELECT
+    #|  d.*,
+    #|  e.name AS emp
+    #|FROM
+    #|  employees AS e
+    #|  INNER JOIN departments AS d ON e.dept_id = d.id
+    #|WHERE
+    #|  d.name = 'Eng'
+    #|ORDER BY
+    #|  e.salary DESC
+    #|LIMIT 3
+  assert_eq(compile_prql_ok(inlined_join_let_src), inlined_join_let_expected)
+
+  // 7. B2: `Aggregate` inside a right-hand `let` clears upstream `sort` (allowed in right join!)
+  let right_agg_after_sort =
+    #|let s = (from departments | sort name)
+    #|let d_agg = (from s | group id (aggregate { n = count this }))
+    #|from e=employees
+    #|join d=d_agg (e.dept_id == d.id)
+    #|select { e.name, d.n }
+  let right_agg_sql = compile_prql_ok(right_agg_after_sort)
+  assert_true(right_agg_sql.contains("GROUP BY\n    id"))
+  assert_true(!right_agg_sql.contains("ORDER BY"))
+
+  // 8. B3a/B3b/B3c explicit rejections (UnsupportedFeature)
+  // B3a: Open `*` + derive + RIGHT / FULL join
+  let _ = compile_prql_err(
+    "from e=employees | derive { tag = 1 } | join side:right d=departments (e.dept_id == d.id)",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from e=employees | derive { tag = 1 } | join side:full d=departments (e.dept_id == d.id) | select { e.*, d.name }",
+    UnsupportedFeature,
+  )
+  // B3b: Multi-wildcard (`>= 2`) crossing a CTE boundary
+  let _ = compile_prql_err(
+    "from e=employees | join d=departments (e.dept_id == d.id) | take 5 | filter e.salary > 100",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "let j = (from e=employees | join d=departments (e.dept_id == d.id))\nfrom j | take 3",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from a | join b (a.id == b.id) | filter a.active | join side:right c (a.id == c.id)",
+    UnsupportedFeature,
+  )
+  // B3c: Right-side `let` with shadowing/anonymous `Wildcard + Single` consumed openly with `d.*`
+  let _ = compile_prql_err(
+    "let d2 = (from departments | derive { name = text.upper name })\nfrom e=employees | join d=d2 (e.dept_id == d.id) | select { e.name, d.* }",
+    UnsupportedFeature,
+  )
+  // Right-side `let` with unconsumed trailing `sort`
+  let _ = compile_prql_err(
+    "let d_sorted = (from departments | sort name)\nfrom e=employees | join d=d_sorted (e.dept_id == d.id) | select { e.name, d.name }",
+    UnsupportedFeature,
+  )
+  // Stage-2 regression: transitive chained `stage_computes` referencing another joined table across
+  // an open-wildcard CTE split must return `UnsupportedFeature` (never `InvalidIr`).
+  let _ = compile_prql_err(
+    "from e=employees | join d=departments (e.dept_id == d.id) | derive { a = d.name } | derive { b = a } | take 5 | filter b == \"Eng\" | select { e.*, b }",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from e=employees | join d=departments (e.dept_id == d.id) | derive { a = d.name, b = a, c = text.upper b } | take 5 | filter c == \"ENG\" | select { e.*, c }",
+    UnsupportedFeature,
+  )
+  // Positive control: chained `stage_computes` referencing ONLY the projected wildcard's own table succeeds!
+  let same_tbl_chain = compile_prql_ok(
+    "from e=employees | join d=departments (e.dept_id == d.id) | derive { a = e.salary + 1 } | derive { b = a * 2 } | take 5 | filter b > 100 | select { e.*, b }",
+  )
+  assert_true(same_tbl_chain.contains("SELECT\n    e.*\n  FROM"))
+  assert_true(same_tbl_chain.contains("(salary + 1) * 2 AS b"))
+  assert_true(same_tbl_chain.contains("WHERE\n  (salary + 1) * 2 > 100"))
+}
+
+///|
+test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arithmetic, and HAVING" {
+  // 1. All aggregate functions on Generic (including `any` -> BOOL_OR, `every` -> BOOL_AND, `stddev` -> STDDEV)
+  let all_aggs_src =
+    #|from employees
+    #|aggregate {
+    #|  n_all = count this,
+    #|  n_col = count bonus,
+    #|  total = sum salary,
+    #|  avg_sal = average salary,
+    #|  lo = min salary,
+    #|  hi = max salary,
+    #|  has_high = any (salary > 100000),
+    #|  has_act = any active,
+    #|  all_act = every active,
+    #|  all_pos = every (salary > 0),
+    #|  sd = stddev salary,
+    #|  ratio = (sum bonus) / (sum salary),
+    #|}
+  let gen_sql = compile_prql_ok(
+    all_aggs_src,
+    options=@sql.CompileOptions::for_dialect(Generic),
+  )
+  assert_true(gen_sql.contains("COUNT(*) AS n_all"))
+  assert_true(gen_sql.contains("COUNT(bonus) AS n_col"))
+  assert_true(gen_sql.contains("SUM(salary) AS total"))
+  assert_true(gen_sql.contains("AVG(salary) AS avg_sal"))
+  assert_true(gen_sql.contains("MIN(salary) AS lo"))
+  assert_true(gen_sql.contains("MAX(salary) AS hi"))
+  assert_true(gen_sql.contains("BOOL_OR(salary > 100000) AS has_high"))
+  assert_true(gen_sql.contains("BOOL_OR(active) AS has_act"))
+  assert_true(gen_sql.contains("BOOL_AND(active) AS all_act"))
+  assert_true(gen_sql.contains("BOOL_AND(salary > 0) AS all_pos"))
+  assert_true(gen_sql.contains("STDDEV(salary) AS sd"))
+  assert_true(gen_sql.contains("SUM(bonus) / SUM(salary) AS ratio"))
+
+  // 2. SQLite dialect: `any` -> `MAX(<x> <> 0)`, `every` -> `MIN(<x> <> 0)`, float division `CAST(... AS REAL)`
+  let sqlite_aggs_src =
+    #|from employees
+    #|aggregate {
+    #|  n_all = count this,
+    #|  has_high = any (salary > 100000),
+    #|  has_act = any active,
+    #|  all_act = every active,
+    #|  all_pos = every (salary > 0),
+    #|  ratio = (sum bonus) / (sum salary),
+    #|}
+  let sq_sql = compile_prql_ok(
+    sqlite_aggs_src,
+    options=@sql.CompileOptions::for_dialect(Sqlite),
+  )
+  assert_true(sq_sql.contains("COUNT(*) AS n_all"))
+  assert_true(sq_sql.contains("MAX((salary > 100000) <> 0) AS has_high"))
+  assert_true(sq_sql.contains("MAX(active <> 0) AS has_act"))
+  assert_true(sq_sql.contains("MIN(active <> 0) AS all_act"))
+  assert_true(sq_sql.contains("MIN((salary > 0) <> 0) AS all_pos"))
+  assert_true(
+    sq_sql.contains("CAST(SUM(bonus) AS REAL) / SUM(salary) AS ratio"),
+  )
+
+  // 3. Multi-key GROUP BY + multiple HAVING (with OR parens) + ORDER BY + LIMIT (pretty & compact)
+  let grouped_src =
+    #|from employees
+    #|filter active
+    #|group { dept_id, role } (
+    #|  aggregate {
+    #|    headcount = count this,
+    #|    total = sum salary,
+    #|  }
+    #|)
+    #|filter (headcount >= 3 || total > 500000)
+    #|filter dept_id != 0
+    #|sort { -total, dept_id }
+    #|take 10
+  let grouped_expected =
+    #|SELECT
+    #|  dept_id,
+    #|  role,
+    #|  COUNT(*) AS headcount,
+    #|  SUM(salary) AS total
+    #|FROM
+    #|  employees
+    #|WHERE
+    #|  active
+    #|GROUP BY
+    #|  dept_id,
+    #|  role
+    #|HAVING
+    #|  (COUNT(*) >= 3 OR SUM(salary) > 500000)
+    #|  AND dept_id <> 0
+    #|ORDER BY
+    #|  total DESC,
+    #|  dept_id
+    #|LIMIT 10
+  assert_eq(compile_prql_ok(grouped_src), grouped_expected)
+
+  let grouped_compact = compile_prql_ok(grouped_src, options={
+    ..@sql.CompileOptions::default(),
+    format: false,
+  })
+  assert_eq(
+    grouped_compact, "SELECT dept_id, role, COUNT(*) AS headcount, SUM(salary) AS total FROM employees WHERE active GROUP BY dept_id, role HAVING (COUNT(*) >= 3 OR SUM(salary) > 500000) AND dept_id <> 0 ORDER BY total DESC, dept_id LIMIT 10",
+  )
+}
+
+///|
+test "Commit 4 GROUP/AGGREGATE: B4 global agg filter/guard, B5 pre-CTE/const group key, nested agg, JOIN+GROUP, Alias Capture" {
+  // 1. B4.1: 0-key global aggregate + filter -> ALWAYS splits CTE + outer WHERE (never bare HAVING)
+  let global_filter_src =
+    #|from employees
+    #|aggregate { n = count this, c = 42 }
+    #|filter n > 0
+    #|select { c }
+  let global_filter_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    42 AS c,
+    #|    COUNT(*) AS n
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  c
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  n > 0
+  assert_eq(compile_prql_ok(global_filter_src), global_filter_expected)
+  assert_true(!global_filter_expected.contains("HAVING"))
+
+  // 2. B4.2: 0-key global aggregate projecting only constant / dropping agg column -> COUNT(*) guard CTE
+  let global_const_src = "from employees | aggregate { c = 42 }"
+  let global_const_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    42 AS c,
+    #|    COUNT(*) AS _expr_0
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  c
+    #|FROM
+    #|  table_0
+  assert_eq(compile_prql_ok(global_const_src), global_const_expected)
+
+  let global_drop_agg = compile_prql_ok(
+    "from employees | aggregate { n = count this, c = 42 } | select { c }",
+  )
+  assert_eq(global_drop_agg, global_const_expected)
+
+  // SString inside global aggregate does NOT trigger spurious guard CTE
+  let global_sstring = compile_prql_ok(
+    "from employees | aggregate { n = s\"COUNT(DISTINCT {dept_id})\" }",
+  )
+  assert_eq(
+    global_sstring, "SELECT\n  COUNT(DISTINCT dept_id) AS n\nFROM\n  employees",
+  )
+
+  // 3. B5: Pre-aggregate derive as group key (solves ANSI associativity `2 + b` & integer literal `GROUP BY 1`)
+  let derive_key_src =
+    #|from employees
+    #|derive { b = dept_id + 1 }
+    #|group b (aggregate { n = count this })
+    #|derive { c = 2 + b }
+  let derive_key_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    dept_id + 1 AS b
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  b,
+    #|  COUNT(*) AS n,
+    #|  2 + b AS c
+    #|FROM
+    #|  table_0
+    #|GROUP BY
+    #|  b
+  assert_eq(compile_prql_ok(derive_key_src), derive_key_expected)
+
+  let const_key_src =
+    #|from employees
+    #|group { k = 1 } (aggregate { n = count this })
+  let const_key_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    1 AS k
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  k,
+    #|  COUNT(*) AS n
+    #|FROM
+    #|  table_0
+    #|GROUP BY
+    #|  k
+  assert_eq(compile_prql_ok(const_key_src), const_key_expected)
+
+  // 4. B5: Pre-aggregate sort + take 5 + aggregate { count this } (empty live_cids -> dummy `1 AS _expr_0`, no leaked ORDER BY)
+  let take_count_src =
+    #|from employees
+    #|sort -salary
+    #|take 5
+    #|aggregate { n = count this }
+  let take_count_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    1 AS _expr_0
+    #|  FROM
+    #|    employees
+    #|  ORDER BY
+    #|    salary DESC
+    #|  LIMIT 5
+    #|)
+    #|SELECT
+    #|  COUNT(*) AS n
+    #|FROM
+    #|  table_0
+  assert_eq(compile_prql_ok(take_count_src), take_count_expected)
+
+  // 5. Post-aggregate derive + filter splits CTE (instead of putting post-agg alias in HAVING)
+  let post_agg_filter_src =
+    #|from employees
+    #|group dept_id (aggregate { total = sum salary })
+    #|derive { doubled = total * 2 }
+    #|filter doubled > 500000
+  let post_agg_filter_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    dept_id,
+    #|    SUM(salary) AS total,
+    #|    SUM(salary) * 2 AS doubled
+    #|  FROM
+    #|    employees
+    #|  GROUP BY
+    #|    dept_id
+    #|)
+    #|SELECT
+    #|  dept_id,
+    #|  total,
+    #|  doubled
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  doubled > 500000
+  assert_eq(compile_prql_ok(post_agg_filter_src), post_agg_filter_expected)
+
+  // 6. Multi-stage nested group/aggregate (both value-consuming and count-only)
+  let nested_agg_src =
+    #|from employees
+    #|group dept_id (aggregate { dept_total = sum salary })
+    #|aggregate { grand_total = sum dept_total, dept_count = count this }
+  let nested_agg_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    SUM(salary) AS dept_total
+    #|  FROM
+    #|    employees
+    #|  GROUP BY
+    #|    dept_id
+    #|)
+    #|SELECT
+    #|  SUM(dept_total) AS grand_total,
+    #|  COUNT(*) AS dept_count
+    #|FROM
+    #|  table_0
+  assert_eq(compile_prql_ok(nested_agg_src), nested_agg_expected)
+
+  let nested_count_only = compile_prql_ok(
+    "from employees | group dept_id (aggregate { n = count this }) | aggregate { num_depts = count this }",
+  )
+  assert_true(nested_count_only.contains("1 AS _expr_0"))
+  assert_true(nested_count_only.contains("GROUP BY\n    dept_id"))
+  assert_true(nested_count_only.contains("COUNT(*) AS num_depts"))
+
+  // 7. Full analytical pipeline: JOIN + WHERE + GROUP BY + HAVING + ORDER BY (B1 qualified!) + LIMIT
+  let full_analytics_src =
+    #|from e=employees
+    #|join d=departments (e.dept_id == d.id)
+    #|filter e.active
+    #|group d.name (
+    #|  aggregate {
+    #|    headcount = count this,
+    #|    total = sum e.salary,
+    #|  }
+    #|)
+    #|filter total > 100000
+    #|sort { -total, name }
+    #|take 5
+  let full_analytics_expected =
+    #|SELECT
+    #|  d.name,
+    #|  COUNT(*) AS headcount,
+    #|  SUM(e.salary) AS total
+    #|FROM
+    #|  employees AS e
+    #|  INNER JOIN departments AS d ON e.dept_id = d.id
+    #|WHERE
+    #|  e.active
+    #|GROUP BY
+    #|  d.name
+    #|HAVING
+    #|  SUM(e.salary) > 100000
+    #|ORDER BY
+    #|  SUM(e.salary) DESC,
+    #|  d.name
+    #|LIMIT 5
+  assert_eq(compile_prql_ok(full_analytics_src), full_analytics_expected)
+
+  // 8. Alias Capture protection in GROUP BY, HAVING, and aggregate ORDER BY
+  let ac_group_src =
+    #|from employees
+    #|group dept_id (aggregate { total = sum salary })
+    #|filter dept_id > 10
+    #|sort -dept_id
+    #|select { dept_id = total }
+  let ac_group_expected =
+    #|SELECT
+    #|  SUM(salary) AS dept_id
+    #|FROM
+    #|  employees
+    #|GROUP BY
+    #|  employees.dept_id
+    #|HAVING
+    #|  employees.dept_id > 10
+    #|ORDER BY
+    #|  employees.dept_id DESC
+  assert_eq(compile_prql_ok(ac_group_src), ac_group_expected)
+
+  // 9. Multiline string literal inside JOIN ON / HAVING inside a CTE stays uncorrupted
+  let ml_join_having = compile_prql_ok(
+    "from e=employees | join d=departments (e.dept_id == d.id && d.note == \"a\\nb\") | group d.name (aggregate { n = count this }) | filter n > 0 | take 5 | filter n > 1",
+  )
+  assert_true(ml_join_having.contains("'a\nb'"))
+  assert_true(!ml_join_having.contains("'a\n  b'"))
+}
+
+///|
+test "Commit 4 hand-constructed RQ IR: B5 GROUP BY int-literal CAST fallback, orphan agg, and B6 illegal aggregate contexts" {
+  let z = @syntax.Span::empty(0)
+  let t0 : @rq.TableDecl = {
+    id: 0,
+    name: Some("e"),
+    relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let t1 : @rq.TableDecl = {
+    id: 1,
+    name: Some("d"),
+    relation: { kind: ExternRef(["d"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let tref0 : @rq.TableRef = {
+    id: 0,
+    source: 0,
+    columns: [(Wildcard, 0), (Single(Some("id")), 1), (Single(Some("x")), 2)],
+    name: Some("e"),
+  }
+  let tref1 : @rq.TableRef = {
+    id: 1,
+    source: 1,
+    columns: [(Wildcard, 3), (Single(Some("id")), 4)],
+    name: Some("d"),
+  }
+  let base_cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+    { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+    { id: 2, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+    { id: 3, name: None, origin: TableWildcard(1, 1), span: z, },
+    { id: 4, name: Some("id"), origin: TableColumn(1, 1, "id"), span: z, },
+    {
+      id: 5,
+      name: Some("s"),
+      origin: Computed(
+        {
+          kind: BuiltinCall("std.sum", [{ kind: ColumnRef(2), span: z, }]),
+          span: z,
+        },
+        Aggregated,
+      ),
+      span: z,
+    },
+    {
+      id: 6,
+      name: Some("nested"),
+      origin: Computed(
+        {
+          kind: BuiltinCall("std.sum", [
+            {
+              kind: BuiltinCall("std.average", [
+                { kind: ColumnRef(2), span: z, },
+              ]),
+              span: z,
+            },
+          ]),
+          span: z,
+        },
+        Aggregated,
+      ),
+      span: z,
+    },
+    {
+      id: 7,
+      name: Some("rn"),
+      origin: Computed(
+        { kind: BuiltinCall("std.row_number", []), span: z, },
+        Windowed,
+      ),
+      span: z,
+    },
+  ]
+
+  // 1. B5: Orphan Compute(is_aggregation: true) followed by Select / Filter / non-agg Compute -> InvalidIr
+  let agg_comp : @rq.Compute = {
+    id: 5,
+    expr: {
+      kind: BuiltinCall("std.sum", [{ kind: ColumnRef(2), span: z, }]),
+      span: z,
+    },
+    window: None,
+    is_aggregation: true,
+    name: Some("s"),
+    span: z,
+  }
+  let q_orphan_sel : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([From(tref0), Compute(agg_comp), Select([5])]),
+      columns: [Single(Some("s"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_orphan_sel) is Err(e_orph1) else {
+    fail("expected Err")
+  }
+  assert_eq(e_orph1.code, InvalidIr)
+
+  let q_orphan_nonagg : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Compute(agg_comp),
+        Filter({ kind: Literal(Bool(true)), span: z, }),
+        Aggregate([1], [5]),
+        Select([1, 5]),
+      ]),
+      columns: [Single(Some("id")), Single(Some("s"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_orphan_nonagg) is Err(e_orph2) else {
+    fail("expected Err")
+  }
+  assert_eq(e_orph2.code, InvalidIr)
+
+  // Mismatched Aggregate agg_cids -> InvalidIr
+  let q_mismatch_agg : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([From(tref0), Aggregate([1], [5]), Select([1, 5])]),
+      columns: [Single(Some("id")), Single(Some("s"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_mismatch_agg) is Err(e_mis) else {
+    fail("expected Err")
+  }
+  assert_eq(e_mis.code, InvalidIr)
+
+  // 2. B6: Aggregate in WHERE -> InvalidIr
+  let sum_x_gt_0 : @rq.Expr = {
+    kind: Binary(
+      Gt,
+      {
+        kind: BuiltinCall("std.sum", [{ kind: ColumnRef(2), span: z, }]),
+        span: z,
+      },
+      { kind: Literal(Int("0")), span: z, },
+    ),
+    span: z,
+  }
+  let q_agg_where : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([From(tref0), Filter(sum_x_gt_0), Select([1])]),
+      columns: [Single(Some("id"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_agg_where) is Err(e_w) else {
+    fail("expected Err")
+  }
+  assert_eq(e_w.code, InvalidIr)
+
+  // 3. B6: Aggregate in JOIN ON -> InvalidIr
+  let q_agg_on : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0, t1],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Join(
+          Inner,
+          tref1,
+          {
+            kind: Binary(
+              Eq,
+              {
+                kind: BuiltinCall("std.sum", [{ kind: ColumnRef(2), span: z, }]),
+                span: z,
+              },
+              { kind: ColumnRef(4), span: z, },
+            ),
+            span: z,
+          },
+          z,
+        ),
+        Select([1, 4]),
+      ]),
+      columns: [Single(Some("id")), Single(Some("id"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_agg_on) is Err(e_on) else { fail("expected Err") }
+  assert_eq(e_on.code, InvalidIr)
+
+  // 4. B6: Aggregate in non-aggregate SELECT/Compute -> InvalidIr
+  let q_agg_nonagg_comp : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Compute({ ..agg_comp, is_aggregation: false, }),
+        Select([5]),
+      ]),
+      columns: [Single(Some("s"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_agg_nonagg_comp) is Err(e_nc) else {
+    fail("expected Err")
+  }
+  assert_eq(e_nc.code, InvalidIr)
+
+  // 5. B6: Nested aggregate `sum(average(x))` -> InvalidIr
+  let q_nested_agg : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Compute({
+          id: 6,
+          expr: {
+            kind: BuiltinCall("std.sum", [
+              {
+                kind: BuiltinCall("std.average", [
+                  { kind: ColumnRef(2), span: z, },
+                ]),
+                span: z,
+              },
+            ]),
+            span: z,
+          },
+          window: None,
+          is_aggregation: true,
+          name: Some("nested"),
+          span: z,
+        }),
+        Aggregate([], [6]),
+        Select([6]),
+      ]),
+      columns: [Single(Some("nested"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_nested_agg) is Err(e_nest) else {
+    fail("expected Err")
+  }
+  assert_eq(e_nest.code, InvalidIr)
+
+  // 6. B6: Aggregate inside Literal table -> InvalidIr
+  let q_agg_lit : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [],
+    columns: [],
+    relation: {
+      kind: Literal(["c"], [[{ kind: BuiltinCall("std.count", []), span: z, }]]),
+      columns: [Single(Some("c"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_agg_lit) is Err(e_lit) else {
+    fail("expected Err")
+  }
+  assert_eq(e_lit.code, InvalidIr)
+
+  // 7. B6: Window builtin in Compute(window: None) -> UnsupportedFeature
+  let q_win_builtin : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: base_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Compute({
+          id: 7,
+          expr: { kind: BuiltinCall("std.row_number", []), span: z, },
+          window: None,
+          is_aggregation: false,
+          name: Some("rn"),
+          span: z,
+        }),
+        Select([7]),
+      ]),
+      columns: [Single(Some("rn"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_win_builtin) is Err(e_win) else {
+    fail("expected Err")
+  }
+  assert_eq(e_win.code, UnsupportedFeature)
+
+  // 8. Stage-2 regression: intermediate open-wildcard Select on a multi-table join
+  //    rejects transitive other-table compute chains AND other-table carried `order_by` with UnsupportedFeature.
+  let mid_cols = base_cols.copy()
+  mid_cols.push({
+    id: 8,
+    name: Some("a"),
+    origin: Computed({ kind: ColumnRef(4), span: z, }, Derived),
+    span: z,
+  })
+  mid_cols.push({
+    id: 9,
+    name: Some("b"),
+    origin: Computed({ kind: ColumnRef(8), span: z, }, Derived),
+    span: z,
+  })
+  let join_tr : @rq.Transform = Join(
+    Inner,
+    tref1,
+    {
+      kind: Binary(Eq, { kind: ColumnRef(1), span: z, }, {
+        kind: ColumnRef(4),
+        span: z,
+      }),
+      span: z,
+    },
+    z,
+  )
+  let q_mid_chain : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0, t1],
+    columns: mid_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        join_tr,
+        Compute({
+          id: 8,
+          expr: { kind: ColumnRef(4), span: z, },
+          window: None,
+          is_aggregation: false,
+          name: Some("a"),
+          span: z,
+        }),
+        Compute({
+          id: 9,
+          expr: { kind: ColumnRef(8), span: z, },
+          window: None,
+          is_aggregation: false,
+          name: Some("b"),
+          span: z,
+        }),
+        Select([0, 9]),
+        Select([0, 9]),
+      ]),
+      columns: [Wildcard, Single(Some("b"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_mid_chain) is Err(e_mc) else {
+    fail("expected Err")
+  }
+  assert_eq(e_mc.code, UnsupportedFeature)
+
+  let q_mid_sort : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0, t1],
+    columns: mid_cols,
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        join_tr,
+        Sort([{ direction: Desc, column: 4, }]),
+        Select([0]),
+        Select([0]),
+      ]),
+      columns: [Wildcard],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_mid_sort) is Err(e_ms) else {
+    fail("expected Err")
+  }
+  assert_eq(e_ms.code, UnsupportedFeature)
 }

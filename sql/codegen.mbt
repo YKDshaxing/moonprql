@@ -151,8 +151,19 @@ fn format_sql_body(body : SqlBody, pretty : Bool, indent : String) -> String {
 fn format_select_item(item : SqlSelectItem) -> String {
   match item {
     Wildcard => "*"
+    TableWildcard(qual) => qual + ".*"
     Expr(expr_sql, Some(alias_sql)) => expr_sql + " AS " + alias_sql
     Expr(expr_sql, None) => expr_sql
+  }
+}
+
+///|
+fn format_join_keyword(side : @rq.JoinSide) -> String {
+  match side {
+    Inner => "INNER JOIN"
+    Left => "LEFT JOIN"
+    Right => "RIGHT JOIN"
+    Full => "FULL OUTER JOIN"
   }
 }
 
@@ -188,6 +199,15 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
       }
       None => ()
     }
+    for j in sel.joins {
+      sb.write_char('\n')
+      sb.write_string(inner)
+      sb.write_string(format_join_keyword(j.side))
+      sb.write_char(' ')
+      sb.write_string(j.table_sql)
+      sb.write_string(" ON ")
+      sb.write_string(j.on_sql)
+    }
     if !sel.wheres.is_empty() {
       sb.write_char('\n')
       sb.write_string(indent)
@@ -200,6 +220,33 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
           sb.write_string("AND ")
         }
         sb.write_string(sel.wheres[i])
+      }
+    }
+    if !sel.group_by.is_empty() {
+      sb.write_char('\n')
+      sb.write_string(indent)
+      sb.write_string("GROUP BY\n")
+      sb.write_string(inner)
+      for i in 0..<sel.group_by.length() {
+        if i > 0 {
+          sb.write_string(",\n")
+          sb.write_string(inner)
+        }
+        sb.write_string(sel.group_by[i])
+      }
+    }
+    if !sel.havings.is_empty() {
+      sb.write_char('\n')
+      sb.write_string(indent)
+      sb.write_string("HAVING\n")
+      sb.write_string(inner)
+      for i in 0..<sel.havings.length() {
+        if i > 0 {
+          sb.write_char('\n')
+          sb.write_string(inner)
+          sb.write_string("AND ")
+        }
+        sb.write_string(sel.havings[i])
       }
     }
     if !sel.order_by.is_empty() {
@@ -238,6 +285,14 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
       }
       None => ()
     }
+    for j in sel.joins {
+      sb.write_char(' ')
+      sb.write_string(format_join_keyword(j.side))
+      sb.write_char(' ')
+      sb.write_string(j.table_sql)
+      sb.write_string(" ON ")
+      sb.write_string(j.on_sql)
+    }
     if !sel.wheres.is_empty() {
       sb.write_string(" WHERE ")
       for i in 0..<sel.wheres.length() {
@@ -245,6 +300,24 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
           sb.write_string(" AND ")
         }
         sb.write_string(sel.wheres[i])
+      }
+    }
+    if !sel.group_by.is_empty() {
+      sb.write_string(" GROUP BY ")
+      for i in 0..<sel.group_by.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        sb.write_string(sel.group_by[i])
+      }
+    }
+    if !sel.havings.is_empty() {
+      sb.write_string(" HAVING ")
+      for i in 0..<sel.havings.length() {
+        if i > 0 {
+          sb.write_string(" AND ")
+        }
+        sb.write_string(sel.havings[i])
       }
     }
     if !sel.order_by.is_empty() {
