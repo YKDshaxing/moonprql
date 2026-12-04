@@ -1,0 +1,1352 @@
+///|
+fn assert_ok_resolve(source : String) -> @rq.Query raise {
+  let q = match @semantic.resolve(source) {
+    Ok(q) => q
+    Err(e) => fail("expected resolve success, got error:\n" + e.render(source))
+  }
+  assert_rq_invariants(q)
+  q
+}
+
+///|
+fn assert_err_resolve(
+  source : String,
+  expected : @semantic.SemanticErrorCode,
+) -> @semantic.SemanticError raise {
+  match @semantic.resolve(source) {
+    Ok(_) =>
+      fail(
+        "expected semantic error `\{expected.as_str()}`, but resolved ok:\n" +
+        source,
+      )
+    Err(e) => {
+      assert_eq(e.code, expected)
+      e
+    }
+  }
+}
+
+///|
+fn assert_err_resolve_with_limits(
+  source : String,
+  limits : @rq.CompileLimits,
+  expected : @semantic.SemanticErrorCode,
+) -> @semantic.SemanticError raise {
+  match @semantic.resolve_with_limits(source, limits) {
+    Ok(_) =>
+      fail(
+        "expected semantic error `\{expected.as_str()}` with limits, but resolved ok:\n" +
+        source,
+      )
+    Err(e) => {
+      assert_eq(e.code, expected)
+      e
+    }
+  }
+}
+
+///|
+fn assert_pipeline_invariants(
+  transforms : Array[@rq.Transform],
+  rel_cols : Array[@rq.RelationColumn],
+) -> Unit raise {
+  assert_true(!transforms.is_empty())
+  guard transforms[transforms.length() - 1] is Select(select_cids) else {
+    fail("RelationKind::Pipeline must end with Transform::Select")
+  }
+  assert_eq(select_cids.length(), rel_cols.length())
+  for tr in transforms {
+    match tr {
+      Compute(comp) =>
+        match comp.window {
+          Some(win) => {
+            guard comp.expr.kind is BuiltinCall(fn_name, _) else {
+              fail(
+                "windowed Compute must contain a single atomic BuiltinCall, found non-call",
+              )
+            }
+            if fn_name == "std.lag" ||
+              fn_name == "std.lead" ||
+              fn_name == "std.rank" ||
+              fn_name == "std.rank_dense" ||
+              fn_name == "std.row_number" {
+              assert_eq(win.frame, None)
+            }
+          }
+          None => ()
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Verify global RQ IR invariants on every resolved query.
+fn assert_rq_invariants(q : @rq.Query) -> Unit raise {
+  for i in 0..<q.columns.length() {
+    assert_eq(q.columns[i].id, i)
+  }
+  for i in 0..<q.tables.length() {
+    assert_eq(q.tables[i].id, i)
+    match q.tables[i].relation.kind {
+      Pipeline(trs) =>
+        assert_pipeline_invariants(trs, q.tables[i].relation.columns)
+      Loop(_, self_ref, step_trs) => {
+        assert_eq(self_ref.source, i)
+        assert_true(q.tables[i].prefer_cte)
+        assert_true(!step_trs.is_empty())
+        guard step_trs[0] is From(first_ref) else {
+          fail("Loop step must start with From(self_ref)")
+        }
+        assert_eq(first_ref.id, self_ref.id)
+        guard step_trs[step_trs.length() - 1] is Select(_) else {
+          fail("Loop step must end with Select")
+        }
+      }
+      _ => ()
+    }
+  }
+  match q.relation.kind {
+    Pipeline(trs) => assert_pipeline_invariants(trs, q.relation.columns)
+    _ => ()
+  }
+}
+
+///|
+test "prql header directive validates all 7 targets and rejects invalid headers" {
+  let targets = @semantic.supported_targets()
+  assert_eq(targets.length(), 7)
+  for t in targets {
+    let q = assert_ok_resolve(
+      "prql target:\{t} version:\"0.13\"\nfrom employees\nselect {id}",
+    )
+    assert_eq(q.def.target, Some(t))
+    assert_eq(q.def.version, Some("0.13"))
+  }
+  let _ = assert_err_resolve(
+    "prql target:sql.oracle\nfrom employees",
+    UnknownTarget,
+  )
+  let _ = assert_err_resolve("prql foo:bar\nfrom employees", InvalidHeader)
+  let _ = assert_err_resolve("prql target:123\nfrom employees", InvalidHeader)
+  let _ = assert_err_resolve("prql version:123\nfrom employees", InvalidHeader)
+  let _ = assert_err_resolve(
+    "prql target:sql.sqlite\nprql target:sql.postgres\nfrom employees",
+    InvalidHeader,
+  )
+  let _ = assert_err_resolve(
+    "module m {\n  prql target:sql.sqlite\n}\nfrom employees",
+    InvalidHeader,
+  )
+  // Missing / multiple queries and wrapped syntax errors
+  let _ = assert_err_resolve("let x = 1", MissingQuery)
+  let _ = assert_err_resolve("from a\ninto t", MissingQuery)
+  let _ = assert_err_resolve("from a\n\nfrom b", MultipleQueries)
+  let _ = assert_err_resolve("from (", SyntaxError)
+}
+
+///|
+test "basic transforms: from, filter, derive overwrite & left-to-right, select, sort, take" {
+  let src =
+    #|from e=employees
+    #|filter e.active == true && e.salary >= $min_sal
+    #|derive {
+    #|  bonus = e.salary * 0.1,
+    #|  total = e.salary + bonus,
+    #|  bonus = total * 0.05,
+    #|}
+    #|select {e.id, total, bonus}
+    #|sort {-(total + bonus), e.id}
+    #|take 5..15
+  let q = assert_ok_resolve(src)
+  assert_eq(q.tables.length(), 1)
+  assert_eq(q.tables[0].prefer_cte, false)
+  // Output columns must be [id, total, bonus] without the anonymous sort Compute
+  assert_eq(q.relation.columns.length(), 3)
+  assert_eq(q.relation.columns[0], Single(Some("id")))
+  assert_eq(q.relation.columns[1], Single(Some("total")))
+  assert_eq(q.relation.columns[2], Single(Some("bonus")))
+  guard q.relation.kind is Pipeline(trs) else { fail("expected Pipeline") }
+  // Find Sort and Take transforms
+  let mut saw_sort = false
+  let mut saw_take = false
+  for tr in trs {
+    match tr {
+      Sort(keys) => {
+        saw_sort = true
+        assert_eq(keys.length(), 2)
+        assert_eq(keys[0].direction, Desc)
+        assert_eq(keys[1].direction, Asc)
+        // First sort key is an anonymous Computed column not in output Select
+        let sort_meta = q.columns[keys[0].column]
+        assert_eq(sort_meta.name, None)
+        guard sort_meta.origin is Computed(_, Derived) else {
+          fail("expected materialized sort Compute")
+        }
+      }
+      Take(tk) => {
+        saw_take = true
+        assert_eq(tk.sort.length(), 2)
+        guard tk.range_start is Some({ kind: Literal(Int("5")), .. }) else {
+          fail("expected take start 5")
+        }
+        guard tk.range_end is Some({ kind: Literal(Int("15")), .. }) else {
+          fail("expected take end 15")
+        }
+      }
+      _ => ()
+    }
+  }
+  assert_true(saw_sort)
+  assert_true(saw_take)
+
+  // Validate derive overwriting an explicit Single column replaces it in-place (no duplicate)
+  let q_ov = assert_ok_resolve(
+    "from [{a = 1, b = 2}]\nderive {a = a + 10, c = a * 2}",
+  )
+  assert_eq(q_ov.relation.columns.length(), 3)
+  assert_eq(q_ov.relation.columns[0], Single(Some("a")))
+  assert_eq(q_ov.relation.columns[1], Single(Some("b")))
+  assert_eq(q_ov.relation.columns[2], Single(Some("c")))
+
+  // Validate take range boundary errors
+  let _ = assert_ok_resolve("from t | take 0")
+  let _ = assert_ok_resolve("from t | take ..10")
+  let _ = assert_ok_resolve("from t | take 5..")
+  let _ = assert_ok_resolve("from t | take 1..1")
+  let _ = assert_err_resolve("from t | take -5", InvalidTakeRange)
+  let _ = assert_err_resolve("from t | take 0..5", InvalidTakeRange)
+  let _ = assert_err_resolve("from t | take 10..5", InvalidTakeRange)
+  let _ = assert_err_resolve("from t | take ..", InvalidTakeRange)
+  let _ = assert_err_resolve("from t | take \"ten\"", InvalidTakeRange)
+}
+
+///|
+test "select exclusion !{...} and duplicate column enforcement" {
+  // Valid exclusion on closed frame
+  let q1 = assert_ok_resolve(
+    "from [{id = 1, name = \"a\", secret = \"x\"}]\nselect !{secret}",
+  )
+  assert_eq(q1.relation.columns, [Single(Some("id")), Single(Some("name"))])
+
+  // Valid exclusion of derived column on wildcard table
+  let q2 = assert_ok_resolve(
+    "from employees\nderive {temp = salary * 2}\nselect !{temp}",
+  )
+  assert_eq(q2.relation.columns, [Wildcard])
+
+  // Valid exclusion of whole joined wildcard `d.*`
+  let q3 = assert_ok_resolve(
+    "from e=employees\njoin d=departments (==dept_id)\nselect !{d.*}",
+  )
+  assert_eq(q3.relation.columns, [Wildcard])
+
+  // Invalid: excluding unknown column from wildcard table must error (never silently keep `*`)
+  let _ = assert_err_resolve(
+    "from employees\nselect !{salary}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "from e=employees\njoin d=departments (==dept_id)\nselect !{e.salary}",
+    InvalidArgument,
+  )
+  // Invalid: excluding all columns leaves empty frame
+  let _ = assert_err_resolve("from [{id = 1}]\nselect !{id}", InvalidArgument)
+  let _ = assert_err_resolve("from employees\nselect !{*}", InvalidArgument)
+  // Duplicate columns in select
+  let _ = assert_err_resolve(
+    "from employees\nselect {a = id, a = name}",
+    DuplicateColumn,
+  )
+  let _ = assert_err_resolve(
+    "from employees\nselect {id, id = id + 1}",
+    DuplicateColumn,
+  )
+  // Distinct qualified names `e.name, d.name` are allowed
+  let q4 = assert_ok_resolve(
+    "from e=employees\njoin d=departments (==dept_id)\nselect {e.name, d.name}",
+  )
+  assert_eq(q4.relation.columns.length(), 2)
+}
+
+///|
+test "join, self-join, ==col expansion, this/that disambiguation, no frame pollution" {
+  // Self-join: single TableDecl, two distinct TableRef.id values
+  let q_self = assert_ok_resolve(
+    "from e1=employees\njoin side:left e2=employees (e1.manager_id == e2.id)\nselect {emp = e1.name, mgr = e2.name}",
+  )
+  assert_eq(q_self.tables.length(), 1)
+  guard q_self.relation.kind is Pipeline(trs) else { fail("expected Pipeline") }
+  guard trs[0] is From(tref1) else { fail("expected From") }
+  guard trs[1] is Join(Left, tref2, _, _) else { fail("expected Left Join") }
+  assert_eq(tref1.source, tref2.source)
+  assert_true(tref1.id != tref2.id)
+
+  // Join with recursive `==col` and `this`/`that`: materialized join columns do NOT leak into post-join frame
+  let q_eq = assert_ok_resolve(
+    "from e=employees\njoin side:full d=departments (==dept_id && this.active == true && that.region == \"US\")",
+  )
+  // Post-join frame has ONLY the two wildcards [e.*, d.*], NOT extra `dept_id`/`active`/`region`
+  assert_eq(q_eq.relation.columns, [Wildcard, Wildcard])
+  guard q_eq.relation.kind is Pipeline(eq_trs) else {
+    fail("expected Pipeline")
+  }
+  guard eq_trs[1] is Join(Full, d_ref, cond, _) else {
+    fail("expected Full Join")
+  }
+  // Confirm `d_ref.columns` recorded materialized `dept_id` and `region`
+  assert_true(d_ref.columns.length() >= 3)
+  // Confirm `==dept_id` lowered to Binary(Eq, ColumnRef, ColumnRef)
+  guard cond.kind
+    is Binary(
+      And,
+      {
+        kind: Binary(
+          And,
+          {
+            kind: Binary(
+              Eq,
+              { kind: ColumnRef(_), .. },
+              { kind: ColumnRef(_), .. },
+            ),
+            ..
+          },
+          _,
+        ),
+        ..
+      },
+      _,
+    ) else {
+    fail("expected expanded ==dept_id equality inside join condition")
+  }
+
+  // Post-join `this` refers to merged relation; unqualified column across 2 wildcards is Ambiguous
+  let _ = assert_err_resolve(
+    "from e=employees\njoin d=departments (==dept_id)\nselect {salary}",
+    AmbiguousColumn,
+  )
+  // Post-join explicit Single wins over wildcards and `this.bonus` works on merged relation
+  let q_merged = assert_ok_resolve(
+    "from e=employees\njoin d=departments (==dept_id)\nderive {bonus = e.salary * 0.1}\nselect {this.bonus}",
+  )
+  assert_eq(q_merged.relation.columns, [Single(Some("bonus"))])
+
+  // Missing join condition & `==col` outside join
+  let _ = assert_err_resolve(
+    "from employees\njoin departments",
+    MissingJoinCondition,
+  )
+  let _ = assert_err_resolve("from employees\nfilter (==id)", InvalidJoinSelfEq)
+  let _ = assert_err_resolve(
+    "from employees\njoin departments (==(a + b))",
+    InvalidJoinSelfEq,
+  )
+}
+
+///|
+test "group and aggregate column order, arithmetic, non-aggregated & nested agg errors" {
+  let src =
+    #|from employees
+    #|group {dept} (
+    #|  aggregate {
+    #|    headcount = count this,
+    #|    non_null_emails = count email,
+    #|    ratio = (sum bonus) / (sum salary),
+    #|    uniq_roles = s"COUNT(DISTINCT {role})",
+    #|  }
+    #|  sort {-headcount}
+    #|)
+  let q = assert_ok_resolve(src)
+  // Output column order strictly: group keys first, then aggregate columns
+  assert_eq(q.relation.columns, [
+    Single(Some("dept")),
+    Single(Some("headcount")),
+    Single(Some("non_null_emails")),
+    Single(Some("ratio")),
+    Single(Some("uniq_roles")),
+  ])
+  guard q.relation.kind is Pipeline(trs) else { fail("expected Pipeline") }
+  // Check `count this` lowered to `BuiltinCall("std.count", [])`
+  let mut saw_count_empty = false
+  let mut saw_agg = false
+  for tr in trs {
+    match tr {
+      Compute(c) if c.name == Some("headcount") => {
+        assert_true(c.is_aggregation)
+        guard c.expr.kind is BuiltinCall("std.count", []) else {
+          fail("expected std.count([]) for `count this`")
+        }
+        saw_count_empty = true
+      }
+      Aggregate(part, aggs) => {
+        saw_agg = true
+        assert_eq(part.length(), 1)
+        assert_eq(aggs.length(), 4)
+      }
+      _ => ()
+    }
+  }
+  assert_true(saw_count_empty)
+  assert_true(saw_agg)
+
+  // Non-aggregated bare column error
+  let _ = assert_err_resolve(
+    "from employees\ngroup {dept} (aggregate {s = salary})",
+    NonAggregatedColumn,
+  )
+  // Nested aggregation error
+  let _ = assert_err_resolve(
+    "from employees\naggregate {bad = sum (average salary)}",
+    NestedAggregation,
+  )
+  // Window function inside aggregate error
+  let _ = assert_err_resolve(
+    "from employees\naggregate {bad = lag 1 salary}",
+    InvalidArgument,
+  )
+}
+
+///|
+test "window specs, atomic window splitting, non-frameable enforcement, and promoted aggregates" {
+  let src =
+    #|from employees
+    #|window rows:-2..0 partition:dept sort:hire_date (
+    #|  derive {
+    #|    diff = salary - (lag 1 salary),
+    #|    combo = (sum salary) - (lag salary),
+    #|    nested = sum (lag 1 salary),
+    #|    rn = row_number this,
+    #|    rk = rank this,
+    #|    drk = rank_dense this,
+    #|    first_sal = first salary,
+    #|    last_sal = last salary,
+    #|  }
+    #|)
+  let q = assert_ok_resolve(src)
+  guard q.relation.kind is Pipeline(trs) else { fail("expected Pipeline") }
+  let mut diff_non_windowed = false
+  let mut combo_non_windowed = false
+  let mut nested_windowed_over_colref = false
+  let mut first_has_frame = false
+  let mut lag_default_offset_ok = false
+  for tr in trs {
+    match tr {
+      Compute(c) => {
+        if c.name == Some("diff") {
+          assert_eq(c.window, None)
+          guard c.expr.kind is Binary(Sub, _, { kind: ColumnRef(_), .. }) else {
+            fail(
+              "expected outer diff Compute to reference hoisted lag ColumnRef",
+            )
+          }
+          diff_non_windowed = true
+        }
+        if c.name == Some("combo") {
+          assert_eq(c.window, None)
+          guard c.expr.kind
+            is Binary(
+              Sub,
+              { kind: ColumnRef(w_sum), .. },
+              { kind: ColumnRef(w_lag), .. },
+            ) else {
+            fail(
+              "expected combo to reference two hoisted atomic window columns",
+            )
+          }
+          guard q.columns[w_sum].origin is Computed(_, Windowed) else {
+            fail("expected w_sum to be Windowed")
+          }
+          guard q.columns[w_lag].origin is Computed(_, Windowed) else {
+            fail("expected w_lag to be Windowed")
+          }
+          combo_non_windowed = true
+        }
+        if c.name == Some("nested") {
+          assert_true(c.window is Some(_))
+          guard c.expr.kind
+            is BuiltinCall("std.sum", [{ kind: ColumnRef(_), .. }]) else {
+            fail(
+              "expected sum(lag 1 salary) to reference hoisted inner lag cid",
+            )
+          }
+          nested_windowed_over_colref = true
+        }
+        if c.name == Some("first_sal") {
+          guard c.window is Some({ frame: Some({ kind: Rows, .. }), .. }) else {
+            fail("expected `first` to preserve window frame")
+          }
+          first_has_frame = true
+        }
+        if c.window is Some(_) {
+          match c.expr.kind {
+            BuiltinCall("std.lag", [offset_e, _]) =>
+              match offset_e.kind {
+                Literal(Int("1")) => lag_default_offset_ok = true
+                _ => ()
+              }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  assert_true(diff_non_windowed)
+  assert_true(combo_non_windowed)
+  assert_true(nested_windowed_over_colref)
+  assert_true(first_has_frame)
+  assert_true(lag_default_offset_ok)
+
+  // `expanding:true` -> Rows(None, Some(0)) and `rolling:3` -> Rows(Some(-2), Some(0))
+  let q_exp = assert_ok_resolve(
+    "from t | window expanding:true (derive {s = sum x})",
+  )
+  guard q_exp.relation.kind is Pipeline(exp_trs) else {
+    fail("expected Pipeline")
+  }
+  guard exp_trs[1]
+    is Compute(
+      {
+        window: Some(
+          {
+            frame: Some(
+              {
+                kind: Rows,
+                start: None,
+                end: Some({ kind: Literal(Int("0")), .. }),
+              },
+            ),
+            ..
+          },
+        ),
+        ..
+      },
+    ) else {
+    fail("expected expanding:true => Rows(None, Some(0))")
+  }
+  let q_roll = assert_ok_resolve(
+    "from t | window rolling:3 (derive {s = sum x})",
+  )
+  guard q_roll.relation.kind is Pipeline(roll_trs) else {
+    fail("expected Pipeline")
+  }
+  guard roll_trs[1]
+    is Compute(
+      {
+        window: Some(
+          {
+            frame: Some(
+              {
+                kind: Rows,
+                start: Some(
+                  { kind: Unary(Neg, { kind: Literal(Int("2")), .. }), .. },
+                ),
+                end: Some({ kind: Literal(Int("0")), .. }),
+              },
+            ),
+            ..
+          },
+        ),
+        ..
+      },
+    ) else {
+    fail("expected rolling:3 => Rows(Some(-2), Some(0))")
+  }
+
+  // Mutual exclusion and invalid rolling
+  let _ = assert_err_resolve(
+    "from t | window rows:-1..0 expanding:true (derive {s = sum x})",
+    InvalidWindowSpec,
+  )
+  let _ = assert_err_resolve(
+    "from t | window rolling:0 (derive {s = sum x})",
+    InvalidWindowSpec,
+  )
+  let _ = assert_err_resolve(
+    "from t | window unknown_opt:1 (derive {s = sum x})",
+    UnknownNamedArg,
+  )
+}
+
+///|
+test "set operations (append/remove/intersect) and recursive loop" {
+  // Closed set operations allocate new cids with SetOp origin
+  let q_set = assert_ok_resolve(
+    "from [{id = 1, name = \"a\"}]\nappend [{id = 2, name = \"b\"}]\nremove [{id = 2, name = \"b\"}]\nintersect (from [{id = 1, name = \"a\"}])",
+  )
+  assert_eq(q_set.relation.columns, [Single(Some("id")), Single(Some("name"))])
+  guard q_set.relation.kind is Pipeline(strs) else { fail("expected Pipeline") }
+  guard strs[strs.length() - 1] is Select(final_cids) else {
+    fail("expected Select")
+  }
+  guard q_set.columns[final_cids[0]].origin is SetOp(Intersect, _, _) else {
+    fail("expected Intersect origin on final cid")
+  }
+
+  // Column count mismatch on closed frames errors with InvalidSetOp
+  let _ = assert_err_resolve(
+    "from [{id = 1, name = \"a\"}]\nappend [{id = 2}]",
+    InvalidSetOp,
+  )
+
+  // Wildcard SetOp followed by filter preserves lineage to both tables
+  let q_wc_set = assert_ok_resolve(
+    "from a | append b | filter x > 10 | select {x}",
+  )
+  guard q_wc_set.relation.kind is Pipeline(wtrs) else {
+    fail("expected Pipeline")
+  }
+  guard wtrs[wtrs.length() - 1] is Select([x_cid]) else {
+    fail("expected single select cid")
+  }
+  guard q_wc_set.columns[x_cid].origin is SetOp(Append, lx, rx) else {
+    fail("expected SetOp(Append) lineage on wildcard-materialized x")
+  }
+  guard q_wc_set.columns[lx].origin is TableColumn(_, _, "x") else {
+    fail("expected left TableColumn x")
+  }
+  guard q_wc_set.columns[rx].origin is TableColumn(_, _, "x") else {
+    fail("expected right TableColumn x")
+  }
+
+  // Recursive `loop` produces RelationKind::Loop + LoopCol + prefer_cte
+  let q_loop = assert_ok_resolve(
+    "from [{n = 1}]\nloop (\n  filter n < 10\n  select {n = n + 1}\n)\nfilter n >= 5",
+  )
+  assert_eq(q_loop.relation.columns, [Single(Some("n"))])
+  guard q_loop.relation.kind is Pipeline(ltrs) else {
+    fail("expected Pipeline")
+  }
+  guard ltrs[0] is From(loop_tref) else { fail("expected From(loop_tref)") }
+  let loop_decl = q_loop.tables[loop_tref.source]
+  assert_true(loop_decl.prefer_cte)
+  guard loop_decl.relation.kind is Loop(_, self_ref, _) else {
+    fail("expected RelationKind::Loop")
+  }
+  assert_eq(self_ref.source, loop_decl.id)
+  guard ltrs[ltrs.length() - 1] is Select([n_cid]) else {
+    fail("expected Select([n_cid])")
+  }
+  guard q_loop.columns[n_cid].origin is LoopCol(_, _) else {
+    fail("expected LoopCol origin on n_cid")
+  }
+}
+
+///|
+test "let/into lazy CTE cache, modules, custom functions, and non-recursive nested calls" {
+  let src =
+    #|let unused_tbl = (from secret_table | filter x > 0)
+    #|let tax = 0.1
+    #|let add = a b -> a + b
+    #|let scale = factor:2 x -> x * factor
+    #|let top_earners = min_sal:50000 rel -> (
+    #|  rel
+    #|  | filter salary >= min_sal
+    #|)
+    #|
+    #|module helpers {
+    #|  let double = n -> n * 2
+    #|  module nested {
+    #|    let offset = 7
+    #|  }
+    #|}
+    #|
+    #|from employees
+    #|filter active == true
+    #|into active_emps
+    #|
+    #|from a=active_emps
+    #|join b=active_emps (a.manager_id == b.id)
+    #|derive {
+    #|  sum3 = add (add 1 2) 3,
+    #|  scaled_def = scale a.salary,
+    #|  scaled_named = a.salary | scale factor:3,
+    #|  doubled = helpers.double a.salary + helpers.nested.offset,
+    #|  taxed = a.salary * tax,
+    #|}
+    #|select {a.id, sum3, scaled_def, scaled_named, doubled, taxed}
+  let q = assert_ok_resolve(src)
+  // `unused_tbl` must NOT appear in `Query.tables`; `active_emps` is cached once (2 tables total: employees + active_emps)
+  assert_eq(q.tables.length(), 2)
+  assert_eq(q.tables[0].name, Some("employees"))
+  assert_eq(q.tables[0].prefer_cte, false)
+  assert_eq(q.tables[1].name, Some("active_emps"))
+  assert_eq(q.tables[1].prefer_cte, true)
+  // Confirm `add (add 1 2) 3` succeeded without false recursion error
+  assert_eq(q.relation.columns.length(), 6)
+
+  // Custom relational pipeline function with named override
+  let q_rel_fn = assert_ok_resolve(
+    "let top_earners = min_sal:50000 rel -> (rel | filter salary >= min_sal)\nfrom employees\ntop_earners min_sal:90000\nselect {id}",
+  )
+  assert_eq(q_rel_fn.relation.columns, [Single(Some("id"))])
+
+  // Named arg & arity errors on user functions
+  let _ = assert_err_resolve(
+    "let f = a b:1 -> a + b\nfrom t | derive {x = f 1 unknown:2}",
+    UnknownNamedArg,
+  )
+  let _ = assert_err_resolve(
+    "let f = a b:1 -> a + b\nfrom t | derive {x = f 1 b:2 b:3}",
+    DuplicateNamedArg,
+  )
+  let _ = assert_err_resolve(
+    "let f = a b -> a + b\nfrom t | derive {x = f 1}",
+    InvalidArity,
+  )
+}
+
+///|
+test "std.* short/unprefixed paths, in normalization, regex, as cast, and case lowering" {
+  let src =
+    #|from orders
+    #|filter (
+    #|  status ~= "^paid"
+    #|  && amount in 10..100
+    #|  && (amount | in 10..100)
+    #|)
+    #|derive {
+    #|  low = text.lower name,
+    #|  up = std.text.upper name,
+    #|  clean = name | text.trim | text.lower,
+    #|  ext = text.extract 1 3 name,
+    #|  rep = text.replace "a" "b" name,
+    #|  sw = text.starts_with "p" name,
+    #|  ew = text.ends_with "q" name,
+    #|  ct = text.contains "r" name,
+    #|  ab = math.abs delta,
+    #|  fl = math.floor price,
+    #|  cl = math.ceil price,
+    #|  rd1 = math.round price,
+    #|  rd2 = price | math.round 2,
+    #|  pw = math.pow 2 base_val,
+    #|  sq = math.sqrt base_val,
+    #|  l1 = math.ln base_val,
+    #|  l2 = math.log10 base_val,
+    #|  ex = math.exp base_val,
+    #|  dt = date.to_text "%Y-%m-%d" created_at,
+    #|  co = coalesce a b c,
+    #|  cc = concat a b,
+    #|  cast1 = amount | as float,
+    #|  cast2 = as "VARCHAR(64)" name,
+    #|  tier = case [
+    #|    amount >= 100 => "high",
+    #|    amount >= 50 => "mid",
+    #|    true => "low",
+    #|  ],
+    #|  no_else = case [
+    #|    amount >= 100 => "high",
+    #|  ],
+    #|}
+  let q = assert_ok_resolve(src)
+  guard q.relation.kind is Pipeline(trs) else { fail("expected Pipeline") }
+  // Check filter: `amount in 10..100` and `amount | in 10..100` produce identical BuiltinCall("std.in", [val, Range])
+  guard trs[1] is Filter(pred) else { fail("expected Filter") }
+  guard pred.kind
+    is Binary(
+      And,
+      {
+        kind: Binary(
+          And,
+          { kind: BuiltinCall("std.regex", [_, _]), .. },
+          { kind: BuiltinCall("std.in", [v1, r1]), .. },
+        ),
+        ..
+      },
+      { kind: BuiltinCall("std.in", [v2, r2]), .. },
+    ) else {
+    fail("expected normalized std.regex and identical std.in calls")
+  }
+  assert_eq(v1.kind, v2.kind)
+  guard (r1.kind, r2.kind)
+    is (
+      Range(
+        Some({ kind: Literal(Int("10")), .. }),
+        Some({ kind: Literal(Int("100")), .. }),
+      ),
+      Range(
+        Some({ kind: Literal(Int("10")), .. }),
+        Some({ kind: Literal(Int("100")), .. }),
+      ),
+    ) else {
+    fail("expected identical Range(10, 100) for both `in` forms")
+  }
+
+  // Verify Cast & Case otherwise lowering
+  let mut saw_cast1 = false
+  let mut saw_cast2 = false
+  let mut saw_case_else = false
+  let mut saw_case_no_else = false
+  for tr in trs {
+    match tr {
+      Compute(c) => {
+        if c.name == Some("cast1") {
+          guard c.expr.kind is Cast(_, "float") else {
+            fail("expected Cast(_, \"float\")")
+          }
+          saw_cast1 = true
+        }
+        if c.name == Some("cast2") {
+          guard c.expr.kind is Cast(_, "VARCHAR(64)") else {
+            fail("expected Cast(_, \"VARCHAR(64)\")")
+          }
+          saw_cast2 = true
+        }
+        if c.name == Some("tier") {
+          guard c.expr.kind is Case(branches, Some(_)) else {
+            fail("expected Case with trailing true lowered to otherwise: Some")
+          }
+          assert_eq(branches.length(), 2)
+          saw_case_else = true
+        }
+        if c.name == Some("no_else") {
+          guard c.expr.kind is Case(branches, None) else {
+            fail("expected Case without trailing true to have otherwise: None")
+          }
+          assert_eq(branches.length(), 1)
+          saw_case_no_else = true
+        }
+      }
+      _ => ()
+    }
+  }
+  assert_true(saw_cast1)
+  assert_true(saw_cast2)
+  assert_true(saw_case_else)
+  assert_true(saw_case_no_else)
+
+  // Reject empty `in []` and empty inline table `from []`
+  let _ = assert_err_resolve("from t | filter (x in [])", InvalidArgument)
+  let _ = assert_err_resolve("from []", InvalidInlineTable)
+  let _ = assert_err_resolve("from [{a = 1}, {b = 2}]", InvalidInlineTable)
+  let _ = assert_err_resolve("from [{a = 1, a = 2}]", DuplicateColumn)
+}
+
+///|
+test "red-team guardrails: recursion, macro bombs, column-width join bomb, limits, UTF-8 diagnostics" {
+  // 1. Direct recursion
+  let _ = assert_err_resolve(
+    "let f = x -> f x\nfrom t | derive {y = f a}",
+    RecursionDetected,
+  )
+  // 2. Mutual recursion
+  let _ = assert_err_resolve(
+    "let f = x -> g x\nlet g = x -> f x\nfrom t | derive {y = f a}",
+    RecursionDetected,
+  )
+  // 3. Cyclic `let` table definitions
+  let _ = assert_err_resolve(
+    "let a = (from b)\nlet b = (from a)\nfrom a",
+    RecursionDetected,
+  )
+  // 4. Cyclic scalar `let` definitions
+  let _ = assert_err_resolve(
+    "let a = b + 1\nlet b = a + 1\nfrom t | derive {x = a}",
+    RecursionDetected,
+  )
+  // 5. Exponential macro bomb (`let dup = x -> x + x` nested 13x => 2^13 > 4096)
+  let _ = assert_err_resolve(
+    "let dup = x -> x + x\nfrom t | derive {y = dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup a))))))))))))}",
+    ExpansionStepsExceeded,
+  )
+  // 6. Exponential column-width join bomb (`t_k` doubles columns every step)
+  let width_bomb =
+    #|let t0 = (from [{a = 1, b = 2}])
+    #|let t1 = (from l=t0 | join r=t0 (1 == 1))
+    #|let t2 = (from l=t1 | join r=t1 (1 == 1))
+    #|let t3 = (from l=t2 | join r=t2 (1 == 1))
+    #|let t4 = (from l=t3 | join r=t3 (1 == 1))
+    #|let t5 = (from l=t4 | join r=t4 (1 == 1))
+    #|let t6 = (from l=t5 | join r=t5 (1 == 1))
+    #|let t7 = (from l=t6 | join r=t6 (1 == 1))
+    #|let t8 = (from l=t7 | join r=t7 (1 == 1))
+    #|from t8
+  let tight_steps : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 200,
+  }
+  let _ = assert_err_resolve_with_limits(
+    width_bomb,
+    tight_steps,
+    ExpansionStepsExceeded,
+  )
+  // 7. Call depth exceeded
+  let tight_depth : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_call_depth: 2,
+  }
+  let _ = assert_err_resolve_with_limits(
+    "let f1 = x -> x + 1\nlet f2 = x -> f1 x\nlet f3 = x -> f2 x\nfrom t | derive {y = f3 a}",
+    tight_depth,
+    CallDepthExceeded,
+  )
+  // 8. CTE count limit exceeded
+  let tight_cte : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_cte_count: 2,
+  }
+  let _ = assert_err_resolve_with_limits(
+    "let a = (from t1)\nlet b = (from a)\nlet c = (from b)\nfrom c",
+    tight_cte,
+    CteLimitExceeded,
+  )
+  // 9. UTF-8 error rendering & deterministic JSON output
+  let utf8_src = "from [{姓名 = \"张三\"}]\nselect {不存在的列}"
+  let err = assert_err_resolve(utf8_src, UndefinedIdent)
+  let rendered = err.render(utf8_src)
+  assert_true(rendered.contains("error[undefined_ident]"))
+  assert_true(rendered.contains("line 2, column 9"))
+  assert_true(rendered.contains("^~~~"))
+  let json = err.to_json()
+  assert_true(json.contains("\"code\":\"undefined_ident\""))
+  assert_true(json.contains("\"span\":{\"start\":"))
+  assert_true(json.contains("不存在的列"))
+}
+
+///|
+test "additional edge cases: window filter hoisting, group top-N, s-string from, resolve_program, shadowing" {
+  // 1. Window function inside `filter` hoists into anonymous atomic window Compute
+  let q_wf = assert_ok_resolve(
+    "from employees\nwindow partition:dept sort:-salary (\n  filter ((rank this) <= 3)\n)\nselect {id, name}",
+  )
+  guard q_wf.relation.kind is Pipeline(wf_trs) else {
+    fail("expected Pipeline")
+  }
+  let mut hoisted_rank = false
+  for tr in wf_trs {
+    match tr {
+      Compute(
+        {
+          window: Some({ frame: None, partition, sort, }),
+          expr: { kind: BuiltinCall("std.rank", []), .. },
+          name: None,
+          ..
+        },
+      ) => {
+        assert_eq(partition.length(), 1)
+        assert_eq(sort.length(), 1)
+        hoisted_rank = true
+      }
+      _ => ()
+    }
+  }
+  assert_true(hoisted_rank)
+  // Bare `this` in scalar binary expression must not materialize as wildcard column `this`
+  let _ = assert_err_resolve(
+    "from employees\nfilter (this == 1)",
+    InvalidArgument,
+  )
+
+  // 2. Top-1 per group inherits `partition` and `sort` in `Take`
+  let q_top1 = assert_ok_resolve(
+    "from employees\ngroup {dept} (\n  sort {-salary}\n  take 1\n)",
+  )
+  guard q_top1.relation.kind is Pipeline(top1_trs) else {
+    fail("expected Pipeline")
+  }
+  let mut saw_part_take = false
+  for tr in top1_trs {
+    match tr {
+      Take(tk) => {
+        assert_eq(tk.partition.length(), 1)
+        assert_eq(tk.sort.length(), 1)
+        saw_part_take = true
+      }
+      _ => ()
+    }
+  }
+  assert_true(saw_part_take)
+
+  // 3. `from s"..."` and schema-qualified external table `from db.public.employees`
+  let q_sstr = assert_ok_resolve(
+    "let min_id = 10\nfrom s\"SELECT id, name FROM raw_users WHERE id >= {min_id}\"\nfilter id > 20\nselect {id, name}",
+  )
+  guard q_sstr.tables[0].relation.kind is SString(parts) else {
+    fail("expected SString relation")
+  }
+  assert_eq(parts.length(), 2)
+  guard parts[1] is Expr({ kind: Literal(Int("10")), .. }, None) else {
+    fail("expected interpolated let min_id = 10")
+  }
+
+  let q_qual = assert_ok_resolve(
+    "from db.public.employees\nselect {employees.id, employees.name}",
+  )
+  guard q_qual.tables[0].relation.kind
+    is ExternRef(["db", "public", "employees"]) else {
+    fail("expected 3-segment ExternRef")
+  }
+  assert_eq(q_qual.relation.columns, [Single(Some("id")), Single(Some("name"))])
+
+  // 4. Explicit `Single` from `derive` shadows outer scalar `let`
+  let q_shadow = assert_ok_resolve(
+    "let bonus = 999\nfrom employees\nderive {bonus = salary * 0.2}\nselect {bonus}",
+  )
+  guard q_shadow.relation.kind is Pipeline(sh_trs) else {
+    fail("expected Pipeline")
+  }
+  guard sh_trs[sh_trs.length() - 1] is Select([b_cid]) else {
+    fail("expected Select([b_cid])")
+  }
+  guard q_shadow.columns[b_cid].origin
+    is Computed({ kind: Binary(Mul, _, _), .. }, Derived) else {
+    fail("expected derived bonus column to shadow outer let bonus = 999")
+  }
+
+  // 5. `loop` step column count mismatch fails with InvalidTransform
+  let _ = assert_err_resolve(
+    "from [{n = 1}]\nloop (select {n = n + 1, m = n * 2})",
+    InvalidTransform,
+  )
+
+  // 6. Direct `resolve_program` entry point
+  let prog = match
+    @syntax.parse("from [{a = 1, b = 2}, {b = 4, a = 3}]\nselect {a, b}") {
+    Ok(p) => p
+    Err(e) => fail(e.message)
+  }
+  let q_prog = match @semantic.resolve_program(prog) {
+    Ok(q) => q
+    Err(e) => fail(e.message)
+  }
+  assert_rq_invariants(q_prog)
+  guard q_prog.tables[0].relation.kind is Literal(["a", "b"], rows) else {
+    fail("expected aligned inline Literal table")
+  }
+  assert_eq(rows.length(), 2)
+  guard rows[1][0].kind is Literal(Int("3")) else {
+    fail("expected row 2 aligned by column name `a = 3`")
+  }
+  guard rows[1][1].kind is Literal(Int("4")) else {
+    fail("expected row 2 aligned by column name `b = 4`")
+  }
+
+  // 7. `SemanticError::from_syntax_error` preserves span & message
+  let syn_err = @syntax.SyntaxError::new(
+    UnexpectedToken,
+    "bad token",
+    @syntax.Span::new(1, 4),
+    hint="fix it",
+  )
+  let sem_err = @semantic.SemanticError::from_syntax_error(syn_err)
+  assert_eq(sem_err.code, SyntaxError)
+  assert_eq(sem_err.code.as_str(), "syntax_error")
+  assert_eq(sem_err.span, @syntax.Span::new(1, 4))
+  assert_eq(sem_err.hint, Some("fix it"))
+
+  // 8. End-to-end deterministic `rq.Query::to_json` integration check
+  let j1 = q_prog.to_json()
+  let j2 = q_prog.to_json()
+  assert_eq(j1, j2)
+  assert_true(j1.contains("\"kind\":\"literal\""))
+}
+
+///|
+test "regression: apply_loop preserves preceding select/select! and backfills LoopWildcard" {
+  // 1a. `from [{a=1, b=2}] | select {a} | loop (...)` must preserve the 1-column projection in `initial`
+  let q1 = assert_ok_resolve(
+    "from [{a = 1, b = 2}]\nselect {a}\nloop (\n  filter a < 5\n  select {a = a + 1}\n)",
+  )
+  assert_eq(q1.relation.columns, [Single(Some("a"))])
+  guard q1.relation.kind is Pipeline(trs1) else { fail("expected Pipeline") }
+  guard trs1[0] is From(loop_tref1) else { fail("expected From(loop_tref)") }
+  guard q1.tables[loop_tref1.source].relation.kind is Loop(init_tref1, _, _) else {
+    fail("expected RelationKind::Loop")
+  }
+  let init_decl1 = q1.tables[init_tref1.source]
+  assert_eq(init_decl1.relation.columns, [Single(Some("a"))])
+  guard init_decl1.relation.kind is Pipeline(_) else {
+    fail("expected initial projection wrapped in Pipeline TableDecl")
+  }
+
+  // 1b. `from employees | select {id, manager_id} | loop (...)` preserves 2-column projection
+  let q2 = assert_ok_resolve(
+    "from employees\nselect {id, manager_id}\nloop (\n  filter id < 10\n  select {id = id + 1, manager_id}\n)",
+  )
+  assert_eq(q2.relation.columns, [
+    Single(Some("id")),
+    Single(Some("manager_id")),
+  ])
+  guard q2.relation.kind is Pipeline(trs2) else { fail("expected Pipeline") }
+  guard trs2[0] is From(loop_tref2) else { fail("expected From(loop_tref)") }
+  guard q2.tables[loop_tref2.source].relation.kind is Loop(init_tref2, _, _) else {
+    fail("expected RelationKind::Loop")
+  }
+  assert_eq(q2.tables[init_tref2.source].relation.columns, [
+    Single(Some("id")),
+    Single(Some("manager_id")),
+  ])
+
+  // 1c. `select !{b}` before `loop` is preserved
+  let q3 = assert_ok_resolve(
+    "from [{a = 1, b = 2}]\nselect !{b}\nloop (\n  filter a < 5\n  select {a = a + 1}\n)",
+  )
+  assert_eq(q3.relation.columns, [Single(Some("a"))])
+
+  // 1d. `LoopWildcard` materialization backfills `loop_tref.columns` for downstream derive/join
+  let q4 = assert_ok_resolve(
+    "from nodes\nloop (filter id < 10)\nderive {node_id = id}\njoin d=departments (this.dept_id == d.id)\nselect {node_id, d.name}",
+  )
+  guard q4.relation.kind is Pipeline(trs4) else { fail("expected Pipeline") }
+  guard trs4[0] is From(loop_tref4) else { fail("expected From(loop_tref)") }
+  let mut has_dept_id = false
+  let mut has_id = false
+  for pair in loop_tref4.columns {
+    let (rel_col, cid) = pair
+    if rel_col == Single(Some("dept_id")) {
+      guard q4.columns[cid].origin is LoopCol(_, _) else {
+        fail("expected LoopCol origin on backfilled dept_id")
+      }
+      has_dept_id = true
+    }
+    if rel_col == Single(Some("id")) {
+      guard q4.columns[cid].origin is LoopCol(_, _) else {
+        fail("expected LoopCol origin on backfilled id")
+      }
+      has_id = true
+    }
+  }
+  assert_true(has_dept_id)
+  assert_true(has_id)
+}
+
+///|
+test "regression: apply_group isolates in-group sort and suppresses global Sort before aggregate" {
+  // 2a. `group dept (sort -salary | derive {r = rank this}) | derive {g = rank this}`
+  let q1 = assert_ok_resolve(
+    "from employees\ngroup dept (\n  sort -salary\n  derive {r = rank this}\n)\nderive {g = rank this}",
+  )
+  guard q1.relation.kind is Pipeline(trs1) else { fail("expected Pipeline") }
+  let mut saw_global_sort = false
+  let mut saw_r = false
+  let mut saw_g = false
+  for tr in trs1 {
+    match tr {
+      Sort(_) => saw_global_sort = true
+      Compute({ name: Some("r"), window: Some(win), .. }) => {
+        assert_eq(win.partition.length(), 1)
+        assert_eq(win.sort.length(), 1)
+        assert_eq(win.sort[0].direction, Desc)
+        saw_r = true
+      }
+      Compute({ name: Some("g"), window: Some(win), .. }) => {
+        assert_eq(win.partition.length(), 0)
+        assert_eq(win.sort.length(), 0)
+        saw_g = true
+      }
+      _ => ()
+    }
+  }
+  assert_true(!saw_global_sort)
+  assert_true(saw_r)
+  assert_true(saw_g)
+
+  // 2b. `group dept (sort -salary | take 2) | take 5` does not leak inner sort to outer take
+  let q2 = assert_ok_resolve(
+    "from employees\ngroup dept (\n  sort -salary\n  take 2\n)\ntake 5",
+  )
+  guard q2.relation.kind is Pipeline(trs2) else { fail("expected Pipeline") }
+  let takes : Array[@rq.Take] = []
+  for tr in trs2 {
+    match tr {
+      Sort(_) =>
+        fail("in-group sort without aggregate must not emit global Sort")
+      Take(tk) => takes.push(tk)
+      _ => ()
+    }
+  }
+  assert_eq(takes.length(), 2)
+  assert_eq(takes[0].partition.length(), 1)
+  assert_eq(takes[0].sort.length(), 1)
+  assert_eq(takes[1].partition.length(), 0)
+  assert_eq(takes[1].sort.length(), 0)
+
+  // 2c. Post-aggregate sort inside `group` DOES emit global Sort and persists to outer `take`
+  let q3 = assert_ok_resolve(
+    "from employees\ngroup dept (\n  aggregate {avg_sal = average salary}\n  sort -avg_sal\n)\ntake 3",
+  )
+  guard q3.relation.kind is Pipeline(trs3) else { fail("expected Pipeline") }
+  let mut saw_post_agg_sort = false
+  let mut saw_outer_take = false
+  for tr in trs3 {
+    match tr {
+      Sort(keys) => {
+        assert_eq(keys.length(), 1)
+        assert_eq(keys[0].direction, Desc)
+        saw_post_agg_sort = true
+      }
+      Take(tk) => {
+        assert_eq(tk.partition.length(), 0)
+        assert_eq(tk.sort.length(), 1)
+        saw_outer_take = true
+      }
+      _ => ()
+    }
+  }
+  assert_true(saw_post_agg_sort)
+  assert_true(saw_outer_take)
+}
+
+///|
+test "regression: right-associative scalar pipeline emits single atomic window Compute with zero orphans" {
+  let src =
+    #|let add1 = x -> x + 1
+    #|from employees
+    #|window sort:hire_date (
+    #|  derive {next_sal = salary | lag 1 | add1}
+    #|)
+  let q = assert_ok_resolve(src)
+  guard q.relation.kind is Pipeline(trs) else { fail("expected Pipeline") }
+  let windowed_cids : Array[Int32] = []
+  let mut outer_ref_cid : Int32 = -1
+  for tr in trs {
+    match tr {
+      Compute(
+        {
+          id,
+          window: Some(_),
+          expr: { kind: BuiltinCall("std.lag", _), .. },
+          ..
+        },
+      ) => windowed_cids.push(id)
+      Compute(
+        {
+          name: Some("next_sal"),
+          window: None,
+          expr: {
+            kind: Binary(
+              Add,
+              { kind: ColumnRef(wcid), .. },
+              { kind: Literal(Int("1")), .. },
+            ),
+            ..
+          },
+          ..
+        },
+      ) => outer_ref_cid = wcid
+      _ => ()
+    }
+  }
+  assert_eq(windowed_cids.length(), 1)
+  assert_eq(outer_ref_cid, windowed_cids[0])
+
+  // Piped macro bomb still blocked by ExpansionStepsExceeded
+  let _ = assert_err_resolve(
+    "let dup = x -> x + x\nfrom t | derive {y = a | dup | dup | dup | dup | dup | dup | dup | dup | dup | dup | dup | dup | dup}",
+    ExpansionStepsExceeded,
+  )
+}
+
+///|
+test "regression: recursive default params and Param(Thunk) unwrapping across transforms" {
+  // 4a. Self-recursive default argument reports RecursionDetected (not CallDepthExceeded)
+  let _ = assert_err_resolve(
+    "let f = x d:(f 1) -> x + d\nfrom t | derive {y = f 2}",
+    RecursionDetected,
+  )
+  // Valid nested call with non-recursive default still succeeds
+  let _ = assert_ok_resolve(
+    "let f = x d:1 -> x + d\nfrom t | derive {y = f (f 2)}",
+  )
+
+  // 4b. `top_by (-salary)` unwraps Unary(Neg) to Desc sort direction
+  let q_desc = assert_ok_resolve(
+    "let top_by = col rel -> (rel | sort col | take 5)\nfrom employees\ntop_by (-salary)",
+  )
+  guard q_desc.relation.kind is Pipeline(dtrs) else {
+    fail("expected Pipeline")
+  }
+  guard dtrs[1] is Sort([key0]) else { fail("expected Sort with 1 key") }
+  assert_eq(key0.direction, Desc)
+  guard q_desc.columns[key0.column].origin is TableColumn(_, _, "salary") else {
+    fail("expected Desc sort directly on salary column, not Computed(-salary)")
+  }
+
+  // 4c. `top_by {-salary, name}` unwraps Tuple parameter in sort
+  let q_multi = assert_ok_resolve(
+    "let top_by = col rel -> (rel | sort col | take 5)\nfrom employees\ntop_by {-salary, name}",
+  )
+  guard q_multi.relation.kind is Pipeline(mtrs) else {
+    fail("expected Pipeline")
+  }
+  guard mtrs[1] is Sort(mkeys) else { fail("expected Sort with 2 keys") }
+  assert_eq(mkeys.length(), 2)
+  assert_eq(mkeys[0].direction, Desc)
+  assert_eq(mkeys[1].direction, Asc)
+
+  // 4d. `select cols` and `select !{col}` unwrap Tuple and Unary(Not) parameters
+  let q_proj = assert_ok_resolve(
+    "let proj = cols rel -> (rel | select cols)\nfrom [{a = 1, b = 2, c = 3}]\nproj {a, b}",
+  )
+  assert_eq(q_proj.relation.columns, [Single(Some("a")), Single(Some("b"))])
+
+  let q_excl = assert_ok_resolve(
+    "let proj = cols rel -> (rel | select cols)\nfrom [{a = 1, b = 2, secret = 3}]\nproj !{secret}",
+  )
+  assert_eq(q_excl.relation.columns, [Single(Some("a")), Single(Some("b"))])
+
+  // 4e. `derive`, `group`, and `aggregate` unwrap Tuple/Assign parameters
+  let q_wrap = assert_ok_resolve(
+    "let add_cols = defs rel -> (rel | derive defs)\nlet summarize = keys aggs rel -> (rel | group keys (aggregate aggs))\nfrom employees\nadd_cols {bonus = salary * 0.1}\nsummarize {dept} {total = sum bonus}",
+  )
+  assert_eq(q_wrap.relation.columns, [
+    Single(Some("dept")),
+    Single(Some("total")),
+  ])
+}
+
+///|
+test "regression: Int64 overflow guard, dual-wildcard SetOp lineage, Param alias, and duplicate checks" {
+  // Int64 overflow rejected in `take` and `window rolling`
+  let _ = assert_err_resolve(
+    "from t | take 18446744073709551617",
+    InvalidTakeRange,
+  )
+  let _ = assert_err_resolve(
+    "from t | take 9223372036854775808",
+    InvalidTakeRange,
+  )
+  let _ = assert_err_resolve(
+    "from t | window rolling:9223372036854775808 (derive {s = sum x})",
+    InvalidWindowSpec,
+  )
+
+  // Dual-wildcard SetOp pairs matching `derive` Single columns directly
+  let q_set = assert_ok_resolve(
+    "from a | derive {extra = 1} | append (from b | derive {extra = 2})",
+  )
+  guard q_set.relation.kind is Pipeline(strs) else { fail("expected Pipeline") }
+  guard strs[strs.length() - 1] is Select([_, extra_out_cid]) else {
+    fail("expected [wildcard, extra] select cids")
+  }
+  guard q_set.columns[extra_out_cid].origin is SetOp(Append, l_cid, r_cid) else {
+    fail("expected SetOp(Append) origin on extra")
+  }
+  guard q_set.columns[l_cid].origin is Computed(_, Derived) else {
+    fail("expected left extra to be Computed Derived")
+  }
+  guard q_set.columns[r_cid].origin is TableColumn(_, _, "extra") else {
+    fail(
+      "expected right extra paired to bottom Single(\"extra\"), not TableWildcard",
+    )
+  }
+
+  // Relation parameter alias passthrough without duplicate TableRef allocation
+  let q_param_rel = assert_ok_resolve(
+    "let join_as = tbl rel -> (rel | join rhs=tbl (this.id == rhs.id))\nfrom e=employees\njoin_as departments\nselect {e.id, rhs.name}",
+  )
+  assert_eq(q_param_rel.relation.columns, [
+    Single(Some("id")),
+    Single(Some("name")),
+  ])
+
+  // Duplicate column checks: `select {e.id, id}` and `group {dept, dept}`
+  let _ = assert_err_resolve(
+    "from e=employees\nselect {e.id, id}",
+    DuplicateColumn,
+  )
+  let _ = assert_err_resolve(
+    "from employees\ngroup {dept, dept} (aggregate {n = count this})",
+    DuplicateColumn,
+  )
+}

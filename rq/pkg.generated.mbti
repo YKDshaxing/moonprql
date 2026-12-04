@@ -1,0 +1,228 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "YKDshaxing/moonprql/rq"
+
+import {
+  "YKDshaxing/moonprql/syntax",
+  "moonbitlang/core/debug",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct ColumnMeta {
+  id : Int32
+  name : String?
+  origin : ColumnOrigin
+  span : @syntax.Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ColumnOrigin {
+  TableColumn(Int32, Int32, String)
+  TableWildcard(Int32, Int32)
+  Computed(Expr, ComputeKind)
+  SetOp(SetOpKind, Int32, Int32)
+  LoopCol(Int32, Int32)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ColumnSort {
+  direction : SortDirection
+  column : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CompileLimits {
+  parse : @syntax.ParseLimits
+  max_call_depth : Int32
+  max_expansion_steps : Int32
+  max_cte_count : Int32
+  max_output_bytes : Int32
+}
+pub fn CompileLimits::default() -> Self
+pub fn CompileLimits::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Compute {
+  id : Int32
+  expr : Expr
+  window : Window?
+  is_aggregation : Bool
+  name : String?
+  span : @syntax.Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ComputeKind {
+  Derived
+  Aggregated
+  Windowed
+}
+pub fn ComputeKind::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Expr {
+  kind : ExprKind
+  span : @syntax.Span
+}
+pub fn Expr::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ExprKind {
+  ColumnRef(Int32)
+  Literal(@syntax.Literal)
+  Unary(UnaryOp, Expr)
+  Binary(@syntax.BinaryOp, Expr, Expr)
+  BuiltinCall(String, Array[Expr])
+  Cast(Expr, String)
+  Case(Array[(Expr, Expr)], Expr?)
+  SString(Array[InterpolatePart])
+  FString(Array[InterpolatePart])
+  Array(Array[Expr])
+  Range(Expr?, Expr?)
+  Param(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum InterpolatePart {
+  Literal(String)
+  Expr(Expr, String?)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum JoinSide {
+  Inner
+  Left
+  Right
+  Full
+}
+pub fn JoinSide::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Query {
+  def : QueryDef
+  tables : Array[TableDecl]
+  columns : Array[ColumnMeta]
+  relation : Relation
+}
+pub fn Query::column_meta(Self, Int32) -> ColumnMeta?
+pub fn Query::table_decl(Self, Int32) -> TableDecl?
+pub fn Query::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct QueryDef {
+  version : String?
+  target : String?
+  other : Array[(String, String)]
+}
+pub fn QueryDef::empty() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Relation {
+  kind : RelationKind
+  columns : Array[RelationColumn]
+  span : @syntax.Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RelationColumn {
+  Single(String?)
+  Wildcard
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RelationKind {
+  ExternRef(Array[String])
+  Literal(Array[String], Array[Array[Expr]])
+  SString(Array[InterpolatePart])
+  Pipeline(Array[Transform])
+  Loop(TableRef, TableRef, Array[Transform])
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SetOpKind {
+  Append
+  Remove
+  Intersect
+}
+pub fn SetOpKind::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SortDirection {
+  Asc
+  Desc
+}
+pub fn SortDirection::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TableDecl {
+  id : Int32
+  name : String?
+  relation : Relation
+  prefer_cte : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TableRef {
+  id : Int32
+  source : Int32
+  columns : Array[(RelationColumn, Int32)]
+  name : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Take {
+  range_start : Expr?
+  range_end : Expr?
+  partition : Array[Int32]
+  sort : Array[ColumnSort]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Transform {
+  From(TableRef)
+  Compute(Compute)
+  Select(Array[Int32])
+  Filter(Expr)
+  Aggregate(Array[Int32], Array[Int32])
+  Sort(Array[ColumnSort])
+  Take(Take)
+  Join(JoinSide, TableRef, Expr, @syntax.Span)
+  SetOp(SetOpKind, TableRef, Array[(Int32, Int32, Int32)], @syntax.Span)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UnaryOp {
+  Neg
+  Pos
+  Not
+}
+pub fn UnaryOp::symbol(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Window {
+  frame : WindowFrame?
+  partition : Array[Int32]
+  sort : Array[ColumnSort]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct WindowFrame {
+  kind : WindowKind
+  start : Expr?
+  end : Expr?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum WindowKind {
+  Rows
+  Range
+}
+pub fn WindowKind::as_str(Self) -> String
+
+// Type aliases
+
+// Traits

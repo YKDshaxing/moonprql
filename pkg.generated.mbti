@@ -2,6 +2,8 @@
 package "YKDshaxing/moonprql"
 
 import {
+  "YKDshaxing/moonprql/rq",
+  "YKDshaxing/moonprql/semantic",
   "YKDshaxing/moonprql/syntax",
 }
 
@@ -20,6 +22,16 @@ pub fn parse_to_json(String) -> Result[String, @syntax.SyntaxError]
 
 pub fn parse_with_limits(String, @syntax.ParseLimits) -> Result[@syntax.Program, @syntax.SyntaxError]
 
+pub fn resolve(String) -> Result[@rq.Query, @semantic.SemanticError]
+
+pub fn resolve_program(@syntax.Program, limits? : @rq.CompileLimits) -> Result[@rq.Query, @semantic.SemanticError]
+
+pub fn resolve_to_json(String) -> Result[String, @semantic.SemanticError]
+
+pub fn resolve_with_limits(String, @rq.CompileLimits) -> Result[@rq.Query, @semantic.SemanticError]
+
+pub fn supported_targets() -> Array[String]
+
 pub fn version() -> String
 
 // Errors
@@ -27,6 +39,8 @@ pub fn version() -> String
 // Types and methods
 
 // Type aliases
+pub using @rq {type CompileLimits}
+
 pub using @syntax {type LexResult}
 
 pub using @syntax {type ParseLimits}
@@ -34,6 +48,12 @@ pub using @syntax {type ParseLimits}
 pub using @syntax {type Position}
 
 pub using @syntax {type Program}
+
+pub using @rq {type Query}
+
+pub using @semantic {type SemanticError}
+
+pub using @semantic {type SemanticErrorCode}
 
 pub using @syntax {type Span}
 

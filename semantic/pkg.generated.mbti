@@ -1,0 +1,108 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "YKDshaxing/moonprql/semantic"
+
+import {
+  "YKDshaxing/moonprql/rq",
+  "YKDshaxing/moonprql/syntax",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn lookup_builtin(Array[String]) -> BuiltinSpec?
+
+pub fn resolve(String) -> Result[@rq.Query, SemanticError]
+
+pub fn resolve_program(@syntax.Program, limits? : @rq.CompileLimits) -> Result[@rq.Query, SemanticError]
+
+pub fn resolve_with_limits(String, @rq.CompileLimits) -> Result[@rq.Query, SemanticError]
+
+pub fn supported_targets() -> Array[String]
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum BuiltinKind {
+  Aggregate
+  Window
+  Scalar
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct BuiltinSpec {
+  canonical : String
+  kind : BuiltinKind
+  frameable : Bool
+  min_args : Int32
+  max_args : Int32?
+  accepts_relation_placeholder : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Frame {
+  columns : Array[FrameColumn]
+  inputs : Array[FrameInput]
+  mut sort : Array[@rq.ColumnSort]
+  mut partition : Array[Int32]
+  mut window_frame : @rq.WindowFrame?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FrameColumn {
+  Single(String?, Int32, String?)
+  All(String?, Int32, Int32, Int32)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FrameInput {
+  alias_name : String?
+  table_id : Int32
+  table_ref_id : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SemanticError {
+  code : SemanticErrorCode
+  message : String
+  span : @syntax.Span
+  hint : String?
+}
+pub fn SemanticError::from_syntax_error(@syntax.SyntaxError) -> Self
+pub fn SemanticError::new(SemanticErrorCode, String, @syntax.Span, hint? : String) -> Self
+pub fn SemanticError::render(Self, String) -> String
+pub fn SemanticError::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SemanticErrorCode {
+  SyntaxError
+  UndefinedIdent
+  AmbiguousColumn
+  DuplicateColumn
+  InvalidTransform
+  InvalidArgument
+  InvalidArity
+  UnknownNamedArg
+  DuplicateNamedArg
+  MissingQuery
+  MultipleQueries
+  CallDepthExceeded
+  ExpansionStepsExceeded
+  CteLimitExceeded
+  RecursionDetected
+  NonAggregatedColumn
+  NestedAggregation
+  MissingJoinCondition
+  InvalidJoinSelfEq
+  InvalidWindowSpec
+  InvalidTakeRange
+  InvalidInlineTable
+  InvalidSetOp
+  InvalidHeader
+  UnknownTarget
+}
+pub fn SemanticErrorCode::as_str(Self) -> String
+
+// Type aliases
+pub using @rq {type CompileLimits}
+
+// Traits
