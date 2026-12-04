@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  check:
+    name: check & test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+
+      - name: Show MoonBit version
+        run: moon version --all
+
+      - name: Check formatting
+        run: moon fmt --check
+
+      - name: Check generated interfaces
+        run: |
+          moon info --frozen
+          git diff --exit-code
+
+      - name: Check wasm-gc target
+        run: moon check --frozen --deny-warn --target wasm-gc
+
+      - name: Check js target
+        run: moon check --frozen --deny-warn --target js
+
+      - name: Check native target
+        run: moon check --frozen --deny-warn --target native
+
+      - name: Test wasm-gc target
+        run: moon test --frozen --deny-warn --target wasm-gc
+
+      - name: Test js target
+        run: moon test --frozen --deny-warn --target js
+
+      - name: Test native target
+        run: moon test --frozen --deny-warn --target native

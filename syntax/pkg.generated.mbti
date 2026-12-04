@@ -1,0 +1,321 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "YKDshaxing/moonprql/syntax"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn format(String) -> Result[String, SyntaxError]
+
+pub fn format_program(Program) -> String
+
+pub fn format_with_limits(String, ParseLimits) -> Result[String, SyntaxError]
+
+pub fn lex(String) -> Result[LexResult, SyntaxError]
+
+pub fn lex_with_limits(String, ParseLimits) -> Result[LexResult, SyntaxError]
+
+pub fn parse(String) -> Result[Program, SyntaxError]
+
+pub fn parse_with_limits(String, ParseLimits) -> Result[Program, SyntaxError]
+
+pub fn position_at(String, Int32) -> Position
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct Annotation {
+  expr : Expr
+  span : Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum BinaryOp {
+  Or
+  And
+  Coalesce
+  Eq
+  Ne
+  RegexSearch
+  Lt
+  Lte
+  Gt
+  Gte
+  In
+  Add
+  Sub
+  Mul
+  DivFloat
+  DivInt
+  Mod
+  Pow
+}
+pub fn BinaryOp::precedence(Self) -> Int32
+pub fn BinaryOp::symbol(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CaseBranch {
+  condition : Expr
+  value : Expr
+  span : Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Comment {
+  kind : CommentKind
+  text : String
+  span : Span
+  line : Int32
+  is_inline : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum CommentKind {
+  Line
+  Doc
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Expr {
+  kind : ExprKind
+  span : Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ExprKind {
+  Ident(Array[String])
+  Literal(Literal)
+  FString(Array[InterpolateItem])
+  SString(Array[InterpolateItem])
+  Param(String)
+  Unary(UnaryOp, Expr)
+  Binary(BinaryOp, Expr, Expr)
+  Range(Expr?, Expr?)
+  Tuple(Array[Expr])
+  Array(Array[Expr])
+  Assign(String, Expr)
+  FuncCall(Expr, Array[Expr], Array[NamedArg])
+  Func(Array[FuncParam], Array[FuncParam], String?, Expr)
+  Pipeline(Array[Expr])
+  Case(Array[CaseBranch])
+  Paren(Expr)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FuncParam {
+  name : String
+  ty : String?
+  default_value : Expr?
+  span : Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum InterpolateItem {
+  Literal(String)
+  Expr(Expr, String?)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LexResult {
+  tokens : Array[Token]
+  comments : Array[Comment]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Literal {
+  Null
+  Bool(Bool)
+  Int(String)
+  Float(String)
+  String(String)
+  RawString(String)
+  Date(String)
+  Time(String)
+  Timestamp(String)
+  ValueAndUnit(String, String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct NamedArg {
+  name : String
+  value : Expr
+  span : Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ParseLimits {
+  max_source_bytes : Int32
+  max_tokens : Int32
+  max_ast_nodes : Int32
+  max_parse_depth : Int32
+}
+pub fn ParseLimits::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Position {
+  line : Int32
+  column : Int32
+}
+pub fn Position::new(Int32, Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Program {
+  stmts : Array[Stmt]
+  comments : Array[Comment]
+  span : Span
+}
+pub fn Program::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RawInterpolatePart {
+  Literal(String)
+  Expr(String, Int32, String?)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Span {
+  start : Int32
+  end : Int32
+}
+pub fn Span::empty(Int32) -> Self
+pub fn Span::len(Self) -> Int32
+pub fn Span::merge(Self, Self) -> Self
+pub fn Span::new(Int32, Int32) -> Self
+pub fn Span::to_string(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Stmt {
+  kind : StmtKind
+  annotations : Array[Annotation]
+  span : Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum StmtKind {
+  PrqlHeader(Array[NamedArg])
+  VarDef(String, Expr, VarKind)
+  ModuleDef(String, Array[Stmt])
+  Query(Expr)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SyntaxError {
+  code : SyntaxErrorCode
+  message : String
+  span : Span
+  hint : String?
+}
+pub fn SyntaxError::new(SyntaxErrorCode, String, Span, hint? : String) -> Self
+pub fn SyntaxError::render(Self, String) -> String
+pub fn SyntaxError::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SyntaxErrorCode {
+  SourceTooLarge
+  TooManyTokens
+  TooManyAstNodes
+  ParseDepthExceeded
+  UnterminatedString
+  UnterminatedInterpolation
+  UnterminatedBacktickIdent
+  InvalidEscape
+  InvalidNumber
+  InvalidDateTime
+  InvalidAnnotation
+  InvalidCharacter
+  UnexpectedToken
+  ExpectedToken
+  InvalidStatement
+  InvalidFunctionParam
+  InvalidCaseBranch
+  InvalidRange
+  InvalidPipe
+}
+pub fn SyntaxErrorCode::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Token {
+  kind : TokenKind
+  span : Span
+  line : Int32
+  space_before : Bool
+  space_after : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TokenKind {
+  Ident(String)
+  QuotedIdent(String)
+  Int(String)
+  Float(String)
+  StringLit(String)
+  RawStringLit(String)
+  FStringLit(Array[RawInterpolatePart])
+  SStringLit(Array[RawInterpolatePart])
+  DateLit(String)
+  TimeLit(String)
+  TimestampLit(String)
+  IntervalLit(String, String)
+  Param(String)
+  True
+  False
+  Null
+  Let
+  Newline
+  Pipe
+  LParen
+  RParen
+  LBrace
+  RBrace
+  LBracket
+  RBracket
+  AnnotateStart
+  Comma
+  Dot
+  Range
+  Colon
+  Assign
+  Arrow
+  FatArrow
+  Plus
+  Minus
+  Star
+  Slash
+  DoubleSlash
+  Percent
+  Pow
+  Bang
+  Eq
+  Ne
+  RegexSearch
+  Lt
+  Lte
+  Gt
+  Gte
+  And
+  Or
+  Coalesce
+  Eof
+}
+pub fn TokenKind::describe(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UnaryOp {
+  Neg
+  Pos
+  Not
+  EqSelf
+}
+pub fn UnaryOp::symbol(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum VarKind {
+  Let
+  Into
+}
+
+// Type aliases
+
+// Traits

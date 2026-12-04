@@ -1,0 +1,11 @@
+PLAN.md
+PLAN_*.md
+.agents/
+.github/
+cmd/
+docs/
+examples/
+scripts/
+testdata/
+_build/
+.mooncakes/
