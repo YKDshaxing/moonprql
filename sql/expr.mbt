@@ -1,0 +1,2034 @@
+///|
+/// Operator precedence tiers for SQL expression rendering (higher binds tighter).
+const PREC_SSTRING : Int32 = 5
+
+///|
+const PREC_OR : Int32 = 10
+
+///|
+const PREC_AND : Int32 = 20
+
+///|
+const PREC_NOT : Int32 = 30
+
+///|
+const PREC_CMP : Int32 = 40
+
+///|
+/// Low precedence assigned to emitted `||` concatenations so outer arithmetic operators
+/// always parenthesize them, while children `< PREC_ATOM` are parenthesized to protect
+/// against SQLite's unusually high `||` binding power.
+const PREC_CONCAT : Int32 = 45
+
+///|
+const PREC_ADD : Int32 = 50
+
+///|
+const PREC_MUL : Int32 = 60
+
+///|
+const PREC_UNARY : Int32 = 80
+
+///|
+const PREC_ATOM : Int32 = 100
+
+///|
+/// Rendered SQL expression fragment carrying effective precedence and leading-sign flags
+/// to prevent `--` line comments (`-(-x)`, `a - (-b)`) even through scalar inlining.
+priv struct RenderedExpr {
+  sql : String
+  prec : Int32
+  starts_with_minus : Bool
+  starts_with_plus : Bool
+}
+
+///|
+fn atom_expr(sql : String) -> RenderedExpr {
+  { sql, prec: PREC_ATOM, starts_with_minus: false, starts_with_plus: false, }
+}
+
+///|
+/// How a column ID (`cid`) resolves inside the active SQL stage.
+priv enum ColBinding {
+  /// Concrete column exposed by the current `FROM` relation (physical SQL column name).
+  Source(String)
+  /// Scalar `Compute` expression inlined into `WHERE` / `ORDER BY` / `SELECT` on open `*` stages.
+  Inline(@rq.Expr)
+}
+
+///|
+/// Shared budget tracking inline AST node expansion and approximate emitted bytes
+/// to abort exponential expression bombs (`a = x + x; b = a + a; ...`) before OOM.
+priv struct RenderBudget {
+  mut remaining_nodes : Int32
+  mut estimated_bytes : Int32
+  max_output_bytes : Int32
+}
+
+///|
+fn RenderBudget::new(limits : @rq.CompileLimits) -> RenderBudget {
+  let max_out = if limits.max_output_bytes < 0 {
+    0
+  } else {
+    limits.max_output_bytes
+  }
+  let base_nodes : Int32 = 32768
+  let limit_nodes : Int32 = if limits.max_expansion_steps > 0 &&
+    limits.max_expansion_steps <= 268435455 {
+    let scaled = limits.max_expansion_steps * 8
+    if scaled > base_nodes {
+      scaled
+    } else {
+      base_nodes
+    }
+  } else {
+    base_nodes
+  }
+  {
+    remaining_nodes: limit_nodes,
+    estimated_bytes: 0,
+    max_output_bytes: max_out,
+  }
+}
+
+///|
+fn RenderBudget::charge_node(
+  self : RenderBudget,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  self.remaining_nodes -= 1
+  if self.remaining_nodes < 0 {
+    return Err(
+      SqlError::new(
+        OutputTooLarge,
+        "expression expansion exceeded inline node budget",
+        span,
+        hint="simplify chained scalar derivations or close the schema with an explicit `select`",
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+fn RenderBudget::charge_bytes(
+  self : RenderBudget,
+  bytes : Int32,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  // Fast OOM guard with generous headroom; exact UTF-8 byte cap is checked on final SQL.
+  let fast_cap : Int32 = if self.max_output_bytes > 1_000_000_000 {
+    2_000_000_000
+  } else {
+    self.max_output_bytes * 2 + 4096
+  }
+  if bytes > fast_cap || self.estimated_bytes > fast_cap - bytes {
+    return Err(
+      SqlError::new(
+        OutputTooLarge,
+        "generated SQL exceeded `max_output_bytes` limit of \{self.max_output_bytes}",
+        span,
+        hint="simplify the query or raise CompileLimits::max_output_bytes",
+      ),
+    )
+  }
+  self.estimated_bytes += bytes
+  Ok(())
+}
+
+///|
+/// Expression rendering environment for a single SQL `SELECT` stage.
+priv struct ExprRenderCtx {
+  query : @rq.Query
+  dialect : Dialect
+  bindings : Map[Int32, ColBinding]
+  /// Pre-quoted table/CTE qualifier for resolving `ORDER BY` alias-capture conflicts.
+  table_qualifier : String?
+  /// Present only while rendering `ORDER BY`: lowercased `SELECT` output alias -> owning `cid`s.
+  order_by_aliases : Map[String, Array[Int32]]?
+  /// True while rendering `ORDER BY` on a `SELECT` clause containing `*`.
+  order_by_has_wildcard : Bool
+  /// Active `cid` expansion stack preventing cyclic inline expansion.
+  expanding_cids : Array[Int32]
+  budget : RenderBudget
+}
+
+///|
+/// Recursively collect every `ColumnRef(cid)` referenced anywhere inside `expr`
+/// (covering all `@rq.ExprKind` variants including `Case`, `SString`, `FString`, `Array`, and `Range`).
+fn collect_expr_cids(
+  expr : @rq.Expr,
+  out : Array[Int32],
+  seen : Map[Int32, Bool],
+) -> Unit {
+  match expr.kind {
+    ColumnRef(cid) =>
+      if !seen.contains(cid) {
+        seen.set(cid, true)
+        out.push(cid)
+      }
+    Literal(_) | Param(_) => ()
+    Unary(_, inner) => collect_expr_cids(inner, out, seen)
+    Binary(_, lhs, rhs) => {
+      collect_expr_cids(lhs, out, seen)
+      collect_expr_cids(rhs, out, seen)
+    }
+    BuiltinCall(_, args) =>
+      for a in args {
+        collect_expr_cids(a, out, seen)
+      }
+    Cast(inner, _) => collect_expr_cids(inner, out, seen)
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (cond, val) = br
+        collect_expr_cids(cond, out, seen)
+        collect_expr_cids(val, out, seen)
+      }
+      match otherwise {
+        Some(o) => collect_expr_cids(o, out, seen)
+        None => ()
+      }
+    }
+    SString(parts) | FString(parts) =>
+      for p in parts {
+        match p {
+          Literal(_) => ()
+          Expr(e, _) => collect_expr_cids(e, out, seen)
+        }
+      }
+    Array(items) =>
+      for it in items {
+        collect_expr_cids(it, out, seen)
+      }
+    Range(start_opt, end_opt) => {
+      match start_opt {
+        Some(s) => collect_expr_cids(s, out, seen)
+        None => ()
+      }
+      match end_opt {
+        Some(e) => collect_expr_cids(e, out, seen)
+        None => ()
+      }
+    }
+  }
+}
+
+///|
+/// Parse an unsigned 64-bit integer literal supporting `_` separators and `0x`/`0b`/`0o` prefixes.
+fn parse_uint64_literal(raw : String) -> Int64? {
+  let chars : Array[Char] = []
+  for ch in raw {
+    if ch != '_' {
+      chars.push(ch)
+    }
+  }
+  if chars.is_empty() {
+    return None
+  }
+  let mut base : Int64 = 10
+  let mut start : Int32 = 0
+  if chars.length() >= 2 && chars[0] == '0' {
+    match chars[1] {
+      'x' | 'X' => {
+        base = 16
+        start = 2
+      }
+      'b' | 'B' => {
+        base = 2
+        start = 2
+      }
+      'o' | 'O' => {
+        base = 8
+        start = 2
+      }
+      _ => ()
+    }
+  }
+  if start >= chars.length() {
+    return None
+  }
+  let mut acc : Int64 = 0
+  for i in start..<chars.length() {
+    let ch = chars[i]
+    let digit : Int64 = if ch >= '0' && ch <= '9' {
+      (ch.to_int() - '0'.to_int()).to_int64()
+    } else if ch >= 'a' && ch <= 'f' {
+      (ch.to_int() - 'a'.to_int() + 10).to_int64()
+    } else if ch >= 'A' && ch <= 'F' {
+      (ch.to_int() - 'A'.to_int() + 10).to_int64()
+    } else {
+      return None
+    }
+    if digit >= base {
+      return None
+    }
+    if acc > (9223372036854775807L - digit) / base {
+      return None
+    }
+    acc = acc * base + digit
+  }
+  Some(acc)
+}
+
+///|
+/// Evaluate an RQ expression as a static signed 64-bit integer (`_`, `0x`/`0b`/`0o`, unary `+`/`-`).
+fn eval_const_int64(expr : @rq.Expr) -> Int64? {
+  match expr.kind {
+    Literal(Int(raw)) => parse_uint64_literal(raw)
+    Unary(Pos, inner) => eval_const_int64(inner)
+    Unary(Neg, inner) =>
+      match inner.kind {
+        Literal(Int(raw)) => {
+          let sb = StringBuilder()
+          for ch in raw {
+            if ch != '_' {
+              sb.write_char(ch)
+            }
+          }
+          if sb.to_string() == "9223372036854775808" {
+            return Some(-9223372036854775808L)
+          }
+          match parse_uint64_literal(raw) {
+            Some(v) => Some(-v)
+            None => None
+          }
+        }
+        _ =>
+          match eval_const_int64(inner) {
+            Some(v) => if v == -9223372036854775808L { None } else { Some(-v) }
+            None => None
+          }
+      }
+    _ => None
+  }
+}
+
+///|
+/// Normalize a PRQL integer literal (`1_000`, `0xFF`, `0b1010`, `0o77`) into canonical decimal SQL.
+fn normalize_int_literal(
+  raw : String,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  let clean_chars : Array[Char] = []
+  for ch in raw {
+    if ch != '_' {
+      clean_chars.push(ch)
+    }
+  }
+  if clean_chars.is_empty() {
+    return Err(SqlError::new(InvalidIr, "empty integer literal", span))
+  }
+  let sb = StringBuilder()
+  for ch in clean_chars {
+    sb.write_char(ch)
+  }
+  let clean = sb.to_string()
+  if clean_chars.length() >= 2 &&
+    clean_chars[0] == '0' &&
+    (
+      clean_chars[1] == 'x' ||
+      clean_chars[1] == 'X' ||
+      clean_chars[1] == 'b' ||
+      clean_chars[1] == 'B' ||
+      clean_chars[1] == 'o' ||
+      clean_chars[1] == 'O'
+    ) {
+    match parse_uint64_literal(clean) {
+      Some(v) => return Ok(v.to_string())
+      None =>
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "invalid or out-of-range integer literal `\{raw}`",
+            span,
+          ),
+        )
+    }
+  }
+  for ch in clean {
+    if !is_ascii_digit(ch) {
+      return Err(
+        SqlError::new(InvalidIr, "invalid integer literal `\{raw}`", span),
+      )
+    }
+  }
+  Ok(clean)
+}
+
+///|
+/// Normalize a PRQL floating-point literal (stripping `_` separators and validating syntax).
+fn normalize_float_literal(
+  raw : String,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  let chars : Array[Char] = []
+  for ch in raw {
+    if ch != '_' {
+      chars.push(ch)
+    }
+  }
+  if chars.is_empty() {
+    return Err(SqlError::new(InvalidIr, "empty float literal", span))
+  }
+  let n = chars.length()
+  let mut i : Int32 = 0
+  let mut saw_digit = false
+  while i < n && is_ascii_digit(chars[i]) {
+    saw_digit = true
+    i += 1
+  }
+  if i < n && chars[i] == '.' {
+    i += 1
+    while i < n && is_ascii_digit(chars[i]) {
+      saw_digit = true
+      i += 1
+    }
+  }
+  if !saw_digit {
+    return Err(SqlError::new(InvalidIr, "invalid float literal `\{raw}`", span))
+  }
+  if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+    i += 1
+    if i < n && (chars[i] == '+' || chars[i] == '-') {
+      i += 1
+    }
+    let mut saw_exp_digit = false
+    while i < n && is_ascii_digit(chars[i]) {
+      saw_exp_digit = true
+      i += 1
+    }
+    if !saw_exp_digit {
+      return Err(
+        SqlError::new(InvalidIr, "invalid float literal `\{raw}`", span),
+      )
+    }
+  }
+  if i != n {
+    return Err(SqlError::new(InvalidIr, "invalid float literal `\{raw}`", span))
+  }
+  let sb = StringBuilder()
+  for ch in chars {
+    sb.write_char(ch)
+  }
+  Ok(sb.to_string())
+}
+
+///|
+/// Map a whitelisted PRQL interval unit into a canonical SQL `INTERVAL` unit keyword.
+fn map_interval_unit(
+  unit : String,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  match ascii_to_lower(unit) {
+    "microsecond" | "microseconds" => Ok("MICROSECOND")
+    "millisecond" | "milliseconds" => Ok("MILLISECOND")
+    "second" | "seconds" => Ok("SECOND")
+    "minute" | "minutes" => Ok("MINUTE")
+    "hour" | "hours" => Ok("HOUR")
+    "day" | "days" => Ok("DAY")
+    "week" | "weeks" => Ok("WEEK")
+    "month" | "months" => Ok("MONTH")
+    "quarter" | "quarters" => Ok("QUARTER")
+    "year" | "years" => Ok("YEAR")
+    _ =>
+      Err(
+        SqlError::new(
+          UnsupportedExpression,
+          "unsupported interval unit `\{unit}`",
+          span,
+        ),
+      )
+  }
+}
+
+///|
+/// Count Unicode scalar values (`Char`s) in `s` (matching SQLite `LENGTH()`).
+fn unicode_char_count(s : String) -> Int32 {
+  let mut count : Int32 = 0
+  for _ in s {
+    count += 1
+  }
+  count
+}
+
+///|
+fn is_null_literal(expr : @rq.Expr) -> Bool {
+  match expr.kind {
+    Literal(Null) => true
+    _ => false
+  }
+}
+
+///|
+/// Check whether referencing `phys_name` bare in `ORDER BY` would be captured by a
+/// different `SELECT` output alias (or collide under a wildcard `SELECT`).
+fn needs_order_by_qualification(
+  ctx : ExprRenderCtx,
+  phys_name : String,
+  cid : Int32,
+) -> Bool {
+  match ctx.order_by_aliases {
+    None => false
+    Some(alias_map) => {
+      let key = ascii_to_lower(phys_name)
+      match alias_map.get(key) {
+        None => false
+        Some(cids) => {
+          if ctx.order_by_has_wildcard {
+            return true
+          }
+          for other in cids {
+            if other != cid {
+              return true
+            }
+          }
+          false
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Render an `@rq.Expr` into SQL with full operator-precedence, dialect, and safety handling.
+fn render_expr(
+  expr : @rq.Expr,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  match ctx.budget.charge_node(expr.span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match expr.kind {
+    ColumnRef(cid) => render_column_ref(cid, expr.span, ctx)
+    Literal(lit) => render_literal(lit, expr.span, ctx)
+    Param(name) =>
+      match validate_param_name(name, expr.span) {
+        Ok(p) =>
+          match ctx.budget.charge_bytes(utf8_byte_len(p), expr.span) {
+            Ok(_) => Ok(atom_expr(p))
+            Err(e) => Err(e)
+          }
+        Err(e) => Err(e)
+      }
+    Unary(op, inner) => render_unary(op, inner, expr.span, ctx)
+    Binary(op, lhs, rhs) => render_binary(op, lhs, rhs, expr.span, ctx)
+    BuiltinCall(name, args) => render_builtin_call(name, args, expr.span, ctx)
+    Cast(inner, ty) => {
+      let sql_ty = match map_cast_type(ty, ctx.dialect, expr.span) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      let inner_r = match render_expr(inner, ctx) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      let sql = "CAST(" + inner_r.sql + " AS " + sql_ty + ")"
+      match ctx.budget.charge_bytes(10 + utf8_byte_len(sql_ty), expr.span) {
+        Ok(_) => Ok(atom_expr(sql))
+        Err(e) => Err(e)
+      }
+    }
+    Case(branches, otherwise) =>
+      render_case(branches, otherwise, expr.span, ctx)
+    SString(parts) => render_sstring_expr(parts, expr.span, ctx)
+    FString(parts) => render_fstring_expr(parts, expr.span, ctx)
+    Array(_) =>
+      Err(
+        SqlError::new(
+          UnsupportedExpression,
+          "standalone array expression is not supported in SQL",
+          expr.span,
+        ),
+      )
+    Range(_, _) =>
+      Err(
+        SqlError::new(
+          UnsupportedExpression,
+          "standalone range expression is not supported in SQL",
+          expr.span,
+        ),
+      )
+  }
+}
+
+///|
+fn render_column_ref(
+  cid : Int32,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  match ctx.bindings.get(cid) {
+    Some(Source(phys_name)) => {
+      let q_col = match quote_ident(phys_name, span) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      let final_ref = if needs_order_by_qualification(ctx, phys_name, cid) {
+        match ctx.table_qualifier {
+          Some(qual) => qual + "." + q_col
+          None => q_col
+        }
+      } else {
+        q_col
+      }
+      match ctx.budget.charge_bytes(utf8_byte_len(final_ref), span) {
+        Ok(_) => Ok(atom_expr(final_ref))
+        Err(e) => Err(e)
+      }
+    }
+    Some(Inline(inlined_expr)) => {
+      if ctx.expanding_cids.contains(cid) {
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "cyclic column compute reference detected for cid \{cid}",
+            span,
+          ),
+        )
+      }
+      ctx.expanding_cids.push(cid)
+      let res = render_expr(inlined_expr, ctx)
+      let _ = ctx.expanding_cids.pop()
+      res
+    }
+    None =>
+      // Fallback: check if this is a valid TableColumn from the current query (if missing, InvalidIr)
+      match ctx.query.column_meta(cid) {
+        None =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "column reference cid \{cid} does not exist in Query.columns",
+              span,
+            ),
+          )
+        Some(meta) => {
+          let col_label = meta.name.unwrap_or("<unnamed>")
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "column reference cid \{cid} (`\{col_label}`) is not in scope in the current SQL stage",
+              span,
+            ),
+          )
+        }
+      }
+  }
+}
+
+///|
+fn render_literal(
+  lit : @syntax.Literal,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  let rendered : RenderedExpr = match lit {
+    Null => atom_expr("NULL")
+    Bool(true) => atom_expr("TRUE")
+    Bool(false) => atom_expr("FALSE")
+    Int(raw) =>
+      match normalize_int_literal(raw, span) {
+        Ok(s) => atom_expr(s)
+        Err(e) => return Err(e)
+      }
+    Float(raw) =>
+      match normalize_float_literal(raw, span) {
+        Ok(s) => atom_expr(s)
+        Err(e) => return Err(e)
+      }
+    String(s) | RawString(s) =>
+      match quote_string_literal(s, ctx.dialect, span) {
+        Ok((sql, is_concat)) =>
+          if is_concat {
+            {
+              sql,
+              prec: PREC_CONCAT,
+              starts_with_minus: false,
+              starts_with_plus: false,
+            }
+          } else {
+            atom_expr(sql)
+          }
+        Err(e) => return Err(e)
+      }
+    Date(s) => {
+      if contains_nul(s) {
+        return Err(
+          SqlError::new(
+            UnsupportedExpression,
+            "date literal cannot contain NUL byte",
+            span,
+          ),
+        )
+      }
+      let q = quote_simple_sql_string(s)
+      match ctx.dialect {
+        Generic => atom_expr("DATE " + q)
+        Sqlite => atom_expr(q)
+      }
+    }
+    Time(s) => {
+      if contains_nul(s) {
+        return Err(
+          SqlError::new(
+            UnsupportedExpression,
+            "time literal cannot contain NUL byte",
+            span,
+          ),
+        )
+      }
+      let q = quote_simple_sql_string(s)
+      match ctx.dialect {
+        Generic => atom_expr("TIME " + q)
+        Sqlite => atom_expr(q)
+      }
+    }
+    Timestamp(s) => {
+      if contains_nul(s) {
+        return Err(
+          SqlError::new(
+            UnsupportedExpression,
+            "timestamp literal cannot contain NUL byte",
+            span,
+          ),
+        )
+      }
+      let q = quote_simple_sql_string(s)
+      match ctx.dialect {
+        Generic => atom_expr("TIMESTAMP " + q)
+        Sqlite => atom_expr(q)
+      }
+    }
+    ValueAndUnit(val, unit) =>
+      match ctx.dialect {
+        Sqlite =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "interval literal `\{val}\{unit}` is not supported in `sql.sqlite`",
+              span,
+              hint="use `sql.generic` or SQLite date modifier expressions",
+            ),
+          )
+        Generic => {
+          let norm_val = match normalize_int_literal(val, span) {
+            Ok(v) => v
+            Err(_) =>
+              match normalize_float_literal(val, span) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+          }
+          let sql_unit = match map_interval_unit(unit, span) {
+            Ok(u) => u
+            Err(e) => return Err(e)
+          }
+          atom_expr("INTERVAL " + norm_val + " " + sql_unit)
+        }
+      }
+  }
+  match ctx.budget.charge_bytes(utf8_byte_len(rendered.sql), span) {
+    Ok(_) => Ok(rendered)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn render_unary(
+  op : @rq.UnaryOp,
+  inner : @rq.Expr,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  let r = match render_expr(inner, ctx) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  match op {
+    Neg => {
+      // Strictly parenthesize `-(-x)` and `-(+x)` so `--` SQL line comments can never form.
+      let body = if r.prec < PREC_UNARY ||
+        r.starts_with_minus ||
+        r.starts_with_plus {
+        "(" + r.sql + ")"
+      } else {
+        r.sql
+      }
+      match ctx.budget.charge_bytes(3, span) {
+        Ok(_) =>
+          Ok({
+            sql: "-" + body,
+            prec: PREC_UNARY,
+            starts_with_minus: true,
+            starts_with_plus: false,
+          })
+        Err(e) => Err(e)
+      }
+    }
+    Pos => {
+      let body = if r.prec < PREC_UNARY ||
+        r.starts_with_minus ||
+        r.starts_with_plus {
+        "(" + r.sql + ")"
+      } else {
+        r.sql
+      }
+      match ctx.budget.charge_bytes(3, span) {
+        Ok(_) =>
+          Ok({
+            sql: "+" + body,
+            prec: PREC_UNARY,
+            starts_with_minus: false,
+            starts_with_plus: true,
+          })
+        Err(e) => Err(e)
+      }
+    }
+    Not => {
+      let body = if r.prec < PREC_ATOM { "(" + r.sql + ")" } else { r.sql }
+      match ctx.budget.charge_bytes(6, span) {
+        Ok(_) =>
+          Ok({
+            sql: "NOT " + body,
+            prec: PREC_NOT,
+            starts_with_minus: false,
+            starts_with_plus: false,
+          })
+        Err(e) => Err(e)
+      }
+    }
+  }
+}
+
+///|
+/// Flatten left/right nested `Binary(Coalesce, ...)` chains into a single `COALESCE(...)`.
+fn collect_coalesce_args(expr : @rq.Expr, out : Array[@rq.Expr]) -> Unit {
+  match expr.kind {
+    Binary(Coalesce, l, r) => {
+      collect_coalesce_args(l, out)
+      collect_coalesce_args(r, out)
+    }
+    _ => out.push(expr)
+  }
+}
+
+///|
+fn render_binary(
+  op : @syntax.BinaryOp,
+  lhs : @rq.Expr,
+  rhs : @rq.Expr,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  match op {
+    Eq =>
+      if is_null_literal(rhs) {
+        let l = match render_expr(lhs, ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        let l_sql = if l.prec <= PREC_CMP { "(" + l.sql + ")" } else { l.sql }
+        match ctx.budget.charge_bytes(10, span) {
+          Ok(_) =>
+            Ok({
+              sql: l_sql + " IS NULL",
+              prec: PREC_CMP,
+              starts_with_minus: l.prec > PREC_CMP && l.starts_with_minus,
+              starts_with_plus: l.prec > PREC_CMP && l.starts_with_plus,
+            })
+          Err(e) => Err(e)
+        }
+      } else if is_null_literal(lhs) {
+        let r = match render_expr(rhs, ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        let r_sql = if r.prec <= PREC_CMP { "(" + r.sql + ")" } else { r.sql }
+        match ctx.budget.charge_bytes(10, span) {
+          Ok(_) =>
+            Ok({
+              sql: r_sql + " IS NULL",
+              prec: PREC_CMP,
+              starts_with_minus: r.prec > PREC_CMP && r.starts_with_minus,
+              starts_with_plus: r.prec > PREC_CMP && r.starts_with_plus,
+            })
+          Err(e) => Err(e)
+        }
+      } else {
+        render_infix(" = ", PREC_CMP, true, false, lhs, rhs, span, ctx)
+      }
+    Ne =>
+      if is_null_literal(rhs) {
+        let l = match render_expr(lhs, ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        let l_sql = if l.prec <= PREC_CMP { "(" + l.sql + ")" } else { l.sql }
+        match ctx.budget.charge_bytes(14, span) {
+          Ok(_) =>
+            Ok({
+              sql: l_sql + " IS NOT NULL",
+              prec: PREC_CMP,
+              starts_with_minus: l.prec > PREC_CMP && l.starts_with_minus,
+              starts_with_plus: l.prec > PREC_CMP && l.starts_with_plus,
+            })
+          Err(e) => Err(e)
+        }
+      } else if is_null_literal(lhs) {
+        let r = match render_expr(rhs, ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        let r_sql = if r.prec <= PREC_CMP { "(" + r.sql + ")" } else { r.sql }
+        match ctx.budget.charge_bytes(14, span) {
+          Ok(_) =>
+            Ok({
+              sql: r_sql + " IS NOT NULL",
+              prec: PREC_CMP,
+              starts_with_minus: r.prec > PREC_CMP && r.starts_with_minus,
+              starts_with_plus: r.prec > PREC_CMP && r.starts_with_plus,
+            })
+          Err(e) => Err(e)
+        }
+      } else {
+        render_infix(" <> ", PREC_CMP, true, false, lhs, rhs, span, ctx)
+      }
+    Coalesce => {
+      let items : Array[@rq.Expr] = []
+      collect_coalesce_args(lhs, items)
+      collect_coalesce_args(rhs, items)
+      render_sql_func("COALESCE", items, span, ctx)
+    }
+    Or => render_infix(" OR ", PREC_OR, false, false, lhs, rhs, span, ctx)
+    And => render_infix(" AND ", PREC_AND, false, false, lhs, rhs, span, ctx)
+    Lt => render_infix(" < ", PREC_CMP, true, false, lhs, rhs, span, ctx)
+    Lte => render_infix(" <= ", PREC_CMP, true, false, lhs, rhs, span, ctx)
+    Gt => render_infix(" > ", PREC_CMP, true, false, lhs, rhs, span, ctx)
+    Gte => render_infix(" >= ", PREC_CMP, true, false, lhs, rhs, span, ctx)
+    Add => render_infix(" + ", PREC_ADD, false, false, lhs, rhs, span, ctx)
+    Sub => render_infix(" - ", PREC_ADD, false, true, lhs, rhs, span, ctx)
+    Mul => render_infix(" * ", PREC_MUL, false, true, lhs, rhs, span, ctx)
+    Mod => render_infix(" % ", PREC_MUL, false, true, lhs, rhs, span, ctx)
+    DivFloat =>
+      match ctx.dialect {
+        Generic =>
+          render_infix(" / ", PREC_MUL, false, true, lhs, rhs, span, ctx)
+        Sqlite => {
+          let l = match render_expr(lhs, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let r = match render_expr(rhs, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
+          let sql = "CAST(" + l.sql + " AS REAL) / " + r_sql
+          match ctx.budget.charge_bytes(18, span) {
+            Ok(_) =>
+              Ok({
+                sql,
+                prec: PREC_MUL,
+                starts_with_minus: false,
+                starts_with_plus: false,
+              })
+            Err(e) => Err(e)
+          }
+        }
+      }
+    DivInt => {
+      let l = match render_expr(lhs, ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let r = match render_expr(rhs, ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let l_sql = if l.prec < PREC_MUL { "(" + l.sql + ")" } else { l.sql }
+      let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
+      let target_ty = match ctx.dialect {
+        Generic => "INT"
+        Sqlite => "INTEGER"
+      }
+      let sql = "CAST(" + l_sql + " / " + r_sql + " AS " + target_ty + ")"
+      match ctx.budget.charge_bytes(20, span) {
+        Ok(_) => Ok(atom_expr(sql))
+        Err(e) => Err(e)
+      }
+    }
+    Pow =>
+      match ctx.dialect {
+        Generic => render_sql_func("POWER", [lhs, rhs], span, ctx)
+        Sqlite =>
+          Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "power operator `**` is not supported in `sql.sqlite` (default SQLite builds omit math extensions)",
+              span,
+              hint="use `sql.generic` or rewrite small integer powers via multiplication",
+            ),
+          )
+      }
+    RegexSearch => render_regex(lhs, rhs, span, ctx)
+    In => render_in(lhs, rhs, span, ctx)
+  }
+}
+
+///|
+/// Render a binary infix operator with exact precedence and `--` double-minus protection.
+fn render_infix(
+  op_str : String,
+  prec : Int32,
+  wrap_eq_left : Bool,
+  non_assoc_right : Bool,
+  lhs : @rq.Expr,
+  rhs : @rq.Expr,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  let l = match render_expr(lhs, ctx) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let r = match render_expr(rhs, ctx) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let wrap_l = if wrap_eq_left { l.prec <= prec } else { l.prec < prec }
+  let wrap_r = if wrap_eq_left || non_assoc_right {
+    r.prec <= prec || (op_str == " - " && r.starts_with_minus)
+  } else {
+    r.prec < prec
+  }
+  let l_sql = if wrap_l { "(" + l.sql + ")" } else { l.sql }
+  let r_sql = if wrap_r { "(" + r.sql + ")" } else { r.sql }
+  match ctx.budget.charge_bytes(utf8_byte_len(op_str) + 4, span) {
+    Ok(_) =>
+      Ok({
+        sql: l_sql + op_str + r_sql,
+        prec,
+        starts_with_minus: !wrap_l && l.starts_with_minus,
+        starts_with_plus: !wrap_l && l.starts_with_plus,
+      })
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn render_sql_func(
+  sql_name : String,
+  args : Array[@rq.Expr],
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  let sb = StringBuilder()
+  sb.write_string(sql_name)
+  sb.write_char('(')
+  for i in 0..<args.length() {
+    if i > 0 {
+      sb.write_string(", ")
+    }
+    let r = match render_expr(args[i], ctx) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    sb.write_string(r.sql)
+  }
+  sb.write_char(')')
+  match
+    ctx.budget.charge_bytes(
+      utf8_byte_len(sql_name) + 2 + args.length() * 2,
+      span,
+    ) {
+    Ok(_) => Ok(atom_expr(sb.to_string()))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn render_regex(
+  text_expr : @rq.Expr,
+  pat_expr : @rq.Expr,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  match ctx.dialect {
+    Sqlite =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "regex match (`~=` / `std.regex`) is not supported in `sql.sqlite` (default SQLite builds do not register `REGEXP`)",
+          span,
+          hint="use `sql.generic` or `std.text.contains` / `starts_with` / `ends_with`",
+        ),
+      )
+    Generic =>
+      render_infix(" ~ ", PREC_CMP, true, false, text_expr, pat_expr, span, ctx)
+  }
+}
+
+///|
+fn render_in(
+  val_expr : @rq.Expr,
+  container_expr : @rq.Expr,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  let val = match render_expr(val_expr, ctx) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let val_sql = if val.prec <= PREC_CMP { "(" + val.sql + ")" } else { val.sql }
+  let val_neg = val.prec > PREC_CMP && val.starts_with_minus
+  let val_pos = val.prec > PREC_CMP && val.starts_with_plus
+  match container_expr.kind {
+    Range(Some(lo), Some(hi)) => {
+      let lo_r = match render_expr(lo, ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let hi_r = match render_expr(hi, ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let lo_sql = if lo_r.prec <= PREC_CMP {
+        "(" + lo_r.sql + ")"
+      } else {
+        lo_r.sql
+      }
+      let hi_sql = if hi_r.prec <= PREC_CMP {
+        "(" + hi_r.sql + ")"
+      } else {
+        hi_r.sql
+      }
+      let sql = val_sql + " BETWEEN " + lo_sql + " AND " + hi_sql
+      match ctx.budget.charge_bytes(16, span) {
+        Ok(_) =>
+          Ok({
+            sql,
+            prec: PREC_CMP,
+            starts_with_minus: val_neg,
+            starts_with_plus: val_pos,
+          })
+        Err(e) => Err(e)
+      }
+    }
+    Range(Some(lo), None) => {
+      let lo_r = match render_expr(lo, ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let lo_sql = if lo_r.prec <= PREC_CMP {
+        "(" + lo_r.sql + ")"
+      } else {
+        lo_r.sql
+      }
+      match ctx.budget.charge_bytes(6, span) {
+        Ok(_) =>
+          Ok({
+            sql: val_sql + " >= " + lo_sql,
+            prec: PREC_CMP,
+            starts_with_minus: val_neg,
+            starts_with_plus: val_pos,
+          })
+        Err(e) => Err(e)
+      }
+    }
+    Range(None, Some(hi)) => {
+      let hi_r = match render_expr(hi, ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let hi_sql = if hi_r.prec <= PREC_CMP {
+        "(" + hi_r.sql + ")"
+      } else {
+        hi_r.sql
+      }
+      match ctx.budget.charge_bytes(6, span) {
+        Ok(_) =>
+          Ok({
+            sql: val_sql + " <= " + hi_sql,
+            prec: PREC_CMP,
+            starts_with_minus: val_neg,
+            starts_with_plus: val_pos,
+          })
+        Err(e) => Err(e)
+      }
+    }
+    Range(None, None) =>
+      Err(
+        SqlError::new(
+          InvalidIr,
+          "unbounded range `..` is not valid in `std.in`",
+          container_expr.span,
+        ),
+      )
+    Array(items) => {
+      if items.is_empty() {
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "empty array `[]` is not valid in `std.in`",
+            container_expr.span,
+          ),
+        )
+      }
+      let sb = StringBuilder()
+      sb.write_string(val_sql)
+      sb.write_string(" IN (")
+      for i in 0..<items.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        let item_r = match render_expr(items[i], ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        sb.write_string(item_r.sql)
+      }
+      sb.write_char(')')
+      match ctx.budget.charge_bytes(8 + items.length() * 2, span) {
+        Ok(_) =>
+          Ok({
+            sql: sb.to_string(),
+            prec: PREC_CMP,
+            starts_with_minus: val_neg,
+            starts_with_plus: val_pos,
+          })
+        Err(e) => Err(e)
+      }
+    }
+    Param(_) =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "parameter container `$param` in `std.in` is not supported in SQL codegen",
+          container_expr.span,
+          hint="use an explicit array `[...]` or range `lo..hi`",
+        ),
+      )
+    _ =>
+      Err(
+        SqlError::new(
+          UnsupportedExpression,
+          "unsupported container expression in `std.in`",
+          container_expr.span,
+        ),
+      )
+  }
+}
+
+///|
+/// Join already-rendered SQL expression pieces with ` || `, parenthesizing any piece
+/// whose precedence is `< PREC_ATOM` to prevent SQLite's high `||` binding-power bug.
+fn join_concat_pieces(
+  pieces : Array[RenderedExpr],
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  if pieces.is_empty() {
+    match ctx.budget.charge_bytes(2, span) {
+      Ok(_) => return Ok(atom_expr("''"))
+      Err(e) => return Err(e)
+    }
+  }
+  if pieces.length() == 1 {
+    return Ok(pieces[0])
+  }
+  let sb = StringBuilder()
+  for i in 0..<pieces.length() {
+    if i > 0 {
+      sb.write_string(" || ")
+    }
+    let p = pieces[i]
+    if p.prec < PREC_ATOM {
+      sb.write_char('(')
+      sb.write_string(p.sql)
+      sb.write_char(')')
+    } else {
+      sb.write_string(p.sql)
+    }
+  }
+  match ctx.budget.charge_bytes(pieces.length() * 6, span) {
+    Ok(_) =>
+      Ok({
+        sql: sb.to_string(),
+        prec: PREC_CONCAT,
+        starts_with_minus: false,
+        starts_with_plus: false,
+      })
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn render_builtin_call(
+  name : String,
+  args : Array[@rq.Expr],
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  match name {
+    "std.coalesce" =>
+      if args.is_empty() {
+        Err(
+          SqlError::new(
+            InvalidIr,
+            "`std.coalesce` requires at least 1 argument",
+            span,
+          ),
+        )
+      } else {
+        render_sql_func("COALESCE", args, span, ctx)
+      }
+    "std.concat" => {
+      if args.is_empty() {
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "`std.concat` requires at least 1 argument",
+            span,
+          ),
+        )
+      }
+      let pieces : Array[RenderedExpr] = []
+      for a in args {
+        let r = match render_expr(a, ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        pieces.push(r)
+      }
+      join_concat_pieces(pieces, span, ctx)
+    }
+    "std.in" =>
+      match args {
+        [val, container] => render_in(val, container, span, ctx)
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.in` expects 2 arguments `[value, container]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.text.lower" => expect_1_func("LOWER", name, args, span, ctx)
+    "std.text.upper" => expect_1_func("UPPER", name, args, span, ctx)
+    "std.text.trim" => expect_1_func("TRIM", name, args, span, ctx)
+    "std.text.ltrim" => expect_1_func("LTRIM", name, args, span, ctx)
+    "std.text.rtrim" => expect_1_func("RTRIM", name, args, span, ctx)
+    "std.text.length" => expect_1_func("LENGTH", name, args, span, ctx)
+    "std.text.replace" =>
+      // RQ order: [pattern, replacement, column] -> SQL: REPLACE(column, pattern, replacement)
+      match args {
+        [pat, rep, col] =>
+          render_sql_func("REPLACE", [col, pat, rep], span, ctx)
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.text.replace` expects 3 arguments `[pattern, replacement, column]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.text.extract" =>
+      // RQ order: [offset, length, column] -> SQL: SUBSTR/SUBSTRING(column, offset, length)
+      match args {
+        [offset, length, col] => {
+          let fname = match ctx.dialect {
+            Sqlite => "SUBSTR"
+            Generic => "SUBSTRING"
+          }
+          render_sql_func(fname, [col, offset, length], span, ctx)
+        }
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.text.extract` expects 3 arguments `[offset, length, column]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.text.contains" =>
+      // RQ order: [substring, column]
+      match args {
+        [sub, col] => {
+          let sub_r = match render_expr(sub, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let col_r = match render_expr(col, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let sql = match ctx.dialect {
+            Sqlite => "INSTR(" + col_r.sql + ", " + sub_r.sql + ") > 0"
+            Generic => {
+              let sub_sql = if sub_r.prec <= PREC_CMP {
+                "(" + sub_r.sql + ")"
+              } else {
+                sub_r.sql
+              }
+              "POSITION(" + sub_sql + " IN " + col_r.sql + ") > 0"
+            }
+          }
+          match ctx.budget.charge_bytes(20, span) {
+            Ok(_) =>
+              Ok({
+                sql,
+                prec: PREC_CMP,
+                starts_with_minus: false,
+                starts_with_plus: false,
+              })
+            Err(e) => Err(e)
+          }
+        }
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.text.contains` expects 2 arguments `[substring, column]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.text.starts_with" =>
+      // RQ order: [prefix, column] -> case-sensitive & LIKE-wildcard-safe
+      match args {
+        [prefix, col] => {
+          let p_r = match render_expr(prefix, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let c_r = match render_expr(col, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let p_eq = if p_r.prec <= PREC_CMP {
+            "(" + p_r.sql + ")"
+          } else {
+            p_r.sql
+          }
+          let fname = match ctx.dialect {
+            Sqlite => "SUBSTR"
+            Generic => "SUBSTRING"
+          }
+          let sql = fname +
+            "(" +
+            c_r.sql +
+            ", 1, LENGTH(" +
+            p_r.sql +
+            ")) = " +
+            p_eq
+          match ctx.budget.charge_bytes(24 + utf8_byte_len(p_r.sql), span) {
+            Ok(_) =>
+              Ok({
+                sql,
+                prec: PREC_CMP,
+                starts_with_minus: false,
+                starts_with_plus: false,
+              })
+            Err(e) => Err(e)
+          }
+        }
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.text.starts_with` expects 2 arguments `[prefix, column]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.text.ends_with" =>
+      // RQ order: [suffix, column] -> case-sensitive, LIKE-wildcard-safe, handles empty suffix & NULL
+      match args {
+        [suffix, col] => {
+          let s_r = match render_expr(suffix, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let c_r = match render_expr(col, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let s_eq = if s_r.prec <= PREC_CMP {
+            "(" + s_r.sql + ")"
+          } else {
+            s_r.sql
+          }
+          // Non-empty NUL-free string literal shortcut on SQLite avoids SUBSTR(col, 0) pitfalls
+          let sqlite_lit_k : Int32? = match (ctx.dialect, suffix.kind) {
+            (Sqlite, Literal(String(lit_s)))
+            | (Sqlite, Literal(RawString(lit_s))) if !contains_nul(lit_s) => {
+              let k = unicode_char_count(lit_s)
+              if k > 0 {
+                Some(k)
+              } else {
+                None
+              }
+            }
+            _ => None
+          }
+          let sql = match sqlite_lit_k {
+            Some(k) =>
+              "LENGTH(" +
+              c_r.sql +
+              ") >= " +
+              k.to_string() +
+              " AND SUBSTR(" +
+              c_r.sql +
+              ", -" +
+              k.to_string() +
+              ") = " +
+              s_eq
+            None => {
+              let fname = match ctx.dialect {
+                Sqlite => "SUBSTR"
+                Generic => "SUBSTRING"
+              }
+              "LENGTH(" +
+              c_r.sql +
+              ") >= LENGTH(" +
+              s_r.sql +
+              ") AND " +
+              fname +
+              "(" +
+              c_r.sql +
+              ", LENGTH(" +
+              c_r.sql +
+              ") - LENGTH(" +
+              s_r.sql +
+              ") + 1, LENGTH(" +
+              s_r.sql +
+              ")) = " +
+              s_eq
+            }
+          }
+          match
+            ctx.budget.charge_bytes(
+              48 + utf8_byte_len(c_r.sql) * 2 + utf8_byte_len(s_r.sql) * 3,
+              span,
+            ) {
+            Ok(_) =>
+              Ok({
+                sql,
+                prec: PREC_AND,
+                starts_with_minus: false,
+                starts_with_plus: false,
+              })
+            Err(e) => Err(e)
+          }
+        }
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.text.ends_with` expects 2 arguments `[suffix, column]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.math.abs" => expect_1_func("ABS", name, args, span, ctx)
+    "std.math.round" =>
+      // 1-arg: [col] -> ROUND(col); 2-arg: [digits, col] -> ROUND(col, digits)
+      match args {
+        [col] => render_sql_func("ROUND", [col], span, ctx)
+        [digits, col] => render_sql_func("ROUND", [col, digits], span, ctx)
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.math.round` expects 1 or 2 arguments, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.math.floor" => generic_only_math_1("FLOOR", name, args, span, ctx)
+    "std.math.ceil" => generic_only_math_1("CEIL", name, args, span, ctx)
+    "std.math.sqrt" => generic_only_math_1("SQRT", name, args, span, ctx)
+    "std.math.ln" => generic_only_math_1("LN", name, args, span, ctx)
+    "std.math.log10" => generic_only_math_1("LOG10", name, args, span, ctx)
+    "std.math.exp" => generic_only_math_1("EXP", name, args, span, ctx)
+    "std.math.pow" =>
+      // RQ order: [exp, base] -> Generic SQL: POWER(base, exp)
+      match ctx.dialect {
+        Sqlite =>
+          Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "`std.math.pow` is not supported in `sql.sqlite` (default SQLite builds omit math extensions)",
+              span,
+              hint="use `sql.generic`",
+            ),
+          )
+        Generic =>
+          match args {
+            [exp, base] => render_sql_func("POWER", [base, exp], span, ctx)
+            _ =>
+              Err(
+                SqlError::new(
+                  InvalidIr,
+                  "`std.math.pow` expects 2 arguments `[exponent, base]`, got \{args.length()}",
+                  span,
+                ),
+              )
+          }
+      }
+    "std.date.to_text" =>
+      // RQ order: [format, column]
+      match args {
+        [fmt, col] =>
+          match ctx.dialect {
+            Sqlite => render_sql_func("STRFTIME", [fmt, col], span, ctx)
+            Generic => render_sql_func("TO_CHAR", [col, fmt], span, ctx)
+          }
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.date.to_text` expects 2 arguments `[format, column]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    "std.regex" =>
+      match args {
+        [text, pat] => render_regex(text, pat, span, ctx)
+        _ =>
+          Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.regex` expects 2 arguments `[text, pattern]`, got \{args.length()}",
+              span,
+            ),
+          )
+      }
+    _ =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "builtin function `\{name}` is not supported in Commit 3 SQL backend",
+          span,
+        ),
+      )
+  }
+}
+
+///|
+fn expect_1_func(
+  sql_name : String,
+  prql_name : String,
+  args : Array[@rq.Expr],
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  match args {
+    [a] => render_sql_func(sql_name, [a], span, ctx)
+    _ =>
+      Err(
+        SqlError::new(
+          InvalidIr,
+          "`\{prql_name}` expects 1 argument, got \{args.length()}",
+          span,
+        ),
+      )
+  }
+}
+
+///|
+fn generic_only_math_1(
+  sql_name : String,
+  prql_name : String,
+  args : Array[@rq.Expr],
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  match ctx.dialect {
+    Sqlite =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "`\{prql_name}` is not supported in `sql.sqlite` (default SQLite builds omit math extensions)",
+          span,
+          hint="use `sql.generic`",
+        ),
+      )
+    Generic => expect_1_func(sql_name, prql_name, args, span, ctx)
+  }
+}
+
+///|
+fn render_case(
+  branches : Array[(@rq.Expr, @rq.Expr)],
+  otherwise : @rq.Expr?,
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  if branches.is_empty() {
+    return match otherwise {
+      Some(o) => render_expr(o, ctx)
+      None =>
+        Err(
+          SqlError::new(
+            InvalidIr,
+            "`Case` expression has neither branches nor an `otherwise` default",
+            span,
+          ),
+        )
+    }
+  }
+  let sb = StringBuilder()
+  sb.write_string("CASE")
+  for br in branches {
+    let (cond, val) = br
+    let cond_r = match render_expr(cond, ctx) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    let val_r = match render_expr(val, ctx) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    sb.write_string(" WHEN ")
+    sb.write_string(cond_r.sql)
+    sb.write_string(" THEN ")
+    sb.write_string(val_r.sql)
+  }
+  match otherwise {
+    Some(o) => {
+      let o_r = match render_expr(o, ctx) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      sb.write_string(" ELSE ")
+      sb.write_string(o_r.sql)
+    }
+    None => ()
+  }
+  sb.write_string(" END")
+  match ctx.budget.charge_bytes(16 + branches.length() * 14, span) {
+    Ok(_) => Ok(atom_expr(sb.to_string()))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn render_sstring_parts(
+  parts : Array[@rq.InterpolatePart],
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[String, SqlError] {
+  let sb = StringBuilder()
+  for p in parts {
+    match p {
+      Literal(s) => {
+        if contains_nul(s) {
+          return Err(
+            SqlError::new(
+              UnsupportedExpression,
+              "s-string cannot contain NUL byte (\\u0000)",
+              span,
+            ),
+          )
+        }
+        sb.write_string(s)
+        match ctx.budget.charge_bytes(utf8_byte_len(s), span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Expr(e, Some(fmt)) =>
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "format specifier `:\{fmt}` in s-string interpolation is not supported",
+            e.span,
+          ),
+        )
+      Expr(e, None) => {
+        let r = match render_expr(e, ctx) {
+          Ok(v) => v
+          Err(err) => return Err(err)
+        }
+        sb.write_string(r.sql)
+      }
+    }
+  }
+  Ok(sb.to_string())
+}
+
+///|
+fn render_sstring_expr(
+  parts : Array[@rq.InterpolatePart],
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  let sql = match render_sstring_parts(parts, span, ctx) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let trimmed = trim_ascii_ws(sql)
+  if trimmed.is_empty() {
+    return Err(SqlError::new(InvalidIr, "empty s-string expression", span))
+  }
+  let mut first_ch : Char = ' '
+  for ch in trimmed {
+    first_ch = ch
+    break
+  }
+  Ok({
+    sql,
+    prec: PREC_SSTRING,
+    starts_with_minus: first_ch == '-',
+    starts_with_plus: first_ch == '+',
+  })
+}
+
+///|
+fn render_fstring_expr(
+  parts : Array[@rq.InterpolatePart],
+  span : @syntax.Span,
+  ctx : ExprRenderCtx,
+) -> Result[RenderedExpr, SqlError] {
+  let pieces : Array[RenderedExpr] = []
+  for p in parts {
+    match p {
+      Literal(s) =>
+        if !s.is_empty() {
+          match quote_string_literal(s, ctx.dialect, span) {
+            Ok((sql, is_concat)) => {
+              match ctx.budget.charge_bytes(utf8_byte_len(sql), span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              if is_concat {
+                pieces.push({
+                  sql,
+                  prec: PREC_CONCAT,
+                  starts_with_minus: false,
+                  starts_with_plus: false,
+                })
+              } else {
+                pieces.push(atom_expr(sql))
+              }
+            }
+            Err(e) => return Err(e)
+          }
+        }
+      Expr(e, Some(fmt)) =>
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "format specifier `:\{fmt}` in f-string interpolation is not supported",
+            e.span,
+          ),
+        )
+      Expr(e, None) => {
+        let r = match render_expr(e, ctx) {
+          Ok(v) => v
+          Err(err) => return Err(err)
+        }
+        pieces.push(r)
+      }
+    }
+  }
+  join_concat_pieces(pieces, span, ctx)
+}
+
+///|
+/// Compiled SQL `LIMIT` / `OFFSET` clause derived from a 1-based inclusive `@rq.Take`.
+priv enum LimitClause {
+  /// `take 1..` (all rows from row 1 onward; omit redundant `LIMIT`/`OFFSET`).
+  NoOp
+  /// Static `(limit, offset)` pair (`None` = omitted).
+  Static(Int64?, Int64?)
+  /// Parameterized `take $n` -> `LIMIT $n`.
+  ParamLimit(String)
+}
+
+///|
+/// Validate and evaluate a 1-based inclusive `@rq.Take` into a `LimitClause`,
+/// guarding against `Int64` overflow (`take 1..INT64_MAX` handled without subtraction).
+fn eval_take_clause(
+  take : @rq.Take,
+  span : @syntax.Span,
+) -> Result[LimitClause, SqlError] {
+  if !take.partition.is_empty() {
+    return Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "partitioned `take` (top-N per group) is not supported in Commit 3 SQL backend",
+        span,
+      ),
+    )
+  }
+  match (take.range_start, take.range_end) {
+    (None, None) =>
+      Err(
+        SqlError::new(
+          InvalidTakeRange,
+          "unbounded `take` range `..` is invalid",
+          span,
+        ),
+      )
+    (None, Some(end_expr)) =>
+      match end_expr.kind {
+        Param(name) =>
+          match validate_param_name(name, end_expr.span) {
+            Ok(p) => Ok(ParamLimit(p))
+            Err(e) => Err(e)
+          }
+        _ =>
+          match eval_const_int64(end_expr) {
+            Some(n) if n >= 0L => Ok(Static(Some(n), None))
+            Some(n) =>
+              Err(
+                SqlError::new(
+                  InvalidTakeRange,
+                  "`take` count cannot be negative, got \{n}",
+                  end_expr.span,
+                ),
+              )
+            None =>
+              Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "non-static `take` end bound is not supported in SQL codegen",
+                  end_expr.span,
+                ),
+              )
+          }
+      }
+    (Some(start_expr), None) =>
+      match start_expr.kind {
+        Param(_) =>
+          Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "parameterized `take` start offset is not supported in SQL codegen",
+              start_expr.span,
+            ),
+          )
+        _ =>
+          match eval_const_int64(start_expr) {
+            Some(1L) => Ok(NoOp)
+            Some(s) if s >= 2L => Ok(Static(None, Some(s - 1L)))
+            Some(s) =>
+              Err(
+                SqlError::new(
+                  InvalidTakeRange,
+                  "`take` range start must be >= 1 (1-based inclusive), got \{s}",
+                  start_expr.span,
+                ),
+              )
+            None =>
+              Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "non-static `take` start bound is not supported in SQL codegen",
+                  start_expr.span,
+                ),
+              )
+          }
+      }
+    (Some(start_expr), Some(end_expr)) => {
+      match (start_expr.kind, end_expr.kind) {
+        (Param(_), _) | (_, Param(_)) =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "parameterized `take` range bounds `start..end` are not supported in SQL codegen",
+              span,
+            ),
+          )
+        _ => ()
+      }
+      let start_val = match eval_const_int64(start_expr) {
+        Some(s) if s >= 1L => s
+        Some(s) =>
+          return Err(
+            SqlError::new(
+              InvalidTakeRange,
+              "`take` range start must be >= 1 (1-based inclusive), got \{s}",
+              start_expr.span,
+            ),
+          )
+        None =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "non-static `take` start bound is not supported in SQL codegen",
+              start_expr.span,
+            ),
+          )
+      }
+      let end_val = match eval_const_int64(end_expr) {
+        Some(e) if e >= 0L => e
+        Some(e) =>
+          return Err(
+            SqlError::new(
+              InvalidTakeRange,
+              "`take` range end cannot be negative, got \{e}",
+              end_expr.span,
+            ),
+          )
+        None =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "non-static `take` end bound is not supported in SQL codegen",
+              end_expr.span,
+            ),
+          )
+      }
+      if start_val > end_val {
+        return Err(
+          SqlError::new(
+            InvalidTakeRange,
+            "invalid `take` range: start (\{start_val}) must be <= end (\{end_val})",
+            span,
+          ),
+        )
+      }
+      if start_val == 1L {
+        // Avoids `(end - start) + 1` overflow when `end == INT64_MAX` and omits redundant OFFSET 0.
+        return Ok(Static(Some(end_val), None))
+      }
+      let diff = end_val - start_val
+      if diff == 9223372036854775807L {
+        return Err(
+          SqlError::new(
+            InvalidTakeRange,
+            "`take` range span overflows 64-bit integer limit",
+            span,
+          ),
+        )
+      }
+      Ok(Static(Some(diff + 1L), Some(start_val - 1L)))
+    }
+  }
+}
+
+///|
+/// Format a `LimitClause` into dialect-specific SQL (`LIMIT -1 OFFSET N` on SQLite for open upper bounds).
+fn render_limit_clause(clause : LimitClause, dialect : Dialect) -> String? {
+  match clause {
+    NoOp => None
+    ParamLimit(p) => Some("LIMIT " + p)
+    Static(Some(lim), None) => Some("LIMIT " + lim.to_string())
+    Static(Some(lim), Some(off)) =>
+      Some("LIMIT " + lim.to_string() + " OFFSET " + off.to_string())
+    Static(None, Some(off)) =>
+      match dialect {
+        Sqlite => Some("LIMIT -1 OFFSET " + off.to_string())
+        Generic => Some("OFFSET " + off.to_string())
+      }
+    Static(None, None) => None
+  }
+}

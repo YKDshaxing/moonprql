@@ -4,10 +4,18 @@ package "YKDshaxing/moonprql"
 import {
   "YKDshaxing/moonprql/rq",
   "YKDshaxing/moonprql/semantic",
+  "YKDshaxing/moonprql/sql",
   "YKDshaxing/moonprql/syntax",
+  "moonbitlang/core/debug",
 }
 
 // Values
+pub fn compile(String) -> Result[String, CompileError]
+
+pub fn compile_query(@rq.Query, options? : @sql.CompileOptions) -> Result[String, @sql.SqlError]
+
+pub fn compile_with_options(String, @sql.CompileOptions) -> Result[String, CompileError]
+
 pub fn format(String) -> Result[String, @syntax.SyntaxError]
 
 pub fn format_with_limits(String, @syntax.ParseLimits) -> Result[String, @syntax.SyntaxError]
@@ -30,6 +38,10 @@ pub fn resolve_to_json(String) -> Result[String, @semantic.SemanticError]
 
 pub fn resolve_with_limits(String, @rq.CompileLimits) -> Result[@rq.Query, @semantic.SemanticError]
 
+pub fn semantic_targets() -> Array[String]
+
+pub fn sql_targets() -> Array[String]
+
 pub fn supported_targets() -> Array[String]
 
 pub fn version() -> String
@@ -37,9 +49,24 @@ pub fn version() -> String
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum CompileError {
+  Semantic(@semantic.SemanticError)
+  Sql(@sql.SqlError)
+}
+pub fn CompileError::code_str(Self) -> String
+pub fn CompileError::hint(Self) -> String?
+pub fn CompileError::message(Self) -> String
+pub fn CompileError::render(Self, String) -> String
+pub fn CompileError::span(Self) -> @syntax.Span
+pub fn CompileError::to_json(Self) -> String
 
 // Type aliases
 pub using @rq {type CompileLimits}
+
+pub using @sql {type CompileOptions}
+
+pub using @sql {type Dialect}
 
 pub using @syntax {type LexResult}
 
@@ -56,6 +83,10 @@ pub using @semantic {type SemanticError}
 pub using @semantic {type SemanticErrorCode}
 
 pub using @syntax {type Span}
+
+pub using @sql {type SqlError}
+
+pub using @sql {type SqlErrorCode}
 
 pub using @syntax {type SyntaxError}
 

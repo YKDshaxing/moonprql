@@ -32,15 +32,103 @@ pub type SemanticError = @semantic.SemanticError
 pub type SemanticErrorCode = @semantic.SemanticErrorCode
 
 ///|
+pub type Dialect = @sql.Dialect
+
+///|
+pub type CompileOptions = @sql.CompileOptions
+
+///|
+pub type SqlError = @sql.SqlError
+
+///|
+pub type SqlErrorCode = @sql.SqlErrorCode
+
+///|
+/// Unified error type returned by end-to-end `compile` / `compile_with_options`.
+#derive(Eq, Debug)
+pub(all) enum CompileError {
+  Semantic(SemanticError)
+  Sql(SqlError)
+}
+
+///|
+/// Return the machine-readable snake_case error code string.
+pub fn CompileError::code_str(self : CompileError) -> String {
+  match self {
+    Semantic(e) => e.code.as_str()
+    Sql(e) => e.code.as_str()
+  }
+}
+
+///|
+/// Return the human-readable diagnostic message.
+pub fn CompileError::message(self : CompileError) -> String {
+  match self {
+    Semantic(e) => e.message
+    Sql(e) => e.message
+  }
+}
+
+///|
+/// Return the UTF-8 byte span associated with this error.
+pub fn CompileError::span(self : CompileError) -> Span {
+  match self {
+    Semantic(e) => e.span
+    Sql(e) => e.span
+  }
+}
+
+///|
+/// Return the optional remediation hint associated with this error.
+pub fn CompileError::hint(self : CompileError) -> String? {
+  match self {
+    Semantic(e) => e.hint
+    Sql(e) => e.hint
+  }
+}
+
+///|
+/// Render a caret-annotated diagnostic against the original PRQL source text.
+pub fn CompileError::render(self : CompileError, source : String) -> String {
+  match self {
+    Semantic(e) => e.render(source)
+    Sql(e) => e.render(source)
+  }
+}
+
+///|
+/// Serialize this diagnostic into deterministic JSON (`{code, message, span, hint}`).
+pub fn CompileError::to_json(self : CompileError) -> String {
+  match self {
+    Semantic(e) => e.to_json()
+    Sql(e) => e.to_json()
+  }
+}
+
+///|
 /// Return the semantic version of the MoonPRQL package.
 pub fn version() -> String {
   "0.1.0"
 }
 
 ///|
-/// Return the list of supported SQL target dialects.
+/// Return the list of target names accepted by the PRQL semantic resolver (`prql target:...`).
+/// Note: use `sql_targets()` to inspect the subset of dialects currently implemented
+/// by the SQL codegen backend.
 pub fn supported_targets() -> Array[String] {
   @semantic.supported_targets()
+}
+
+///|
+/// Return the list of target names accepted by the PRQL semantic resolver (`prql target:...`).
+pub fn semantic_targets() -> Array[String] {
+  @semantic.supported_targets()
+}
+
+///|
+/// Return the list of SQL dialects currently implemented by the SQL codegen backend.
+pub fn sql_targets() -> Array[String] {
+  @sql.implemented_dialects()
 }
 
 ///|
@@ -127,5 +215,37 @@ pub fn resolve_to_json(source : String) -> Result[String, SemanticError] {
   match @semantic.resolve(source) {
     Ok(query) => Ok(query.to_json())
     Err(e) => Err(e)
+  }
+}
+
+///|
+/// Compile a pre-resolved RQ IR `Query` into SQL text using the specified `CompileOptions`.
+pub fn compile_query(
+  query : Query,
+  options~ : CompileOptions = @sql.CompileOptions::default(),
+) -> Result[String, SqlError] {
+  @sql.compile_query(query, options~)
+}
+
+///|
+/// Compile PRQL 0.13 source text end-to-end (`PRQL -> PL -> RQ -> SQL`) with default options.
+pub fn compile(source : String) -> Result[String, CompileError] {
+  compile_with_options(source, @sql.CompileOptions::default())
+}
+
+///|
+/// Compile PRQL 0.13 source text end-to-end (`PRQL -> PL -> RQ -> SQL`) with explicit `CompileOptions`.
+/// Passes `options.limits` through both semantic resolution and SQL codegen.
+pub fn compile_with_options(
+  source : String,
+  options : CompileOptions,
+) -> Result[String, CompileError] {
+  let query = match @semantic.resolve_with_limits(source, options.limits) {
+    Ok(q) => q
+    Err(e) => return Err(Semantic(e))
+  }
+  match @sql.compile_query(query, options~) {
+    Ok(sql) => Ok(sql)
+    Err(e) => Err(Sql(e))
   }
 }

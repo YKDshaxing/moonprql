@@ -1,0 +1,8 @@
+import {
+  "YKDshaxing/moonprql/syntax",
+  "YKDshaxing/moonprql/rq",
+}
+
+import {
+  "YKDshaxing/moonprql/semantic",
+} for "test"

@@ -1,0 +1,286 @@
+///|
+test "quote_ident handles bare names, reserved keywords, special chars, injection, and NUL" {
+  let z = @syntax.Span::empty(0)
+  // Bare lowercase safe identifiers
+  assert_eq(quote_ident("employees", z), Ok("employees"))
+  assert_eq(quote_ident("_expr_0", z), Ok("_expr_0"))
+  assert_eq(quote_ident("dept_id_2", z), Ok("dept_id_2"))
+
+  // Reserved SQL keywords must be double-quoted
+  assert_eq(quote_ident("select", z), Ok("\"select\""))
+  assert_eq(quote_ident("order", z), Ok("\"order\""))
+  assert_eq(quote_ident("group", z), Ok("\"group\""))
+  assert_eq(quote_ident("table", z), Ok("\"table\""))
+  assert_eq(quote_ident("user", z), Ok("\"user\""))
+  assert_eq(quote_ident("window", z), Ok("\"window\""))
+  assert_eq(quote_ident("limit", z), Ok("\"limit\""))
+  assert_eq(quote_ident("offset", z), Ok("\"offset\""))
+  assert_eq(quote_ident("end", z), Ok("\"end\""))
+
+  // Uppercase, spaces, punctuation, non-ASCII, embedded quotes, control chars, injection
+  assert_eq(quote_ident("FirstName", z), Ok("\"FirstName\""))
+  assert_eq(quote_ident("first name", z), Ok("\"first name\""))
+  assert_eq(quote_ident("a\"b", z), Ok("\"a\"\"b\""))
+  assert_eq(quote_ident("员工", z), Ok("\"员工\""))
+  assert_eq(quote_ident("line1\nline2", z), Ok("\"line1\nline2\""))
+  assert_eq(
+    quote_ident("a; DROP TABLE users;--", z),
+    Ok("\"a; DROP TABLE users;--\""),
+  )
+
+  // Empty & NUL rejected with InvalidIdentifier
+  guard quote_ident("", z) is Err(e_empty) else { fail("expected Err") }
+  assert_eq(e_empty.code, InvalidIdentifier)
+  guard quote_ident("abc\u{0000}def", z) is Err(e_nul) else {
+    fail("expected Err")
+  }
+  assert_eq(e_nul.code, InvalidIdentifier)
+}
+
+///|
+test "quote_table_path quotes each segment and rejects empty paths" {
+  let z = @syntax.Span::empty(0)
+  assert_eq(quote_table_path(["employees"], z), Ok("employees"))
+  assert_eq(
+    quote_table_path(["public", "employees"], z),
+    Ok("public.employees"),
+  )
+  assert_eq(
+    quote_table_path(["MySchema", "order"], z),
+    Ok("\"MySchema\".\"order\""),
+  )
+  guard quote_table_path([], z) is Err(e) else { fail("expected Err") }
+  assert_eq(e.code, InvalidIdentifier)
+}
+
+///|
+test "quote_string_literal escapes single quotes and handles NUL per dialect" {
+  let z = @syntax.Span::empty(0)
+  assert_eq(quote_string_literal("hello", Generic, z), Ok(("'hello'", false)))
+  assert_eq(
+    quote_string_literal("it's ''fine''", Sqlite, z),
+    Ok(("'it''s ''''fine'''''", false)),
+  )
+  assert_eq(
+    quote_string_literal("a\u{0000}b", Sqlite, z),
+    Ok(("'a' || CHAR(0) || 'b'", true)),
+  )
+  assert_eq(quote_string_literal("\u{0000}", Sqlite, z), Ok(("CHAR(0)", false)))
+  assert_eq(
+    quote_string_literal("\u{0000}x\u{0000}", Sqlite, z),
+    Ok(("CHAR(0) || 'x' || CHAR(0)", true)),
+  )
+  guard quote_string_literal("a\u{0000}b", Generic, z) is Err(e) else {
+    fail("expected Err")
+  }
+  assert_eq(e.code, UnsupportedExpression)
+}
+
+///|
+test "map_cast_type whitelists primitive & parameterized types and blocks injection" {
+  let z = @syntax.Span::empty(0)
+  assert_eq(map_cast_type("int", Generic, z), Ok("INT"))
+  assert_eq(map_cast_type("int", Sqlite, z), Ok("INTEGER"))
+  assert_eq(map_cast_type("int64", Generic, z), Ok("BIGINT"))
+  assert_eq(map_cast_type("int64", Sqlite, z), Ok("INTEGER"))
+  assert_eq(map_cast_type("float", Generic, z), Ok("FLOAT"))
+  assert_eq(map_cast_type("float", Sqlite, z), Ok("REAL"))
+  assert_eq(map_cast_type("double", Generic, z), Ok("DOUBLE PRECISION"))
+  assert_eq(map_cast_type("double", Sqlite, z), Ok("REAL"))
+  assert_eq(map_cast_type("string", Generic, z), Ok("TEXT"))
+  assert_eq(map_cast_type("bool", Generic, z), Ok("BOOLEAN"))
+  assert_eq(map_cast_type("bool", Sqlite, z), Ok("INTEGER"))
+  assert_eq(map_cast_type("date", Generic, z), Ok("DATE"))
+  assert_eq(map_cast_type("date", Sqlite, z), Ok("TEXT"))
+  assert_eq(map_cast_type("timestamp", Generic, z), Ok("TIMESTAMP"))
+  assert_eq(map_cast_type("timestamp", Sqlite, z), Ok("TEXT"))
+  assert_eq(map_cast_type("VARCHAR(64)", Generic, z), Ok("VARCHAR(64)"))
+  assert_eq(map_cast_type("varchar(64)", Sqlite, z), Ok("VARCHAR(64)"))
+  assert_eq(map_cast_type("DECIMAL(10, 2)", Generic, z), Ok("DECIMAL(10, 2)"))
+  assert_eq(map_cast_type("numeric(18,4)", Sqlite, z), Ok("NUMERIC(18, 4)"))
+
+  // Injection & invalid types must be rejected with InvalidIdentifier
+  let bad_types = [
+    "", "   ", "INT); DROP TABLE users;--", "VARCHAR(-1)", "VARCHAR(0)", "VARCHAR(1, 2)",
+    "DECIMAL(2, 5)", "DECIMAL(10, 2, 1)", "evil_type", "int\u{0000}",
+  ]
+  for bad in bad_types {
+    guard map_cast_type(bad, Sqlite, z) is Err(err) else {
+      fail("expected InvalidIdentifier for `\{bad}`")
+    }
+    assert_eq(err.code, InvalidIdentifier)
+  }
+}
+
+///|
+test "numeric literal normalization and UTF-8 byte length calculation" {
+  let z = @syntax.Span::empty(0)
+  assert_eq(normalize_int_literal("1_000_000", z), Ok("1000000"))
+  assert_eq(normalize_int_literal("0xFF", z), Ok("255"))
+  assert_eq(normalize_int_literal("0b1010_0101", z), Ok("165"))
+  assert_eq(normalize_int_literal("0o77", z), Ok("63"))
+  guard normalize_int_literal("12abc", z) is Err(ei) else {
+    fail("expected Err")
+  }
+  assert_eq(ei.code, InvalidIr)
+
+  assert_eq(normalize_float_literal("1_234.5_6", z), Ok("1234.56"))
+  assert_eq(normalize_float_literal("1.5e-3", z), Ok("1.5e-3"))
+  guard normalize_float_literal("1.2; DROP TABLE t", z) is Err(ef) else {
+    fail("expected Err")
+  }
+  assert_eq(ef.code, InvalidIr)
+
+  // True UTF-8 byte counting (ASCII=1, Chinese=3, Emoji=4)
+  assert_eq(utf8_byte_len("abc"), 3)
+  assert_eq(utf8_byte_len("员工"), 6)
+  assert_eq(utf8_byte_len("🚀"), 4)
+  assert_eq(utf8_byte_len("a员工🚀"), 11)
+}
+
+///|
+test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dialect rendering" {
+  let z = @syntax.Span::empty(0)
+  let int_e = fn(s : String) -> @rq.Expr { { kind: Literal(Int(s)), span: z, } }
+  let mk_take = fn(s : @rq.Expr?, e : @rq.Expr?) -> @rq.Take {
+    { range_start: s, range_end: e, partition: [], sort: [], }
+  }
+
+  // take 0 -> LIMIT 0
+  guard eval_take_clause(mk_take(None, Some(int_e("0"))), z) is Ok(c0) else {
+    fail("expected Ok")
+  }
+  assert_eq(render_limit_clause(c0, Sqlite), Some("LIMIT 0"))
+  assert_eq(render_limit_clause(c0, Generic), Some("LIMIT 0"))
+
+  // take 1..1 -> LIMIT 1 (no OFFSET 0)
+  guard eval_take_clause(mk_take(Some(int_e("1")), Some(int_e("1"))), z)
+    is Ok(c11) else {
+    fail("expected Ok")
+  }
+  assert_eq(render_limit_clause(c11, Sqlite), Some("LIMIT 1"))
+
+  // take 5..15 -> LIMIT 11 OFFSET 4
+  guard eval_take_clause(mk_take(Some(int_e("5")), Some(int_e("15"))), z)
+    is Ok(c515) else {
+    fail("expected Ok")
+  }
+  assert_eq(render_limit_clause(c515, Sqlite), Some("LIMIT 11 OFFSET 4"))
+  assert_eq(render_limit_clause(c515, Generic), Some("LIMIT 11 OFFSET 4"))
+
+  // take 1.. -> NoOp (omits LIMIT/OFFSET)
+  guard eval_take_clause(mk_take(Some(int_e("1")), None), z) is Ok(c1open) else {
+    fail("expected Ok")
+  }
+  assert_eq(render_limit_clause(c1open, Sqlite), None)
+  assert_eq(render_limit_clause(c1open, Generic), None)
+
+  // take 5.. -> SQLite: LIMIT -1 OFFSET 4, Generic: OFFSET 4
+  guard eval_take_clause(mk_take(Some(int_e("5")), None), z) is Ok(c5open) else {
+    fail("expected Ok")
+  }
+  assert_eq(render_limit_clause(c5open, Sqlite), Some("LIMIT -1 OFFSET 4"))
+  assert_eq(render_limit_clause(c5open, Generic), Some("OFFSET 4"))
+
+  // take 1..9223372036854775807 -> no Int64 overflow!
+  guard eval_take_clause(
+      mk_take(Some(int_e("1")), Some(int_e("9223372036854775807"))),
+      z,
+    )
+    is Ok(cmax) else {
+    fail("expected Ok")
+  }
+  assert_eq(
+    render_limit_clause(cmax, Sqlite),
+    Some("LIMIT 9223372036854775807"),
+  )
+
+  // take 0x10 / take (+5) / take $n
+  guard eval_take_clause(mk_take(None, Some(int_e("0x10"))), z) is Ok(chex) else {
+    fail("expected Ok")
+  }
+  assert_eq(render_limit_clause(chex, Generic), Some("LIMIT 16"))
+  let pos5 : @rq.Expr = { kind: Unary(Pos, int_e("5")), span: z, }
+  guard eval_take_clause(mk_take(None, Some(pos5)), z) is Ok(cpos) else {
+    fail("expected Ok")
+  }
+  assert_eq(render_limit_clause(cpos, Generic), Some("LIMIT 5"))
+  let param_n : @rq.Expr = { kind: Param("limit_n"), span: z, }
+  guard eval_take_clause(mk_take(None, Some(param_n)), z) is Ok(cparam) else {
+    fail("expected Ok")
+  }
+  assert_eq(render_limit_clause(cparam, Sqlite), Some("LIMIT $limit_n"))
+
+  // Invalid bounds
+  guard eval_take_clause(mk_take(None, None), z) is Err(e_open) else {
+    fail("expected Err")
+  }
+  assert_eq(e_open.code, InvalidTakeRange)
+  guard eval_take_clause(mk_take(Some(int_e("0")), Some(int_e("5"))), z)
+    is Err(e_zero) else {
+    fail("expected Err")
+  }
+  assert_eq(e_zero.code, InvalidTakeRange)
+  guard eval_take_clause(mk_take(Some(int_e("5")), Some(int_e("3"))), z)
+    is Err(e_rev) else {
+    fail("expected Err")
+  }
+  assert_eq(e_rev.code, InvalidTakeRange)
+  let neg_min : @rq.Expr = {
+    kind: Unary(Neg, int_e("9223372036854775808")),
+    span: z,
+  }
+  guard eval_take_clause(mk_take(None, Some(neg_min)), z) is Err(e_min) else {
+    fail("expected Err")
+  }
+  assert_eq(e_min.code, InvalidTakeRange)
+
+  // NB2: `-(-9223372036854775808)` must not wrap around to INT64_MIN
+  let double_neg_min : @rq.Expr = { kind: Unary(Neg, neg_min), span: z, }
+  assert_eq(eval_const_int64(double_neg_min), None)
+}
+
+///|
+test "collect_expr_cids recursively traverses Case, SString, FString, Array, and Range" {
+  let z = @syntax.Span::empty(0)
+  let c = fn(id : Int32) -> @rq.Expr { { kind: ColumnRef(id), span: z, } }
+  let expr : @rq.Expr = {
+    kind: Case(
+      [
+        (
+          {
+            kind: BuiltinCall("std.in", [
+              c(1),
+              { kind: Range(Some(c(2)), Some(c(3))), span: z, },
+            ]),
+            span: z,
+          },
+          { kind: FString([Literal("v="), Expr(c(4), None)]), span: z, },
+        ),
+        (
+          {
+            kind: BuiltinCall("std.in", [
+              c(5),
+              { kind: Array([c(6), c(7)]), span: z, },
+            ]),
+            span: z,
+          },
+          {
+            kind: SString([
+              Literal("COALESCE("),
+              Expr(c(8), None),
+              Literal(", 0)"),
+            ]),
+            span: z,
+          },
+        ),
+      ],
+      Some({ kind: Cast(c(9), "text"), span: z, }),
+    ),
+    span: z,
+  }
+  let out : Array[Int32] = []
+  let seen : Map[Int32, Bool] = Map([])
+  collect_expr_cids(expr, out, seen)
+  assert_eq(out, [1, 2, 3, 4, 5, 6, 7, 8, 9])
+}

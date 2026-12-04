@@ -2,4 +2,5 @@ import {
   "YKDshaxing/moonprql/syntax",
   "YKDshaxing/moonprql/rq",
   "YKDshaxing/moonprql/semantic",
+  "YKDshaxing/moonprql/sql",
 }

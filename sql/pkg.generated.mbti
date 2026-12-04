@@ -1,0 +1,63 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "YKDshaxing/moonprql/sql"
+
+import {
+  "YKDshaxing/moonprql/rq",
+  "YKDshaxing/moonprql/syntax",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn compile_query(@rq.Query, options? : CompileOptions) -> Result[String, SqlError]
+
+pub fn implemented_dialects() -> Array[String]
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct CompileOptions {
+  target : Dialect?
+  format : Bool
+  signature_comment : Bool
+  limits : @rq.CompileLimits
+}
+pub fn CompileOptions::default() -> Self
+pub fn CompileOptions::for_dialect(Dialect) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Dialect {
+  Generic
+  Sqlite
+}
+pub fn Dialect::as_str(Self) -> String
+pub fn Dialect::from_target(String) -> Result[Self, SqlError]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SqlError {
+  code : SqlErrorCode
+  message : String
+  span : @syntax.Span
+  hint : String?
+}
+pub fn SqlError::new(SqlErrorCode, String, @syntax.Span, hint? : String) -> Self
+pub fn SqlError::render(Self, String) -> String
+pub fn SqlError::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SqlErrorCode {
+  UnsupportedDialect
+  UnsupportedTransform
+  UnsupportedExpression
+  UnsupportedFeature
+  CteLimitExceeded
+  OutputTooLarge
+  InvalidIr
+  InvalidTakeRange
+  InvalidIdentifier
+}
+pub fn SqlErrorCode::as_str(Self) -> String
+
+// Type aliases
+
+// Traits
