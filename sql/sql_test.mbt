@@ -256,7 +256,8 @@ test "Anchor CTE (B1): TableDecl let/into dedup, shadowing, and anonymous column
     #|  table_0
   assert_eq(compile_prql_ok(dedup_src), dedup_expected)
 
-  // 2. Shadowing `let` with CLOSED outer consumer -> CTE uses `_expr_0`, outer restores `AS salary`
+  // 2. Shadowing `let` with CLOSED outer consumer -> safely inlines `t` into a closed CTE
+  //    (ZERO `*`, ZERO `_expr_0` collision with any unreferenced base `_expr_0` column)
   let shadowed_closed_src =
     #|let t = (from employees | derive { salary = salary * 1.1 })
     #|from t
@@ -265,18 +266,18 @@ test "Anchor CTE (B1): TableDecl let/into dedup, shadowing, and anonymous column
   let shadowed_closed_expected =
     #|WITH table_0 AS (
     #|  SELECT
-    #|    *,
-    #|    salary * 1.1 AS _expr_0
+    #|    name,
+    #|    salary * 1.1 AS salary
     #|  FROM
     #|    employees
     #|)
     #|SELECT
     #|  name,
-    #|  _expr_0 AS salary
+    #|  salary
     #|FROM
     #|  table_0
     #|WHERE
-    #|  _expr_0 > 105000
+    #|  salary > 105000
   assert_eq(compile_prql_ok(shadowed_closed_src), shadowed_closed_expected)
 
   // 3. Shadowing `let` with OPEN `*` outer consumer -> safely inlines `t` without `_expr_0` leak
@@ -776,13 +777,15 @@ test "std.* argument reordering and Generic vs SQLite dialect matrix" {
   assert_true(sq.contains("REPLACE(name, 'a', 'b') AS rep"))
   assert_true(sq.contains("SUBSTR(name, 2, 4) AS ext"))
   assert_true(sq.contains("INSTR(name, 'sub') > 0 AS ct"))
-  assert_true(sq.contains("SUBSTR(name, 1, LENGTH('pre')) = 'pre' AS sw"))
+  assert_true(sq.contains("INSTR(name, 'pre') = 1 AS sw"))
   assert_true(
-    sq.contains("LENGTH(name) >= 3 AND SUBSTR(name, -3) = 'suf' AS ew_lit"),
+    sq.contains(
+      "SUBSTR(CAST('a' || name AS BLOB), -3) = CAST('suf' AS BLOB) AS ew_lit",
+    ),
   )
   assert_true(
     sq.contains(
-      "LENGTH(name) >= LENGTH(suf_col) AND SUBSTR(name, LENGTH(name) - LENGTH(suf_col) + 1, LENGTH(suf_col)) = suf_col AS ew_dyn",
+      "LENGTH(CAST(name AS BLOB)) >= LENGTH(CAST(suf_col AS BLOB)) AND SUBSTR(CAST('x' || name AS BLOB), LENGTH(CAST(name AS BLOB)) - LENGTH(CAST(suf_col AS BLOB)) + 2) = CAST(suf_col AS BLOB) AS ew_dyn",
     ),
   )
   assert_true(sq.contains("STRFTIME('%Y-%m-%d', created_at) AS dt"))
@@ -1475,7 +1478,9 @@ test "Stage-2 regression (B4 & NB1): chained let wildcard dedup, _expr_0 collisi
     #|  table_1
   assert_eq(compile_prql_ok(chained_dedup_src), chained_dedup_expected)
 
-  // 2. Base table containing real column `_expr_0` -> synthesized alias skips `_expr_0` to `_expr_1`
+  // 2. Base table containing real column `_expr_0`:
+  //    - Closed consumer of open-`*` `let` inlines cleanly without `*` or `_expr_0` collision
+  //    - Anonymous column in materialized `let` skips real `_expr_0` to `_expr_1`
   let expr0_src =
     #|let t = (from employees | derive { salary = salary * 1.1 })
     #|from t
@@ -1483,21 +1488,35 @@ test "Stage-2 regression (B4 & NB1): chained let wildcard dedup, _expr_0 collisi
     #|select { _expr_0, salary }
   let expr0_sql = compile_prql_ok(expr0_src)
   let expr0_expected =
+    #|SELECT
+    #|  _expr_0,
+    #|  salary * 1.1 AS salary
+    #|FROM
+    #|  employees
+    #|WHERE
+    #|  _expr_0 > 10
+  assert_eq(expr0_sql, expr0_expected)
+
+  let expr0_anon_src =
+    #|let t = (from employees | select { _expr_0, salary * 1.1 })
+    #|from t
+    #|filter _expr_0 > 10
+  let expr0_anon_expected =
     #|WITH table_0 AS (
     #|  SELECT
-    #|    *,
+    #|    _expr_0,
     #|    salary * 1.1 AS _expr_1
     #|  FROM
     #|    employees
     #|)
     #|SELECT
     #|  _expr_0,
-    #|  _expr_1 AS salary
+    #|  _expr_1
     #|FROM
     #|  table_0
     #|WHERE
     #|  _expr_0 > 10
-  assert_eq(expr0_sql, expr0_expected)
+  assert_eq(compile_prql_ok(expr0_anon_src), expr0_anon_expected)
 
   // 3. NB1: `Filter` inside `let` references shadowed column `salary` before `derive { salary = 999 }`
   let filter_shadow_src =
@@ -3447,15 +3466,11 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
   assert_true(rec2_dep_closed.has_prefix("WITH table_0 AS ("))
   assert_true(rec2_dep_closed.contains("diff * 2 AS diff2"))
 
-  // Open `*` referencing named window stays in same stage (no CTE)
-  let rec2_named_open = compile_prql_ok(
+  // Open `*` referencing named window splits CTE to avoid duplicate window evaluation
+  // and rejects unknown-schema open `*` materialization with UnsupportedFeature.
+  let _ = compile_prql_err(
     "from e | window sort:id (derive { r = row_number this }) | derive { r2 = r + r }",
-  )
-  assert_true(!rec2_named_open.contains("WITH "))
-  assert_true(
-    rec2_named_open.contains(
-      "ROW_NUMBER() OVER (ORDER BY id) + ROW_NUMBER() OVER (ORDER BY id) AS r2",
-    ),
+    UnsupportedFeature,
   )
 
   // 5. Nested windows (named -> window, anonymous `sum (lag 1 salary)`, and window sort/partition depending on window)
@@ -3584,113 +3599,57 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
 }
 
 ///|
-test "Commit 5: B3 open-wildcard window CTE boundaries (non-shadowing, anonymous, shadowing, dropped/overwritten, multi-stage, let)" {
-  // 1a. Named non-shadowing window + filter -> single CTE, ZERO duplicate `r`
-  let ok_open_1 = compile_prql_ok(
+test "Commit 5: B3 open-wildcard window CTE boundaries (sound unknown-schema rejection, closed literal/select ok, cross-let anti-leak)" {
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let dialects : Array[@sql.CompileOptions] = [gen_opts, sq_opts]
+
+  // 1. Single-SELECT open `*` window requiring NO CTE split still succeeds directly
+  let ok_open_single = compile_prql_ok(
+    "from employees | window partition:dept sort:{-salary, id} (derive { r = row_number this })",
+  )
+  assert_eq(
+    ok_open_single, "SELECT\n  *,\n  ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS r\nFROM\n  employees",
+  )
+
+  // 2. ANY CTE split with live window computations while `*` remains open on an unknown-schema
+  //    table (`ExternRef`/`SString`) is explicitly rejected (`UnsupportedFeature`) to prevent
+  //    unreferenced base-column collisions (e.g. SQLite `employees(id, r)` -> `r, r:1`),
+  //    silent column reordering, duplicate evaluation, or dropped-column leakage.
+  let open_cte_rejected : Array[String] = [
     "from employees | window partition:dept sort:{-salary, id} (derive { r = row_number this }) | filter r <= 2",
-  )
-  let ok_open_1_expected =
-    #|WITH table_0 AS (
-    #|  SELECT
-    #|    *,
-    #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS r
-    #|  FROM
-    #|    employees
-    #|)
-    #|SELECT
-    #|  *
-    #|FROM
-    #|  table_0
-    #|WHERE
-    #|  r <= 2
-  assert_eq(ok_open_1, ok_open_1_expected)
-
-  // 1b. Named compound window (`diff = salary - (lag 1 salary)`) + filter under open `*`
-  let ok_open_2 = compile_prql_ok(
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 1",
+    "from employees | window sort:id (derive { r = row_number this }) | filter id <= 1",
     "from employees | window sort:id (derive { diff = salary - (lag 1 salary) }) | filter diff > 0",
-  )
-  let ok_open_2_expected =
-    #|WITH table_0 AS (
-    #|  SELECT
-    #|    *,
-    #|    salary - LAG(salary, 1) OVER (ORDER BY id) AS diff
-    #|  FROM
-    #|    employees
-    #|)
-    #|SELECT
-    #|  *
-    #|FROM
-    #|  table_0
-    #|WHERE
-    #|  diff > 0
-  assert_eq(ok_open_2, ok_open_2_expected)
-
-  // 1c. Named nested window under open `*` -> ZERO duplicate `s`
-  let ok_open_nested = compile_prql_ok(
     "from employees | window sort:id (derive { s = sum salary }) | window sort:id (derive { prev_s = lag 1 s })",
-  )
-  let ok_open_nested_expected =
-    #|WITH table_0 AS (
-    #|  SELECT
-    #|    *,
-    #|    SUM(salary) OVER (ORDER BY id) AS s
-    #|  FROM
-    #|    employees
-    #|)
-    #|SELECT
-    #|  *,
-    #|  LAG(s, 1) OVER (ORDER BY id) AS prev_s
-    #|FROM
-    #|  table_0
-  assert_eq(ok_open_nested, ok_open_nested_expected)
-
-  // 1d. Two-stage open `*` non-shadowing succeeds; two-stage shadowing (`r` then `r`) rejected
-  let ok_two_stage = compile_prql_ok(
     "from employees | window sort:id (derive { r = row_number this }) | filter r <= 5 | window sort:id (derive { s = sum salary }) | filter s > 100",
-  )
-  assert_true(ok_two_stage.contains("WITH table_0 AS ("))
-  assert_true(ok_two_stage.contains("table_1 AS ("))
-  assert_true(
-    ok_two_stage.has_suffix("SELECT\n  *\nFROM\n  table_1\nWHERE\n  s > 100"),
-  )
-
-  let _ = compile_prql_err(
-    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 5 | window sort:id (derive { r = sum salary }) | filter r > 100",
-    UnsupportedFeature,
-  )
-
-  // 1e. Multi-table JOIN with single open `*` + materialized window column succeeds (skip_cids in check_open_multi_table_split_safe)
-  let ok_join_open = compile_prql_ok(
     "from e=employees | join d=depts (e.dept_id == d.id) | window partition:e.dept_id sort:e.id (derive { r = sum d.budget }) | filter r > 0 | select { e.*, r }",
-  )
-  assert_true(
-    ok_join_open.contains(
-      "e.*,\n    SUM(d.budget) OVER (PARTITION BY e.dept_id ORDER BY e.id) AS r",
-    ),
-  )
-  assert_true(
-    ok_join_open.has_suffix("SELECT\n  *\nFROM\n  table_0\nWHERE\n  r > 0"),
-  )
-
-  // 2. Anonymous window requiring CTE under open `*` -> UnsupportedFeature
-  let _ = compile_prql_err(
-    "from employees | window sort:id (filter (row_number this) <= 2)",
-    UnsupportedFeature,
-  )
-  let _ = compile_prql_err(
-    "from employees | window sort:id (derive { nested = sum (lag 1 salary) })",
-    UnsupportedFeature,
-  )
-
-  // 3. Shadowing known base-table column (case-insensitive) under open `*` -> UnsupportedFeature (closed version succeeds)
-  let _ = compile_prql_err(
+    "from employees | window sort:id (filter (row_number this) <= 2)", "from employees | window sort:id (derive { nested = sum (lag 1 salary) })",
     "from employees | window sort:id (derive { salary = sum salary }) | filter salary > 100",
-    UnsupportedFeature,
-  )
-  let _ = compile_prql_err(
-    "from employees | window sort:id (derive { SALARY = sum salary }) | filter SALARY > 100",
-    UnsupportedFeature,
-  )
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select !{r}",
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | derive { r = r * 10 }",
+    "from employees | derive { a = salary * 2 } | window sort:id (derive { r = row_number this }) | filter r <= 2",
+    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select { r, employees.* }",
+    "from e=employees | window sort:e.id (derive { r = row_number this }) | join d=departments (e.dept_id == d.id) | select { e.*, d.dept_name, r }",
+    "from e=employees | window sort:e.id (derive { r = row_number this }) | join d=departments (e.dept_id == d.id) | select { e.*, r, d.dept_name }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | derive { copy = r } | filter id > 0",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | derive { copy = r }",
+    "from employees | window sort:id (derive { r = row_number this }) | sort { r }",
+    "let ranked = (from employees | window sort:id (derive { r = row_number this }) | filter r <= 5)\nfrom ranked | window sort:id (derive { s = row_number this }) | filter s <= 2 | select !{r}",
+    "let ranked = (from employees | window sort:id (derive { r = row_number this }) | filter r <= 5)\nfrom ranked | select !{r}",
+    "let ranked = (from employees | window sort:id (derive { r = row_number this }))\nfrom ranked | filter r <= 2",
+    "let ranked = (from employees | window sort:id (derive { r = row_number this }))\nfrom ranked | filter id <= 2",
+    "let ranked = (from employees | window sort:id (derive { r = row_number this }))\nfrom d=departments | join r=ranked (d.id == r.id) | select { d.name, r.r }",
+    "let d_extra = (from departments | derive { tag = \"x\" })\nfrom e=employees | join r=d_extra (e.dept_id == r.id) | select !{r.tag}",
+  ]
+  for opts in dialects {
+    for src in open_cte_rejected {
+      let _ = compile_prql_err(src, UnsupportedFeature, options=opts)
+    }
+  }
+
+  // 3. Closed-schema equivalents (explicit `select`, inline literal table, closed consumer of `let`)
+  //    all compile cleanly without `*` in window CTEs.
   let closed_shadow = compile_prql_ok(
     "from employees | window sort:id (derive { salary = sum salary }) | filter salary > 100 | select { id, salary }",
   )
@@ -3698,168 +3657,61 @@ test "Commit 5: B3 open-wildcard window CTE boundaries (non-shadowing, anonymous
     closed_shadow.contains("SUM(salary) OVER (ORDER BY id) AS salary"),
   )
   assert_true(closed_shadow.contains("WHERE\n  salary > 100"))
+  assert_true(!closed_shadow.contains("*"))
 
-  // 4. Dropped (`select !{r}`) or overwritten (`derive { r = r * 10 }`) window column downstream under open `*` -> UnsupportedFeature
-  let _ = compile_prql_err(
-    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select !{r}",
-    UnsupportedFeature,
+  // Closed inline literal table (known schema, no wildcard) with shadowed `r` works cleanly!
+  let lit_win = compile_prql_ok(
+    "from [{id = 1, r = 99}, {id = 2, r = 0}] | window sort:id (derive { r = row_number this }) | filter r <= 1",
+    options=sq_opts,
   )
-  let _ = compile_prql_err(
-    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | derive { r = r * 10 }",
-    UnsupportedFeature,
-  )
-  let _ = compile_prql_err(
-    "from employees | window sort:id (derive { s = sum salary }) | window sort:id (derive { s = lag 1 s })",
-    UnsupportedFeature,
-  )
+  assert_true(lit_win.contains("ROW_NUMBER() OVER (ORDER BY id) AS r"))
+  assert_true(lit_win.contains("WHERE\n  r <= 1"))
+  assert_true(!lit_win.contains("*"))
 
-  // 5. B2: `let` table with `window` referenced by open consumer (inlined + remapped cleanly)
-  let let_win_src =
-    #|let ranked = (
-    #|  from employees
-    #|  window sort:id (derive { r = row_number this })
+  // Closed consumer of open-`*` `let` with window + filter inlines cleanly into a closed CTE
+  let let_closed_win = compile_prql_ok(
+    "let ranked = (from employees | window sort:id (derive { r = row_number this }) | filter r <= 5)\nfrom ranked | select { id, r }",
+    options=sq_opts,
+  )
+  let let_closed_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    ROW_NUMBER() OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    employees
     #|)
-    #|from ranked
-    #|filter r <= 2
+    #|SELECT
+    #|  id,
+    #|  r
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  r <= 5
+  assert_eq(let_closed_win, let_closed_expected)
+
+  // No-filter `let` with window or plain derive + `select !{r}` inlines and drops `r` cleanly (ZERO leak!)
+  let let_drop_win = compile_prql_ok(
+    "let ranked = (from employees | window sort:id (derive { r = row_number this }))\nfrom ranked | select !{r}",
+    options=sq_opts,
+  )
+  assert_eq(let_drop_win, "SELECT\n  *\nFROM\n  employees")
+
+  let let_drop_derive = compile_prql_ok(
+    "let derived = (from employees | derive { extra = salary * 2 })\nfrom derived | select !{extra}",
+    options=sq_opts,
+  )
+  assert_eq(let_drop_derive, "SELECT\n  *\nFROM\n  employees")
+
+  let let_reorder_derive = compile_prql_ok(
+    "let derived = (from employees | derive { extra = salary * 2 })\nfrom derived | select { extra, derived.* }",
+    options=sq_opts,
+  )
   assert_eq(
-    compile_prql_ok(let_win_src),
-    "WITH table_0 AS (\n  SELECT\n    *,\n    ROW_NUMBER() OVER (ORDER BY id) AS r\n  FROM\n    employees\n)\nSELECT\n  *\nFROM\n  table_0\nWHERE\n  r <= 2",
-  )
-  // `let` table with `window` shadowing base column under open consumer -> rejected
-  let let_win_shadow =
-    #|let ranked = (
-    #|  from employees
-    #|  window sort:id (derive { salary = sum salary })
-    #|)
-    #|from ranked
-    #|filter salary > 100
-  let _ = compile_prql_err(let_win_shadow, UnsupportedFeature)
-
-  // 6. B3 column-order preservation & anti-reordering regressions (#53/#54)
-  // 6a. Repro 1: preceding non-shadowing `derive { a = salary * 2 }` promoted into CTE to preserve exact `[*, a, r]` order
-  let ord_repro1_src =
-    #|from employees
-    #|derive { a = salary * 2 }
-    #|window sort:id (derive { r = row_number this })
-    #|filter r <= 2
-  let ord_repro1_expected =
-    #|WITH table_0 AS (
-    #|  SELECT
-    #|    *,
-    #|    salary * 2 AS a,
-    #|    ROW_NUMBER() OVER (ORDER BY id) AS r
-    #|  FROM
-    #|    employees
-    #|)
-    #|SELECT
-    #|  *
-    #|FROM
-    #|  table_0
-    #|WHERE
-    #|  r <= 2
-  for
-    opts in [
-      @sql.CompileOptions::for_dialect(Generic),
-      @sql.CompileOptions::for_dialect(Sqlite),
-    ] {
-    assert_eq(
-      compile_prql_ok(ord_repro1_src, options=opts),
-      ord_repro1_expected,
-    )
-  }
-
-  // 6b. Repro 1 shadowing variant: preceding `derive { salary = salary * 2 }` conflicts with base `salary` -> UnsupportedFeature
-  let _ = compile_prql_err(
-    "from employees | derive { salary = salary * 2 } | window sort:id (derive { r = row_number this }) | filter r <= 2",
-    UnsupportedFeature,
+    let_reorder_derive, "SELECT\n  salary * 2 AS extra,\n  *,\n  salary * 2 AS extra\nFROM\n  employees",
   )
 
-  // 6c. Repro 2: window column placed before `*` (`select { r, employees.* }`) -> UnsupportedFeature
-  let _ = compile_prql_err(
-    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select { r, employees.* }",
-    UnsupportedFeature,
-  )
-
-  // 6d. Repro 3: downstream JOIN column interleaved between `e.*` and `r` (`select { e.*, d.dept_name, r }`) -> UnsupportedFeature,
-  //     whereas non-interleaved `[e.*, r, d.dept_name]` preserves exact order cleanly
-  let _ = compile_prql_err(
-    "from e=employees | window sort:e.id (derive { r = row_number this }) | join d=departments (e.dept_id == d.id) | select { e.*, d.dept_name, r }",
-    UnsupportedFeature,
-  )
-  let ok_join_order = compile_prql_ok(
-    "from e=employees | window sort:e.id (derive { r = row_number this }) | join d=departments (e.dept_id == d.id) | select { e.*, r, d.dept_name }",
-  )
-  let ok_join_order_expected =
-    #|WITH table_0 AS (
-    #|  SELECT
-    #|    *,
-    #|    ROW_NUMBER() OVER (ORDER BY id) AS r
-    #|  FROM
-    #|    employees AS e
-    #|)
-    #|SELECT
-    #|  table_0.*,
-    #|  d.dept_name
-    #|FROM
-    #|  table_0
-    #|  INNER JOIN departments AS d ON table_0.dept_id = d.id
-  assert_eq(ok_join_order, ok_join_order_expected)
-
-  // 6e. Multi-stage open `*` `[*, r1, a, r2]` preserves exact order across 2 CTEs
-  let ord_multistage_src =
-    #|from employees
-    #|window sort:id (derive { r1 = row_number this })
-    #|filter r1 <= 5
-    #|derive { a = salary * 2 }
-    #|window sort:id (derive { r2 = sum salary })
-    #|filter r2 > 100
-  let ord_multistage_expected =
-    #|WITH table_0 AS (
-    #|  SELECT
-    #|    *,
-    #|    ROW_NUMBER() OVER (ORDER BY id) AS r1
-    #|  FROM
-    #|    employees
-    #|),
-    #|table_1 AS (
-    #|  SELECT
-    #|    *,
-    #|    salary * 2 AS a,
-    #|    SUM(salary) OVER (ORDER BY id) AS r2
-    #|  FROM
-    #|    table_0
-    #|  WHERE
-    #|    r1 <= 5
-    #|)
-    #|SELECT
-    #|  *
-    #|FROM
-    #|  table_1
-    #|WHERE
-    #|  r2 > 100
-  assert_eq(compile_prql_ok(ord_multistage_src), ord_multistage_expected)
-
-  // 6f. Interleaving prior-baked `r1` after new `r2` (`[*, r2, r1]`) -> UnsupportedFeature
-  let _ = compile_prql_err(
-    "from employees | window sort:id (derive { r1 = row_number this }) | filter r1 <= 5 | window sort:id (derive { r2 = sum salary }) | filter r2 > 100 | select { employees.*, r2, r1 }",
-    UnsupportedFeature,
-  )
-
-  // 6g. Duplicate window column: PRQL `select { employees.*, r, r }` rejected at semantic (`DuplicateColumn`);
-  //     hand-constructed RQ `Select([wc, r, r])` & `Select([wc, wc, r])` rejected by SQL B3 (`UnsupportedFeature`);
-  //     whereas `select { employees.*, r, r2 = r }` succeeds preserving `[*, r, r2]` order.
-  assert_semantic_err(
-    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select { employees.*, r, r }",
-    DuplicateColumn,
-  )
-  let ok_alias_r2 = compile_prql_ok(
-    "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select { employees.*, r, r2 = r }",
-  )
-  assert_true(
-    ok_alias_r2.has_suffix(
-      "SELECT\n  *,\n  r AS r2\nFROM\n  table_0\nWHERE\n  r <= 2",
-    ),
-  )
+  // Hand-constructed duplicate `cid` in open-`*` Select with window -> UnsupportedFeature
   let z = @syntax.Span::empty(0)
   let t0 : @rq.TableDecl = {
     id: 0,
@@ -3923,6 +3775,448 @@ test "Commit 5: B3 open-wildcard window CTE boundaries (non-shadowing, anonymous
     )
   }
   assert_eq(e_dupwc.code, UnsupportedFeature)
+}
+
+///|
+test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" {
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+
+  // Blocking #3: closed reuse of volatile named window evaluates `OVER (...)` strictly ONCE
+  let copy_closed = compile_prql_ok(
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | derive { copy = r } | filter id > 0 | select { id, r, copy }",
+    options=sq_opts,
+  )
+  let copy_closed_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    LAG(tick(), 0) OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  id,
+    #|  r,
+    #|  r AS copy
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  id > 0
+  assert_eq(copy_closed, copy_closed_expected)
+
+  // Blocking #3: chained reuse of anonymous window wrapper (`x = (lag 0 s"tick()") + 1`, `copy = x`)
+  let _ = compile_prql_err(
+    "from employees | window sort:id (derive { x = (lag 0 s\"tick()\") + 1 }) | derive { copy = x }",
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+  let chained_closed = compile_prql_ok(
+    "from employees | window sort:id (derive { x = (lag 0 s\"tick()\") + 1 }) | derive { copy = x } | select { id, x, copy }",
+    options=sq_opts,
+  )
+  assert_true(chained_closed.has_prefix("WITH table_0 AS ("))
+  assert_true(chained_closed.contains("x AS copy"))
+
+  // Blocking #3: multi-table JOIN + window + `sort { r }` splits CTE so `OVER` is not duplicated in ORDER BY
+  let join_sort_win = compile_prql_ok(
+    "from e=employees | join d=depts (e.dept_id == d.id) | window sort:e.id (derive { r = lag 0 s\"tick()\" }) | sort { r } | select { e.id, r }",
+    options=sq_opts,
+  )
+  assert_true(join_sort_win.has_prefix("WITH table_0 AS ("))
+  assert_true(join_sort_win.has_suffix("ORDER BY\n  r"))
+
+  // Blocking #4: dead/unselected invalid windows MUST produce identical diagnostics as selected ones
+  let bad_windows : Array[(String, @sql.CompileOptions, @sql.SqlErrorCode)] = [
+    (
+      "from e | window sort:id (derive { r = rank salary })",
+      gen_opts,
+      UnsupportedFeature,
+    ),
+    (
+      "from e | window sort:id (derive { r = rank salary })",
+      sq_opts,
+      UnsupportedFeature,
+    ),
+    (
+      "from e | window sort:id rows:-1.5..0 (derive { r = sum salary })",
+      gen_opts,
+      UnsupportedFeature,
+    ),
+    (
+      "from e | window sort:id rows:-1.5..0 (derive { r = sum salary })",
+      sq_opts,
+      UnsupportedFeature,
+    ),
+    (
+      "from e | window sort:id (derive { r = stddev salary })",
+      sq_opts,
+      UnsupportedFeature,
+    ),
+    (
+      "from e | window sort:id (derive { r = lag (-1) salary })",
+      sq_opts,
+      UnsupportedFeature,
+    ),
+    (
+      "from e | window sort:{a, b} range:-10..0 (derive { r = sum salary })",
+      sq_opts,
+      UnsupportedFeature,
+    ),
+    (
+      "from e | window sort:id (derive { r = sum (math.floor salary) })",
+      sq_opts,
+      UnsupportedFeature,
+    ),
+  ]
+  for entry in bad_windows {
+    let (prefix, opts, expected_code) = entry
+    let _ = compile_prql_err(
+      prefix + " | select { r }",
+      expected_code,
+      options=opts,
+    )
+    let _ = compile_prql_err(
+      prefix + " | select { id }",
+      expected_code,
+      options=opts,
+    )
+  }
+  // Dead invalid window inside `let` dropped by `select !{r}` is still rejected!
+  let _ = compile_prql_err(
+    "let bad = (from e | window sort:id (derive { r = rank salary }))\nfrom bad | select !{r}",
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+  // Valid dead window on Generic (`stddev`) still succeeds
+  assert_eq(
+    compile_prql_ok(
+      "from e | window sort:id (derive { r = stddev salary }) | select { id }",
+      options=gen_opts,
+    ),
+    "SELECT\n  id\nFROM\n  e",
+  )
+
+  // Blocking #5: SQLite partitioned `take $n` emits CTE `LIMIT` integer guard + `CAST($n + 0 AS INTEGER)`,
+  //              while Generic keeps `_expr_0 <= $n`
+  let ptake_param_src = "from e | group dept (sort id | take $n) | select { id }"
+  let ptake_param_sq = compile_prql_ok(ptake_param_src, options=sq_opts)
+  let ptake_param_sq_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id) AS _expr_0
+    #|  FROM
+    #|    e
+    #|  LIMIT CASE WHEN (SELECT 1 FROM (SELECT 1 LIMIT $n)) IS NOT NULL THEN -1 ELSE 0 END
+    #|)
+    #|SELECT
+    #|  id
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  _expr_0 <= CAST($n + 0 AS INTEGER)
+  assert_eq(ptake_param_sq, ptake_param_sq_expected)
+  let ptake_param_gen = compile_prql_ok(ptake_param_src, options=gen_opts)
+  assert_true(ptake_param_gen.contains("WHERE\n  _expr_0 <= $n"))
+  assert_true(!ptake_param_gen.contains("LIMIT CASE"))
+
+  // Non-blocking #1: huge literal (5,200 bytes) in window & aggregate `count` with `max_output_bytes: 512` succeeds
+  let big_buf = StringBuilder()
+  for _ in 0..<5200 {
+    big_buf.write_char('a')
+  }
+  let big_lit = big_buf.to_string()
+  let tight_512_sq : @sql.CompileOptions = {
+    ..sq_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 512, },
+  }
+  let tight_512_gen : @sql.CompileOptions = {
+    ..gen_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: 512, },
+  }
+  let win_big_count = "from e | window partition:dept (derive { c = count \"\{big_lit}\" }) | select { c }"
+  let agg_big_count = "from e | aggregate { c = count \"\{big_lit}\" }"
+  for opts in [tight_512_gen, tight_512_sq] {
+    assert_eq(
+      compile_prql_ok(win_big_count, options=opts),
+      "SELECT\n  COUNT(*) OVER (PARTITION BY dept) AS c\nFROM\n  e",
+    )
+    assert_eq(
+      compile_prql_ok(agg_big_count, options=opts),
+      "SELECT\n  COUNT(*) AS c\nFROM\n  e",
+    )
+  }
+
+  // Non-blocking #2: partitioned `take 1..` (`NoOp`) after a window consumes ZERO CTEs (`max_cte_count: 0`),
+  //                  while invalid `sort (math.floor salary) | take 1..` still fails on SQLite
+  let lim0_sq : @sql.CompileOptions = {
+    ..sq_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 0, },
+  }
+  let noop_after_win = compile_prql_ok(
+    "from e | window sort:id (derive { r = row_number this }) | group dept (sort id | take 1..) | select { id, r }",
+    options=lim0_sq,
+  )
+  assert_eq(
+    noop_after_win, "SELECT\n  id,\n  ROW_NUMBER() OVER (ORDER BY id) AS r\nFROM\n  e",
+  )
+  let noop_by_win_col = compile_prql_ok(
+    "from e | window sort:id (derive { r = row_number this }) | group r (sort id | take 1..) | select { id, r }",
+    options=lim0_sq,
+  )
+  assert_eq(
+    noop_by_win_col, "SELECT\n  id,\n  ROW_NUMBER() OVER (ORDER BY id) AS r\nFROM\n  e",
+  )
+  let _ = compile_prql_err(
+    "from e | window sort:id (derive { r = row_number this }) | group dept (sort (math.floor salary) | take 1..) | select { id, r }",
+    UnsupportedFeature,
+    options=lim0_sq,
+  )
+
+  // --- Round-2 Codex Blocking Regressions (R2-#1 through R2-#6) ---
+
+  // R2-#1: Open intermediate `Select([*, r])` followed by closed downstream `Filter(r <= 1) -> Select([id, r])`
+  //        MUST emit a closed CTE (NO `*`, NO `_expr_0` collision with base `e(id, _expr_0)`!)
+  let z = @syntax.Span::empty(0)
+  let t0 : @rq.TableDecl = {
+    id: 0,
+    name: Some("e"),
+    relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let tref0 : @rq.TableRef = {
+    id: 0,
+    source: 0,
+    columns: [(Wildcard, 0), (Single(Some("id")), 1)],
+    name: Some("e"),
+  }
+  let rn_expr : @rq.Expr = { kind: BuiltinCall("std.row_number", []), span: z, }
+  let q_r2_1 : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      { id: 2, name: Some("r"), origin: Computed(rn_expr, Windowed), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Compute({
+          id: 2,
+          expr: rn_expr,
+          window: Some({
+            frame: None,
+            partition: [],
+            sort: [{ direction: Asc, column: 1, }],
+          }),
+          is_aggregation: false,
+          name: Some("r"),
+          span: z,
+        }),
+        Select([0, 2]),
+        Filter({
+          kind: Binary(Lte, { kind: ColumnRef(2), span: z, }, {
+            kind: Literal(Int("1")),
+            span: z,
+          }),
+          span: z,
+        }),
+        Select([1, 2]),
+      ]),
+      columns: [Single(Some("id")), Single(Some("r"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_r2_1, options=sq_opts) is Ok(r2_1_sql) else {
+    fail("expected R2-#1 open intermediate -> closed downstream to compile")
+  }
+  let r2_1_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    ROW_NUMBER() OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    e
+    #|)
+    #|SELECT
+    #|  id,
+    #|  r
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  r <= 1
+  assert_eq(r2_1_sql, r2_1_expected)
+  assert_true(!r2_1_sql.contains("*"))
+  assert_true(!r2_1_sql.contains("_expr_0"))
+
+  // R2-#2: `table_decl_has_window` traverses `JOIN` right tables -> `from mixed` inlines cleanly
+  //        (ZERO `b.*`, ZERO `_expr_0` collision), and `mixed` as `JOIN` right table is rejected.
+  let r2_2_from_src =
+    #|let ranked = (from e | window sort:id (derive { r = row_number this }) | select {id, r})
+    #|let mixed = (from b=base | join k=ranked (b.id == k.id) | select {b.*, tag = k.r})
+    #|from mixed | filter tag <= 1 | select {id, tag}
+  let r2_2_sql = compile_prql_ok(r2_2_from_src, options=sq_opts)
+  assert_true(!r2_2_sql.contains("b.*"))
+  assert_true(!r2_2_sql.contains("_expr_0"))
+  assert_true(r2_2_sql.contains("WHERE\n  tag <= 1"))
+
+  let r2_2_join_rhs_src =
+    #|let ranked = (from e | window sort:id (derive { r = row_number this }) | select {id, r})
+    #|let mixed = (from b=base | join k=ranked (b.id == k.id) | select {b.*, tag = k.r})
+    #|from o=other | join m=mixed (o.id == m.id) | filter m.tag <= 1 | select {o.id, m.tag}
+  let _ = compile_prql_err(
+    r2_2_join_rhs_src,
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+
+  // R2-#3: SQLite single-table closed `ORDER BY <window_alias>` when window is ALSO projected
+  //        splits a CTE so SQLite does not call volatile `tick()` twice per row;
+  //        whereas sort-only (`select { id }`) keeps single-SELECT without spurious CTE.
+  let r2_3_proj_sort = compile_prql_ok(
+    "from e | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | select { id, r }",
+    options=sq_opts,
+  )
+  let r2_3_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    LAG(tick(), 0) OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    e
+    #|)
+    #|SELECT
+    #|  id,
+    #|  r
+    #|FROM
+    #|  table_0
+    #|ORDER BY
+    #|  r
+  assert_eq(r2_3_proj_sort, r2_3_expected)
+  let r2_3_proj_sort_take = compile_prql_ok(
+    "from e | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | select { id, r }",
+    options=sq_opts,
+  )
+  assert_true(r2_3_proj_sort_take.has_prefix("WITH table_0 AS ("))
+  assert_true(r2_3_proj_sort_take.has_suffix("ORDER BY\n  r\nLIMIT 2"))
+  let r2_3_sort_only = compile_prql_ok(
+    "from e | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | select { id }",
+    options=sq_opts,
+  )
+  assert_true(!r2_3_sort_only.contains("WITH "))
+
+  // R2-#4: Hand-constructed `Select([w, x])` where anonymous window `w` is shared by `x = w + 1`
+  //        materializes `w` ONCE in `table_0` and computes `x = _expr_0 + 1` in outer SELECT.
+  let tick_lag_expr : @rq.Expr = {
+    kind: BuiltinCall("std.lag", [
+      { kind: Literal(Int("0")), span: z, },
+      { kind: SString([Literal("tick()")]), span: z, },
+    ]),
+    span: z,
+  }
+  let x_plus1_expr : @rq.Expr = {
+    kind: Binary(Add, { kind: ColumnRef(2), span: z, }, {
+      kind: Literal(Int("1")),
+      span: z,
+    }),
+    span: z,
+  }
+  let q_r2_4 : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t0],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      { id: 2, name: None, origin: Computed(tick_lag_expr, Windowed), span: z, },
+      {
+        id: 3,
+        name: Some("x"),
+        origin: Computed(x_plus1_expr, Derived),
+        span: z,
+      },
+    ],
+    relation: {
+      kind: Pipeline([
+        From(tref0),
+        Compute({
+          id: 2,
+          expr: tick_lag_expr,
+          window: Some({
+            frame: None,
+            partition: [],
+            sort: [{ direction: Asc, column: 1, }],
+          }),
+          is_aggregation: false,
+          name: None,
+          span: z,
+        }),
+        Compute({
+          id: 3,
+          expr: x_plus1_expr,
+          window: None,
+          is_aggregation: false,
+          name: Some("x"),
+          span: z,
+        }),
+        Select([2, 3]),
+      ]),
+      columns: [Single(None), Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_r2_4, options=sq_opts) is Ok(r2_4_sql) else {
+    fail("expected R2-#4 shared anonymous window query to compile")
+  }
+  let r2_4_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    LAG(tick(), 0) OVER (ORDER BY id) AS _expr_0
+    #|  FROM
+    #|    e
+    #|)
+    #|SELECT
+    #|  _expr_0,
+    #|  _expr_0 + 1 AS x
+    #|FROM
+    #|  table_0
+  assert_eq(r2_4_sql, r2_4_expected)
+
+  // R2-#5: Partitioned `take 1..` (`NoOp`) after `aggregate` MUST validate referenced
+  //        aggregates & post-agg derives in original aggregate scope on SQLite, while
+  //        valid aggregates still pass with `max_cte_count: 0`.
+  let _ = compile_prql_err(
+    "from e | group d (aggregate { a = stddev salary }) | group d (sort a | take 1..) | select { d }",
+    UnsupportedFeature,
+    options=lim0_sq,
+  )
+  let _ = compile_prql_err(
+    "from e | group d (aggregate { a = sum salary }) | derive { b = math.floor a } | group d (sort b | take 1..) | select { d }",
+    UnsupportedFeature,
+    options=lim0_sq,
+  )
+  assert_eq(
+    compile_prql_ok(
+      "from e | group d (aggregate { a = sum salary }) | group d (sort a | take 1..) | select { d }",
+      options=lim0_sq,
+    ),
+    "SELECT\n  d\nFROM\n  e\nGROUP BY\n  d",
+  )
+
+  // R2-#6: Multi-copy long literal inside `count` under tight `max_output_bytes: 512` succeeds
+  //        without inflating `max_output_bytes` or allocating copied SQL strings (see also wbtest
+  //        for shared-DAG `validate_only` check).
+  let r2_6_agg_src = "from e | aggregate { c = count f\"\{big_lit}\{big_lit}\" }"
+  assert_eq(
+    compile_prql_ok(r2_6_agg_src, options=tight_512_sq),
+    "SELECT\n  COUNT(*) AS c\nFROM\n  e",
+  )
+  let r2_6_win_src = "from e | window partition:dept (derive { c = count f\"\{big_lit}\{big_lit}\" }) | select { c }"
+  assert_eq(
+    compile_prql_ok(r2_6_win_src, options=tight_512_sq),
+    "SELECT\n  COUNT(*) OVER (PARTITION BY dept) AS c\nFROM\n  e",
+  )
 }
 
 ///|
@@ -4626,4 +4920,461 @@ test "Commit 5: negative diagnostics and hand-constructed RQ IR guardrails (B4 f
   }
   assert_eq(e_wdag.code, OutputTooLarge)
   assert_true(e_wdag.message.contains("inline node budget"))
+}
+
+///|
+fn count_substr(haystack : String, needle : String) -> Int32 {
+  let mut count : Int32 = 0
+  let mut rest = haystack[:]
+  while true {
+    match rest.find(needle[:]) {
+      Some(idx) => {
+        count += 1
+        rest = rest[idx + needle.length():]
+      }
+      None => break
+    }
+  }
+  count
+}
+
+///|
+test "Commit 5 Round-3 audit fixes (#1-#5 + Non-blocking): sort-take window guard, text starts/ends_with, mid-select shared anon window, SString MATERIALIZED, closed let-chain inline" {
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+
+  // --- Blocking #1: SQLite `sort <window> | take ... | <downstream>` evaluates window strictly ONCE ---
+  let b1_filter_sql = compile_prql_ok(
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | filter id > 0 | select { id }",
+    options=sq_opts,
+  )
+  let b1_filter_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    LAG(tick(), 0) OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    employees
+    #|),
+    #|table_1 AS (
+    #|  SELECT
+    #|    id,
+    #|    r
+    #|  FROM
+    #|    table_0
+    #|  ORDER BY
+    #|    r
+    #|  LIMIT 2
+    #|)
+    #|SELECT
+    #|  id
+    #|FROM
+    #|  table_1
+    #|WHERE
+    #|  id > 0
+    #|ORDER BY
+    #|  r
+  assert_eq(b1_filter_sql, b1_filter_expected)
+
+  let b1_downstream_cases : Array[String] = [
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | filter r <= 2 | select { id }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | select { id, x = r + 1 }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | derive { x = r + 1 } | select { id, x }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | aggregate { s = sum r }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | take 1 | select { id }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | sort id | select { id }",
+    "from e=employees | window sort:e.id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | join d=employees (==id) | select { e.id }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | window sort:id (derive { r2 = row_number this }) | select { id, r2 }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | group dept (sort id | take 1) | select { id }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort { id, r } | take 2 | filter id > 0 | select { id }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort (-r) | take 2 | filter id > 0 | select { id }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2.. | filter id > 0 | select { id }",
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take $n | filter id > 0 | select { id }",
+    "from employees | window sort:id (derive { d = (lag 0 s\"tick()\") + 10 }) | sort d | take 2 | filter id > 0 | select { id }",
+  ]
+  for src in b1_downstream_cases {
+    let sql = compile_prql_ok(src, options=sq_opts)
+    assert_eq(count_substr(sql, "LAG(tick(), 0) OVER"), 1)
+    assert_true(sql.has_prefix("WITH table_0 AS ("))
+    // Ensure table_0 materializes the window WITHOUT combining `ORDER BY` + `LIMIT` in table_0.
+    let t0_end = match sql.find("),\ntable_1") {
+      Some(i) => sql[:i]
+      None =>
+        match sql.find("\n)\nSELECT") {
+          Some(i) => sql[:i]
+          None => sql[:]
+        }
+    }
+    assert_true(!t0_end.contains("LIMIT"))
+  }
+
+  // Simple `sort r | take 2 | select { id }` still stays single-SELECT with zero extra CTEs
+  let b1_simple = compile_prql_ok(
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort r | take 2 | select { id }",
+    options=sq_opts,
+  )
+  assert_true(!b1_simple.contains("WITH "))
+  assert_eq(count_substr(b1_simple, "LAG(tick(), 0) OVER"), 1)
+
+  // Hand-constructed RQ: `Compute(r, window) -> Take(sort=[r], end=2) -> Select([id, r])`
+  let z = @syntax.Span::empty(0)
+  let t_emp : @rq.TableDecl = {
+    id: 0,
+    name: Some("employees"),
+    relation: { kind: ExternRef(["employees"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let tref_emp : @rq.TableRef = {
+    id: 0,
+    source: 0,
+    columns: [(Wildcard, 0), (Single(Some("id")), 1)],
+    name: Some("employees"),
+  }
+  let tick_lag : @rq.Expr = {
+    kind: BuiltinCall("std.lag", [
+      { kind: Literal(Int("0")), span: z, },
+      { kind: SString([Literal("tick()")]), span: z, },
+    ]),
+    span: z,
+  }
+  let q_take_sort : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t_emp],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      { id: 2, name: Some("r"), origin: Computed(tick_lag, Windowed), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From(tref_emp),
+        Compute({
+          id: 2,
+          expr: tick_lag,
+          window: Some({
+            frame: None,
+            partition: [],
+            sort: [{ direction: Asc, column: 1, }],
+          }),
+          is_aggregation: false,
+          name: Some("r"),
+          span: z,
+        }),
+        Take({
+          range_start: None,
+          range_end: Some({ kind: Literal(Int("2")), span: z, }),
+          partition: [],
+          sort: [{ direction: Asc, column: 2, }],
+        }),
+        Select([1, 2]),
+      ]),
+      columns: [Single(Some("id")), Single(Some("r"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_take_sort, options=sq_opts) is Ok(take_sort_sql) else {
+    fail("expected hand-constructed Take(sort=[r]) to compile")
+  }
+  let take_sort_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    LAG(tick(), 0) OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  id,
+    #|  r
+    #|FROM
+    #|  table_0
+    #|ORDER BY
+    #|  r
+    #|LIMIT 2
+  assert_eq(take_sort_sql, take_sort_expected)
+
+  // Non-blocking: Generic `sort { r, (-r) } | select { id }` splits CTE so OVER runs once
+  let gen_dup_sort = compile_prql_ok(
+    "from employees | window sort:id (derive { r = lag 0 s\"tick()\" }) | sort { r, (-r) } | select { id }",
+    options=gen_opts,
+  )
+  assert_true(gen_dup_sort.has_prefix("WITH table_0 AS ("))
+  assert_eq(count_substr(gen_dup_sort, "LAG(tick(), 0) OVER"), 1)
+  assert_true(gen_dup_sort.has_suffix("ORDER BY\n  r,\n  r DESC"))
+
+  // --- Blocking #2: `starts_with` / `ends_with` SQLite INSTR/BLOB + weighted anon window counting ---
+  let b2_sw_anon_sq = compile_prql_ok(
+    "from employees | window sort:id (derive { ok = (text.starts_with (sum s\"tick()\" | as text) name) }) | select { id, ok }",
+    options=sq_opts,
+  )
+  assert_eq(count_substr(b2_sw_anon_sq, "OVER ("), 1)
+  assert_true(
+    b2_sw_anon_sq.contains(
+      "INSTR(name, CAST(SUM(tick()) OVER (ORDER BY id) AS TEXT)) = 1 AS ok",
+    ),
+  )
+
+  let b2_sw_anon_gen = compile_prql_ok(
+    "from employees | window sort:id (derive { ok = (text.starts_with (sum s\"tick()\" | as text) name) }) | select { id, ok }",
+    options=gen_opts,
+  )
+  assert_eq(count_substr(b2_sw_anon_gen, "OVER ("), 1)
+  assert_true(b2_sw_anon_gen.has_prefix("WITH table_0 AS ("))
+
+  let b2_ew_anon_suf_sq = compile_prql_ok(
+    "from employees | window sort:id (derive { ok = (text.ends_with (sum s\"tick()\" | as text) name) }) | select { id, ok }",
+    options=sq_opts,
+  )
+  assert_eq(count_substr(b2_ew_anon_suf_sq, "OVER ("), 1)
+  assert_true(b2_ew_anon_suf_sq.has_prefix("WITH table_0 AS ("))
+
+  let b2_ew_anon_col_sq = compile_prql_ok(
+    "from employees | window sort:id (derive { ok = (text.ends_with suf (first s\"tick()\")) }) | select { id, ok }",
+    options=sq_opts,
+  )
+  assert_eq(count_substr(b2_ew_anon_col_sq, "OVER ("), 1)
+  assert_true(b2_ew_anon_col_sq.has_prefix("WITH table_0 AS ("))
+
+  let b2_ew_anon_col_gen = compile_prql_ok(
+    "from employees | window sort:id (derive { ok = (text.ends_with \"a\" (first s\"tick()\")) }) | select { id, ok }",
+    options=gen_opts,
+  )
+  assert_eq(count_substr(b2_ew_anon_col_gen, "OVER ("), 1)
+  assert_true(b2_ew_anon_col_gen.has_prefix("WITH table_0 AS ("))
+
+  // SQLite `ends_with` empty literal, `'a'`-prefixed literal pad `'b'`, NUL literal, and concat precedence
+  let b2_ew_edge = compile_prql_ok(
+    "from e | select { e0 = (text.ends_with \"\" name), ea = (text.ends_with \"ab\" (name + \"x\")), en = (text.ends_with \"a\\u{0000}b\" name) }",
+    options=sq_opts,
+  )
+  assert_true(b2_ew_edge.contains("INSTR(name, '') = 1 AS e0"))
+  assert_true(
+    b2_ew_edge.contains(
+      "SUBSTR(CAST('b' || (name + 'x') AS BLOB), -2) = CAST('ab' AS BLOB) AS ea",
+    ),
+  )
+  assert_true(
+    b2_ew_edge.contains(
+      "SUBSTR(CAST('b' || name AS BLOB), -3) = CAST('a' || CHAR(0) || 'b' AS BLOB) AS en",
+    ),
+  )
+
+  // --- Blocking #3: Closed intermediate `Select([w_anon, x])` shares anonymous window ONCE ---
+  let x_plus1 : @rq.Expr = {
+    kind: Binary(Add, { kind: ColumnRef(2), span: z, }, {
+      kind: Literal(Int("1")),
+      span: z,
+    }),
+    span: z,
+  }
+  let q_b3 : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t_emp],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      { id: 2, name: None, origin: Computed(tick_lag, Windowed), span: z, },
+      { id: 3, name: Some("x"), origin: Computed(x_plus1, Derived), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From(tref_emp),
+        Compute({
+          id: 2,
+          expr: tick_lag,
+          window: Some({
+            frame: None,
+            partition: [],
+            sort: [{ direction: Asc, column: 1, }],
+          }),
+          is_aggregation: false,
+          name: None,
+          span: z,
+        }),
+        Compute({
+          id: 3,
+          expr: x_plus1,
+          window: None,
+          is_aggregation: false,
+          name: Some("x"),
+          span: z,
+        }),
+        Select([2, 3]),
+        Filter({
+          kind: Binary(Gt, { kind: ColumnRef(3), span: z, }, {
+            kind: Literal(Int("0")),
+            span: z,
+          }),
+          span: z,
+        }),
+        Select([2, 3]),
+      ]),
+      columns: [Single(None), Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_b3, options=sq_opts) is Ok(b3_sql) else {
+    fail("expected Blocking #3 closed intermediate Select to compile")
+  }
+  assert_eq(count_substr(b3_sql, "LAG(tick(), 0) OVER"), 1)
+  assert_true(b3_sql.contains("_expr_0 + 1 AS x"))
+  assert_true(b3_sql.contains("WHERE\n  x > 0"))
+
+  // --- Blocking #4: `derive { x = s"tick()" }` before window / part-take / starts_with / ends_with ---
+  //     emits `AS MATERIALIZED` on SQLite (and plain `AS` on Generic), while pure/window CTEs stay plain `AS`.
+  let b4_win_src = "from employees | derive { x = s\"tick()\" } | window sort:id (derive { r = sum x }) | sort id | take 2 | filter x > 0 | select { id, x, r }"
+  let b4_win_sq = compile_prql_ok(b4_win_src, options=sq_opts)
+  assert_true(b4_win_sq.has_prefix("WITH table_0 AS MATERIALIZED ("))
+  assert_eq(count_substr(b4_win_sq, "tick()"), 1)
+  let b4_win_gen = compile_prql_ok(b4_win_src, options=gen_opts)
+  assert_true(b4_win_gen.has_prefix("WITH table_0 AS ("))
+  assert_true(!b4_win_gen.contains("MATERIALIZED"))
+  assert_eq(count_substr(b4_win_gen, "tick()"), 1)
+
+  let b4_ptake_sq = compile_prql_ok(
+    "from employees | derive { x = s\"tick()\" } | group x (sort id | take 1) | select { id, x }",
+    options=sq_opts,
+  )
+  assert_true(b4_ptake_sq.has_prefix("WITH table_0 AS MATERIALIZED ("))
+  assert_eq(count_substr(b4_ptake_sq, "tick()"), 1)
+
+  let b4_sw_sq = compile_prql_ok(
+    "from employees | derive { p = s\"tick()\" } | select { id, ok = (text.starts_with p \"v1_hello\") }",
+    options=sq_opts,
+  )
+  assert_true(b4_sw_sq.has_prefix("WITH table_0 AS MATERIALIZED ("))
+  assert_true(b4_sw_sq.contains("INSTR('v1_hello', p) = 1 AS ok"))
+
+  let b4_ew_sq = compile_prql_ok(
+    "from employees | derive { p = s\"tick()\" } | select { id, ok = (text.ends_with p \"hello_v1\") }",
+    options=sq_opts,
+  )
+  assert_true(b4_ew_sq.has_prefix("WITH table_0 AS MATERIALIZED ("))
+  assert_eq(count_substr(b4_ew_sq, "tick()"), 1)
+
+  // Pure expression CTE and window CTE on SQLite must NOT emit `AS MATERIALIZED`
+  let pure_cte_sq = compile_prql_ok(
+    "from employees | derive { x = salary * 2 } | filter x > 100 | select { id, x }",
+    options=sq_opts,
+  )
+  assert_true(pure_cte_sq.has_prefix("WITH table_0 AS ("))
+  assert_true(!pure_cte_sq.contains("MATERIALIZED"))
+
+  // --- Blocking #5: Upstream non-window open-`*` `let` chain into closed consumer emits ZERO `*` / `_expr_0` ---
+  let b5_chain_src =
+    #|let a = (from employees | derive { x = salary * 2 })
+    #|let b = (from a | window sort:id (derive { r = row_number this }))
+    #|from b | filter r <= 2 | select { id, x, r }
+  let b5_chain_sq = compile_prql_ok(b5_chain_src, options=sq_opts)
+  let b5_chain_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    salary * 2 AS x,
+    #|    ROW_NUMBER() OVER (ORDER BY id) AS r
+    #|  FROM
+    #|    employees
+    #|)
+    #|SELECT
+    #|  id,
+    #|  x,
+    #|  r
+    #|FROM
+    #|  table_0
+    #|WHERE
+    #|  r <= 2
+  assert_eq(b5_chain_sq, b5_chain_expected)
+  assert_true(!b5_chain_sq.contains("SELECT\n    *"))
+  assert_true(!b5_chain_sq.contains("SELECT\n  *"))
+  assert_true(!b5_chain_sq.contains("_expr_0"))
+
+  let b5_plain_src =
+    #|let a = (from employees | derive { x = salary * 2 })
+    #|from a | select { id, x }
+  let b5_plain_sq = compile_prql_ok(b5_plain_src, options=sq_opts)
+  assert_eq(b5_plain_sq, "SELECT\n  id,\n  salary * 2 AS x\nFROM\n  employees")
+
+  // --- Round-3.1 Audit Follow-up (#67): dead window must NOT suppress `AS MATERIALIZED` ---
+  let dead_win_mat_1 = compile_prql_ok(
+    "from employees | derive { x = s\"tick()\" } | window sort:id (derive { dead = row_number this }) | select { id, x, y = x + 1 }",
+    options=sq_opts,
+  )
+  assert_true(dead_win_mat_1.has_prefix("WITH table_0 AS MATERIALIZED ("))
+  assert_eq(count_substr(dead_win_mat_1, "tick()"), 1)
+  assert_true(!dead_win_mat_1.contains("ROW_NUMBER"))
+
+  let dead_win_mat_2 = compile_prql_ok(
+    "from employees | derive { x = s\"tick()\" } | window sort:id (derive { dead = row_number this }) | filter id > 0 | select { id, x, ok = (text.ends_with x \"z_v1\") }",
+    options=sq_opts,
+  )
+  assert_true(dead_win_mat_2.has_prefix("WITH table_0 AS MATERIALIZED ("))
+  assert_eq(count_substr(dead_win_mat_2, "tick()"), 1)
+
+  let dead_win_mat_3 = compile_prql_ok(
+    "let a = (from employees | derive { x = s\"tick()\" } | window sort:id (derive { dead = row_number this }) | select { id, x })\nfrom a | select { id, x, y = x + 1 }",
+    options=sq_opts,
+  )
+  assert_true(dead_win_mat_3.has_prefix("WITH table_0 AS MATERIALIZED ("))
+  assert_eq(count_substr(dead_win_mat_3, "tick()"), 1)
+
+  // Live window alongside SString still stays plain `WITH table_0 AS (` (SQLite never flattens window CTEs)
+  let live_win_no_mat = compile_prql_ok(
+    "from employees | derive { x = s\"tick()\" } | window sort:id (derive { r = row_number this }) | filter id > 0 | select { id, x, r }",
+    options=sq_opts,
+  )
+  assert_true(live_win_no_mat.has_prefix("WITH table_0 AS ("))
+  assert_true(!live_win_no_mat.contains("MATERIALIZED"))
+
+  // Non-blocking #67: Generic hand-constructed `Compute(w, anon) -> Compute(x = w + 1) -> Sort([x]) -> Take(2) -> Select([w, x])`
+  let q_gen_take_shared : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [t_emp],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      { id: 2, name: None, origin: Computed(tick_lag, Windowed), span: z, },
+      { id: 3, name: Some("x"), origin: Computed(x_plus1, Derived), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From(tref_emp),
+        Compute({
+          id: 2,
+          expr: tick_lag,
+          window: Some({
+            frame: None,
+            partition: [],
+            sort: [{ direction: Asc, column: 1, }],
+          }),
+          is_aggregation: false,
+          name: None,
+          span: z,
+        }),
+        Compute({
+          id: 3,
+          expr: x_plus1,
+          window: None,
+          is_aggregation: false,
+          name: Some("x"),
+          span: z,
+        }),
+        Sort([{ direction: Asc, column: 3, }]),
+        Take({
+          range_start: None,
+          range_end: Some({ kind: Literal(Int("2")), span: z, }),
+          partition: [],
+          sort: [],
+        }),
+        Select([2, 3]),
+      ]),
+      columns: [Single(None), Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_gen_take_shared, options=gen_opts)
+    is Ok(gen_take_shared_sql) else {
+    fail("expected Generic shared anon window + Sort([x]) + Take(2) to compile")
+  }
+  assert_eq(count_substr(gen_take_shared_sql, "LAG(tick(), 0) OVER"), 1)
+  assert_true(gen_take_shared_sql.has_suffix("ORDER BY\n  x\nLIMIT 2"))
 }

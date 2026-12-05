@@ -159,6 +159,9 @@ priv struct ExprRenderCtx {
   order_by_has_wildcard : Bool
   /// Active `cid` expansion stack preventing cyclic inline expansion.
   expanding_cids : Array[Int32]
+  /// When `true`, perform full semantic/scope/arity/frame/dialect/node-budget validation
+  /// without allocating discarded SQL strings or charging output bytes against `max_output_bytes`.
+  validate_only : Bool
   budget : RenderBudget
 }
 
@@ -219,6 +222,174 @@ fn collect_expr_cids(
         None => ()
       }
     }
+  }
+}
+
+///|
+/// Saturating positive Int32 multiplication for AST reference-weight accumulation.
+fn sat_mul_pos(a : Int32, b : Int32) -> Int32 {
+  if a <= 0 || b <= 0 {
+    return 0
+  }
+  let cap : Int32 = 1_000_000
+  if a >= cap / b {
+    cap
+  } else {
+    a * b
+  }
+}
+
+///|
+/// Saturating positive Int32 addition for AST reference-weight accumulation.
+fn sat_add_pos(a : Int32, b : Int32) -> Int32 {
+  let cap : Int32 = 1_000_000
+  if a >= cap - b {
+    cap
+  } else {
+    a + b
+  }
+}
+
+///|
+/// Count weighted SQL-expansion `ColumnRef(cid)` occurrences in an `@rq.Expr` for `dialect`,
+/// accounting for built-in expansions that evaluate an argument multiple times (e.g. Generic
+/// `std.text.starts_with` and Generic/SQLite dynamic `std.text.ends_with`).
+fn count_expr_cid_refs_weighted(
+  expr : @rq.Expr,
+  dialect : Dialect,
+  weight : Int32,
+  counts : Map[Int32, Int32],
+) -> Unit {
+  if weight <= 0 {
+    return
+  }
+  match expr.kind {
+    ColumnRef(cid) => {
+      let prev = counts.get(cid).unwrap_or(0)
+      counts.set(cid, sat_add_pos(prev, weight))
+    }
+    Literal(_) | Param(_) => ()
+    Unary(_, inner) | Cast(inner, _) =>
+      count_expr_cid_refs_weighted(inner, dialect, weight, counts)
+    Binary(_, lhs, rhs) => {
+      count_expr_cid_refs_weighted(lhs, dialect, weight, counts)
+      count_expr_cid_refs_weighted(rhs, dialect, weight, counts)
+    }
+    BuiltinCall(name, args) =>
+      match (name, dialect, args) {
+        ("std.text.starts_with", Generic, [prefix, col]) => {
+          // Generic emits `SUBSTRING(col, 1, LENGTH(prefix)) = prefix` (`prefix` x2, `col` x1).
+          count_expr_cid_refs_weighted(
+            prefix,
+            dialect,
+            sat_mul_pos(weight, 2),
+            counts,
+          )
+          count_expr_cid_refs_weighted(col, dialect, weight, counts)
+        }
+        ("std.text.starts_with", Sqlite, [prefix, col]) => {
+          // SQLite emits `INSTR(col, prefix) = 1` (`prefix` x1, `col` x1).
+          count_expr_cid_refs_weighted(prefix, dialect, weight, counts)
+          count_expr_cid_refs_weighted(col, dialect, weight, counts)
+        }
+        ("std.text.ends_with", Generic, [suffix, col]) => {
+          // Generic emits `LENGTH(col) >= LENGTH(suf) AND SUBSTRING(col, LENGTH(col) - LENGTH(suf) + 1, LENGTH(suf)) = suf` (`suf` x4, `col` x3).
+          count_expr_cid_refs_weighted(
+            suffix,
+            dialect,
+            sat_mul_pos(weight, 4),
+            counts,
+          )
+          count_expr_cid_refs_weighted(
+            col,
+            dialect,
+            sat_mul_pos(weight, 3),
+            counts,
+          )
+        }
+        ("std.text.ends_with", Sqlite, [suffix, col]) =>
+          match suffix.kind {
+            Literal(String(_)) | Literal(RawString(_)) =>
+              // Literal shortcut evaluates `col` once (`INSTR(col, '') = 1` or `SUBSTR(CAST(pad || col AS BLOB), -k) = ...`).
+              count_expr_cid_refs_weighted(col, dialect, weight, counts)
+            _ => {
+              // Dynamic SQLite `ends_with` expands `col` x3 and `suffix` x3.
+              count_expr_cid_refs_weighted(
+                suffix,
+                dialect,
+                sat_mul_pos(weight, 3),
+                counts,
+              )
+              count_expr_cid_refs_weighted(
+                col,
+                dialect,
+                sat_mul_pos(weight, 3),
+                counts,
+              )
+            }
+          }
+        _ =>
+          for a in args {
+            count_expr_cid_refs_weighted(a, dialect, weight, counts)
+          }
+      }
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (cond, val) = br
+        count_expr_cid_refs_weighted(cond, dialect, weight, counts)
+        count_expr_cid_refs_weighted(val, dialect, weight, counts)
+      }
+      match otherwise {
+        Some(o) => count_expr_cid_refs_weighted(o, dialect, weight, counts)
+        None => ()
+      }
+    }
+    SString(parts) | FString(parts) =>
+      for p in parts {
+        match p {
+          Literal(_) => ()
+          Expr(e, _) => count_expr_cid_refs_weighted(e, dialect, weight, counts)
+        }
+      }
+    Array(items) =>
+      for it in items {
+        count_expr_cid_refs_weighted(it, dialect, weight, counts)
+      }
+    Range(start_opt, end_opt) => {
+      match start_opt {
+        Some(s) => count_expr_cid_refs_weighted(s, dialect, weight, counts)
+        None => ()
+      }
+      match end_opt {
+        Some(e) => count_expr_cid_refs_weighted(e, dialect, weight, counts)
+        None => ()
+      }
+    }
+  }
+}
+
+///|
+/// Count weighted SQL-expansion `ColumnRef(cid)` occurrences in an `@rq.Expr`.
+fn count_expr_cid_refs(
+  expr : @rq.Expr,
+  dialect : Dialect,
+  counts : Map[Int32, Int32],
+) -> Unit {
+  count_expr_cid_refs_weighted(expr, dialect, 1, counts)
+}
+
+///|
+/// Validate a discarded expression (e.g. `std.count(x)`'s argument) in `validate_only` mode:
+/// executes full scope, parameter, dialect, and `remaining_nodes` checks without allocating
+/// discarded SQL strings or inflating `max_output_bytes`.
+fn validate_discarded_expr(
+  x : @rq.Expr,
+  arg_ctx : ExprRenderCtx,
+) -> Result[Unit, SqlError] {
+  let val_ctx : ExprRenderCtx = { ..arg_ctx, validate_only: true, }
+  match render_expr(x, val_ctx) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
   }
 }
 
@@ -451,16 +622,6 @@ fn map_interval_unit(
 }
 
 ///|
-/// Count Unicode scalar values (`Char`s) in `s` (matching SQLite `LENGTH()`).
-fn unicode_char_count(s : String) -> Int32 {
-  let mut count : Int32 = 0
-  for _ in s {
-    count += 1
-  }
-  count
-}
-
-///|
 fn is_null_literal(expr : @rq.Expr) -> Bool {
   match expr.kind {
     Literal(Null) => true
@@ -576,6 +737,95 @@ fn expr_contains_aggregate_or_sstring(
 }
 
 ///|
+/// Check whether `expr` (expanding any inlined `stage_computes` transitively with cycle
+/// detection) contains at least one raw `SString` expression (potentially volatile UDF).
+fn expr_contains_sstring(
+  expr : @rq.Expr,
+  stage_computes : Map[Int32, @rq.Compute],
+  visiting : Array[Int32],
+) -> Bool {
+  match expr.kind {
+    ColumnRef(cid) =>
+      if visiting.contains(cid) {
+        false
+      } else {
+        match stage_computes.get(cid) {
+          Some(comp) => {
+            visiting.push(cid)
+            let found = expr_contains_sstring(
+              comp.expr,
+              stage_computes,
+              visiting,
+            )
+            let _ = visiting.pop()
+            found
+          }
+          None => false
+        }
+      }
+    Literal(_) | Param(_) => false
+    Unary(_, inner) | Cast(inner, _) =>
+      expr_contains_sstring(inner, stage_computes, visiting)
+    Binary(_, lhs, rhs) =>
+      expr_contains_sstring(lhs, stage_computes, visiting) ||
+      expr_contains_sstring(rhs, stage_computes, visiting)
+    BuiltinCall(_, args) => {
+      for a in args {
+        if expr_contains_sstring(a, stage_computes, visiting) {
+          return true
+        }
+      }
+      false
+    }
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (cond, val) = br
+        if expr_contains_sstring(cond, stage_computes, visiting) ||
+          expr_contains_sstring(val, stage_computes, visiting) {
+          return true
+        }
+      }
+      match otherwise {
+        Some(o) => expr_contains_sstring(o, stage_computes, visiting)
+        None => false
+      }
+    }
+    SString(_) => true
+    FString(parts) => {
+      for p in parts {
+        match p {
+          Literal(_) => ()
+          Expr(e, _) =>
+            if expr_contains_sstring(e, stage_computes, visiting) {
+              return true
+            }
+        }
+      }
+      false
+    }
+    Array(items) => {
+      for it in items {
+        if expr_contains_sstring(it, stage_computes, visiting) {
+          return true
+        }
+      }
+      false
+    }
+    Range(start_opt, end_opt) => {
+      let s_hit = match start_opt {
+        Some(s) => expr_contains_sstring(s, stage_computes, visiting)
+        None => false
+      }
+      let e_hit = match end_opt {
+        Some(e) => expr_contains_sstring(e, stage_computes, visiting)
+        None => false
+      }
+      s_hit || e_hit
+    }
+  }
+}
+
+///|
 /// Resolve whether `cid` expands to a static signed 64-bit integer constant
 /// (following transitive `Inline` bindings with cycle protection).
 fn resolve_inline_const_int64(
@@ -675,9 +925,13 @@ fn render_expr(
     Param(name) =>
       match validate_param_name(name, expr.span) {
         Ok(p) =>
-          match ctx.budget.charge_bytes(utf8_byte_len(p), expr.span) {
-            Ok(_) => Ok(atom_expr(p))
-            Err(e) => Err(e)
+          if ctx.validate_only {
+            Ok(atom_expr("0"))
+          } else {
+            match ctx.budget.charge_bytes(utf8_byte_len(p), expr.span) {
+              Ok(_) => Ok(atom_expr(p))
+              Err(e) => Err(e)
+            }
           }
         Err(e) => Err(e)
       }
@@ -692,6 +946,9 @@ fn render_expr(
       let inner_r = match render_expr(inner, ctx) {
         Ok(r) => r
         Err(e) => return Err(e)
+      }
+      if ctx.validate_only {
+        return Ok(atom_expr("0"))
       }
       let sql = "CAST(" + inner_r.sql + " AS " + sql_ty + ")"
       match ctx.budget.charge_bytes(10 + utf8_byte_len(sql_ty), expr.span) {
@@ -733,6 +990,9 @@ fn render_column_ref(
       let q_col = match quote_ident(phys_name, span) {
         Ok(q) => q
         Err(e) => return Err(e)
+      }
+      if ctx.validate_only {
+        return Ok(atom_expr("0"))
       }
       let final_ref = if (
           ctx.qualify_source_cols ||
@@ -818,6 +1078,96 @@ fn render_literal(
   span : @syntax.Span,
   ctx : ExprRenderCtx,
 ) -> Result[RenderedExpr, SqlError] {
+  if ctx.validate_only {
+    match lit {
+      Null | Bool(_) => return Ok(atom_expr("0"))
+      Int(raw) =>
+        return match normalize_int_literal(raw, span) {
+          Ok(_) => Ok(atom_expr("0"))
+          Err(e) => Err(e)
+        }
+      Float(raw) =>
+        return match normalize_float_literal(raw, span) {
+          Ok(_) => Ok(atom_expr("0"))
+          Err(e) => Err(e)
+        }
+      String(s) | RawString(s) =>
+        if ctx.dialect == Generic && contains_nul(s) {
+          return Err(
+            SqlError::new(
+              UnsupportedExpression,
+              "string literal containing NUL byte (\\u0000) is not supported in `sql.generic`",
+              span,
+              hint="use `sql.sqlite` or remove NUL bytes from string literals",
+            ),
+          )
+        } else {
+          return Ok(atom_expr("0"))
+        }
+      Date(s) =>
+        if contains_nul(s) {
+          return Err(
+            SqlError::new(
+              UnsupportedExpression,
+              "date literal cannot contain NUL byte",
+              span,
+            ),
+          )
+        } else {
+          return Ok(atom_expr("0"))
+        }
+      Time(s) =>
+        if contains_nul(s) {
+          return Err(
+            SqlError::new(
+              UnsupportedExpression,
+              "time literal cannot contain NUL byte",
+              span,
+            ),
+          )
+        } else {
+          return Ok(atom_expr("0"))
+        }
+      Timestamp(s) =>
+        if contains_nul(s) {
+          return Err(
+            SqlError::new(
+              UnsupportedExpression,
+              "timestamp literal cannot contain NUL byte",
+              span,
+            ),
+          )
+        } else {
+          return Ok(atom_expr("0"))
+        }
+      ValueAndUnit(val, unit) =>
+        match ctx.dialect {
+          Sqlite =>
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "interval literal `\{val}\{unit}` is not supported in `sql.sqlite`",
+                span,
+                hint="use `sql.generic` or SQLite date modifier expressions",
+              ),
+            )
+          Generic => {
+            match normalize_int_literal(val, span) {
+              Ok(_) => ()
+              Err(_) =>
+                match normalize_float_literal(val, span) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+            }
+            match map_interval_unit(unit, span) {
+              Ok(_) => return Ok(atom_expr("0"))
+              Err(e) => return Err(e)
+            }
+          }
+        }
+    }
+  }
   let rendered : RenderedExpr = match lit {
     Null => atom_expr("NULL")
     Bool(true) => atom_expr("TRUE")
@@ -940,6 +1290,9 @@ fn render_unary(
     Ok(v) => v
     Err(e) => return Err(e)
   }
+  if ctx.validate_only {
+    return Ok(atom_expr("0"))
+  }
   match op {
     Neg => {
       // Strictly parenthesize `-(-x)` and `-(+x)` so `--` SQL line comments can never form.
@@ -1023,6 +1376,9 @@ fn render_binary(
           Ok(v) => v
           Err(e) => return Err(e)
         }
+        if ctx.validate_only {
+          return Ok(atom_expr("0"))
+        }
         let l_sql = if l.prec <= PREC_CMP { "(" + l.sql + ")" } else { l.sql }
         match ctx.budget.charge_bytes(10, span) {
           Ok(_) =>
@@ -1038,6 +1394,9 @@ fn render_binary(
         let r = match render_expr(rhs, ctx) {
           Ok(v) => v
           Err(e) => return Err(e)
+        }
+        if ctx.validate_only {
+          return Ok(atom_expr("0"))
         }
         let r_sql = if r.prec <= PREC_CMP { "(" + r.sql + ")" } else { r.sql }
         match ctx.budget.charge_bytes(10, span) {
@@ -1059,6 +1418,9 @@ fn render_binary(
           Ok(v) => v
           Err(e) => return Err(e)
         }
+        if ctx.validate_only {
+          return Ok(atom_expr("0"))
+        }
         let l_sql = if l.prec <= PREC_CMP { "(" + l.sql + ")" } else { l.sql }
         match ctx.budget.charge_bytes(14, span) {
           Ok(_) =>
@@ -1074,6 +1436,9 @@ fn render_binary(
         let r = match render_expr(rhs, ctx) {
           Ok(v) => v
           Err(e) => return Err(e)
+        }
+        if ctx.validate_only {
+          return Ok(atom_expr("0"))
         }
         let r_sql = if r.prec <= PREC_CMP { "(" + r.sql + ")" } else { r.sql }
         match ctx.budget.charge_bytes(14, span) {
@@ -1118,6 +1483,9 @@ fn render_binary(
             Ok(v) => v
             Err(e) => return Err(e)
           }
+          if ctx.validate_only {
+            return Ok(atom_expr("0"))
+          }
           let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
           let sql = "CAST(" + l.sql + " AS REAL) / " + r_sql
           match ctx.budget.charge_bytes(18, span) {
@@ -1140,6 +1508,9 @@ fn render_binary(
       let r = match render_expr(rhs, ctx) {
         Ok(v) => v
         Err(e) => return Err(e)
+      }
+      if ctx.validate_only {
+        return Ok(atom_expr("0"))
       }
       let l_sql = if l.prec < PREC_MUL { "(" + l.sql + ")" } else { l.sql }
       let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
@@ -1191,6 +1562,9 @@ fn render_infix(
     Ok(v) => v
     Err(e) => return Err(e)
   }
+  if ctx.validate_only {
+    return Ok(atom_expr("0"))
+  }
   let wrap_l = if wrap_eq_left { l.prec <= prec } else { l.prec < prec }
   let wrap_r = if wrap_eq_left || non_assoc_right {
     r.prec <= prec || (op_str == " - " && r.starts_with_minus)
@@ -1218,6 +1592,15 @@ fn render_sql_func(
   span : @syntax.Span,
   ctx : ExprRenderCtx,
 ) -> Result[RenderedExpr, SqlError] {
+  if ctx.validate_only {
+    for arg in args {
+      match render_expr(arg, ctx) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    return Ok(atom_expr("0"))
+  }
   let sb = StringBuilder()
   sb.write_string(sql_name)
   sb.write_char('(')
@@ -1288,6 +1671,9 @@ fn render_in(
         Ok(v) => v
         Err(e) => return Err(e)
       }
+      if ctx.validate_only {
+        return Ok(atom_expr("0"))
+      }
       let lo_sql = if lo_r.prec <= PREC_CMP {
         "(" + lo_r.sql + ")"
       } else {
@@ -1315,6 +1701,9 @@ fn render_in(
         Ok(v) => v
         Err(e) => return Err(e)
       }
+      if ctx.validate_only {
+        return Ok(atom_expr("0"))
+      }
       let lo_sql = if lo_r.prec <= PREC_CMP {
         "(" + lo_r.sql + ")"
       } else {
@@ -1335,6 +1724,9 @@ fn render_in(
       let hi_r = match render_expr(hi, ctx) {
         Ok(v) => v
         Err(e) => return Err(e)
+      }
+      if ctx.validate_only {
+        return Ok(atom_expr("0"))
       }
       let hi_sql = if hi_r.prec <= PREC_CMP {
         "(" + hi_r.sql + ")"
@@ -1369,6 +1761,15 @@ fn render_in(
             container_expr.span,
           ),
         )
+      }
+      if ctx.validate_only {
+        for item in items {
+          match render_expr(item, ctx) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        return Ok(atom_expr("0"))
       }
       let sb = StringBuilder()
       sb.write_string(val_sql)
@@ -1423,6 +1824,9 @@ fn join_concat_pieces(
   span : @syntax.Span,
   ctx : ExprRenderCtx,
 ) -> Result[RenderedExpr, SqlError] {
+  if ctx.validate_only {
+    return Ok(atom_expr("0"))
+  }
   if pieces.is_empty() {
     match ctx.budget.charge_bytes(2, span) {
       Ok(_) => return Ok(atom_expr("''"))
@@ -1561,6 +1965,9 @@ fn render_builtin_call(
             Ok(v) => v
             Err(e) => return Err(e)
           }
+          if ctx.validate_only {
+            return Ok(atom_expr("0"))
+          }
           let sql = match ctx.dialect {
             Sqlite => "INSTR(" + col_r.sql + ", " + sub_r.sql + ") > 0"
             Generic => {
@@ -1604,31 +2011,49 @@ fn render_builtin_call(
             Ok(v) => v
             Err(e) => return Err(e)
           }
-          let p_eq = if p_r.prec <= PREC_CMP {
-            "(" + p_r.sql + ")"
-          } else {
-            p_r.sql
+          if ctx.validate_only {
+            return Ok(atom_expr("0"))
           }
-          let fname = match ctx.dialect {
-            Sqlite => "SUBSTR"
-            Generic => "SUBSTRING"
-          }
-          let sql = fname +
-            "(" +
-            c_r.sql +
-            ", 1, LENGTH(" +
-            p_r.sql +
-            ")) = " +
-            p_eq
-          match ctx.budget.charge_bytes(24 + utf8_byte_len(p_r.sql), span) {
-            Ok(_) =>
-              Ok({
-                sql,
-                prec: PREC_CMP,
-                starts_with_minus: false,
-                starts_with_plus: false,
-              })
-            Err(e) => Err(e)
+          match ctx.dialect {
+            Sqlite => {
+              // SQLite `INSTR(col, prefix) = 1` evaluates both arguments once,
+              // preserves NUL bytes, handles empty/NULL/Unicode, and avoids
+              // TEXT vs INTEGER/REAL affinity mismatches.
+              let sql = "INSTR(" + c_r.sql + ", " + p_r.sql + ") = 1"
+              match ctx.budget.charge_bytes(16, span) {
+                Ok(_) =>
+                  Ok({
+                    sql,
+                    prec: PREC_CMP,
+                    starts_with_minus: false,
+                    starts_with_plus: false,
+                  })
+                Err(e) => Err(e)
+              }
+            }
+            Generic => {
+              let p_eq = if p_r.prec <= PREC_CMP {
+                "(" + p_r.sql + ")"
+              } else {
+                p_r.sql
+              }
+              let sql = "SUBSTRING(" +
+                c_r.sql +
+                ", 1, LENGTH(" +
+                p_r.sql +
+                ")) = " +
+                p_eq
+              match ctx.budget.charge_bytes(24 + utf8_byte_len(p_r.sql), span) {
+                Ok(_) =>
+                  Ok({
+                    sql,
+                    prec: PREC_CMP,
+                    starts_with_minus: false,
+                    starts_with_plus: false,
+                  })
+                Err(e) => Err(e)
+              }
+            }
           }
         }
         _ =>
@@ -1652,72 +2077,133 @@ fn render_builtin_call(
             Ok(v) => v
             Err(e) => return Err(e)
           }
-          let s_eq = if s_r.prec <= PREC_CMP {
-            "(" + s_r.sql + ")"
-          } else {
-            s_r.sql
+          if ctx.validate_only {
+            return Ok(atom_expr("0"))
           }
-          // Non-empty NUL-free string literal shortcut on SQLite avoids SUBSTR(col, 0) pitfalls
-          let sqlite_lit_k : Int32? = match (ctx.dialect, suffix.kind) {
-            (Sqlite, Literal(String(lit_s)))
-            | (Sqlite, Literal(RawString(lit_s))) if !contains_nul(lit_s) => {
-              let k = unicode_char_count(lit_s)
-              if k > 0 {
-                Some(k)
+          match ctx.dialect {
+            Sqlite => {
+              // SQLite BLOB byte-level comparison preserves NUL bytes and eliminates
+              // TEXT vs INTEGER/REAL affinity mismatches; prepending a 1-byte ASCII pad
+              // guarantees `col = ''` never becomes a 0-byte BLOB (`SUBSTR(X'', ...)` -> NULL).
+              let c_cat = if c_r.prec < PREC_ATOM {
+                "(" + c_r.sql + ")"
               } else {
-                None
+                c_r.sql
+              }
+              match suffix.kind {
+                Literal(String(lit_s)) | Literal(RawString(lit_s)) => {
+                  let k = utf8_byte_len(lit_s)
+                  if k == 0 {
+                    let sql = "INSTR(" + c_r.sql + ", '') = 1"
+                    match ctx.budget.charge_bytes(16, span) {
+                      Ok(_) =>
+                        Ok({
+                          sql,
+                          prec: PREC_CMP,
+                          starts_with_minus: false,
+                          starts_with_plus: false,
+                        })
+                      Err(e) => Err(e)
+                    }
+                  } else {
+                    let mut starts_with_a = false
+                    for ch in lit_s {
+                      if ch == 'a' {
+                        starts_with_a = true
+                      }
+                      break
+                    }
+                    let pad = if starts_with_a { "'b'" } else { "'a'" }
+                    let sql = "SUBSTR(CAST(" +
+                      pad +
+                      " || " +
+                      c_cat +
+                      " AS BLOB), -" +
+                      k.to_string() +
+                      ") = CAST(" +
+                      s_r.sql +
+                      " AS BLOB)"
+                    match ctx.budget.charge_bytes(48, span) {
+                      Ok(_) =>
+                        Ok({
+                          sql,
+                          prec: PREC_CMP,
+                          starts_with_minus: false,
+                          starts_with_plus: false,
+                        })
+                      Err(e) => Err(e)
+                    }
+                  }
+                }
+                _ => {
+                  let c_blob = "CAST(" + c_r.sql + " AS BLOB)"
+                  let s_blob = "CAST(" + s_r.sql + " AS BLOB)"
+                  let sql = "LENGTH(" +
+                    c_blob +
+                    ") >= LENGTH(" +
+                    s_blob +
+                    ") AND SUBSTR(CAST('x' || " +
+                    c_cat +
+                    " AS BLOB), LENGTH(" +
+                    c_blob +
+                    ") - LENGTH(" +
+                    s_blob +
+                    ") + 2) = " +
+                    s_blob
+                  match
+                    ctx.budget.charge_bytes(
+                      96 +
+                      utf8_byte_len(c_r.sql) * 2 +
+                      utf8_byte_len(s_r.sql) * 2,
+                      span,
+                    ) {
+                    Ok(_) =>
+                      Ok({
+                        sql,
+                        prec: PREC_AND,
+                        starts_with_minus: false,
+                        starts_with_plus: false,
+                      })
+                    Err(e) => Err(e)
+                  }
+                }
               }
             }
-            _ => None
-          }
-          let sql = match sqlite_lit_k {
-            Some(k) =>
-              "LENGTH(" +
-              c_r.sql +
-              ") >= " +
-              k.to_string() +
-              " AND SUBSTR(" +
-              c_r.sql +
-              ", -" +
-              k.to_string() +
-              ") = " +
-              s_eq
-            None => {
-              let fname = match ctx.dialect {
-                Sqlite => "SUBSTR"
-                Generic => "SUBSTRING"
+            Generic => {
+              let s_eq = if s_r.prec <= PREC_CMP {
+                "(" + s_r.sql + ")"
+              } else {
+                s_r.sql
               }
-              "LENGTH(" +
-              c_r.sql +
-              ") >= LENGTH(" +
-              s_r.sql +
-              ") AND " +
-              fname +
-              "(" +
-              c_r.sql +
-              ", LENGTH(" +
-              c_r.sql +
-              ") - LENGTH(" +
-              s_r.sql +
-              ") + 1, LENGTH(" +
-              s_r.sql +
-              ")) = " +
-              s_eq
+              let sql = "LENGTH(" +
+                c_r.sql +
+                ") >= LENGTH(" +
+                s_r.sql +
+                ") AND SUBSTRING(" +
+                c_r.sql +
+                ", LENGTH(" +
+                c_r.sql +
+                ") - LENGTH(" +
+                s_r.sql +
+                ") + 1, LENGTH(" +
+                s_r.sql +
+                ")) = " +
+                s_eq
+              match
+                ctx.budget.charge_bytes(
+                  48 + utf8_byte_len(c_r.sql) * 2 + utf8_byte_len(s_r.sql) * 3,
+                  span,
+                ) {
+                Ok(_) =>
+                  Ok({
+                    sql,
+                    prec: PREC_AND,
+                    starts_with_minus: false,
+                    starts_with_plus: false,
+                  })
+                Err(e) => Err(e)
+              }
             }
-          }
-          match
-            ctx.budget.charge_bytes(
-              48 + utf8_byte_len(c_r.sql) * 2 + utf8_byte_len(s_r.sql) * 3,
-              span,
-            ) {
-            Ok(_) =>
-              Ok({
-                sql,
-                prec: PREC_AND,
-                starts_with_minus: false,
-                starts_with_plus: false,
-              })
-            Err(e) => Err(e)
           }
         }
         _ =>
@@ -1811,30 +2297,31 @@ fn render_builtin_call(
       }
       match args {
         [] =>
-          match ctx.budget.charge_bytes(8, span) {
-            Ok(_) => Ok(atom_expr("COUNT(*)"))
-            Err(e) => Err(e)
-          }
-        [x] => {
-          // PRQL 0.13.14 `std.count` counts rows (including NULLs), so 1-arg `count expr`
-          // compiles to `COUNT(*)` under both `Generic` and `Sqlite`. Still render `x`
-          // with `arg_ctx` (`allow_aggregates: false`) to keep fail-closed argument
-          // diagnostics across `Sqlite`/`Generic` (nested aggregates, out-of-range `cid`,
-          // invalid or dialect-unsupported expressions), then restore `estimated_bytes`
-          // to avoid dead-byte accumulation from discarded SQL while preserving
-          // `remaining_nodes` decrements against DAG expansion bombs.
-          let saved_bytes = ctx.budget.estimated_bytes
-          match render_expr(x, arg_ctx) {
-            Ok(_) => {
-              ctx.budget.estimated_bytes = saved_bytes
-              match ctx.budget.charge_bytes(8, span) {
-                Ok(_) => Ok(atom_expr("COUNT(*)"))
-                Err(e) => Err(e)
-              }
+          if ctx.validate_only {
+            Ok(atom_expr("0"))
+          } else {
+            match ctx.budget.charge_bytes(8, span) {
+              Ok(_) => Ok(atom_expr("COUNT(*)"))
+              Err(e) => Err(e)
             }
+          }
+        [x] =>
+          // PRQL 0.13.14 `std.count` counts rows (including NULLs), so 1-arg `count expr`
+          // compiles to `COUNT(*)` under both `Generic` and `Sqlite`. Validate `x` in
+          // `validate_only` mode so huge discarded literals never allocate temp SQL or
+          // inflate `max_output_bytes`, while preserving fail-closed checks and `remaining_nodes`.
+          match validate_discarded_expr(x, arg_ctx) {
+            Ok(_) =>
+              if ctx.validate_only {
+                Ok(atom_expr("0"))
+              } else {
+                match ctx.budget.charge_bytes(8, span) {
+                  Ok(_) => Ok(atom_expr("COUNT(*)"))
+                  Err(e) => Err(e)
+                }
+              }
             Err(e) => Err(e)
           }
-        }
         _ =>
           Err(
             SqlError::new(
@@ -1889,6 +2376,9 @@ fn render_builtin_call(
                 Ok(v) => v
                 Err(e) => return Err(e)
               }
+              if ctx.validate_only {
+                return Ok(atom_expr("0"))
+              }
               let x_sql = if r.prec <= PREC_CMP {
                 "(" + r.sql + ")"
               } else {
@@ -1926,6 +2416,9 @@ fn render_builtin_call(
               let r = match render_expr(x, arg_ctx) {
                 Ok(v) => v
                 Err(e) => return Err(e)
+              }
+              if ctx.validate_only {
+                return Ok(atom_expr("0"))
               }
               let x_sql = if r.prec <= PREC_CMP {
                 "(" + r.sql + ")"
@@ -2078,52 +2571,79 @@ fn render_over_clause(
   let parts : Array[String] = []
   let mut overhead : Int32 = 8
   if !partition.is_empty() {
-    let pb = StringBuilder()
-    pb.write_string("PARTITION BY ")
-    for i in 0..<partition.length() {
-      if i > 0 {
-        pb.write_string(", ")
+    if ctx.validate_only {
+      for pcid in partition {
+        let pspan = match over_ctx.query.column_meta(pcid) {
+          Some(m) => m.span
+          None => span
+        }
+        match render_expr({ kind: ColumnRef(pcid), span: pspan, }, over_ctx) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
       }
-      let pcid = partition[i]
-      let pspan = match over_ctx.query.column_meta(pcid) {
-        Some(m) => m.span
-        None => span
+    } else {
+      let pb = StringBuilder()
+      pb.write_string("PARTITION BY ")
+      for i in 0..<partition.length() {
+        if i > 0 {
+          pb.write_string(", ")
+        }
+        let pcid = partition[i]
+        let pspan = match over_ctx.query.column_meta(pcid) {
+          Some(m) => m.span
+          None => span
+        }
+        let r = match
+          render_expr({ kind: ColumnRef(pcid), span: pspan, }, over_ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        pb.write_string(r.sql)
       }
-      let r = match
-        render_expr({ kind: ColumnRef(pcid), span: pspan, }, over_ctx) {
-        Ok(v) => v
-        Err(e) => return Err(e)
-      }
-      pb.write_string(r.sql)
+      parts.push(pb.to_string())
+      overhead += 14 + partition.length() * 2
     }
-    parts.push(pb.to_string())
-    overhead += 14 + partition.length() * 2
   }
   if !sort.is_empty() {
-    let ob = StringBuilder()
-    ob.write_string("ORDER BY ")
-    for i in 0..<sort.length() {
-      if i > 0 {
-        ob.write_string(", ")
+    if ctx.validate_only {
+      for cs in sort {
+        let sspan = match over_ctx.query.column_meta(cs.column) {
+          Some(m) => m.span
+          None => span
+        }
+        match
+          render_expr({ kind: ColumnRef(cs.column), span: sspan, }, over_ctx) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
       }
-      let cs = sort[i]
-      let sspan = match over_ctx.query.column_meta(cs.column) {
-        Some(m) => m.span
-        None => span
+    } else {
+      let ob = StringBuilder()
+      ob.write_string("ORDER BY ")
+      for i in 0..<sort.length() {
+        if i > 0 {
+          ob.write_string(", ")
+        }
+        let cs = sort[i]
+        let sspan = match over_ctx.query.column_meta(cs.column) {
+          Some(m) => m.span
+          None => span
+        }
+        let r = match
+          render_expr({ kind: ColumnRef(cs.column), span: sspan, }, over_ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        ob.write_string(r.sql)
+        match cs.direction {
+          Asc => ()
+          Desc => ob.write_string(" DESC")
+        }
       }
-      let r = match
-        render_expr({ kind: ColumnRef(cs.column), span: sspan, }, over_ctx) {
-        Ok(v) => v
-        Err(e) => return Err(e)
-      }
-      ob.write_string(r.sql)
-      match cs.direction {
-        Asc => ()
-        Desc => ob.write_string(" DESC")
-      }
+      parts.push(ob.to_string())
+      overhead += 10 + sort.length() * 7
     }
-    parts.push(ob.to_string())
-    overhead += 10 + sort.length() * 7
   }
   match frame {
     None => ()
@@ -2168,14 +2688,19 @@ fn render_over_clause(
           )
         }
       }
-      let kw = match wf.kind {
-        Rows => "ROWS"
-        Range => "RANGE"
+      if !ctx.validate_only {
+        let kw = match wf.kind {
+          Rows => "ROWS"
+          Range => "RANGE"
+        }
+        let frame_sql = kw + " BETWEEN " + start_sql + " AND " + end_sql
+        overhead += 1 + utf8_byte_len(frame_sql)
+        parts.push(frame_sql)
       }
-      let frame_sql = kw + " BETWEEN " + start_sql + " AND " + end_sql
-      overhead += 1 + utf8_byte_len(frame_sql)
-      parts.push(frame_sql)
     }
+  }
+  if ctx.validate_only {
+    return Ok("")
   }
   let body = StringBuilder()
   for i in 0..<parts.length() {
@@ -2258,17 +2783,20 @@ fn render_window_compute(
         )
       }
       match args {
-        [] => {
-          let sql_fn = match name {
-            "std.row_number" => "ROW_NUMBER()"
-            "std.rank" => "RANK()"
-            _ => "DENSE_RANK()"
+        [] =>
+          if ctx.validate_only {
+            ""
+          } else {
+            let sql_fn = match name {
+              "std.row_number" => "ROW_NUMBER()"
+              "std.rank" => "RANK()"
+              _ => "DENSE_RANK()"
+            }
+            match ctx.budget.charge_bytes(utf8_byte_len(sql_fn), span) {
+              Ok(_) => sql_fn
+              Err(e) => return Err(e)
+            }
           }
-          match ctx.budget.charge_bytes(utf8_byte_len(sql_fn), span) {
-            Ok(_) => sql_fn
-            Err(e) => return Err(e)
-          }
-        }
         [_] =>
           return Err(
             SqlError::new(
@@ -2325,11 +2853,15 @@ fn render_window_compute(
             Ok(v) => v
             Err(e) => return Err(e)
           }
-          let sql_name = if name == "std.lag" { "LAG" } else { "LEAD" }
-          let off_str = offset_val.to_string()
-          match ctx.budget.charge_bytes(10 + utf8_byte_len(off_str), span) {
-            Ok(_) => sql_name + "(" + col_r.sql + ", " + off_str + ")"
-            Err(e) => return Err(e)
+          if ctx.validate_only {
+            ""
+          } else {
+            let sql_name = if name == "std.lag" { "LAG" } else { "LEAD" }
+            let off_str = offset_val.to_string()
+            match ctx.budget.charge_bytes(10 + utf8_byte_len(off_str), span) {
+              Ok(_) => sql_name + "(" + col_r.sql + ", " + off_str + ")"
+              Err(e) => return Err(e)
+            }
           }
         }
         _ =>
@@ -2355,26 +2887,30 @@ fn render_window_compute(
     "std.count" =>
       match args {
         [] =>
-          match ctx.budget.charge_bytes(8, span) {
-            Ok(_) => "COUNT(*)"
-            Err(e) => return Err(e)
-          }
-        [x] => {
-          // Matches `b5836c3` PRQL 0.13.14 `std.count` row-counting semantics:
-          // validate `x` with `arg_ctx` (keeping `remaining_nodes` decrements),
-          // restore `estimated_bytes` to avoid dead-byte overflow, then emit `COUNT(*)`.
-          let saved_bytes = ctx.budget.estimated_bytes
-          match render_expr(x, arg_ctx) {
-            Ok(_) => {
-              ctx.budget.estimated_bytes = saved_bytes
-              match ctx.budget.charge_bytes(8, span) {
-                Ok(_) => "COUNT(*)"
-                Err(e) => return Err(e)
-              }
+          if ctx.validate_only {
+            ""
+          } else {
+            match ctx.budget.charge_bytes(8, span) {
+              Ok(_) => "COUNT(*)"
+              Err(e) => return Err(e)
             }
+          }
+        [x] =>
+          // Matches `b5836c3` PRQL 0.13.14 `std.count` row-counting semantics:
+          // validate `x` in `validate_only` mode so discarded bytes never allocate
+          // temp SQL or inflate `max_output_bytes`, while keeping `remaining_nodes` checks.
+          match validate_discarded_expr(x, arg_ctx) {
+            Ok(_) =>
+              if ctx.validate_only {
+                ""
+              } else {
+                match ctx.budget.charge_bytes(8, span) {
+                  Ok(_) => "COUNT(*)"
+                  Err(e) => return Err(e)
+                }
+              }
             Err(e) => return Err(e)
           }
-        }
         _ =>
           return Err(
             SqlError::new(
@@ -2418,14 +2954,18 @@ fn render_window_compute(
                 Ok(v) => v
                 Err(e) => return Err(e)
               }
-              let x_sql = if r.prec <= PREC_CMP {
-                "(" + r.sql + ")"
+              if ctx.validate_only {
+                ""
               } else {
-                r.sql
-              }
-              match ctx.budget.charge_bytes(14, span) {
-                Ok(_) => "MAX(" + x_sql + " <> 0)"
-                Err(e) => return Err(e)
+                let x_sql = if r.prec <= PREC_CMP {
+                  "(" + r.sql + ")"
+                } else {
+                  r.sql
+                }
+                match ctx.budget.charge_bytes(14, span) {
+                  Ok(_) => "MAX(" + x_sql + " <> 0)"
+                  Err(e) => return Err(e)
+                }
               }
             }
           }
@@ -2452,14 +2992,18 @@ fn render_window_compute(
                 Ok(v) => v
                 Err(e) => return Err(e)
               }
-              let x_sql = if r.prec <= PREC_CMP {
-                "(" + r.sql + ")"
+              if ctx.validate_only {
+                ""
               } else {
-                r.sql
-              }
-              match ctx.budget.charge_bytes(14, span) {
-                Ok(_) => "MIN(" + x_sql + " <> 0)"
-                Err(e) => return Err(e)
+                let x_sql = if r.prec <= PREC_CMP {
+                  "(" + r.sql + ")"
+                } else {
+                  r.sql
+                }
+                match ctx.budget.charge_bytes(14, span) {
+                  Ok(_) => "MIN(" + x_sql + " <> 0)"
+                  Err(e) => return Err(e)
+                }
               }
             }
           }
@@ -2503,7 +3047,11 @@ fn render_window_compute(
     Ok(s) => s
     Err(e) => return Err(e)
   }
-  Ok(atom_expr(fn_sql + " " + over_sql))
+  if ctx.validate_only {
+    Ok(atom_expr("0"))
+  } else {
+    Ok(atom_expr(fn_sql + " " + over_sql))
+  }
 }
 
 ///|
@@ -2568,6 +3116,28 @@ fn render_case(
           ),
         )
     }
+  }
+  if ctx.validate_only {
+    for br in branches {
+      let (cond, val) = br
+      match render_expr(cond, ctx) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      match render_expr(val, ctx) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    match otherwise {
+      Some(o) =>
+        match render_expr(o, ctx) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      None => ()
+    }
+    return Ok(atom_expr("0"))
   }
   let sb = StringBuilder()
   sb.write_string("CASE")
@@ -2655,6 +3225,46 @@ fn render_sstring_expr(
   span : @syntax.Span,
   ctx : ExprRenderCtx,
 ) -> Result[RenderedExpr, SqlError] {
+  if ctx.validate_only {
+    let mut has_non_ws = false
+    for p in parts {
+      match p {
+        Literal(s) => {
+          if contains_nul(s) {
+            return Err(
+              SqlError::new(
+                UnsupportedExpression,
+                "s-string cannot contain NUL byte (\\u0000)",
+                span,
+              ),
+            )
+          }
+          if !trim_ascii_ws(s).is_empty() {
+            has_non_ws = true
+          }
+        }
+        Expr(e, Some(fmt)) =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "format specifier `:\{fmt}` in s-string interpolation is not supported",
+              e.span,
+            ),
+          )
+        Expr(e, None) => {
+          match render_expr(e, ctx) {
+            Ok(_) => ()
+            Err(err) => return Err(err)
+          }
+          has_non_ws = true
+        }
+      }
+    }
+    if !has_non_ws {
+      return Err(SqlError::new(InvalidIr, "empty s-string expression", span))
+    }
+    return Ok(atom_expr("0"))
+  }
   let sql = match render_sstring_parts(parts, span, ctx) {
     Ok(s) => s
     Err(e) => return Err(e)
@@ -2682,6 +3292,37 @@ fn render_fstring_expr(
   span : @syntax.Span,
   ctx : ExprRenderCtx,
 ) -> Result[RenderedExpr, SqlError] {
+  if ctx.validate_only {
+    for p in parts {
+      match p {
+        Literal(s) =>
+          if ctx.dialect == Generic && contains_nul(s) {
+            return Err(
+              SqlError::new(
+                UnsupportedExpression,
+                "string literal containing NUL byte (\\u0000) is not supported in `sql.generic`",
+                span,
+                hint="use `sql.sqlite` or remove NUL bytes from string literals",
+              ),
+            )
+          }
+        Expr(e, Some(fmt)) =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "format specifier `:\{fmt}` in f-string interpolation is not supported",
+              e.span,
+            ),
+          )
+        Expr(e, None) =>
+          match render_expr(e, ctx) {
+            Ok(_) => ()
+            Err(err) => return Err(err)
+          }
+      }
+    }
+    return Ok(atom_expr("0"))
+  }
   let pieces : Array[RenderedExpr] = []
   for p in parts {
     match p {
@@ -3083,9 +3724,13 @@ fn eval_partition_take_range(
 
 ///|
 /// Build a standard `@rq.Expr` predicate on synthetic `rank_cid` for a non-`NoOp` `PartitionTakeRange`.
+/// On SQLite, `AtMostParam(name)` pairs with the CTE `LIMIT` integer-validation guard and
+/// coerces lossless numeric text/real values (`"1"`, `"1.0"`, `"1e1"`, `1.0`) via
+/// `CAST($n + 0 AS INTEGER)` so row-number comparison matches `LIMIT $n` storage-class semantics.
 fn build_partition_take_pred(
   rank_cid : Int32,
   range : PartitionTakeRange,
+  dialect : Dialect,
   span : @syntax.Span,
 ) -> @rq.Expr {
   let rank_ref : @rq.Expr = { kind: ColumnRef(rank_cid), span, }
@@ -3109,7 +3754,24 @@ fn build_partition_take_pred(
       }
     AtLeast(lo) => { kind: Binary(Gte, rank_ref, int_lit(lo)), span, }
     AtMostParam(name) =>
-      { kind: Binary(Lte, rank_ref, { kind: Param(name), span, }), span, }
+      match dialect {
+        Sqlite =>
+          {
+            kind: Binary(Lte, rank_ref, {
+              kind: Cast(
+                {
+                  kind: Binary(Add, { kind: Param(name), span, }, int_lit(0L)),
+                  span,
+                },
+                "int",
+              ),
+              span,
+            }),
+            span,
+          }
+        Generic =>
+          { kind: Binary(Lte, rank_ref, { kind: Param(name), span, }), span, }
+      }
     NoOp => { kind: Binary(Gte, rank_ref, int_lit(1L)), span, }
   }
 }

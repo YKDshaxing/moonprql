@@ -168,6 +168,18 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
       "from e=employees | join d=departments (==dept_id) | take 5 | filter e.salary > 100",
       "unsupported_feature",
     ),
+    (
+      "from employees | window sort:id (derive { r = row_number this }) | filter r <= 1",
+      "unsupported_feature",
+    ),
+    (
+      "from employees | window sort:id (derive { r = rank salary }) | select { id }",
+      "unsupported_feature",
+    ),
+    (
+      "let ranked = (from employees | window sort:id (derive { r = row_number this }) | filter r <= 5)\nfrom ranked | select !{r}",
+      "unsupported_feature",
+    ),
   ]
   for pair in unsupported_cases {
     let (src, expected_code) = pair
@@ -270,4 +282,45 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   }
   assert_eq(syn_err.code_str(), "syntax_error")
   assert_true(syn_err.to_json().contains("\"code\":\"syntax_error\""))
+
+  // Commit 5 Round-3 audit regressions through root facade (SQLite)
+  let r3_sort_take =
+    #|prql target:sql.sqlite
+    #|from employees
+    #|window sort:id (derive { r = lag 0 s"tick()" })
+    #|sort r
+    #|take 2
+    #|filter id > 0
+    #|select { id }
+  guard @moonprql.compile(r3_sort_take) is Ok(r3_sort_take_sql) else {
+    fail("expected Round-3 sort-take-filter compilation to succeed")
+  }
+  assert_true(r3_sort_take_sql.contains("WITH table_0 AS ("))
+  assert_true(r3_sort_take_sql.contains("table_1 AS ("))
+
+  let r3_sw =
+    #|prql target:sql.sqlite
+    #|from employees
+    #|derive { p = s"tick()" }
+    #|select { id, ok = (text.starts_with p name) }
+  guard @moonprql.compile(r3_sw) is Ok(r3_sw_sql) else {
+    fail("expected Round-3 starts_with compilation to succeed")
+  }
+  assert_true(r3_sw_sql.contains("WITH table_0 AS MATERIALIZED ("))
+  assert_true(r3_sw_sql.contains("INSTR(name, p) = 1 AS ok"))
+
+  let r3_let_chain =
+    #|prql target:sql.sqlite
+    #|let a = (from employees | derive { x = salary * 2 })
+    #|let b = (from a | window sort:id (derive { r = row_number this }))
+    #|from b
+    #|filter r <= 2
+    #|select { id, x, r }
+  guard @moonprql.compile(r3_let_chain) is Ok(r3_let_sql) else {
+    fail("expected Round-3 let-chain compilation to succeed")
+  }
+  assert_false(r3_let_sql.contains("SELECT\n    *"))
+  assert_false(r3_let_sql.contains("SELECT\n  *"))
+  assert_false(r3_let_sql.contains(".*"))
+  assert_false(r3_let_sql.contains("_expr_0"))
 }

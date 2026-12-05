@@ -74,7 +74,11 @@ fn format_sql_plan(plan : SqlPlan, pretty : Bool) -> String {
         }
       }
       sb.write_string(cte.name)
-      sb.write_string(" AS (")
+      if cte.materialized {
+        sb.write_string(" AS MATERIALIZED (")
+      } else {
+        sb.write_string(" AS (")
+      }
       if pretty {
         sb.write_char('\n')
         sb.write_string(format_sql_body(cte.body, true, "  "))

@@ -685,3 +685,203 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
   assert_true(!depends_on_window(stage, 21))
   assert_true(!depends_on_window(stage, 99))
 }
+
+///|
+test "Commit 5 wbtest R2-#6: validate_only validates shared long-literal DAGs with zero temp SQL allocation and real byte cap intact" {
+  let z = @syntax.Span::empty(0)
+  let big_buf = StringBuilder()
+  for _ in 0..<2048 {
+    big_buf.write_char('x')
+  }
+  let big_lit = big_buf.to_string()
+  let s0 : @rq.Expr = { kind: Literal(String(big_lit)), span: z, }
+  let s1 : @rq.Expr = {
+    kind: FString([
+      Expr({ kind: ColumnRef(10), span: z, }, None),
+      Expr({ kind: ColumnRef(10), span: z, }, None),
+    ]),
+    span: z,
+  }
+  let s2 : @rq.Expr = {
+    kind: FString([
+      Expr({ kind: ColumnRef(11), span: z, }, None),
+      Expr({ kind: ColumnRef(11), span: z, }, None),
+    ]),
+    span: z,
+  }
+  let s3 : @rq.Expr = {
+    kind: FString([
+      Expr({ kind: ColumnRef(12), span: z, }, None),
+      Expr({ kind: ColumnRef(12), span: z, }, None),
+    ]),
+    span: z,
+  }
+  let q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [],
+    columns: [],
+    relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+  }
+  let limits : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_output_bytes: 512,
+  }
+  let budget = RenderBudget::new(limits)
+  let init_nodes = budget.remaining_nodes
+  let val_ctx : ExprRenderCtx = {
+    query: q,
+    dialect: Sqlite,
+    bindings: Map([(10, Inline(s0)), (11, Inline(s1)), (12, Inline(s2))]),
+    qualify_source_cols: false,
+    allow_aggregates: false,
+    allow_windows: false,
+    order_by_aliases: None,
+    order_by_has_wildcard: false,
+    expanding_cids: [],
+    validate_only: true,
+    budget,
+  }
+  // 8 copies of a 2048-byte string literal = 16 KB if rendered, yet `validate_only`
+  // constructs ZERO concatenated SQL strings, keeps `estimated_bytes == 0` and
+  // `max_output_bytes == 512`, while decrementing `remaining_nodes` for every AST node.
+  guard render_expr(s3, val_ctx) is Ok(res) else {
+    fail("expected validate_only Ok on shared long-literal DAG")
+  }
+  assert_true(res.sql.length() <= 1)
+  assert_eq(budget.estimated_bytes, 0)
+  assert_eq(budget.max_output_bytes, 512)
+  assert_true(budget.remaining_nodes < init_nodes)
+  // Same expression in non-validate_only mode immediately trips `max_output_bytes: 512`.
+  let emit_ctx : ExprRenderCtx = { ..val_ctx, validate_only: false, }
+  guard render_expr(s3, emit_ctx) is Err(e_big) else {
+    fail(
+      "expected OutputTooLarge when emitting 16 KB under max_output_bytes: 512",
+    )
+  }
+  assert_eq(e_big.code, OutputTooLarge)
+  // Dialect error inside `validate_only` still propagates cleanly (e.g. Generic NUL literal).
+  let nul_lit : @rq.Expr = { kind: Literal(String("a\u{0000}b")), span: z, }
+  let gen_val_ctx : ExprRenderCtx = { ..val_ctx, dialect: Generic, }
+  guard render_expr(nul_lit, gen_val_ctx) is Err(e_nul) else {
+    fail(
+      "expected UnsupportedExpression for NUL literal in Generic validate_only",
+    )
+  }
+  assert_eq(e_nul.code, UnsupportedExpression)
+}
+
+///|
+test "Commit 5 wbtest Round-3: weighted count_expr_cid_refs and cycle-safe expr_contains_sstring" {
+  let z = @syntax.Span::empty(0)
+  let c = fn(id : Int32) -> @rq.Expr { { kind: ColumnRef(id), span: z, } }
+  let sw_expr : @rq.Expr = {
+    kind: BuiltinCall("std.text.starts_with", [c(1), c(2)]),
+    span: z,
+  }
+  let sw_gen : Map[Int32, Int32] = Map([])
+  count_expr_cid_refs(sw_expr, Generic, sw_gen)
+  assert_eq(sw_gen.get(1), Some(2))
+  assert_eq(sw_gen.get(2), Some(1))
+
+  let sw_sq : Map[Int32, Int32] = Map([])
+  count_expr_cid_refs(sw_expr, Sqlite, sw_sq)
+  assert_eq(sw_sq.get(1), Some(1))
+  assert_eq(sw_sq.get(2), Some(1))
+
+  let ew_dyn : @rq.Expr = {
+    kind: BuiltinCall("std.text.ends_with", [c(3), c(4)]),
+    span: z,
+  }
+  let ew_gen : Map[Int32, Int32] = Map([])
+  count_expr_cid_refs(ew_dyn, Generic, ew_gen)
+  assert_eq(ew_gen.get(3), Some(4))
+  assert_eq(ew_gen.get(4), Some(3))
+
+  let ew_sq : Map[Int32, Int32] = Map([])
+  count_expr_cid_refs(ew_dyn, Sqlite, ew_sq)
+  assert_eq(ew_sq.get(3), Some(3))
+  assert_eq(ew_sq.get(4), Some(3))
+
+  let ew_lit : @rq.Expr = {
+    kind: BuiltinCall("std.text.ends_with", [
+      { kind: Literal(String("abc")), span: z, },
+      c(5),
+    ]),
+    span: z,
+  }
+  let ew_lit_sq : Map[Int32, Int32] = Map([])
+  count_expr_cid_refs(ew_lit, Sqlite, ew_lit_sq)
+  assert_eq(ew_lit_sq.get(5), Some(1))
+  let ew_lit_gen : Map[Int32, Int32] = Map([])
+  count_expr_cid_refs(ew_lit, Generic, ew_lit_gen)
+  assert_eq(ew_lit_gen.get(5), Some(3))
+
+  // expr_contains_sstring: direct, transitive, pure, and cyclic computes
+  let sc : Map[Int32, @rq.Compute] = Map([
+    (
+      10,
+      {
+        id: 10,
+        expr: { kind: SString([Literal("tick()")]), span: z, },
+        window: None,
+        is_aggregation: false,
+        name: Some("t"),
+        span: z,
+      },
+    ),
+    (
+      11,
+      {
+        id: 11,
+        expr: {
+          kind: Binary(Add, c(10), { kind: Literal(Int("1")), span: z, }),
+          span: z,
+        },
+        window: None,
+        is_aggregation: false,
+        name: Some("t1"),
+        span: z,
+      },
+    ),
+    (
+      12,
+      {
+        id: 12,
+        expr: {
+          kind: Binary(Add, c(1), { kind: Literal(Int("2")), span: z, }),
+          span: z,
+        },
+        window: None,
+        is_aggregation: false,
+        name: Some("pure"),
+        span: z,
+      },
+    ),
+    (
+      20,
+      {
+        id: 20,
+        expr: c(21),
+        window: None,
+        is_aggregation: false,
+        name: Some("ca"),
+        span: z,
+      },
+    ),
+    (
+      21,
+      {
+        id: 21,
+        expr: c(20),
+        window: None,
+        is_aggregation: false,
+        name: Some("cb"),
+        span: z,
+      },
+    ),
+  ])
+  assert_true(expr_contains_sstring(c(10), sc, []))
+  assert_true(expr_contains_sstring(c(11), sc, []))
+  assert_true(!expr_contains_sstring(c(12), sc, []))
+  assert_true(!expr_contains_sstring(c(20), sc, []))
+}
