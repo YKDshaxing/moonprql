@@ -3711,7 +3711,7 @@ fn Resolver::apply_loop(
   let self_col_cache : Map[String, Int32] = Map([])
   for fc in initial_frame.columns {
     match fc {
-      Single(name, _, alias_name) => {
+      Single(name, _, _) => {
         let cname = match name {
           Some(n) => n
           None => ""
@@ -3726,20 +3726,20 @@ fn Resolver::apply_loop(
           Err(e) => return Err(e)
         }
         self_ref_cols.push((Single(name), scid))
-        step_frame_cols.push(Single(name, scid, alias_name))
+        step_frame_cols.push(Single(name, scid, None))
         match name {
           Some(n) => self_col_cache.set(n, scid)
           None => ()
         }
       }
-      All(alias_name, _, _, _) => {
+      All(_, _, _, _) => {
         let swc_cid = match
           self.alloc_column(None, TableWildcard(loop_tid, self_ref_id), span) {
           Ok(c) => c
           Err(e) => return Err(e)
         }
         self_ref_cols.push((Wildcard, swc_cid))
-        step_frame_cols.push(All(alias_name, loop_tid, self_ref_id, swc_cid))
+        step_frame_cols.push(All(None, loop_tid, self_ref_id, swc_cid))
         self.wildcard_origins.set(swc_cid, Table(loop_tid, self_ref_id))
       }
     }

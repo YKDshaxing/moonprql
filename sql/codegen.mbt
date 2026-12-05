@@ -63,7 +63,11 @@ pub fn compile_query(
 fn format_sql_plan(plan : SqlPlan, pretty : Bool) -> String {
   let sb = StringBuilder()
   if !plan.ctes.is_empty() {
-    sb.write_string("WITH ")
+    if plan.is_recursive {
+      sb.write_string("WITH RECURSIVE ")
+    } else {
+      sb.write_string("WITH ")
+    }
     for i in 0..<plan.ctes.length() {
       let cte = plan.ctes[i]
       if i > 0 {

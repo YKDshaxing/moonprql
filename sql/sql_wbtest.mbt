@@ -365,6 +365,7 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
     {
       from_sql: "e",
       joins: [],
+      has_join_on_sstring: false,
       used_stage_aliases: Map([("e", true)]),
       active_tref_quals: Map([(0, "e")]),
       inlined_tref_map: Map([]),
@@ -664,6 +665,7 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
   let stage : StageState = {
     from_sql: "e",
     joins: [],
+    has_join_on_sstring: false,
     used_stage_aliases: Map([("e", true)]),
     active_tref_quals: Map([(0, "e")]),
     inlined_tref_map: Map([]),

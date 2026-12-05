@@ -855,10 +855,34 @@ test "Explicit rejection of unsupported transforms and features (never silently 
     "from a | select { x, this.* } | append (from b | select { x })",
     UnsupportedFeature,
   )
-  // Loop
+  // Loop unsupported boundaries inside recursive step
   let _ = compile_prql_err(
-    "from [{n = 1}] | loop (filter n < 5 | select { n = n + 1 })",
-    UnsupportedTransform,
+    "from [{n = 1}] | loop (filter n < 5 | take 2 | select { n = n + 1 })",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from [{n = 1}] | loop (filter n < 5 | sort n | select { n = n + 1 })",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from [{n = 1}] | loop (aggregate { n = count this })",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from [{n = 1}] | loop (window sort:n (derive { r = row_number this }) | select { n = r })",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from [{n = 1}] | loop (append [{n = 2}])",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from employees | select { id, depth = 0 } | loop (join side:right e=employees (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })",
+    UnsupportedFeature,
+  )
+  let _ = compile_prql_err(
+    "from employees | select { id, depth = 0 } | loop (join side:full e=employees (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })",
+    UnsupportedFeature,
   )
   // Partitioned take without explicit sort or with open wildcard `*`
   let _ = compile_prql_err(
@@ -6473,4 +6497,1001 @@ test "Commit 6 Swarm c6-auditor Round 2 fixes (#1-#6 + Non-blocking): dynamic en
     )
   }
   assert_eq(bad_ext_err.code, InvalidIr)
+}
+
+///|
+test "Commit 7: Generic/SQLite recursive loop core, hierarchy joins, derive inlining, and CTE composition" {
+  let g_opts = @sql.CompileOptions::for_dialect(Generic)
+  let s_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let g_compact : @sql.CompileOptions = { ..g_opts, format: false, }
+
+  // 1. Minimal 1-row Literal counter (both Generic & SQLite, pretty & compact, zero precursor CTE)
+  let counter_src = "from [{n = 1}] | loop (filter n < 5 | select { n = n + 1 })"
+  let expected_counter =
+    #|WITH RECURSIVE table_0 AS (
+    #|  SELECT
+    #|    1 AS n
+    #|  UNION ALL
+    #|  SELECT
+    #|    n + 1
+    #|  FROM
+    #|    table_0
+    #|  WHERE
+    #|    n < 5
+    #|)
+    #|SELECT
+    #|  n
+    #|FROM
+    #|  table_0
+  assert_eq(compile_prql_ok(counter_src, options=g_opts), expected_counter)
+  assert_eq(compile_prql_ok(counter_src, options=s_opts), expected_counter)
+  let compact_sql = compile_prql_ok(counter_src, options=g_compact)
+  assert_true(compact_sql.has_prefix("WITH RECURSIVE table_0 AS ("))
+  assert_false(compact_sql.contains("\n"))
+
+  // 2. Multi-column Fibonacci / derive chain inlined into single-layer step SELECT
+  let fib_src =
+    #|from [{a = 0, b = 1, step = 0}]
+    #|loop (
+    #|  filter step < 6
+    #|  derive { nxt = a + b }
+    #|  select { a = b, b = nxt, step = step + 1 }
+    #|)
+    #|select { step, val = a }
+    #|sort step
+  let fib_sql = compile_prql_ok(fib_src, options=s_opts)
+  assert_true(fib_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(fib_sql.contains("a + b"))
+  assert_false(fib_sql.contains("table_1"))
+  assert_false(fib_sql.contains("+("))
+
+  // 3. Employee hierarchy traversal (`from e=employees ... | loop (join e=employees ...)`)
+  //    Verifies N5 (`alias_name` cleared in `step_frame_cols`) and zero `+(...)` on SQLite.
+  let hier_src =
+    #|from e=employees
+    #|filter e.manager_id == null
+    #|select { id = e.id, name = e.name, depth = 0 }
+    #|loop (
+    #|  join e=employees (this.id == e.manager_id)
+    #|  select { id = e.id, name = e.name, depth = depth + 1 }
+    #|)
+    #|sort { depth, id }
+  let hier_sql = compile_prql_ok(hier_src, options=s_opts)
+  assert_true(hier_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(hier_sql.contains("FROM\n    employees"))
+  assert_true(
+    hier_sql.contains("JOIN employees AS e ON table_0.id = e.manager_id"),
+  )
+  assert_false(hier_sql.contains("+("))
+  assert_false(hier_sql.contains("table_1"))
+
+  // 4. `LEFT JOIN` inside `loop` step with depth filter (preserves recursive left side)
+  let left_join_src =
+    #|from e=employees
+    #|filter e.manager_id == null
+    #|select { id = e.id, depth = 0 }
+    #|loop (
+    #|  filter depth < 2
+    #|  join side:left e=employees (this.id == e.manager_id)
+    #|  select { id = e.id, depth = depth + 1 }
+    #|)
+  let lj_sql = compile_prql_ok(left_join_src, options=s_opts)
+  assert_true(lj_sql.contains("LEFT JOIN employees AS e"))
+  assert_true(lj_sql.contains("WHERE\n    table_0.depth < 2"))
+
+  // 5. Multi-row Literal base, LIMIT base, SetOp base, and chained double `loop`
+  let multi_lit_sql = compile_prql_ok(
+    "from [{n = 1}, {n = 10}] | loop (filter n < 12 | select { n = n + 2 })",
+    options=s_opts,
+  )
+  assert_true(multi_lit_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(multi_lit_sql.contains("table_1 AS ("))
+
+  let lim_base_sql = compile_prql_ok(
+    "from employees | sort id | take 1 | select { id, depth = 0 } | loop (join e=employees (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })",
+    options=s_opts,
+  )
+  assert_true(lim_base_sql.contains("LIMIT 1"))
+  assert_true(lim_base_sql.contains("table_1 AS ("))
+
+  let chained_loop_sql = compile_prql_ok(
+    "from [{n = 1}] | loop (filter n < 3 | select { n = n + 1 }) | loop (filter n < 5 | select { n = n + 2 })",
+    options=s_opts,
+  )
+  assert_true(chained_loop_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(chained_loop_sql.contains("table_1 AS ("))
+
+  // 6. Loop as right-hand input of `join` and `append` / `remove` / `intersect`
+  let rhs_join_sql = compile_prql_ok(
+    "from employees | join r=(from [{n = 1}] | loop (filter n < 3 | select { n = n + 1 })) (this.id == r.n) | select { employees.id, r.n }",
+    options=s_opts,
+  )
+  assert_true(rhs_join_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(rhs_join_sql.contains("AS r ON employees.id = r.n"))
+
+  let rhs_inter_sql = compile_prql_ok(
+    "from [{n = 1}, {n = 2}, {n = 5}] | intersect (from [{n = 1}] | loop (filter n < 3 | select { n = n + 1 }))",
+    options=s_opts,
+  )
+  assert_true(rhs_inter_sql.contains("WITH RECURSIVE"))
+  assert_true(rhs_inter_sql.contains("INNER JOIN"))
+
+  let lhs_post_agg_sql = compile_prql_ok(
+    "from [{n = 1}] | loop (filter n < 5 | select { n = n + 1 }) | aggregate { total = sum n, cnt = count this }",
+    options=s_opts,
+  )
+  assert_true(lhs_post_agg_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(lhs_post_agg_sql.contains("SUM(n) AS total"))
+
+  // 7. `table_0` collision avoidance with external table named `table_0`
+  let tbl0_sql = compile_prql_ok(
+    "from table_0 | select { id, d = 0 } | loop (join t=table_0 (this.id == t.parent_id) | select { id = t.id, d = d + 1 })",
+    options=s_opts,
+  )
+  assert_true(tbl0_sql.contains("WITH RECURSIVE table_1 AS ("))
+}
+
+///|
+test "Commit 7: Open-wildcard loop, B1/B2 let-inlining and set-op composition, and B3/B4/N5 edge cases" {
+  let g_opts = @sql.CompileOptions::for_dialect(Generic)
+  let s_opts = @sql.CompileOptions::for_dialect(Sqlite)
+
+  // Open-wildcard loop (`from nodes | loop (filter id < 10)`)
+  let open_sql = compile_prql_ok(
+    "from nodes | loop (filter id < 10) | select { id }",
+    options=s_opts,
+  )
+  assert_true(open_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(open_sql.contains("SELECT\n    *\n  FROM\n    nodes"))
+  assert_true(
+    open_sql.contains(
+      "SELECT\n    *\n  FROM\n    table_0\n  WHERE\n    id < 10",
+    ),
+  )
+
+  // B1: inlining `let` wrapping an open-wildcard `loop` (derive + closed select, and trailing sort + filter)
+  let b1_derive =
+    #|let r = (from nodes | loop (filter id < 10) | derive { tag = 1 })
+    #|from r
+    #|select { id, tag }
+  let b1_derive_sql = compile_prql_ok(b1_derive, options=s_opts)
+  assert_true(b1_derive_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(b1_derive_sql.contains("1 AS tag"))
+
+  let b1_sort =
+    #|let r = (from nodes | loop (filter id < 10) | sort id)
+    #|from r
+    #|filter dept_id == 5
+  let b1_sort_sql = compile_prql_ok(b1_sort, options=s_opts)
+  assert_true(b1_sort_sql.contains("WHERE\n  dept_id = 5"))
+
+  // B2: open-wildcard `loop` composed with `append` + `sort id` (SQLite/Generic) and `filter id > 5` (Generic)
+  let b2_sort_sql = compile_prql_ok(
+    "from nodes | loop (filter id < 10) | append other_nodes | sort id",
+    options=s_opts,
+  )
+  assert_true(b2_sort_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(b2_sort_sql.contains("ORDER BY\n  id"))
+
+  let b2_filter_g = compile_prql_ok(
+    "from nodes | loop (filter id < 10) | append other_nodes | filter id > 5",
+    options=g_opts,
+  )
+  assert_true(b2_filter_g.contains("WHERE\n  id > 5"))
+
+  let b2_inlined_let_sort =
+    #|let r = (from nodes | loop (filter id < 10) | sort id)
+    #|from r
+    #|append other_nodes
+    #|sort id
+  let b2_inlined_sql = compile_prql_ok(b2_inlined_let_sort, options=s_opts)
+  assert_true(b2_inlined_sql.contains("ORDER BY\n  id"))
+
+  // Open-wildcard `loop` rejects adding/replacing columns or mixing Wildcard + Single
+  let _ = compile_prql_err(
+    "from nodes | derive { d = 0 } | loop (filter d < 3)",
+    UnsupportedFeature,
+    options=g_opts,
+  )
+  let _ = compile_prql_err(
+    "from nodes | loop (derive { x = 1 })",
+    UnsupportedFeature,
+    options=g_opts,
+  )
+  let _ = compile_prql_err(
+    "from nodes | loop (select { id = id + 1 })",
+    UnsupportedFeature,
+    options=g_opts,
+  )
+  let _ = compile_prql_err(
+    "from nodes | loop (join other (this.id == other.id))",
+    UnsupportedFeature,
+    options=g_opts,
+  )
+
+  // B3: `step` `join` right-hand table guards:
+  //   1) `force_alias_extra` prevents shadowing derived column when right-hand table has `Wildcard + Single`
+  let b3_shadow =
+    #|let e2 = (from employees | derive { id = id + 0 })
+    #|from employees
+    #|filter manager_id == null
+    #|select { id = id + 0, depth = 0 }
+    #|loop (
+    #|  join e=e2 (this.id == e.manager_id)
+    #|  select { id = e.id, depth = depth + 1 }
+    #|)
+  let b3_shadow_sql = compile_prql_ok(b3_shadow, options=s_opts)
+  assert_true(b3_shadow_sql.contains("id + 0 AS _expr_0"))
+  assert_true(b3_shadow_sql.contains("e._expr_0"))
+
+  //   2) trailing untaken `sort` on right-hand joined helper inside `loop` -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "let e2 = (from employees | sort id)\nfrom employees | select { id, depth = 0 } | loop (join e=e2 (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })",
+    UnsupportedFeature,
+    options=g_opts,
+  )
+  //   3) wildcard + window on right-hand joined helper inside `loop` -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "let e2 = (from employees | window sort:id (derive { rn = row_number this }))\nfrom employees | select { id, depth = 0 } | loop (join e=e2 (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })",
+    UnsupportedFeature,
+    options=g_opts,
+  )
+
+  // B4: Case-insensitive duplicate column names in 1-row Literal loop base & multi-row Literal CTE
+  let b4_single =
+    #|from [{a = 1, A = 2}]
+    #|loop (filter a < 3 | select { a = a + 1, A = A + 10 })
+  let b4_single_sql = compile_prql_ok(b4_single, options=s_opts)
+  assert_true(b4_single_sql.contains("2 AS _expr_0"))
+  assert_true(b4_single_sql.contains("_expr_0 + 10"))
+  assert_true(b4_single_sql.contains("_expr_0 AS \"A\""))
+
+  let b4_multi =
+    #|from [{a = 1, A = 2}, {a = 10, A = 20}]
+    #|loop (filter a < 2 | select { a = a + 1, A = A + 10 })
+  let b4_multi_sql = compile_prql_ok(b4_multi, options=s_opts)
+  assert_true(b4_multi_sql.contains("2 AS _expr_0"))
+  assert_true(b4_multi_sql.contains("_expr_0 + 10"))
+  assert_true(b4_multi_sql.contains("_expr_0 AS \"A\""))
+
+  // N5: `from e=employees | loop (join e=employees ...)` without prior filter (bare `From` reuse path)
+  let n5_src =
+    #|let e = (from employees | select { id, depth = 0 })
+    #|from e
+    #|loop (
+    #|  join e=employees (this.id == e.manager_id)
+    #|  select { id = e.id, depth = depth + 1 }
+    #|)
+  let n5_sql = compile_prql_ok(n5_src, options=s_opts)
+  assert_true(n5_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(
+    n5_sql.contains("JOIN employees AS e ON table_1.id = e.manager_id"),
+  )
+}
+
+///|
+test "Commit 7: SQLite affinity fixed-point, lost_affinity guards, collation, volatile SString B5/N1, and max_cte_count" {
+  let g_opts = @sql.CompileOptions::for_dialect(Generic)
+  let s_opts = @sql.CompileOptions::for_dialect(Sqlite)
+
+  // 1. SQLite RealAffinity protection: `t_real.x` + 64-bit integer literal in step wraps BOTH arms in `+(...)`
+  let real_src =
+    #|from t_real
+    #|select { x, d = 0 }
+    #|loop (filter d < 1 | select { x = 9007199254740993, d = d + 1 })
+  let real_s_sql = compile_prql_ok(real_src, options=s_opts)
+  assert_true(real_s_sql.contains("+(x) AS x"))
+  assert_true(real_s_sql.contains("+(9007199254740993)"))
+  assert_false(real_s_sql.contains("+(0)"))
+  // Generic emits no `+(...)`
+  let real_g_sql = compile_prql_ok(real_src, options=g_opts)
+  assert_false(real_g_sql.contains("+("))
+
+  // 2. Multi-column swap fixed-point (`t_real.x`, `y = 9007199254740993` swapped in step): BOTH wrapped!
+  let swap_src =
+    #|from t_real
+    #|select { x, y = 9007199254740993, d = 0 }
+    #|loop (filter d < 1 | select { x = y, y = x, d = d + 1 })
+  let swap_sql = compile_prql_ok(swap_src, options=s_opts)
+  assert_true(swap_sql.contains("+(x) AS x"))
+  assert_true(swap_sql.contains("+(9007199254740993) AS y"))
+  assert_true(swap_sql.contains("+(y)"))
+  assert_true(swap_sql.contains("+(x)"))
+
+  // 3. `lost_affinity` rejection INSIDE `step` AND downstream on SQLite (while Generic allows it)
+  let lost_in_step =
+    #|from t_int
+    #|select { x, d = 0 }
+    #|loop (filter d < 1 && x == '1' | select { x = 2, d = d + 1 })
+  let err_step = compile_prql_err(
+    lost_in_step,
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  assert_true(err_step.message.contains("append`/`loop"))
+  let _ = compile_prql_ok(lost_in_step, options=g_opts)
+
+  let lost_in_join =
+    #|from [{ id = 1, depth = 0 }]
+    #|loop (join e=employees (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })
+  let _ = compile_prql_err(lost_in_join, UnsupportedFeature, options=s_opts)
+  let _ = compile_prql_ok(lost_in_join, options=g_opts)
+
+  // Explicit `| as int` cast on both arms resolves SQLite affinity cleanly without `+(...)`
+  let cast_ok_src =
+    #|from [{ id = (1 | as int), depth = 0 }]
+    #|loop (join e=employees (this.id == e.manager_id) | select { id = (e.id | as int), depth = depth + 1 })
+  let cast_ok_sql = compile_prql_ok(cast_ok_src, options=s_opts)
+  assert_false(cast_ok_sql.contains("+("))
+
+  // Downstream `lost_affinity` rejection on SQLite
+  let _ = compile_prql_err(
+    "from t_real | select { x, d = 0 } | loop (filter d < 1 | select { x = 1, d = d + 1 }) | filter x == '1'",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+
+  // 4. Volatile `SString` B5 rejections inside `loop` step:
+  //   4a. Multi-ref `SString` compute across `select` / `filter` / `join`
+  let _ = compile_prql_err(
+    "from [{n = 1}] | loop (filter n < 3 | derive { t = s\"tick()\" } | select { n = n + t + t })",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  let _ = compile_prql_err(
+    "from [{n = 1}] | loop (derive { t = s\"tick()\" } | filter t > 0 && n < 3 | select { n = n + t })",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  //   4b. `SString` filter before `join` inside `step`
+  let _ = compile_prql_err(
+    "from employees | select { id, depth = 0 } | loop (filter s\"tick()\" > 0 | join e=employees (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  //   4c. `SString` compute defined before `join` and projected/referenced across `join`
+  let _ = compile_prql_err(
+    "from employees | select { id, depth = 0 } | loop (derive { t = s\"tick()\" } | join e=employees (this.id == e.manager_id) | select { id = e.id, depth = t })",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  //   4d. `SString` compute defined between Join #1 and Join #2 and projected across Join #2
+  let _ = compile_prql_err(
+    "from employees | select { id, depth = 0 } | loop (join e=employees (this.id == e.manager_id) | derive { t = s\"tick()\" } | join d=departments (e.dept_id == d.id) | select { id = e.id, depth = t })",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+
+  // 5. N1 & CoroutineUnmatSString:
+  //   5a. Bare `v = 0` (`KnownNone`) + `v = s"tick()"` (`Unknown`) is rejected on SQLite
+  //       (`lost_affinity` + opaque `SString`) while succeeding on Generic; with matching
+  //       `KnownNone` (`s"tick()" + 0`) or explicit cast (`| as int`), SQLite accepts it:
+  //       single scan needs NO outer barrier, while outer `JOIN` pins a branch-local `AS MATERIALIZED`!
+  let _ = compile_prql_err(
+    "from [{n = 1, v = 0}] | loop (filter n < 3 | select { n = n + 1, v = s\"tick()\" })",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  let _ = compile_prql_ok(
+    "from [{n = 1, v = 0}] | loop (filter n < 3 | select { n = n + 1, v = s\"tick()\" })",
+    options=g_opts,
+  )
+  let vol_single = compile_prql_ok(
+    "from [{n = 1, v = 0}] | loop (filter n < 3 | select { n = n + 1, v = s\"tick()\" + 0 })",
+    options=s_opts,
+  )
+  assert_false(vol_single.contains("AS MATERIALIZED"))
+
+  let vol_joined = compile_prql_ok(
+    "from two_rows | join r=(from [{n = 1, v = 0}] | loop (filter n < 3 | select { n = n + 1, v = s\"tick()\" + 0 })) (true) | select { two_rows.id, r.n, r.v }",
+    options=s_opts,
+  )
+  assert_true(vol_joined.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(vol_joined.contains("AS MATERIALIZED ("))
+
+  let vol_join_on = compile_prql_ok(
+    "from two_rows | join r=(from employees | select { id, depth = 0 } | loop (filter depth < 1 | join e=employees (this.id == e.manager_id && s\"tick()\" > 0) | select { id = e.id, depth = depth + 1 })) (true) | select { two_rows.id, r.id }",
+    options=s_opts,
+  )
+  assert_true(vol_join_on.contains("AS MATERIALIZED ("))
+
+  //   5b. Volatile joined helper inside `step` is pinned `AS MATERIALIZED` BEFORE `rec_cte`
+  let vol_helper =
+    #|let h = (from employees | derive { tag = s"tick()" } | select { id, manager_id, tag })
+    #|from employees
+    #|filter manager_id == null
+    #|select { id, depth = 0 }
+    #|loop (
+    #|  join e=h (this.id == e.manager_id)
+    #|  select { id = e.id, depth = depth + 1 }
+    #|)
+  let vol_helper_sql = compile_prql_ok(vol_helper, options=s_opts)
+  assert_true(
+    vol_helper_sql.contains("WITH RECURSIVE table_0 AS MATERIALIZED ("),
+  )
+  assert_true(vol_helper_sql.contains("table_1 AS ("))
+
+  // 6. Exact `max_cte_count` enforcement (`N` passes, `N - 1` fails with `CteLimitExceeded`)
+  let lim1_opts : @sql.CompileOptions = {
+    ..s_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 1, },
+  }
+  let lim0_opts : @sql.CompileOptions = {
+    ..s_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 0, },
+  }
+  let _ = compile_prql_ok(
+    "from [{n = 1}] | loop (filter n < 5 | select { n = n + 1 })",
+    options=lim1_opts,
+  )
+  let _ = compile_prql_err(
+    "from [{n = 1}] | loop (filter n < 5 | select { n = n + 1 })",
+    CteLimitExceeded,
+    options=lim0_opts,
+  )
+  // Multi-row literal base uses 2 CTEs (table_0 precursor + table_1 recursive) -> 1 fails, 2 passes
+  let lim2_opts : @sql.CompileOptions = {
+    ..s_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 2, },
+  }
+  let _ = compile_prql_err(
+    "from [{n = 1}, {n = 2}] | loop (filter n < 5 | select { n = n + 1 })",
+    CteLimitExceeded,
+    options=lim1_opts,
+  )
+  let _ = compile_prql_ok(
+    "from [{n = 1}, {n = 2}] | loop (filter n < 5 | select { n = n + 1 })",
+    options=lim2_opts,
+  )
+}
+
+///|
+test "Commit 7: Hand-crafted malformed Loop RQ defense (B6 & N3)" {
+  let z = @syntax.Span::new(0, 0)
+  let g_opts = @sql.CompileOptions::for_dialect(Generic)
+
+  // 1. Standalone root `Query.relation.kind == Loop` compiles cleanly (`enclosing_decl_id = None`)
+  let root_loop_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [
+      {
+        id: 0,
+        name: None,
+        relation: {
+          kind: Literal(["n"], [[{ kind: Literal(Int("1")), span: z, }]]),
+          columns: [Single(Some("n"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: Some("n"), origin: TableColumn(0, 0, "n"), span: z, },
+      { id: 1, name: Some("n"), origin: TableColumn(99, 1, "n"), span: z, },
+      {
+        id: 2,
+        name: Some("n"),
+        origin: Computed({ kind: Literal(Int("0")), span: z, }, Derived),
+        span: z,
+      },
+    ],
+    relation: {
+      kind: Loop(
+        { id: 0, source: 0, columns: [(Single(Some("n")), 0)], name: None, },
+        { id: 1, source: 99, columns: [(Single(Some("n")), 1)], name: None, },
+        [
+          From({
+            id: 1,
+            source: 99,
+            columns: [(Single(Some("n")), 1)],
+            name: None,
+          }),
+          Filter({
+            kind: Binary(Lt, { kind: ColumnRef(1), span: z, }, {
+              kind: Literal(Int("3")),
+              span: z,
+            }),
+            span: z,
+          }),
+          Compute({
+            id: 2,
+            expr: {
+              kind: Binary(Add, { kind: ColumnRef(1), span: z, }, {
+                kind: Literal(Int("1")),
+                span: z,
+              }),
+              span: z,
+            },
+            window: None,
+            is_aggregation: false,
+            name: Some("n"),
+            span: z,
+          }),
+          Select([2]),
+        ],
+      ),
+      columns: [Single(Some("n"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(root_loop_q, options=g_opts) is Ok(root_loop_sql) else {
+    fail("expected standalone root Loop query to compile")
+  }
+  assert_true(root_loop_sql.contains("WITH RECURSIVE table_0 AS ("))
+
+  // 2. Cyclic `LoopCol` column origin -> InvalidIr
+  let cyclic_col_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [
+      {
+        id: 0,
+        name: None,
+        relation: {
+          kind: Literal(["n"], [[{ kind: Literal(Int("1")), span: z, }]]),
+          columns: [Single(Some("n"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: None,
+        relation: {
+          kind: Loop(
+            { id: 0, source: 0, columns: [(Single(Some("n")), 0)], name: None, },
+            { id: 1, source: 1, columns: [(Single(Some("n")), 1)], name: None, },
+            [
+              From({
+                id: 1,
+                source: 1,
+                columns: [(Single(Some("n")), 1)],
+                name: None,
+              }),
+              Select([1]),
+            ],
+          ),
+          columns: [Single(Some("n"))],
+          span: z,
+        },
+        prefer_cte: true,
+      },
+    ],
+    columns: [
+      { id: 0, name: Some("n"), origin: TableColumn(0, 0, "n"), span: z, },
+      { id: 1, name: Some("n"), origin: TableColumn(1, 1, "n"), span: z, },
+      { id: 2, name: Some("n"), origin: LoopCol(2, 1), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 2,
+          source: 1,
+          columns: [(Single(Some("n")), 2)],
+          name: None,
+        }),
+        Select([2]),
+      ]),
+      columns: [Single(Some("n"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(cyclic_col_q, options=g_opts) is Err(cyc_col_err) else {
+    fail("expected InvalidIr for cyclic LoopCol")
+  }
+  assert_eq(cyc_col_err.code, InvalidIr)
+
+  // 3. Cyclic `Loop -> anonymous Pipeline -> Loop` table decl -> InvalidIr (no stack overflow)
+  let cyc_tbl_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [
+      {
+        id: 0,
+        name: None,
+        relation: {
+          kind: Pipeline([
+            From({
+              id: 2,
+              source: 1,
+              columns: [(Single(Some("n")), 2)],
+              name: None,
+            }),
+            Select([2]),
+          ]),
+          columns: [Single(Some("n"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: None,
+        relation: {
+          kind: Loop(
+            { id: 0, source: 0, columns: [(Single(Some("n")), 0)], name: None, },
+            { id: 1, source: 1, columns: [(Single(Some("n")), 1)], name: None, },
+            [
+              From({
+                id: 1,
+                source: 1,
+                columns: [(Single(Some("n")), 1)],
+                name: None,
+              }),
+              Select([1]),
+            ],
+          ),
+          columns: [Single(Some("n"))],
+          span: z,
+        },
+        prefer_cte: true,
+      },
+    ],
+    columns: [
+      { id: 0, name: Some("n"), origin: TableColumn(0, 0, "n"), span: z, },
+      { id: 1, name: Some("n"), origin: TableColumn(1, 1, "n"), span: z, },
+      { id: 2, name: Some("n"), origin: LoopCol(0, 1), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 3,
+          source: 1,
+          columns: [(Single(Some("n")), 2)],
+          name: None,
+        }),
+        Select([2]),
+      ]),
+      columns: [Single(Some("n"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(cyc_tbl_q, options=g_opts) is Err(cyc_tbl_err) else {
+    fail("expected InvalidIr for cyclic Loop -> Pipeline -> Loop")
+  }
+  assert_eq(cyc_tbl_err.code, InvalidIr)
+
+  // 4. Direct self-join referencing recursive `loop` table inside `step` -> UnsupportedFeature
+  let self_join_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [
+      {
+        id: 0,
+        name: None,
+        relation: {
+          kind: Literal(["n"], [[{ kind: Literal(Int("1")), span: z, }]]),
+          columns: [Single(Some("n"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: None,
+        relation: {
+          kind: Loop(
+            { id: 0, source: 0, columns: [(Single(Some("n")), 0)], name: None, },
+            { id: 1, source: 1, columns: [(Single(Some("n")), 1)], name: None, },
+            [
+              From({
+                id: 1,
+                source: 1,
+                columns: [(Single(Some("n")), 1)],
+                name: None,
+              }),
+              Join(
+                Inner,
+                {
+                  id: 2,
+                  source: 1,
+                  columns: [(Single(Some("n")), 2)],
+                  name: Some("r2"),
+                },
+                {
+                  kind: Binary(Eq, { kind: ColumnRef(1), span: z, }, {
+                    kind: ColumnRef(2),
+                    span: z,
+                  }),
+                  span: z,
+                },
+                z,
+              ),
+              Select([1]),
+            ],
+          ),
+          columns: [Single(Some("n"))],
+          span: z,
+        },
+        prefer_cte: true,
+      },
+    ],
+    columns: [
+      { id: 0, name: Some("n"), origin: TableColumn(0, 0, "n"), span: z, },
+      { id: 1, name: Some("n"), origin: TableColumn(1, 1, "n"), span: z, },
+      { id: 2, name: Some("n"), origin: TableColumn(1, 2, "n"), span: z, },
+      { id: 3, name: Some("n"), origin: LoopCol(0, 1), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 3,
+          source: 1,
+          columns: [(Single(Some("n")), 3)],
+          name: None,
+        }),
+        Select([3]),
+      ]),
+      columns: [Single(Some("n"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(self_join_q, options=g_opts) is Err(sj_err) else {
+    fail("expected UnsupportedFeature for recursive self-join in step")
+  }
+  assert_eq(sj_err.code, UnsupportedFeature)
+
+  // 5. N3: Intermediate `Select` inside `step`:
+  //   5a. Preserves compute expansion of a dropped base column (`c2 = n + 1`, `Select([c2])`, `Select([c2])`)
+  //   5b. Rejects direct reference to a column dropped by the intermediate `Select`
+  let mid_sel_ok_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [
+      {
+        id: 0,
+        name: None,
+        relation: {
+          kind: Literal(["n"], [[{ kind: Literal(Int("1")), span: z, }]]),
+          columns: [Single(Some("n"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: Some("n"), origin: TableColumn(0, 0, "n"), span: z, },
+      { id: 1, name: Some("n"), origin: TableColumn(99, 1, "n"), span: z, },
+      {
+        id: 2,
+        name: Some("n"),
+        origin: Computed({ kind: Literal(Int("0")), span: z, }, Derived),
+        span: z,
+      },
+      {
+        id: 3,
+        name: Some("n"),
+        origin: Computed({ kind: Literal(Int("0")), span: z, }, Derived),
+        span: z,
+      },
+    ],
+    relation: {
+      kind: Loop(
+        { id: 0, source: 0, columns: [(Single(Some("n")), 0)], name: None, },
+        { id: 1, source: 99, columns: [(Single(Some("n")), 1)], name: None, },
+        [
+          From({
+            id: 1,
+            source: 99,
+            columns: [(Single(Some("n")), 1)],
+            name: None,
+          }),
+          Compute({
+            id: 2,
+            expr: {
+              kind: Binary(Add, { kind: ColumnRef(1), span: z, }, {
+                kind: Literal(Int("1")),
+                span: z,
+              }),
+              span: z,
+            },
+            window: None,
+            is_aggregation: false,
+            name: Some("n"),
+            span: z,
+          }),
+          Select([2]),
+          Compute({
+            id: 3,
+            expr: {
+              kind: Binary(Add, { kind: ColumnRef(2), span: z, }, {
+                kind: Literal(Int("10")),
+                span: z,
+              }),
+              span: z,
+            },
+            window: None,
+            is_aggregation: false,
+            name: Some("n"),
+            span: z,
+          }),
+          Select([3]),
+        ],
+      ),
+      columns: [Single(Some("n"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(mid_sel_ok_q, options=g_opts) is Ok(mid_ok_sql) else {
+    fail("expected intermediate Select compute expansion to succeed")
+  }
+  assert_true(mid_ok_sql.contains("n + 1 + 10"))
+
+  let mid_sel_bad_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: mid_sel_ok_q.tables,
+    columns: mid_sel_ok_q.columns,
+    relation: {
+      kind: Loop(
+        { id: 0, source: 0, columns: [(Single(Some("n")), 0)], name: None, },
+        { id: 1, source: 99, columns: [(Single(Some("n")), 1)], name: None, },
+        [
+          From({
+            id: 1,
+            source: 99,
+            columns: [(Single(Some("n")), 1)],
+            name: None,
+          }),
+          Compute({
+            id: 2,
+            expr: {
+              kind: Binary(Add, { kind: ColumnRef(1), span: z, }, {
+                kind: Literal(Int("1")),
+                span: z,
+              }),
+              span: z,
+            },
+            window: None,
+            is_aggregation: false,
+            name: Some("n"),
+            span: z,
+          }),
+          Select([2]),
+          // Direct reference to cid 1 dropped by intermediate Select([2]) -> InvalidIr
+          Filter({
+            kind: Binary(Lt, { kind: ColumnRef(1), span: z, }, {
+              kind: Literal(Int("5")),
+              span: z,
+            }),
+            span: z,
+          }),
+          Select([2]),
+        ],
+      ),
+      columns: [Single(Some("n"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(mid_sel_bad_q, options=g_opts) is Err(mid_bad_err) else {
+    fail(
+      "expected InvalidIr for referencing column dropped by intermediate Select",
+    )
+  }
+  assert_eq(mid_bad_err.code, InvalidIr)
+
+  // 6. Dead `Compute` containing aggregate/window builtin inside `step` -> InvalidIr
+  let dead_agg_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: mid_sel_ok_q.tables,
+    columns: mid_sel_ok_q.columns,
+    relation: {
+      kind: Loop(
+        { id: 0, source: 0, columns: [(Single(Some("n")), 0)], name: None, },
+        { id: 1, source: 99, columns: [(Single(Some("n")), 1)], name: None, },
+        [
+          From({
+            id: 1,
+            source: 99,
+            columns: [(Single(Some("n")), 1)],
+            name: None,
+          }),
+          Compute({
+            id: 2,
+            expr: {
+              kind: BuiltinCall("std.sum", [{ kind: ColumnRef(1), span: z, }]),
+              span: z,
+            },
+            window: None,
+            is_aggregation: false,
+            name: Some("dead"),
+            span: z,
+          }),
+          Select([1]),
+        ],
+      ),
+      columns: [Single(Some("n"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(dead_agg_q, options=g_opts) is Err(dead_err) else {
+    fail("expected InvalidIr for dead aggregate builtin inside step Compute")
+  }
+  assert_eq(dead_err.code, InvalidIr)
+}
+
+///|
+test "Commit 7: Stage 2 c7-auditor regressions (B-1 open lost_affinity, B-2 shadow LoopCol/SetOp, B-3 JOIN ON & sort-take SString, B-4 named let sort cache)" {
+  let g_opts = @sql.CompileOptions::for_dialect(Generic)
+  let s_opts = @sql.CompileOptions::for_dialect(Sqlite)
+
+  // B-1: Open-wildcard `loop` joining a `lost_affinity` helper CTE MUST still enforce
+  // `check_sqlite_lost_affinity_expr` on `JOIN ON`, `WHERE`, `Compute`, `in`, and `SString` on SQLite.
+  let b1_cases = [
+    "let h = (from t_int | select { x } | append (from t_txt | select { x }))\nfrom nodes | loop (filter id < 0 | join h (this.id == h.x) | select !{h.x})",
+    "let h = (from t_int | select { x } | append (from t_txt | select { x }))\nfrom nodes | loop (filter id < 0 | join h (true) | filter h.x == '1' | select !{h.x})",
+    "let h = (from t_int | select { x } | append (from t_txt | select { x }))\nfrom nodes | loop (filter id < 0 | join h (true) | derive { f = h.x == '1' } | filter f | select !{h.x, f})",
+    "let h = (from t_int | select { x } | append (from t_txt | select { x }))\nfrom nodes | loop (filter id < 0 | join h (true) | filter s\"h.x = '1'\" | select !{h.x})",
+    "let h = (from t_int | select { x } | append (from t_txt | select { x }))\nfrom nodes | loop (filter id < 0 | join h (true) | filter (h.x | in ['1', '2']) | select !{h.x})",
+  ]
+  for src in b1_cases {
+    let _ = compile_prql_err(src, UnsupportedFeature, options=s_opts)
+    let _ = compile_prql_ok(src, options=g_opts)
+  }
+
+  // B-2: `open_consumer_must_inline_table_decl` detects shadowing columns with `LoopCol` or `SetOp` origin:
+  //   - open `join` with shadowing `let` wrapping open `loop` (or `append`) rejects with `UnsupportedFeature`
+  let _ = compile_prql_err(
+    "let r = (from nodes | loop (filter id < 0) | derive { id = id + 100 })\nfrom other | join r (other.dept_id == r.dept_id)",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  let _ = compile_prql_err(
+    "let r = (from nodes | append other_nodes | derive { id = id + 100 })\nfrom other | join r (other.dept_id == r.dept_id)",
+    UnsupportedFeature,
+    options=g_opts,
+  )
+  //   - open `from r` inlines `r` instead of emitting a duplicate-column shadowing CTE `table_1`
+  let b2_from_r = compile_prql_ok(
+    "let r = (from nodes | loop (filter id < 0) | derive { id = id + 100 })\nfrom r | filter dept_id == 10",
+    options=s_opts,
+  )
+  assert_true(b2_from_r.contains("WITH RECURSIVE table_0 AS ("))
+  assert_false(b2_from_r.contains("table_1"))
+
+  // B-3: SQLite `JOIN ON` containing `SString` and `sort s"..." | take 1` base propagate `unmat_sstring` / materialize
+  let b3_join_on_loop = compile_prql_ok(
+    "from two_rows | join r=(from one_row | join other (one_row.id == other.id && s\"tick()\" > 0) | select { one_row.id, d = 0 } | loop (filter d < 1 | select { id, d = d + 1 })) (true) | select { two_rows.id, r.id, r.d }",
+    options=s_opts,
+  )
+  assert_true(b3_join_on_loop.contains("AS MATERIALIZED ("))
+
+  let b3_join_on_plain = compile_prql_ok(
+    "from two_rows | join r=(from one_row | join other (one_row.id == other.id && s\"tick()\" > 0) | select { one_row.id }) (true) | select { two_rows.id, r.id }",
+    options=s_opts,
+  )
+  assert_true(b3_join_on_plain.contains("AS MATERIALIZED ("))
+
+  let b3_sort_take_loop = compile_prql_ok(
+    "from two_rows | join r=(from one_row | sort s\"tick()\" | take 1 | select { id } | loop (filter id < 0 | select { id })) (true) | select { two_rows.id, r.id }",
+    options=s_opts,
+  )
+  assert_true(b3_sort_take_loop.contains("AS MATERIALIZED ("))
+
+  // B-3b: `sort s"tick()" | take 1 | filter id > 0 | select { id } | loop (...)` materializes
+  // the LIMIT CTE directly (`table_0 AS MATERIALIZED`) so SQLite cannot flatten it and double-evaluate `tick()`.
+  let b3b_sort_take_filter_loop = compile_prql_ok(
+    "from two_rows | join r=(from one_row | sort s\"tick()\" | take 1 | filter id > 0 | select { id } | loop (filter id < 0 | select { id })) (true) | select { two_rows.id, r.id }",
+    options=s_opts,
+  )
+  assert_true(
+    b3b_sort_take_filter_loop.contains(
+      "WITH RECURSIVE table_0 AS MATERIALIZED (",
+    ),
+  )
+
+  // B-4: Named `let` base with `sort | take | derive` (or `sort`) reused by two `loop`s shares ONE cached CTE
+  let b4_reused_sort_take =
+    #|let base = (from one_row | sort id | take 1 | derive { v = s"tick()" + 0 } | select { id = id + 0, v })
+    #|let r1 = (from base | loop (filter id < 0 | select { id = id + 1, v }))
+    #|let r2 = (from base | loop (filter id < 0 | select { id = id + 1, v }))
+    #|from r1 | join r2 (r1.id == r2.id) | select { r1.id, v1 = r1.v, v2 = r2.v }
+  let b4_sql = compile_prql_ok(b4_reused_sort_take, options=s_opts)
+  assert_true(b4_sql.contains("AS MATERIALIZED ("))
+  // Reusing `base` must NOT duplicate `ORDER BY id LIMIT 1` into two separate CTEs (6 CTEs total, not 8).
+  assert_false(b4_sql.contains("table_6"))
+
+  let b4_reused_plain_sort =
+    #|let base = (from one_row | sort id | derive { v = s"tick()" + 0 } | select { id = id + 0, v })
+    #|let r1 = (from base | loop (filter id < 0 | select { id = id + 1, v }))
+    #|let r2 = (from base | loop (filter id < 0 | select { id = id + 1, v }))
+    #|from r1 | join r2 (r1.id == r2.id) | select { r1.id, v1 = r1.v, v2 = r2.v }
+  let b4_plain_sql = compile_prql_ok(b4_reused_plain_sort, options=s_opts)
+  assert_true(b4_plain_sql.contains("AS MATERIALIZED ("))
+  assert_false(b4_plain_sql.contains("table_5"))
 }

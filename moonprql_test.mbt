@@ -165,8 +165,12 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
       "unsupported_feature",
     ),
     (
-      "from [{n = 1}] | loop (filter n < 5 | select {n = n + 1})", "unsupported_transform",
+      "from [{n = 1}] | loop (filter n < 5 | take 2 | select {n = n + 1})", "unsupported_feature",
     ),
+    (
+      "from [{n = 1}] | loop (filter n < 5 | sort n | select {n = n + 1})", "unsupported_feature",
+    ),
+    ("from nodes | loop (derive { x = 1 })", "unsupported_feature"),
     (
       "prql target:sql.sqlite\nfrom employees | aggregate { sd = stddev salary }",
       "unsupported_feature",
@@ -357,4 +361,37 @@ test "root facade Commit 6 set operations (Generic and SQLite)" {
   assert_true(s_sql.contains("INNER JOIN"))
   assert_true(!s_sql.contains("INTERSECT ALL"))
   assert_true(s_sql.contains("ORDER BY"))
+}
+
+///|
+test "root facade Commit 7 recursive loop (Generic and SQLite)" {
+  let cnt_res = @moonprql.compile(
+    "from [{n = 1}] | loop (filter n < 5 | select {n = n + 1})",
+  )
+  guard cnt_res is Ok(cnt_sql) else {
+    fail("expected Generic recursive loop compilation to succeed")
+  }
+  assert_true(cnt_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(cnt_sql.contains("UNION ALL"))
+  assert_true(cnt_sql.contains("n + 1"))
+
+  let hier_src =
+    #|prql target:sql.sqlite
+    #|from e=employees
+    #|filter e.manager_id == null
+    #|select { id = e.id, name = e.name, depth = 0 }
+    #|loop (
+    #|  join e=employees (this.id == e.manager_id)
+    #|  select { id = e.id, name = e.name, depth = depth + 1 }
+    #|)
+    #|sort { depth, id }
+  guard @moonprql.compile(hier_src) is Ok(hier_sql) else {
+    fail("expected SQLite hierarchy recursive loop compilation to succeed")
+  }
+  assert_true(hier_sql.contains("WITH RECURSIVE table_0 AS ("))
+  assert_true(
+    hier_sql.contains("JOIN employees AS e ON table_0.id = e.manager_id"),
+  )
+  assert_true(!hier_sql.contains("+("))
+  assert_true(hier_sql.contains("ORDER BY"))
 }
