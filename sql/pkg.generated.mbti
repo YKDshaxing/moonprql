@@ -29,6 +29,11 @@ pub fn CompileOptions::for_dialect(Dialect) -> Self
 pub(all) enum Dialect {
   Generic
   Sqlite
+  Postgres
+  Mysql
+  Duckdb
+  Clickhouse
+  Bigquery
 }
 pub fn Dialect::as_str(Self) -> String
 pub fn Dialect::from_target(String) -> Result[Self, SqlError]

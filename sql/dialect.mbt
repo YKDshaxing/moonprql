@@ -1,59 +1,59 @@
 ///|
-/// Target SQL dialect implemented by the Commit 3 SQL backend.
+/// Target SQL dialect supported by the MoonPRQL SQL backend.
 #derive(Eq, Debug)
 pub(all) enum Dialect {
   Generic
   Sqlite
+  Postgres
+  Mysql
+  Duckdb
+  Clickhouse
+  Bigquery
 }
 
 ///|
-/// Canonical PRQL target name for this SQL dialect (`"sql.generic"` or `"sql.sqlite"`).
+/// Canonical PRQL target name for this SQL dialect (e.g. `"sql.postgres"`).
 pub fn Dialect::as_str(self : Dialect) -> String {
   match self {
     Generic => "sql.generic"
     Sqlite => "sql.sqlite"
+    Postgres => "sql.postgres"
+    Mysql => "sql.mysql"
+    Duckdb => "sql.duckdb"
+    Clickhouse => "sql.clickhouse"
+    Bigquery => "sql.bigquery"
   }
 }
 
 ///|
 /// Return the list of SQL dialect targets implemented by the SQL backend.
 pub fn implemented_dialects() -> Array[String] {
-  ["sql.generic", "sql.sqlite"]
+  [
+    "sql.generic", "sql.sqlite", "sql.postgres", "sql.mysql", "sql.duckdb", "sql.clickhouse",
+    "sql.bigquery",
+  ]
 }
 
 ///|
 /// Parse a PRQL target string into an implemented `Dialect`.
-/// Accepts `"sql.generic"` / `"generic"` and `"sql.sqlite"` / `"sqlite"`.
-/// Explicitly rejects known unimplemented targets and unknown targets with `UnsupportedDialect`.
+/// Accepts canonical `"sql.<name>"` and shorthand `"<name>"` for all 7 supported dialects.
+/// Explicitly rejects unknown or unsupported targets with `UnsupportedDialect`.
 pub fn Dialect::from_target(target : String) -> Result[Dialect, SqlError] {
   match target {
     "sql.generic" | "generic" => Ok(Generic)
     "sql.sqlite" | "sqlite" => Ok(Sqlite)
-    "sql.postgres"
-    | "postgres"
-    | "sql.mysql"
-    | "mysql"
-    | "sql.duckdb"
-    | "duckdb"
-    | "sql.clickhouse"
-    | "clickhouse"
-    | "sql.bigquery"
-    | "bigquery" =>
-      Err(
-        SqlError::new(
-          UnsupportedDialect,
-          "target dialect `\{target}` is not implemented yet; the SQL backend currently implements `sql.generic` and `sql.sqlite`",
-          @syntax.Span::empty(0),
-          hint="use `sql.generic` or `sql.sqlite`",
-        ),
-      )
+    "sql.postgres" | "postgres" => Ok(Postgres)
+    "sql.mysql" | "mysql" => Ok(Mysql)
+    "sql.duckdb" | "duckdb" => Ok(Duckdb)
+    "sql.clickhouse" | "clickhouse" => Ok(Clickhouse)
+    "sql.bigquery" | "bigquery" => Ok(Bigquery)
     _ =>
       Err(
         SqlError::new(
           UnsupportedDialect,
-          "unknown or unsupported SQL target dialect `\{target}`; the SQL backend currently implements `sql.generic` and `sql.sqlite`",
+          "unknown or unsupported SQL target dialect `\{target}`; supported dialects are `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, and `sql.bigquery`",
           @syntax.Span::empty(0),
-          hint="use `sql.generic` or `sql.sqlite`",
+          hint="use one of: sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery",
         ),
       )
   }
@@ -387,9 +387,252 @@ fn is_reserved_sql_keyword(lower : String) -> Bool {
 }
 
 ///|
+/// Check dialect-specific reserved SQL keywords beyond the shared ANSI/SQLite base table
+/// (leaving `Generic` and `Sqlite` bare-identifier behavior 100% unchanged).
+fn is_dialect_extra_reserved_keyword(lower : String, dialect : Dialect) -> Bool {
+  match dialect {
+    Generic | Sqlite => false
+    Postgres =>
+      match lower {
+        "analyse"
+        | "asymmetric"
+        | "authorization"
+        | "collation"
+        | "concurrently"
+        | "current_catalog"
+        | "current_role"
+        | "current_schema"
+        | "freeze"
+        | "ilike"
+        | "overlaps"
+        | "placing"
+        | "similar"
+        | "symmetric"
+        | "system_user"
+        | "tablesample"
+        | "variadic"
+        | "verbose" => true
+        _ => false
+      }
+    Mysql =>
+      match lower {
+        "accessible"
+        | "asensitive"
+        | "call"
+        | "change"
+        | "condition"
+        | "continue"
+        | "convert"
+        | "cume_dist"
+        | "cursor"
+        | "databases"
+        | "day_hour"
+        | "day_microsecond"
+        | "day_minute"
+        | "day_second"
+        | "dec"
+        | "declare"
+        | "delayed"
+        | "dense_rank"
+        | "describe"
+        | "deterministic"
+        | "distinctrow"
+        | "div"
+        | "dual"
+        | "elseif"
+        | "empty"
+        | "enclosed"
+        | "escaped"
+        | "exit"
+        | "first_value"
+        | "float4"
+        | "float8"
+        | "force"
+        | "fulltext"
+        | "function"
+        | "get"
+        | "high_priority"
+        | "hour_microsecond"
+        | "hour_minute"
+        | "hour_second"
+        | "infile"
+        | "inout"
+        | "insensitive"
+        | "int1"
+        | "int2"
+        | "int3"
+        | "int4"
+        | "int8"
+        | "io_after_gtids"
+        | "io_before_gtids"
+        | "iterate"
+        | "json_table"
+        | "keys"
+        | "kill"
+        | "lag"
+        | "last_value"
+        | "lead"
+        | "leave"
+        | "linear"
+        | "lines"
+        | "load"
+        | "lock"
+        | "long"
+        | "longblob"
+        | "longtext"
+        | "loop"
+        | "low_priority"
+        | "manual"
+        | "master_bind"
+        | "master_ssl_verify_server_cert"
+        | "maxvalue"
+        | "mediumblob"
+        | "mediumint"
+        | "mediumtext"
+        | "middleint"
+        | "minute_microsecond"
+        | "minute_second"
+        | "mod"
+        | "modifies"
+        | "no_write_to_binlog"
+        | "nth_value"
+        | "ntile"
+        | "optimize"
+        | "optimizer_costs"
+        | "option"
+        | "optionally"
+        | "out"
+        | "outfile"
+        | "parallel"
+        | "percent_rank"
+        | "precision"
+        | "procedure"
+        | "purge"
+        | "rank"
+        | "read"
+        | "reads"
+        | "read_write"
+        | "repeat"
+        | "require"
+        | "resignal"
+        | "return"
+        | "rlike"
+        | "row_number"
+        | "schema"
+        | "schemas"
+        | "second_microsecond"
+        | "sensitive"
+        | "separator"
+        | "show"
+        | "signal"
+        | "signed"
+        | "spatial"
+        | "specific"
+        | "sql"
+        | "sqlexception"
+        | "sqlstate"
+        | "sqlwarning"
+        | "sql_big_result"
+        | "sql_calc_found_rows"
+        | "sql_small_result"
+        | "ssl"
+        | "starting"
+        | "stored"
+        | "straight_join"
+        | "system"
+        | "tablesample"
+        | "terminated"
+        | "tinyblob"
+        | "tinyint"
+        | "tinytext"
+        | "undo"
+        | "unlock"
+        | "unsigned"
+        | "usage"
+        | "use"
+        | "utc_date"
+        | "utc_time"
+        | "utc_timestamp"
+        | "varbinary"
+        | "varcharacter"
+        | "varying"
+        | "while"
+        | "write"
+        | "xor"
+        | "year_month"
+        | "zerofill" => true
+        _ => false
+      }
+    Duckdb =>
+      match lower {
+        "anti"
+        | "asof"
+        | "asymmetric"
+        | "authorization"
+        | "collation"
+        | "current_catalog"
+        | "current_role"
+        | "current_schema"
+        | "describe"
+        | "ilike"
+        | "overlaps"
+        | "pivot"
+        | "positional"
+        | "semi"
+        | "show"
+        | "similar"
+        | "summarize"
+        | "symmetric"
+        | "tablesample"
+        | "try_cast"
+        | "unpivot"
+        | "variadic" => true
+        _ => false
+      }
+    Clickhouse =>
+      match lower {
+        "anti"
+        | "asof"
+        | "cluster"
+        | "final"
+        | "format"
+        | "global"
+        | "ilike"
+        | "interpolate"
+        | "outfile"
+        | "prewhere"
+        | "sample"
+        | "semi"
+        | "settings"
+        | "totals"
+        | "tuple" => true
+        _ => false
+      }
+    Bigquery =>
+      match lower {
+        "assert_rows_modified"
+        | "at"
+        | "contains"
+        | "define"
+        | "enum"
+        | "hash"
+        | "lookup"
+        | "new"
+        | "proto"
+        | "respect"
+        | "struct"
+        | "tablesample"
+        | "treat"
+        | "unnest" => true
+        _ => false
+      }
+  }
+}
+
+///|
 /// Check whether `name` can be emitted unquoted as a bare SQL identifier:
-/// strictly `[a-z_][a-z0-9_]*` and not an ANSI/SQLite reserved keyword.
-fn is_bare_safe_ident(name : String) -> Bool {
+/// strictly `[a-z_][a-z0-9_]*` and not a reserved keyword for `dialect`.
+fn is_bare_safe_ident(name : String, dialect : Dialect) -> Bool {
   if name.is_empty() {
     return false
   }
@@ -404,14 +647,21 @@ fn is_bare_safe_ident(name : String) -> Bool {
       return false
     }
   }
-  !is_reserved_sql_keyword(name)
+  !is_reserved_sql_keyword(name) &&
+  !is_dialect_extra_reserved_keyword(name, dialect)
 }
 
 ///|
-/// Safely format a SQL identifier using double quotes (`"..."` with internal `"` doubled)
-/// whenever required by characters, case, control bytes, injection payloads, or reserved words.
+/// Safely format a SQL identifier using dialect-exact quoting and escape rules:
+/// - `Generic | Sqlite | Postgres | Duckdb`: `"..."` with `"` -> `""`
+/// - `Mysql`: `` `...` `` with `` ` `` -> `` `` `` (backslashes are literal in MySQL identifiers)
+/// - `Clickhouse | Bigquery`: `` `...` `` with `\` -> `\\`, `` ` `` -> `` \` ``, and `\n`/`\r`/`\t` escaped
 /// Rejects empty identifiers and identifiers containing NUL bytes (`\u{0000}`).
-fn quote_ident(name : String, span : @syntax.Span) -> Result[String, SqlError] {
+fn quote_ident(
+  name : String,
+  dialect : Dialect,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
   if name.is_empty() {
     return Err(
       SqlError::new(InvalidIdentifier, "SQL identifier cannot be empty", span),
@@ -428,26 +678,61 @@ fn quote_ident(name : String, span : @syntax.Span) -> Result[String, SqlError] {
       )
     }
   }
-  if is_bare_safe_ident(name) {
+  if is_bare_safe_ident(name, dialect) {
     return Ok(name)
   }
   let sb = StringBuilder()
-  sb.write_char('"')
-  for ch in name {
-    if ch == '"' {
-      sb.write_string("\"\"")
-    } else {
-      sb.write_char(ch)
+  match dialect {
+    Generic | Sqlite | Postgres | Duckdb => {
+      sb.write_char('"')
+      for ch in name {
+        if ch == '"' {
+          sb.write_string("\"\"")
+        } else {
+          sb.write_char(ch)
+        }
+      }
+      sb.write_char('"')
+    }
+    Mysql => {
+      sb.write_char('`')
+      for ch in name {
+        if ch == '`' {
+          sb.write_string("``")
+        } else {
+          sb.write_char(ch)
+        }
+      }
+      sb.write_char('`')
+    }
+    Clickhouse | Bigquery => {
+      sb.write_char('`')
+      for ch in name {
+        if ch == '\\' {
+          sb.write_string("\\\\")
+        } else if ch == '`' {
+          sb.write_string("\\`")
+        } else if ch == '\n' {
+          sb.write_string("\\n")
+        } else if ch == '\r' {
+          sb.write_string("\\r")
+        } else if ch == '\t' {
+          sb.write_string("\\t")
+        } else {
+          sb.write_char(ch)
+        }
+      }
+      sb.write_char('`')
     }
   }
-  sb.write_char('"')
   Ok(sb.to_string())
 }
 
 ///|
-/// Safely format a dotted SQL table path (e.g. `["public", "employees"]`).
+/// Safely format a dotted SQL table path (e.g. `["public", "employees"]`) for `dialect`.
 fn quote_table_path(
   parts : Array[String],
+  dialect : Dialect,
   span : @syntax.Span,
 ) -> Result[String, SqlError] {
   if parts.is_empty() {
@@ -460,7 +745,7 @@ fn quote_table_path(
     if i > 0 {
       sb.write_char('.')
     }
-    match quote_ident(parts[i], span) {
+    match quote_ident(parts[i], dialect, span) {
       Ok(q) => sb.write_string(q)
       Err(e) => return Err(e)
     }
@@ -469,19 +754,150 @@ fn quote_table_path(
 }
 
 ///|
-/// Escape a NUL-free string as a single-quoted SQL string literal (`'...'` with `'` -> `''`).
-fn quote_simple_sql_string(s : String) -> String {
-  let sb = StringBuilder()
-  sb.write_char('\'')
+/// Return `true` when `s` contains characters sensitive to backslash/control escape modes
+/// (`\`, `\n`, `\r`, `\t`).
+fn has_backslash_or_ctrl(s : String) -> Bool {
   for ch in s {
-    if ch == '\'' {
-      sb.write_string("''")
-    } else {
-      sb.write_char(ch)
+    if ch == '\\' || ch == '\n' || ch == '\r' || ch == '\t' {
+      return true
     }
   }
-  sb.write_char('\'')
+  false
+}
+
+///|
+fn write_hex_byte(sb : StringBuilder, byte_val : Int32) -> Unit {
+  let digits = "0123456789ABCDEF"
+  let hi = (byte_val >> 4) & 0x0F
+  let lo = byte_val & 0x0F
+  sb.write_char(digits[hi].to_int().unsafe_to_char())
+  sb.write_char(digits[lo].to_int().unsafe_to_char())
+}
+
+///|
+/// Encode a string into uppercase UTF-8 hexadecimal bytes (for MySQL `CONVERT(X'...' USING utf8mb4)`).
+fn utf8_to_upper_hex(s : String) -> String {
+  let sb = StringBuilder()
+  for ch in s {
+    let code = ch.to_int()
+    if code <= 0x7F {
+      write_hex_byte(sb, code)
+    } else if code <= 0x7FF {
+      write_hex_byte(sb, 0xC0 | (code >> 6))
+      write_hex_byte(sb, 0x80 | (code & 0x3F))
+    } else if code <= 0xFFFF {
+      write_hex_byte(sb, 0xE0 | (code >> 12))
+      write_hex_byte(sb, 0x80 | ((code >> 6) & 0x3F))
+      write_hex_byte(sb, 0x80 | (code & 0x3F))
+    } else {
+      write_hex_byte(sb, 0xF0 | (code >> 18))
+      write_hex_byte(sb, 0x80 | ((code >> 12) & 0x3F))
+      write_hex_byte(sb, 0x80 | ((code >> 6) & 0x3F))
+      write_hex_byte(sb, 0x80 | (code & 0x3F))
+    }
+  }
   sb.to_string()
+}
+
+///|
+/// Escape a NUL-free string as a session-mode-independent SQL string literal for `dialect`:
+/// - `Generic | Sqlite | Duckdb`: `'...'` with `'` -> `''` (backslash is always literal)
+/// - `Postgres`: `'...'` with `'` -> `''` when free of `\`/ctrl; explicit `E'...'` with `\\`, `''`, `\n`/`\r`/`\t` otherwise (immune to `standard_conforming_strings=off`)
+/// - `Mysql`: `'...'` with `'` -> `''` when free of `\`/ctrl; `CONVERT(X'...' USING utf8mb4)` otherwise (immune to `NO_BACKSLASH_ESCAPES`)
+/// - `Clickhouse | Bigquery`: `'...'` with `\` -> `\\`, `'` -> `\'`, and `\n`/`\r`/`\t` escaped
+fn quote_simple_sql_string_for_dialect(s : String, dialect : Dialect) -> String {
+  match dialect {
+    Generic | Sqlite | Duckdb => {
+      let sb = StringBuilder()
+      sb.write_char('\'')
+      for ch in s {
+        if ch == '\'' {
+          sb.write_string("''")
+        } else {
+          sb.write_char(ch)
+        }
+      }
+      sb.write_char('\'')
+      sb.to_string()
+    }
+    Postgres =>
+      if !has_backslash_or_ctrl(s) {
+        let sb = StringBuilder()
+        sb.write_char('\'')
+        for ch in s {
+          if ch == '\'' {
+            sb.write_string("''")
+          } else {
+            sb.write_char(ch)
+          }
+        }
+        sb.write_char('\'')
+        sb.to_string()
+      } else {
+        let sb = StringBuilder()
+        sb.write_string("E'")
+        for ch in s {
+          if ch == '\\' {
+            sb.write_string("\\\\")
+          } else if ch == '\'' {
+            sb.write_string("''")
+          } else if ch == '\n' {
+            sb.write_string("\\n")
+          } else if ch == '\r' {
+            sb.write_string("\\r")
+          } else if ch == '\t' {
+            sb.write_string("\\t")
+          } else {
+            sb.write_char(ch)
+          }
+        }
+        sb.write_char('\'')
+        sb.to_string()
+      }
+    Mysql =>
+      if !has_backslash_or_ctrl(s) {
+        let sb = StringBuilder()
+        sb.write_char('\'')
+        for ch in s {
+          if ch == '\'' {
+            sb.write_string("''")
+          } else {
+            sb.write_char(ch)
+          }
+        }
+        sb.write_char('\'')
+        sb.to_string()
+      } else {
+        "CONVERT(X'" + utf8_to_upper_hex(s) + "' USING utf8mb4)"
+      }
+    Clickhouse | Bigquery => {
+      let sb = StringBuilder()
+      sb.write_char('\'')
+      for ch in s {
+        if ch == '\\' {
+          sb.write_string("\\\\")
+        } else if ch == '\'' {
+          sb.write_string("\\'")
+        } else if ch == '\n' {
+          sb.write_string("\\n")
+        } else if ch == '\r' {
+          sb.write_string("\\r")
+        } else if ch == '\t' {
+          sb.write_string("\\t")
+        } else {
+          sb.write_char(ch)
+        }
+      }
+      sb.write_char('\'')
+      sb.to_string()
+    }
+  }
+}
+
+///|
+/// Escape a NUL-free string as a standard SQL single-quoted string literal (`'` -> `''`).
+fn quote_simple_sql_string(s : String) -> String {
+  quote_simple_sql_string_for_dialect(s, Generic)
 }
 
 ///|
@@ -497,27 +913,17 @@ fn contains_nul(s : String) -> Bool {
 
 ///|
 /// Format a SQL string literal safely for the target dialect.
-/// Single quotes are doubled (`''`). Strings containing NUL (`\u{0000}`) are split into
-/// `'...' || CHAR(0) || '...'` in `Dialect::Sqlite` and rejected with `UnsupportedExpression`
-/// in `Dialect::Generic`.
+/// Strings containing NUL (`\u{0000}`) are split into `'...' || CHAR(0) || '...'` in
+/// `Dialect::Sqlite` and rejected with `UnsupportedExpression` in all other dialects.
 fn quote_string_literal(
   s : String,
   dialect : Dialect,
   span : @syntax.Span,
 ) -> Result[(String, Bool), SqlError] {
   if !contains_nul(s) {
-    return Ok((quote_simple_sql_string(s), false))
+    return Ok((quote_simple_sql_string_for_dialect(s, dialect), false))
   }
   match dialect {
-    Generic =>
-      Err(
-        SqlError::new(
-          UnsupportedExpression,
-          "string literal containing NUL byte (\\u0000) is not supported in `sql.generic`",
-          span,
-          hint="use `sql.sqlite` or remove NUL bytes from string literals",
-        ),
-      )
     Sqlite => {
       let pieces : Array[String] = []
       let cur = StringBuilder()
@@ -551,13 +957,28 @@ fn quote_string_literal(
         Ok((out.to_string(), true))
       }
     }
+    _ =>
+      Err(
+        SqlError::new(
+          UnsupportedExpression,
+          "string literal containing NUL byte (\\u0000) is not supported in `\{dialect.as_str()}`",
+          span,
+          hint="use `sql.sqlite` or remove NUL bytes from string literals",
+        ),
+      )
   }
 }
 
 ///|
-/// Validate a PRQL `$param` name (non-empty ASCII identifier `[A-Za-z_][A-Za-z0-9_]*` or digits).
+/// Validate and render a PRQL `$param` name for `dialect`:
+/// - `Generic | Sqlite | Duckdb`: emits `$name` for `[A-Za-z0-9_]+`.
+/// - `Bigquery`: emits `@name` and requires leading ASCII letter or `_` (rejects numeric `@1`).
+/// - `Postgres`: accepts 1-based positional decimal parameters `$1`, `$2`, ...; rejects named `$foo` and `$0`.
+/// - `Mysql`: rejects `$param` (`UnsupportedFeature`; MySQL only supports anonymous `?` and parses `$name` as identifier).
+/// - `Clickhouse`: rejects `$param` (`UnsupportedFeature`; ClickHouse requires typed `{name:Type}` parameters).
 fn validate_param_name(
   name : String,
+  dialect : Dialect,
   span : @syntax.Span,
 ) -> Result[String, SqlError] {
   if name.is_empty() {
@@ -565,10 +986,15 @@ fn validate_param_name(
       SqlError::new(InvalidIdentifier, "parameter name cannot be empty", span),
     )
   }
+  let mut first_is_digit = false
+  let mut first_is_zero = false
+  let mut all_digits = true
+  let mut first = true
   for ch in name {
+    let is_d = is_ascii_digit(ch)
     let ok = (ch >= 'a' && ch <= 'z') ||
       (ch >= 'A' && ch <= 'Z') ||
-      (ch >= '0' && ch <= '9') ||
+      is_d ||
       ch == '_'
     if !ok {
       return Err(
@@ -579,8 +1005,164 @@ fn validate_param_name(
         ),
       )
     }
+    if !is_d {
+      all_digits = false
+    }
+    if first {
+      if is_d {
+        first_is_digit = true
+        if ch == '0' {
+          first_is_zero = true
+        }
+      }
+      first = false
+    }
   }
-  Ok("$" + name)
+  match dialect {
+    Generic | Sqlite | Duckdb => Ok("$" + name)
+    Bigquery =>
+      if first_is_digit {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "numeric/positional parameter `$\{name}` is not supported in `sql.bigquery` (BigQuery named parameters must start with a letter or `_`)",
+            span,
+            hint="use a named parameter such as `$min_val` (rendered as `@min_val`)",
+          ),
+        )
+      } else {
+        Ok("@" + name)
+      }
+    Postgres => {
+      if !all_digits || first_is_zero || name.length() > 5 {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "parameter `$\{name}` is not supported in `sql.postgres` (PostgreSQL SQL placeholders must be 1-based positional `$1`..`$65535`)",
+            span,
+            hint="use positional parameters in range `$1`..`$65535`",
+          ),
+        )
+      }
+      let mut num : Int32 = 0
+      for ch in name {
+        num = num * 10 + (ch.to_int() - '0'.to_int())
+      }
+      if num < 1 || num > 65535 {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "positional parameter `$\{name}` exceeds PostgreSQL maximum of 65535 bind parameters",
+            span,
+            hint="use positional parameters in range `$1`..`$65535`",
+          ),
+        )
+      } else {
+        Ok("$" + name)
+      }
+    }
+    Mysql =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "parameter `$\{name}` is not supported in `sql.mysql` (MySQL prepared statements only accept anonymous `?` placeholders and treat `$name` as an identifier)",
+          span,
+          hint="substitute literal values or bind `?` placeholders at the driver level",
+        ),
+      )
+    Clickhouse =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "parameter `$\{name}` is not supported in `sql.clickhouse` (ClickHouse query parameters require explicit `{name:Type}` annotations)",
+          span,
+          hint="use a typed ClickHouse s-string placeholder such as `s\"{min_x:Int64}\"` or substitute literal values",
+        ),
+      )
+  }
+}
+
+///|
+/// Shared dialect precision/scale validation and mapping for 1-arg and 2-arg
+/// `DECIMAL` / `NUMERIC` casts (`DECIMAL(p)` and `DECIMAL(p, s)`).
+fn map_decimal_cast(
+  raw_ty : String,
+  base : String,
+  precision : Int32,
+  scale : Int32,
+  has_scale : Bool,
+  dialect : Dialect,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  match dialect {
+    Generic | Sqlite =>
+      if has_scale {
+        Ok("\{ascii_to_upper(base)}(\{precision}, \{scale})")
+      } else {
+        Ok("\{ascii_to_upper(base)}(\{precision})")
+      }
+    Postgres =>
+      if precision > 1000 {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`\{raw_ty}` precision (\{precision}) exceeds PostgreSQL maximum of 1000",
+            span,
+          ),
+        )
+      } else if has_scale {
+        Ok("\{ascii_to_upper(base)}(\{precision}, \{scale})")
+      } else {
+        Ok("\{ascii_to_upper(base)}(\{precision})")
+      }
+    Mysql =>
+      if precision > 65 || scale > 30 {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`\{raw_ty}` exceeds MySQL DECIMAL limits (max precision 65, max scale 30)",
+            span,
+          ),
+        )
+      } else if has_scale {
+        Ok("DECIMAL(\{precision}, \{scale})")
+      } else {
+        Ok("DECIMAL(\{precision})")
+      }
+    Duckdb =>
+      if precision > 38 {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`\{raw_ty}` precision (\{precision}) exceeds DuckDB DECIMAL maximum of 38",
+            span,
+          ),
+        )
+      } else {
+        Ok("DECIMAL(\{precision}, \{scale})")
+      }
+    Clickhouse =>
+      if precision > 76 {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`\{raw_ty}` precision (\{precision}) exceeds ClickHouse Decimal maximum of 76",
+            span,
+          ),
+        )
+      } else {
+        Ok("Decimal(\{precision}, \{scale})")
+      }
+    Bigquery =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "parameterized numeric cast `\{raw_ty}` is not allowed inside `CAST` in `sql.bigquery`",
+          span,
+          hint="cast to unparameterized `numeric` or `decimal` (maps to `NUMERIC`)",
+        ),
+      )
+  }
 }
 
 ///|
@@ -627,102 +1209,175 @@ fn map_cast_type(
     )
   }
   let lower = ascii_to_lower(trimmed)
-  // 1. Whitelisted primitive & multi-word SQL types
+  // 1. Whitelisted primitive & multi-word SQL types mapped per target dialect
   let simple_mapped : String? = match lower {
     "int" | "int32" =>
       Some(
         match dialect {
           Generic => "INT"
-          Sqlite => "INTEGER"
+          Sqlite | Postgres | Duckdb => "INTEGER"
+          Mysql => "SIGNED"
+          Clickhouse => "Int32"
+          Bigquery => "INT64"
         },
       )
-    "integer" => Some("INTEGER")
+    "integer" =>
+      Some(
+        match dialect {
+          Generic | Sqlite | Postgres | Duckdb => "INTEGER"
+          Mysql => "SIGNED"
+          Clickhouse => "Int32"
+          Bigquery => "INT64"
+        },
+      )
     "int64" | "bigint" =>
       Some(
         match dialect {
-          Generic => "BIGINT"
+          Generic | Postgres | Duckdb => "BIGINT"
           Sqlite => "INTEGER"
+          Mysql => "SIGNED"
+          Clickhouse => "Int64"
+          Bigquery => "INT64"
         },
       )
     "int16" | "smallint" =>
       Some(
         match dialect {
-          Generic => "SMALLINT"
+          Generic | Postgres | Duckdb => "SMALLINT"
           Sqlite => "INTEGER"
+          Mysql => "SIGNED"
+          Clickhouse => "Int16"
+          Bigquery => "INT64"
         },
       )
     "int8" | "tinyint" =>
       Some(
         match dialect {
-          Generic => "SMALLINT"
+          Generic | Postgres => "SMALLINT"
           Sqlite => "INTEGER"
+          Mysql => "SIGNED"
+          Duckdb => "TINYINT"
+          Clickhouse => "Int8"
+          Bigquery => "INT64"
         },
       )
     "float" | "float32" =>
       Some(
         match dialect {
-          Generic => "FLOAT"
-          Sqlite => "REAL"
+          Generic | Mysql | Duckdb => "FLOAT"
+          Sqlite | Postgres => "REAL"
+          Clickhouse => "Float32"
+          Bigquery => "FLOAT64"
         },
       )
     "float64" | "double" | "double precision" =>
       Some(
         match dialect {
-          Generic => "DOUBLE PRECISION"
+          Generic | Postgres => "DOUBLE PRECISION"
           Sqlite => "REAL"
+          Mysql | Duckdb => "DOUBLE"
+          Clickhouse => "Float64"
+          Bigquery => "FLOAT64"
         },
       )
-    "real" => Some("REAL")
-    "text" | "string" => Some("TEXT")
+    "real" =>
+      Some(
+        match dialect {
+          Generic | Sqlite | Postgres | Duckdb => "REAL"
+          Mysql => "FLOAT"
+          Clickhouse => "Float32"
+          Bigquery => "FLOAT64"
+        },
+      )
+    "text" | "string" =>
+      Some(
+        match dialect {
+          Generic | Sqlite | Postgres => "TEXT"
+          Mysql => "CHAR"
+          Duckdb => "VARCHAR"
+          Clickhouse => "String"
+          Bigquery => "STRING"
+        },
+      )
     "varchar" =>
       Some(
         match dialect {
-          Generic => "VARCHAR"
+          Generic | Postgres | Duckdb => "VARCHAR"
           Sqlite => "TEXT"
+          Mysql => "CHAR"
+          Clickhouse => "String"
+          Bigquery => "STRING"
         },
       )
     "char" | "character" =>
       Some(
         match dialect {
-          Generic => "CHAR"
+          Generic | Postgres | Mysql => "CHAR"
           Sqlite => "TEXT"
+          Duckdb => "VARCHAR"
+          Clickhouse => "String"
+          Bigquery => "STRING"
         },
       )
     "bool" | "boolean" =>
       Some(
         match dialect {
-          Generic => "BOOLEAN"
+          Generic | Postgres | Duckdb => "BOOLEAN"
           Sqlite => "INTEGER"
+          Mysql => "SIGNED"
+          Clickhouse => "Bool"
+          Bigquery => "BOOL"
         },
       )
-    "numeric" => Some("NUMERIC")
+    "numeric" =>
+      Some(
+        match dialect {
+          Generic | Sqlite | Postgres | Bigquery => "NUMERIC"
+          Mysql | Duckdb => "DECIMAL"
+          Clickhouse => "Decimal(38, 9)"
+        },
+      )
     "decimal" =>
       Some(
         match dialect {
-          Generic => "DECIMAL"
-          Sqlite => "NUMERIC"
+          Generic | Postgres | Mysql | Duckdb => "DECIMAL"
+          Sqlite | Bigquery => "NUMERIC"
+          Clickhouse => "Decimal(38, 9)"
         },
       )
-    "blob" | "bytes" => Some("BLOB")
+    "blob" | "bytes" =>
+      Some(
+        match dialect {
+          Generic | Sqlite | Duckdb => "BLOB"
+          Postgres => "BYTEA"
+          Mysql => "BINARY"
+          Clickhouse => "String"
+          Bigquery => "BYTES"
+        },
+      )
     "date" =>
       Some(
         match dialect {
-          Generic => "DATE"
+          Generic | Postgres | Mysql | Duckdb | Bigquery => "DATE"
           Sqlite => "TEXT"
+          Clickhouse => "Date"
         },
       )
     "time" =>
       Some(
         match dialect {
-          Generic => "TIME"
+          Generic | Postgres | Mysql | Duckdb | Bigquery => "TIME"
           Sqlite => "TEXT"
+          Clickhouse => "String"
         },
       )
     "timestamp" =>
       Some(
         match dialect {
-          Generic => "TIMESTAMP"
+          Generic | Postgres | Duckdb | Bigquery => "TIMESTAMP"
           Sqlite => "TEXT"
+          Mysql => "DATETIME"
+          Clickhouse => "DateTime"
         },
       )
     _ => None
@@ -822,7 +1477,128 @@ fn map_cast_type(
               ),
             )
           }
-          Ok("\{ascii_to_upper(base)}(\{n})")
+          if base == "decimal" || base == "numeric" {
+            return map_decimal_cast(raw_ty, base, n, 0, false, dialect, span)
+          }
+          match dialect {
+            Generic | Sqlite => Ok("\{ascii_to_upper(base)}(\{n})")
+            Postgres =>
+              match base {
+                "nvarchar" => Ok("VARCHAR(\{n})")
+                "nchar" => Ok("CHAR(\{n})")
+                "varbinary" | "binary" => Ok("BYTEA")
+                "float" if n > 53 =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` float precision must be <= 53 in `sql.postgres`",
+                      span,
+                    ),
+                  )
+                "time" | "timestamp" if n > 6 =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` fractional seconds precision must be <= 6 in `sql.postgres`",
+                      span,
+                    ),
+                  )
+                _ => Ok("\{ascii_to_upper(base)}(\{n})")
+              }
+            Duckdb =>
+              match base {
+                "nvarchar" | "varchar" | "char" | "nchar" | "character" =>
+                  Ok("VARCHAR")
+                "varbinary" | "binary" => Ok("BLOB")
+                "time" => Ok("TIME")
+                "timestamp" => Ok("TIMESTAMP")
+                "bit" => Ok("BIT")
+                "float" => Ok("FLOAT")
+                _ => Ok("\{ascii_to_upper(base)}(\{n})")
+              }
+            Mysql =>
+              match base {
+                "varchar" | "nvarchar" | "char" | "nchar" | "character" =>
+                  Ok("CHAR(\{n})")
+                "varbinary" | "binary" => Ok("BINARY(\{n})")
+                "float" => Ok("FLOAT")
+                "time" =>
+                  if n <= 6 {
+                    Ok("TIME(\{n})")
+                  } else {
+                    Err(
+                      SqlError::new(
+                        UnsupportedFeature,
+                        "`\{raw_ty}` fractional seconds precision must be <= 6 in `sql.mysql`",
+                        span,
+                      ),
+                    )
+                  }
+                "timestamp" =>
+                  if n <= 6 {
+                    Ok("DATETIME(\{n})")
+                  } else {
+                    Err(
+                      SqlError::new(
+                        UnsupportedFeature,
+                        "`\{raw_ty}` fractional seconds precision must be <= 6 in `sql.mysql`",
+                        span,
+                      ),
+                    )
+                  }
+                "bit" =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` is not a valid `CAST` target type in `sql.mysql`",
+                      span,
+                    ),
+                  )
+                _ =>
+                  Err(
+                    SqlError::new(
+                      InvalidIdentifier,
+                      "invalid parameterized SQL cast type `\{raw_ty}`",
+                      span,
+                    ),
+                  )
+              }
+            Clickhouse =>
+              match base {
+                "varchar" | "nvarchar" | "varbinary" | "binary" | "time" =>
+                  Ok("String")
+                "char" | "nchar" | "character" => Ok("FixedString(\{n})")
+                "float" => Ok("Float64")
+                "timestamp" => Ok("DateTime64(\{n})")
+                "bit" =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` is not supported in `sql.clickhouse`",
+                      span,
+                    ),
+                  )
+                _ => Ok("String")
+              }
+            Bigquery =>
+              match base {
+                "varchar" | "nvarchar" | "char" | "nchar" | "character" =>
+                  Ok("STRING")
+                "varbinary" | "binary" => Ok("BYTES")
+                "float" => Ok("FLOAT64")
+                "time" => Ok("TIME")
+                "timestamp" => Ok("TIMESTAMP")
+                "bit" =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` is not supported in `sql.bigquery`",
+                      span,
+                    ),
+                  )
+                _ => Ok("STRING")
+              }
+          }
         }
         None =>
           Err(
@@ -840,7 +1616,9 @@ fn map_cast_type(
             precision >= 1 &&
             scale >= 0 &&
             scale <= precision {
-            Ok("\{ascii_to_upper(base)}(\{precision}, \{scale})")
+            map_decimal_cast(
+              raw_ty, base, precision, scale, true, dialect, span,
+            )
           } else {
             Err(
               SqlError::new(

@@ -34,7 +34,7 @@ pub fn compile_query(
     Ok(p) => p
     Err(e) => return Err(e)
   }
-  let rendered = format_sql_plan(plan, options.format)
+  let rendered = format_sql_plan(plan, options.format, dialect)
   let final_sql = if options.signature_comment {
     if options.format {
       rendered + "\n\n" + SIGNATURE_COMMENT
@@ -59,8 +59,63 @@ pub fn compile_query(
 }
 
 ///|
+/// Return `true` when `sel` contains any outer join (`LEFT`, `RIGHT`, `FULL`).
+fn select_has_outer_join(sel : SqlSelect) -> Bool {
+  for j in sel.joins {
+    if j.is_cross {
+      continue
+    }
+    match j.side {
+      Left | Right | Full => return true
+      Inner => ()
+    }
+  }
+  false
+}
+
+///|
+/// Return `true` when `body` contains any outer join (`LEFT`, `RIGHT`, `FULL`).
+fn body_has_outer_join(body : SqlBody) -> Bool {
+  match body {
+    Select(sel) => select_has_outer_join(sel)
+    UnionAll(selects) => {
+      for s in selects {
+        if select_has_outer_join(s) {
+          return true
+        }
+      }
+      false
+    }
+    Compound(first, rest, _, _) => {
+      if select_has_outer_join(first) {
+        return true
+      }
+      for pair in rest {
+        let (_, sel) = pair
+        if select_has_outer_join(sel) {
+          return true
+        }
+      }
+      false
+    }
+    RawSql(_) => false
+  }
+}
+
+///|
+/// Return `true` when any CTE or main body in `plan` contains an outer join.
+fn plan_has_outer_join(plan : SqlPlan) -> Bool {
+  for cte in plan.ctes {
+    if body_has_outer_join(cte.body) {
+      return true
+    }
+  }
+  body_has_outer_join(plan.main)
+}
+
+///|
 /// Render a `SqlPlan` into either pretty-printed multi-line SQL or compact single-line SQL.
-fn format_sql_plan(plan : SqlPlan, pretty : Bool) -> String {
+fn format_sql_plan(plan : SqlPlan, pretty : Bool, dialect : Dialect) -> String {
   let sb = StringBuilder()
   if !plan.ctes.is_empty() {
     if plan.is_recursive {
@@ -85,10 +140,10 @@ fn format_sql_plan(plan : SqlPlan, pretty : Bool) -> String {
       }
       if pretty {
         sb.write_char('\n')
-        sb.write_string(format_sql_body(cte.body, true, "  "))
+        sb.write_string(format_sql_body(cte.body, true, "  ", dialect))
         sb.write_string("\n)")
       } else {
-        sb.write_string(format_sql_body(cte.body, false, ""))
+        sb.write_string(format_sql_body(cte.body, false, "", dialect))
         sb.write_char(')')
       }
     }
@@ -98,30 +153,372 @@ fn format_sql_plan(plan : SqlPlan, pretty : Bool) -> String {
       sb.write_char(' ')
     }
   }
-  sb.write_string(format_sql_body(plan.main, pretty, ""))
+  sb.write_string(format_sql_body(plan.main, pretty, "", dialect))
+  // ClickHouse defaults to `join_use_nulls = 0` (filling unmatched outer-join rows with 0/'' instead of NULL).
+  // Append query-level `SETTINGS join_use_nulls = 1` whenever any outer join is present so NULL semantics hold.
+  if dialect == Clickhouse && plan_has_outer_join(plan) {
+    if pretty {
+      sb.write_string("\nSETTINGS join_use_nulls = 1")
+    } else {
+      sb.write_string(" SETTINGS join_use_nulls = 1")
+    }
+  }
   sb.to_string()
 }
 
 ///|
-/// Indent raw s-string SQL outside single/double-quoted literals and identifiers so
-/// embedded newlines inside `'...'` or `"..."` are never corrupted.
-fn indent_raw_sql_quote_aware(raw : String, indent : String) -> String {
+fn is_pg_dollar_tag_start(ch : Char) -> Bool {
+  (ch >= 'a' && ch <= 'z') ||
+  (ch >= 'A' && ch <= 'Z') ||
+  ch == '_' ||
+  ch.to_int() >= 0x80
+}
+
+///|
+fn is_pg_dollar_tag_cont(ch : Char) -> Bool {
+  is_pg_dollar_tag_start(ch) || (ch >= '0' && ch <= '9')
+}
+
+///|
+/// Try matching a PostgreSQL/DuckDB dollar-quote delimiter (`$$` or `$tag$`) starting at `chars[start]`.
+/// Returns `Some(end_exclusive)` if a valid delimiter is found.
+fn match_pg_dollar_tag(chars : Array[Char], start : Int32) -> Int32? {
+  let n = chars.length()
+  if start >= n || chars[start] != '$' {
+    return None
+  }
+  if start + 1 < n && chars[start + 1] == '$' {
+    return Some(start + 2)
+  }
+  if start + 1 >= n || !is_pg_dollar_tag_start(chars[start + 1]) {
+    return None
+  }
+  let mut j = start + 2
+  while j < n && is_pg_dollar_tag_cont(chars[j]) {
+    j += 1
+  }
+  if j < n && chars[j] == '$' {
+    Some(j + 1)
+  } else {
+    None
+  }
+}
+
+///|
+/// Indent raw s-string SQL strictly outside comments (`--`, `#`, `/* ... */` with PG/DuckDB nesting)
+/// and dialect-exact quoted literals/identifiers (`'...'`, `"..."`, `` `...` ``, SQLite `[...]`,
+/// BigQuery `'''...'''`/`"""..."""`, PostgreSQL/DuckDB `$tag$...$tag$` and `E'...'`) so pretty
+/// formatting never alters string literal contents compared to compact mode.
+fn indent_raw_sql_quote_aware(
+  raw : String,
+  indent : String,
+  dialect : Dialect,
+) -> String {
   if indent.is_empty() {
     return raw
   }
+  let sq_backslash_default = match dialect {
+    Mysql | Clickhouse | Bigquery => true
+    _ => false
+  }
+  let dq_backslash = match dialect {
+    Mysql | Bigquery => true
+    _ => false
+  }
+  let supports_backtick = match dialect {
+    Sqlite | Mysql | Clickhouse | Bigquery => true
+    _ => false
+  }
+  let bt_backslash = match dialect {
+    Clickhouse | Bigquery => true
+    _ => false
+  }
+  let supports_dollar_quotes = match dialect {
+    Postgres | Duckdb | Clickhouse => true
+    _ => false
+  }
+  let supports_nested_block_comments = match dialect {
+    Postgres | Duckdb | Clickhouse => true
+    _ => false
+  }
+  let supports_e_strings = match dialect {
+    Postgres | Duckdb => true
+    _ => false
+  }
+  let supports_hash_comment = match dialect {
+    Mysql | Bigquery => true
+    _ => false
+  }
+  let supports_triple_quotes = dialect == Bigquery
+  let supports_brackets = dialect == Sqlite
+  let chars : Array[Char] = []
+  for ch in raw {
+    chars.push(ch)
+  }
+  let n = chars.length()
   let sb = StringBuilder()
   sb.write_string(indent)
   let mut in_single = false
+  let mut single_backslash = false
+  let mut in_triple_single = false
   let mut in_double = false
-  for ch in raw {
+  let mut in_triple_double = false
+  let mut in_backtick = false
+  let mut in_bracket = false
+  let mut in_line_comment = false
+  let mut block_comment_depth : Int32 = 0
+  let mut dollar_tag : Array[Char]? = None
+  let mut escaped = false
+  let mut i : Int32 = 0
+  while i < n {
+    let ch = chars[i]
+    if in_line_comment {
+      sb.write_char(ch)
+      if ch == '\n' {
+        in_line_comment = false
+        sb.write_string(indent)
+      }
+      i += 1
+      continue
+    }
+    if block_comment_depth > 0 {
+      if supports_nested_block_comments &&
+        ch == '/' &&
+        i + 1 < n &&
+        chars[i + 1] == '*' {
+        sb.write_string("/*")
+        block_comment_depth += 1
+        i += 2
+        continue
+      }
+      if ch == '*' && i + 1 < n && chars[i + 1] == '/' {
+        sb.write_string("*/")
+        block_comment_depth -= 1
+        i += 2
+        continue
+      }
+      sb.write_char(ch)
+      i += 1
+      continue
+    }
+    match dollar_tag {
+      Some(tag) => {
+        let tlen = tag.length()
+        let mut matched = i + tlen <= n
+        if matched {
+          for k in 0..<tlen {
+            if chars[i + k] != tag[k] {
+              matched = false
+              break
+            }
+          }
+        }
+        if matched {
+          for k in 0..<tlen {
+            sb.write_char(chars[i + k])
+          }
+          dollar_tag = None
+          i += tlen
+          continue
+        }
+        sb.write_char(ch)
+        i += 1
+        continue
+      }
+      None => ()
+    }
+    if escaped {
+      sb.write_char(ch)
+      escaped = false
+      i += 1
+      continue
+    }
+    if in_triple_single {
+      if ch == '\\' {
+        sb.write_char(ch)
+        escaped = true
+        i += 1
+      } else if ch == '\'' &&
+        i + 2 < n &&
+        chars[i + 1] == '\'' &&
+        chars[i + 2] == '\'' {
+        sb.write_string("'''")
+        in_triple_single = false
+        i += 3
+      } else {
+        sb.write_char(ch)
+        i += 1
+      }
+      continue
+    }
+    if in_triple_double {
+      if ch == '\\' {
+        sb.write_char(ch)
+        escaped = true
+        i += 1
+      } else if ch == '"' &&
+        i + 2 < n &&
+        chars[i + 1] == '"' &&
+        chars[i + 2] == '"' {
+        sb.write_string("\"\"\"")
+        in_triple_double = false
+        i += 3
+      } else {
+        sb.write_char(ch)
+        i += 1
+      }
+      continue
+    }
+    if in_single {
+      if single_backslash && ch == '\\' {
+        sb.write_char(ch)
+        escaped = true
+        i += 1
+      } else if ch == '\'' {
+        if i + 1 < n && chars[i + 1] == '\'' {
+          sb.write_string("''")
+          i += 2
+        } else {
+          sb.write_char('\'')
+          in_single = false
+          single_backslash = false
+          i += 1
+        }
+      } else {
+        sb.write_char(ch)
+        i += 1
+      }
+      continue
+    }
+    if in_double {
+      if dq_backslash && ch == '\\' {
+        sb.write_char(ch)
+        escaped = true
+        i += 1
+      } else if ch == '"' {
+        if dialect != Bigquery && i + 1 < n && chars[i + 1] == '"' {
+          sb.write_string("\"\"")
+          i += 2
+        } else {
+          sb.write_char('"')
+          in_double = false
+          i += 1
+        }
+      } else {
+        sb.write_char(ch)
+        i += 1
+      }
+      continue
+    }
+    if in_backtick {
+      if bt_backslash && ch == '\\' {
+        sb.write_char(ch)
+        escaped = true
+        i += 1
+      } else if ch == '`' {
+        if !bt_backslash && i + 1 < n && chars[i + 1] == '`' {
+          sb.write_string("``")
+          i += 2
+        } else {
+          sb.write_char('`')
+          in_backtick = false
+          i += 1
+        }
+      } else {
+        sb.write_char(ch)
+        i += 1
+      }
+      continue
+    }
+    if in_bracket {
+      sb.write_char(ch)
+      if ch == ']' {
+        in_bracket = false
+      }
+      i += 1
+      continue
+    }
+    // Outside all quotes & comments: detect comments first!
+    // MySQL 8.4 §11.7 requires `--` to be followed by whitespace/control char (or EOF); `1--1` is arithmetic.
+    if ch == '-' &&
+      i + 1 < n &&
+      chars[i + 1] == '-' &&
+      (dialect != Mysql || i + 2 >= n || chars[i + 2].to_int() <= 0x20) {
+      sb.write_string("--")
+      in_line_comment = true
+      i += 2
+      continue
+    }
+    if supports_hash_comment && ch == '#' {
+      sb.write_char('#')
+      in_line_comment = true
+      i += 1
+      continue
+    }
+    if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
+      sb.write_string("/*")
+      block_comment_depth = 1
+      i += 2
+      continue
+    }
+    if supports_dollar_quotes &&
+      ch == '$' &&
+      (i == 0 || (!is_pg_dollar_tag_cont(chars[i - 1]) && chars[i - 1] != '$')) {
+      match match_pg_dollar_tag(chars, i) {
+        Some(end_idx) => {
+          let tag : Array[Char] = []
+          for k in i..<end_idx {
+            tag.push(chars[k])
+            sb.write_char(chars[k])
+          }
+          dollar_tag = Some(tag)
+          i = end_idx
+          continue
+        }
+        None => ()
+      }
+    }
+    if supports_triple_quotes &&
+      ch == '\'' &&
+      i + 2 < n &&
+      chars[i + 1] == '\'' &&
+      chars[i + 2] == '\'' {
+      sb.write_string("'''")
+      in_triple_single = true
+      i += 3
+      continue
+    }
+    if supports_triple_quotes &&
+      ch == '"' &&
+      i + 2 < n &&
+      chars[i + 1] == '"' &&
+      chars[i + 2] == '"' {
+      sb.write_string("\"\"\"")
+      in_triple_double = true
+      i += 3
+      continue
+    }
     sb.write_char(ch)
-    if !in_double && ch == '\'' {
-      in_single = !in_single
-    } else if !in_single && ch == '"' {
-      in_double = !in_double
-    } else if ch == '\n' && !in_single && !in_double {
+    if ch == '\'' {
+      in_single = true
+      let is_pg_e_str = supports_e_strings &&
+        i > 0 &&
+        (chars[i - 1] == 'E' || chars[i - 1] == 'e') &&
+        (
+          i == 1 ||
+          (!is_pg_dollar_tag_cont(chars[i - 2]) && chars[i - 2] != '$')
+        )
+      single_backslash = sq_backslash_default || is_pg_e_str
+    } else if ch == '"' {
+      in_double = true
+    } else if supports_backtick && ch == '`' {
+      in_backtick = true
+    } else if supports_brackets && ch == '[' {
+      in_bracket = true
+    } else if ch == '\n' {
       sb.write_string(indent)
     }
+    i += 1
   }
   sb.to_string()
 }
@@ -136,7 +533,12 @@ fn format_set_op_keyword(op : SqlSetOp) -> String {
 }
 
 ///|
-fn format_sql_body(body : SqlBody, pretty : Bool, indent : String) -> String {
+fn format_sql_body(
+  body : SqlBody,
+  pretty : Bool,
+  indent : String,
+  dialect : Dialect,
+) -> String {
   match body {
     Select(sel) => format_sql_select(sel, pretty, indent)
     UnionAll(selects) => {
@@ -213,7 +615,7 @@ fn format_sql_body(body : SqlBody, pretty : Bool, indent : String) -> String {
     }
     RawSql(raw) =>
       if pretty {
-        indent_raw_sql_quote_aware(raw, indent)
+        indent_raw_sql_quote_aware(raw, indent, dialect)
       } else {
         raw
       }
@@ -254,7 +656,18 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
   if pretty {
     let inner = indent + "  "
     sb.write_string(indent)
-    sb.write_string("SELECT\n")
+    if sel.distinct_on.is_empty() {
+      sb.write_string("SELECT\n")
+    } else {
+      sb.write_string("SELECT DISTINCT ON (")
+      for i in 0..<sel.distinct_on.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        sb.write_string(sel.distinct_on[i])
+      }
+      sb.write_string(")\n")
+    }
     for i in 0..<sel.items.length() {
       if i > 0 {
         sb.write_string(",\n")
@@ -275,11 +688,16 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
     for j in sel.joins {
       sb.write_char('\n')
       sb.write_string(inner)
-      sb.write_string(format_join_keyword(j.side))
-      sb.write_char(' ')
-      sb.write_string(j.table_sql)
-      sb.write_string(" ON ")
-      sb.write_string(j.on_sql)
+      if j.is_cross {
+        sb.write_string("CROSS JOIN ")
+        sb.write_string(j.table_sql)
+      } else {
+        sb.write_string(format_join_keyword(j.side))
+        sb.write_char(' ')
+        sb.write_string(j.table_sql)
+        sb.write_string(" ON ")
+        sb.write_string(j.on_sql)
+      }
     }
     if !sel.wheres.is_empty() {
       sb.write_char('\n')
@@ -322,6 +740,20 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
         sb.write_string(sel.havings[i])
       }
     }
+    if !sel.qualifies.is_empty() {
+      sb.write_char('\n')
+      sb.write_string(indent)
+      sb.write_string("QUALIFY\n")
+      sb.write_string(inner)
+      for i in 0..<sel.qualifies.length() {
+        if i > 0 {
+          sb.write_char('\n')
+          sb.write_string(inner)
+          sb.write_string("AND ")
+        }
+        sb.write_string(sel.qualifies[i])
+      }
+    }
     if !sel.order_by.is_empty() {
       sb.write_char('\n')
       sb.write_string(indent)
@@ -344,7 +776,18 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
       None => ()
     }
   } else {
-    sb.write_string("SELECT ")
+    if sel.distinct_on.is_empty() {
+      sb.write_string("SELECT ")
+    } else {
+      sb.write_string("SELECT DISTINCT ON (")
+      for i in 0..<sel.distinct_on.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        sb.write_string(sel.distinct_on[i])
+      }
+      sb.write_string(") ")
+    }
     for i in 0..<sel.items.length() {
       if i > 0 {
         sb.write_string(", ")
@@ -360,11 +803,16 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
     }
     for j in sel.joins {
       sb.write_char(' ')
-      sb.write_string(format_join_keyword(j.side))
-      sb.write_char(' ')
-      sb.write_string(j.table_sql)
-      sb.write_string(" ON ")
-      sb.write_string(j.on_sql)
+      if j.is_cross {
+        sb.write_string("CROSS JOIN ")
+        sb.write_string(j.table_sql)
+      } else {
+        sb.write_string(format_join_keyword(j.side))
+        sb.write_char(' ')
+        sb.write_string(j.table_sql)
+        sb.write_string(" ON ")
+        sb.write_string(j.on_sql)
+      }
     }
     if !sel.wheres.is_empty() {
       sb.write_string(" WHERE ")
@@ -391,6 +839,15 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
           sb.write_string(" AND ")
         }
         sb.write_string(sel.havings[i])
+      }
+    }
+    if !sel.qualifies.is_empty() {
+      sb.write_string(" QUALIFY ")
+      for i in 0..<sel.qualifies.length() {
+        if i > 0 {
+          sb.write_string(" AND ")
+        }
+        sb.write_string(sel.qualifies[i])
       }
     }
     if !sel.order_by.is_empty() {

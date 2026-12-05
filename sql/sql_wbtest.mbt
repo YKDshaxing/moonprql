@@ -2,36 +2,38 @@
 test "quote_ident handles bare names, reserved keywords, special chars, injection, and NUL" {
   let z = @syntax.Span::empty(0)
   // Bare lowercase safe identifiers
-  assert_eq(quote_ident("employees", z), Ok("employees"))
-  assert_eq(quote_ident("_expr_0", z), Ok("_expr_0"))
-  assert_eq(quote_ident("dept_id_2", z), Ok("dept_id_2"))
+  assert_eq(quote_ident("employees", Generic, z), Ok("employees"))
+  assert_eq(quote_ident("_expr_0", Generic, z), Ok("_expr_0"))
+  assert_eq(quote_ident("dept_id_2", Generic, z), Ok("dept_id_2"))
 
   // Reserved SQL keywords must be double-quoted
-  assert_eq(quote_ident("select", z), Ok("\"select\""))
-  assert_eq(quote_ident("order", z), Ok("\"order\""))
-  assert_eq(quote_ident("group", z), Ok("\"group\""))
-  assert_eq(quote_ident("table", z), Ok("\"table\""))
-  assert_eq(quote_ident("user", z), Ok("\"user\""))
-  assert_eq(quote_ident("window", z), Ok("\"window\""))
-  assert_eq(quote_ident("limit", z), Ok("\"limit\""))
-  assert_eq(quote_ident("offset", z), Ok("\"offset\""))
-  assert_eq(quote_ident("end", z), Ok("\"end\""))
+  assert_eq(quote_ident("select", Generic, z), Ok("\"select\""))
+  assert_eq(quote_ident("order", Generic, z), Ok("\"order\""))
+  assert_eq(quote_ident("group", Generic, z), Ok("\"group\""))
+  assert_eq(quote_ident("table", Generic, z), Ok("\"table\""))
+  assert_eq(quote_ident("user", Generic, z), Ok("\"user\""))
+  assert_eq(quote_ident("window", Generic, z), Ok("\"window\""))
+  assert_eq(quote_ident("limit", Generic, z), Ok("\"limit\""))
+  assert_eq(quote_ident("offset", Generic, z), Ok("\"offset\""))
+  assert_eq(quote_ident("end", Generic, z), Ok("\"end\""))
 
   // Uppercase, spaces, punctuation, non-ASCII, embedded quotes, control chars, injection
-  assert_eq(quote_ident("FirstName", z), Ok("\"FirstName\""))
-  assert_eq(quote_ident("first name", z), Ok("\"first name\""))
-  assert_eq(quote_ident("a\"b", z), Ok("\"a\"\"b\""))
-  assert_eq(quote_ident("员工", z), Ok("\"员工\""))
-  assert_eq(quote_ident("line1\nline2", z), Ok("\"line1\nline2\""))
+  assert_eq(quote_ident("FirstName", Generic, z), Ok("\"FirstName\""))
+  assert_eq(quote_ident("first name", Generic, z), Ok("\"first name\""))
+  assert_eq(quote_ident("a\"b", Generic, z), Ok("\"a\"\"b\""))
+  assert_eq(quote_ident("员工", Generic, z), Ok("\"员工\""))
+  assert_eq(quote_ident("line1\nline2", Generic, z), Ok("\"line1\nline2\""))
   assert_eq(
-    quote_ident("a; DROP TABLE users;--", z),
+    quote_ident("a; DROP TABLE users;--", Generic, z),
     Ok("\"a; DROP TABLE users;--\""),
   )
 
   // Empty & NUL rejected with InvalidIdentifier
-  guard quote_ident("", z) is Err(e_empty) else { fail("expected Err") }
+  guard quote_ident("", Generic, z) is Err(e_empty) else {
+    fail("expected Err")
+  }
   assert_eq(e_empty.code, InvalidIdentifier)
-  guard quote_ident("abc\u{0000}def", z) is Err(e_nul) else {
+  guard quote_ident("abc\u{0000}def", Generic, z) is Err(e_nul) else {
     fail("expected Err")
   }
   assert_eq(e_nul.code, InvalidIdentifier)
@@ -40,16 +42,16 @@ test "quote_ident handles bare names, reserved keywords, special chars, injectio
 ///|
 test "quote_table_path quotes each segment and rejects empty paths" {
   let z = @syntax.Span::empty(0)
-  assert_eq(quote_table_path(["employees"], z), Ok("employees"))
+  assert_eq(quote_table_path(["employees"], Generic, z), Ok("employees"))
   assert_eq(
-    quote_table_path(["public", "employees"], z),
+    quote_table_path(["public", "employees"], Generic, z),
     Ok("public.employees"),
   )
   assert_eq(
-    quote_table_path(["MySchema", "order"], z),
+    quote_table_path(["MySchema", "order"], Generic, z),
     Ok("\"MySchema\".\"order\""),
   )
-  guard quote_table_path([], z) is Err(e) else { fail("expected Err") }
+  guard quote_table_path([], Generic, z) is Err(e) else { fail("expected Err") }
   assert_eq(e.code, InvalidIdentifier)
 }
 
@@ -147,21 +149,29 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
   }
 
   // take 0 -> LIMIT 0
-  guard eval_take_clause(mk_take(None, Some(int_e("0"))), z) is Ok(c0) else {
+  guard eval_take_clause(mk_take(None, Some(int_e("0"))), Generic, z) is Ok(c0) else {
     fail("expected Ok")
   }
   assert_eq(render_limit_clause(c0, Sqlite), Some("LIMIT 0"))
   assert_eq(render_limit_clause(c0, Generic), Some("LIMIT 0"))
 
   // take 1..1 -> LIMIT 1 (no OFFSET 0)
-  guard eval_take_clause(mk_take(Some(int_e("1")), Some(int_e("1"))), z)
+  guard eval_take_clause(
+      mk_take(Some(int_e("1")), Some(int_e("1"))),
+      Generic,
+      z,
+    )
     is Ok(c11) else {
     fail("expected Ok")
   }
   assert_eq(render_limit_clause(c11, Sqlite), Some("LIMIT 1"))
 
   // take 5..15 -> LIMIT 11 OFFSET 4
-  guard eval_take_clause(mk_take(Some(int_e("5")), Some(int_e("15"))), z)
+  guard eval_take_clause(
+      mk_take(Some(int_e("5")), Some(int_e("15"))),
+      Generic,
+      z,
+    )
     is Ok(c515) else {
     fail("expected Ok")
   }
@@ -169,14 +179,16 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
   assert_eq(render_limit_clause(c515, Generic), Some("LIMIT 11 OFFSET 4"))
 
   // take 1.. -> NoOp (omits LIMIT/OFFSET)
-  guard eval_take_clause(mk_take(Some(int_e("1")), None), z) is Ok(c1open) else {
+  guard eval_take_clause(mk_take(Some(int_e("1")), None), Generic, z)
+    is Ok(c1open) else {
     fail("expected Ok")
   }
   assert_eq(render_limit_clause(c1open, Sqlite), None)
   assert_eq(render_limit_clause(c1open, Generic), None)
 
   // take 5.. -> SQLite: LIMIT -1 OFFSET 4, Generic: OFFSET 4
-  guard eval_take_clause(mk_take(Some(int_e("5")), None), z) is Ok(c5open) else {
+  guard eval_take_clause(mk_take(Some(int_e("5")), None), Generic, z)
+    is Ok(c5open) else {
     fail("expected Ok")
   }
   assert_eq(render_limit_clause(c5open, Sqlite), Some("LIMIT -1 OFFSET 4"))
@@ -185,6 +197,7 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
   // take 1..9223372036854775807 -> no Int64 overflow!
   guard eval_take_clause(
       mk_take(Some(int_e("1")), Some(int_e("9223372036854775807"))),
+      Generic,
       z,
     )
     is Ok(cmax) else {
@@ -196,32 +209,41 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
   )
 
   // take 0x10 / take (+5) / take $n
-  guard eval_take_clause(mk_take(None, Some(int_e("0x10"))), z) is Ok(chex) else {
+  guard eval_take_clause(mk_take(None, Some(int_e("0x10"))), Generic, z)
+    is Ok(chex) else {
     fail("expected Ok")
   }
   assert_eq(render_limit_clause(chex, Generic), Some("LIMIT 16"))
   let pos5 : @rq.Expr = { kind: Unary(Pos, int_e("5")), span: z, }
-  guard eval_take_clause(mk_take(None, Some(pos5)), z) is Ok(cpos) else {
+  guard eval_take_clause(mk_take(None, Some(pos5)), Generic, z) is Ok(cpos) else {
     fail("expected Ok")
   }
   assert_eq(render_limit_clause(cpos, Generic), Some("LIMIT 5"))
   let param_n : @rq.Expr = { kind: Param("limit_n"), span: z, }
-  guard eval_take_clause(mk_take(None, Some(param_n)), z) is Ok(cparam) else {
+  guard eval_take_clause(mk_take(None, Some(param_n)), Generic, z) is Ok(cparam) else {
     fail("expected Ok")
   }
   assert_eq(render_limit_clause(cparam, Sqlite), Some("LIMIT $limit_n"))
 
   // Invalid bounds
-  guard eval_take_clause(mk_take(None, None), z) is Err(e_open) else {
+  guard eval_take_clause(mk_take(None, None), Generic, z) is Err(e_open) else {
     fail("expected Err")
   }
   assert_eq(e_open.code, InvalidTakeRange)
-  guard eval_take_clause(mk_take(Some(int_e("0")), Some(int_e("5"))), z)
+  guard eval_take_clause(
+      mk_take(Some(int_e("0")), Some(int_e("5"))),
+      Generic,
+      z,
+    )
     is Err(e_zero) else {
     fail("expected Err")
   }
   assert_eq(e_zero.code, InvalidTakeRange)
-  guard eval_take_clause(mk_take(Some(int_e("5")), Some(int_e("3"))), z)
+  guard eval_take_clause(
+      mk_take(Some(int_e("5")), Some(int_e("3"))),
+      Generic,
+      z,
+    )
     is Err(e_rev) else {
     fail("expected Err")
   }
@@ -230,7 +252,7 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
     kind: Unary(Neg, int_e("9223372036854775808")),
     span: z,
   }
-  guard eval_take_clause(mk_take(None, Some(neg_min)), z) is Err(e_min) else {
+  guard eval_take_clause(mk_take(None, Some(neg_min)), Generic, z) is Err(e_min) else {
     fail("expected Err")
   }
   assert_eq(e_min.code, InvalidTakeRange)
@@ -289,12 +311,18 @@ test "collect_expr_cids recursively traverses Case, SString, FString, Array, and
 test "alloc_stage_alias deduplicates case-insensitively and suffixes raw names before quoting" {
   let z = @syntax.Span::empty(0)
   let used : Map[String, Bool] = Map([])
-  assert_eq(alloc_stage_alias(used, "e", z), Ok(("e", "e")))
-  assert_eq(alloc_stage_alias(used, "E", z), Ok(("E_1", "\"E_1\"")))
-  assert_eq(alloc_stage_alias(used, "e", z), Ok(("e_2", "e_2")))
-  assert_eq(alloc_stage_alias(used, "order", z), Ok(("order", "\"order\"")))
-  assert_eq(alloc_stage_alias(used, "order", z), Ok(("order_1", "order_1")))
-  assert_eq(alloc_stage_alias(used, "", z), Ok(("t", "t")))
+  assert_eq(alloc_stage_alias(used, "e", Generic, z), Ok(("e", "e")))
+  assert_eq(alloc_stage_alias(used, "E", Generic, z), Ok(("E_1", "\"E_1\"")))
+  assert_eq(alloc_stage_alias(used, "e", Generic, z), Ok(("e_2", "e_2")))
+  assert_eq(
+    alloc_stage_alias(used, "order", Generic, z),
+    Ok(("order", "\"order\"")),
+  )
+  assert_eq(
+    alloc_stage_alias(used, "order", Generic, z),
+    Ok(("order_1", "order_1")),
+  )
+  assert_eq(alloc_stage_alias(used, "", Generic, z), Ok(("t", "t")))
 }
 
 ///|
@@ -421,6 +449,9 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
       ]),
       post_agg_computes: Map([]),
       havings: [],
+      qualifies: [],
+      distinct_on: [],
+      distinct_on_order: [],
       order_by: [],
       take: None,
       has_take: false,
@@ -518,16 +549,17 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
   }
 
   // PartitionTakeRange: Empty, AtMost, Between, NoOp, AtLeast, AtMostParam, INT64_MAX
-  guard eval_partition_take_range(mk_ptake(None, Some(int_e("0"))), z)
+  guard eval_partition_take_range(mk_ptake(None, Some(int_e("0"))), Generic, z)
     is Ok(Empty) else {
     fail("expected Empty")
   }
-  guard eval_partition_take_range(mk_ptake(None, Some(int_e("3"))), z)
+  guard eval_partition_take_range(mk_ptake(None, Some(int_e("3"))), Generic, z)
     is Ok(AtMost(3L)) else {
     fail("expected AtMost(3)")
   }
   guard eval_partition_take_range(
       mk_ptake(Some(int_e("1")), Some(int_e("9223372036854775807"))),
+      Generic,
       z,
     )
     is Ok(AtMost(9223372036854775807L)) else {
@@ -535,33 +567,37 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
   }
   guard eval_partition_take_range(
       mk_ptake(Some(int_e("2")), Some(int_e("9223372036854775807"))),
+      Generic,
       z,
     )
     is Ok(Between(2L, 9223372036854775807L)) else {
     fail("expected Between(2, INT64_MAX)")
   }
-  guard eval_partition_take_range(mk_ptake(Some(int_e("1")), None), z)
+  guard eval_partition_take_range(mk_ptake(Some(int_e("1")), None), Generic, z)
     is Ok(NoOp) else {
     fail("expected NoOp")
   }
-  guard eval_partition_take_range(mk_ptake(Some(int_e("4")), None), z)
+  guard eval_partition_take_range(mk_ptake(Some(int_e("4")), None), Generic, z)
     is Ok(AtLeast(4L)) else {
     fail("expected AtLeast(4)")
   }
   guard eval_partition_take_range(
       mk_ptake(None, Some({ kind: Param("k"), span: z, })),
+      Generic,
       z,
     )
     is Ok(AtMostParam("k")) else {
     fail("expected AtMostParam")
   }
   // Invalid partitioned take bounds
-  guard eval_partition_take_range(mk_ptake(None, None), z) is Err(e_open) else {
+  guard eval_partition_take_range(mk_ptake(None, None), Generic, z)
+    is Err(e_open) else {
     fail("expected Err")
   }
   assert_eq(e_open.code, InvalidTakeRange)
   guard eval_partition_take_range(
       mk_ptake(Some(int_e("0")), Some(int_e("2"))),
+      Generic,
       z,
     )
     is Err(e_zero) else {
@@ -570,6 +606,7 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
   assert_eq(e_zero.code, InvalidTakeRange)
   guard eval_partition_take_range(
       mk_ptake(Some(int_e("5")), Some(int_e("3"))),
+      Generic,
       z,
     )
     is Err(e_rev) else {
@@ -578,6 +615,7 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
   assert_eq(e_rev.code, InvalidTakeRange)
   guard eval_partition_take_range(
       mk_ptake(Some({ kind: Param("a"), span: z, }), None),
+      Generic,
       z,
     )
     is Err(e_pstart) else {
@@ -683,6 +721,9 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
     agg_computes: Map([]),
     post_agg_computes: Map([]),
     havings: [],
+    qualifies: [],
+    distinct_on: [],
+    distinct_on_order: [],
     order_by: [],
     take: None,
     has_take: false,
@@ -746,6 +787,7 @@ test "Commit 5 wbtest R2-#6: validate_only validates shared long-literal DAGs wi
     order_by_aliases: None,
     order_by_has_wildcard: false,
     expanding_cids: [],
+    known_float_cids: Map([]),
     validate_only: true,
     budget,
   }
@@ -892,4 +934,471 @@ test "Commit 5 wbtest Round-3: weighted count_expr_cid_refs and cycle-safe expr_
   assert_true(expr_contains_sstring(c(11), sc, []))
   assert_true(!expr_contains_sstring(c(12), sc, []))
   assert_true(!expr_contains_sstring(c(20), sc, []))
+}
+
+///|
+test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits, GROUP BY guard, and s-string indent" {
+  let z = @syntax.Span::empty(0)
+  // 1. Dialect-specific identifier quoting & reserved keywords
+  assert_eq(quote_ident("rank", Generic, z), Ok("rank"))
+  assert_eq(quote_ident("rank", Sqlite, z), Ok("rank"))
+  assert_eq(quote_ident("rank", Mysql, z), Ok("`rank`"))
+  assert_eq(quote_ident("div", Mysql, z), Ok("`div`"))
+  assert_eq(quote_ident("loop", Mysql, z), Ok("`loop`"))
+  assert_eq(quote_ident("struct", Bigquery, z), Ok("`struct`"))
+  assert_eq(quote_ident("unnest", Bigquery, z), Ok("`unnest`"))
+  assert_eq(quote_ident("prewhere", Clickhouse, z), Ok("`prewhere`"))
+  assert_eq(quote_ident("final", Clickhouse, z), Ok("`final`"))
+  assert_eq(quote_ident("ilike", Postgres, z), Ok("\"ilike\""))
+  assert_eq(quote_ident("current_role", Postgres, z), Ok("\"current_role\""))
+  assert_eq(
+    quote_ident("current_catalog", Postgres, z),
+    Ok("\"current_catalog\""),
+  )
+  assert_eq(quote_ident("authorization", Postgres, z), Ok("\"authorization\""))
+  assert_eq(quote_ident("accessible", Mysql, z), Ok("`accessible`"))
+  assert_eq(quote_ident("tablesample", Mysql, z), Ok("`tablesample`"))
+  assert_eq(quote_ident("overlaps", Postgres, z), Ok("\"overlaps\""))
+  assert_eq(quote_ident("describe", Mysql, z), Ok("`describe`"))
+  assert_eq(quote_ident("pivot", Duckdb, z), Ok("\"pivot\""))
+
+  // Backtick & backslash escaping (MySQL doubles backticks and keeps backslash literal; CH/BQ escape both)
+  assert_eq(quote_ident("a`b\\c", Mysql, z), Ok("`a``b\\c`"))
+  assert_eq(quote_ident("a`b\\c", Clickhouse, z), Ok("`a\\`b\\\\c`"))
+  assert_eq(quote_ident("a`b\\c", Bigquery, z), Ok("`a\\`b\\\\c`"))
+  assert_eq(quote_ident("a\\", Bigquery, z), Ok("`a\\\\`"))
+  assert_eq(quote_ident("a\nb\rc\td", Clickhouse, z), Ok("`a\\nb\\rc\\td`"))
+  assert_eq(quote_ident("a\"b", Postgres, z), Ok("\"a\"\"b\""))
+  assert_eq(quote_ident("a\"b", Duckdb, z), Ok("\"a\"\"b\""))
+
+  // 2. Dialect-specific session-mode-independent string literal escaping & NUL rejection
+  assert_eq(
+    quote_string_literal("O'Brien", Postgres, z),
+    Ok(("'O''Brien'", false)),
+  )
+  assert_eq(
+    quote_string_literal("a'b\\c", Postgres, z),
+    Ok(("E'a''b\\\\c'", false)),
+  )
+  assert_eq(quote_string_literal("a'b\\c", Duckdb, z), Ok(("'a''b\\c'", false)))
+  assert_eq(
+    quote_string_literal("O'Brien", Mysql, z),
+    Ok(("'O''Brien'", false)),
+  )
+  assert_eq(
+    quote_string_literal("a'b\\c\n", Mysql, z),
+    Ok(("CONVERT(X'6127625C630A' USING utf8mb4)", false)),
+  )
+  assert_eq(
+    quote_string_literal("a'b\\c\r\t", Clickhouse, z),
+    Ok(("'a\\'b\\\\c\\r\\t'", false)),
+  )
+  assert_eq(
+    quote_string_literal("a'b\\c", Bigquery, z),
+    Ok(("'a\\'b\\\\c'", false)),
+  )
+  let non_sqlite : Array[Dialect] = [
+    Generic,
+    Postgres,
+    Mysql,
+    Duckdb,
+    Clickhouse,
+    Bigquery,
+  ]
+  for d in non_sqlite {
+    guard quote_string_literal("x\u{0000}y", d, z) is Err(e) else {
+      fail("expected NUL rejection on \{d.as_str()}")
+    }
+    assert_eq(e.code, UnsupportedExpression)
+  }
+
+  // 3. Parameter rendering & dialect placeholder rejections
+  assert_eq(validate_param_name("min_val", Bigquery, z), Ok("@min_val"))
+  assert_eq(validate_param_name("_p1", Bigquery, z), Ok("@_p1"))
+  assert_eq(validate_param_name("1", Postgres, z), Ok("$1"))
+  assert_eq(validate_param_name("65535", Postgres, z), Ok("$65535"))
+  assert_eq(validate_param_name("min_val", Duckdb, z), Ok("$min_val"))
+  guard validate_param_name("65536", Postgres, z) is Err(e_pg_max) else {
+    fail("expected Postgres $65536 upper-bound rejection")
+  }
+  assert_eq(e_pg_max.code, UnsupportedFeature)
+  guard validate_param_name("1", Bigquery, z) is Err(e_bq_num) else {
+    fail("expected BigQuery numeric param rejection")
+  }
+  assert_eq(e_bq_num.code, UnsupportedFeature)
+  guard validate_param_name("min_x", Postgres, z) is Err(e_pg_named) else {
+    fail("expected Postgres named param rejection")
+  }
+  assert_eq(e_pg_named.code, UnsupportedFeature)
+  guard validate_param_name("0", Postgres, z) is Err(e_pg_zero) else {
+    fail("expected Postgres $0 rejection")
+  }
+  assert_eq(e_pg_zero.code, UnsupportedFeature)
+  guard validate_param_name("min_x", Mysql, z) is Err(e_my_p) else {
+    fail("expected MySQL param rejection")
+  }
+  assert_eq(e_my_p.code, UnsupportedFeature)
+  guard validate_param_name("min_x", Clickhouse, z) is Err(e_ch_p) else {
+    fail("expected ClickHouse param rejection")
+  }
+  assert_eq(e_ch_p.code, UnsupportedFeature)
+
+  // 4. Dialect cast types (primitive & parameterized + dialect rejections)
+  assert_eq(map_cast_type("int", Postgres, z), Ok("INTEGER"))
+  assert_eq(map_cast_type("int64", Postgres, z), Ok("BIGINT"))
+  assert_eq(map_cast_type("blob", Postgres, z), Ok("BYTEA"))
+  assert_eq(map_cast_type("int", Mysql, z), Ok("SIGNED"))
+  assert_eq(map_cast_type("text", Mysql, z), Ok("CHAR"))
+  assert_eq(map_cast_type("timestamp", Mysql, z), Ok("DATETIME"))
+  assert_eq(map_cast_type("VARCHAR(64)", Mysql, z), Ok("CHAR(64)"))
+  assert_eq(map_cast_type("TIMESTAMP(6)", Mysql, z), Ok("DATETIME(6)"))
+  assert_eq(map_cast_type("text", Duckdb, z), Ok("VARCHAR"))
+  assert_eq(map_cast_type("int8", Duckdb, z), Ok("TINYINT"))
+  assert_eq(map_cast_type("int", Clickhouse, z), Ok("Int32"))
+  assert_eq(map_cast_type("int64", Clickhouse, z), Ok("Int64"))
+  assert_eq(map_cast_type("text", Clickhouse, z), Ok("String"))
+  assert_eq(map_cast_type("CHAR(8)", Clickhouse, z), Ok("FixedString(8)"))
+  assert_eq(map_cast_type("TIMESTAMP(3)", Clickhouse, z), Ok("DateTime64(3)"))
+  assert_eq(map_cast_type("int", Bigquery, z), Ok("INT64"))
+  assert_eq(map_cast_type("float", Bigquery, z), Ok("FLOAT64"))
+  assert_eq(map_cast_type("text", Bigquery, z), Ok("STRING"))
+  assert_eq(map_cast_type("bytes", Bigquery, z), Ok("BYTES"))
+  assert_eq(map_cast_type("decimal", Bigquery, z), Ok("NUMERIC"))
+  assert_eq(map_cast_type("DECIMAL(38, 2)", Duckdb, z), Ok("DECIMAL(38, 2)"))
+  assert_eq(map_cast_type("DECIMAL(65, 30)", Mysql, z), Ok("DECIMAL(65, 30)"))
+  assert_eq(
+    map_cast_type("NUMERIC(1000, 2)", Postgres, z),
+    Ok("NUMERIC(1000, 2)"),
+  )
+  assert_eq(
+    map_cast_type("DECIMAL(76, 2)", Clickhouse, z),
+    Ok("Decimal(76, 2)"),
+  )
+  guard map_cast_type("DECIMAL(10, 2)", Bigquery, z) is Err(e_bq_dec) else {
+    fail("expected BigQuery parameterized DECIMAL rejection")
+  }
+  assert_eq(e_bq_dec.code, UnsupportedFeature)
+  guard map_cast_type("NUMERIC(10)", Bigquery, z) is Err(e_bq_num1) else {
+    fail("expected BigQuery 1-arg NUMERIC rejection")
+  }
+  assert_eq(e_bq_num1.code, UnsupportedFeature)
+  guard map_cast_type("DECIMAL(39, 2)", Duckdb, z) is Err(e_duck_dec) else {
+    fail("expected DuckDB DECIMAL(39, 2) rejection")
+  }
+  assert_eq(e_duck_dec.code, UnsupportedFeature)
+  guard map_cast_type("DECIMAL(39)", Duckdb, z) is Err(e_duck_dec1) else {
+    fail("expected DuckDB DECIMAL(39) rejection")
+  }
+  assert_eq(e_duck_dec1.code, UnsupportedFeature)
+  guard map_cast_type("DECIMAL(66, 0)", Mysql, z) is Err(e_my_dec) else {
+    fail("expected MySQL DECIMAL(66, 0) rejection")
+  }
+  assert_eq(e_my_dec.code, UnsupportedFeature)
+  guard map_cast_type("DECIMAL(40, 31)", Mysql, z) is Err(e_my_dec_s) else {
+    fail("expected MySQL DECIMAL(40, 31) scale rejection")
+  }
+  assert_eq(e_my_dec_s.code, UnsupportedFeature)
+  guard map_cast_type("NUMERIC(1001, 0)", Postgres, z) is Err(e_pg_dec) else {
+    fail("expected Postgres NUMERIC(1001, 0) rejection")
+  }
+  assert_eq(e_pg_dec.code, UnsupportedFeature)
+  guard map_cast_type("FLOAT(54)", Postgres, z) is Err(e_pg_flt) else {
+    fail("expected Postgres FLOAT(54) rejection")
+  }
+  assert_eq(e_pg_flt.code, UnsupportedFeature)
+  guard map_cast_type("DECIMAL(77, 2)", Clickhouse, z) is Err(e_ch_dec) else {
+    fail("expected ClickHouse DECIMAL(77, 2) rejection")
+  }
+  assert_eq(e_ch_dec.code, UnsupportedFeature)
+  guard map_cast_type("TIMESTAMP(7)", Mysql, z) is Err(e_my_fsp) else {
+    fail("expected MySQL TIMESTAMP(7) rejection")
+  }
+  assert_eq(e_my_fsp.code, UnsupportedFeature)
+  guard map_cast_type("BIT(1)", Mysql, z) is Err(e_my_bit) else {
+    fail("expected MySQL BIT(1) rejection")
+  }
+  assert_eq(e_my_bit.code, UnsupportedFeature)
+  guard map_cast_type("TIMESTAMP(7)", Postgres, z) is Err(e_pg_fsp) else {
+    fail("expected Postgres TIMESTAMP(7) rejection")
+  }
+  assert_eq(e_pg_fsp.code, UnsupportedFeature)
+
+  // 5. Open OFFSET limits per dialect & BigQuery rejection
+  let int_e = fn(s : String) -> @rq.Expr { { kind: Literal(Int(s)), span: z, } }
+  let open_take : @rq.Take = {
+    range_start: Some(int_e("6")),
+    range_end: None,
+    partition: [],
+    sort: [],
+  }
+  guard eval_take_clause(open_take, Mysql, z) is Ok(c_open) else {
+    fail("expected Ok")
+  }
+  assert_eq(
+    render_limit_clause(c_open, Mysql),
+    Some("LIMIT 18446744073709551615 OFFSET 5"),
+  )
+  assert_eq(
+    render_limit_clause(c_open, Clickhouse),
+    Some("LIMIT 18446744073709551615 OFFSET 5"),
+  )
+  assert_eq(render_limit_clause(c_open, Postgres), Some("OFFSET 5"))
+  assert_eq(render_limit_clause(c_open, Duckdb), Some("OFFSET 5"))
+  guard eval_take_clause(open_take, Bigquery, z) is Err(e_bq_off) else {
+    fail("expected BigQuery open OFFSET rejection")
+  }
+  assert_eq(e_bq_off.code, UnsupportedFeature)
+
+  // 6. Weighted ref counting for new dialects
+  let c = fn(id : Int32) -> @rq.Expr { { kind: ColumnRef(id), span: z, } }
+  let ew : @rq.Expr = {
+    kind: BuiltinCall("std.text.ends_with", [c(1), c(2)]),
+    span: z,
+  }
+  let ew_pg : Map[Int32, Int32] = Map([])
+  count_expr_cid_refs(ew, Postgres, ew_pg)
+  assert_eq(ew_pg.get(1), Some(2))
+  assert_eq(ew_pg.get(2), Some(1))
+  let ew_bq : Map[Int32, Int32] = Map([])
+  count_expr_cid_refs(ew, Bigquery, ew_bq)
+  assert_eq(ew_bq.get(1), Some(1))
+  assert_eq(ew_bq.get(2), Some(1))
+
+  // 7. Comment-aware & dialect-quote-aware RawSql CTE indentation (never corrupts multiline literals)
+  let raw_sqlite_comment = "SELECT /* ` */ 'x`a\nb' AS v\nFROM t"
+  assert_eq(
+    indent_raw_sql_quote_aware(raw_sqlite_comment, "  ", Sqlite),
+    "  SELECT /* ` */ 'x`a\nb' AS v\n  FROM t",
+  )
+  let raw_pg_comment = "SELECT /* outer /* it's $$ */ ' */ 'a\nb' AS v, $$c\nd$$ AS w, E'it''s\\\\'\nFROM t"
+  assert_eq(
+    indent_raw_sql_quote_aware(raw_pg_comment, "  ", Postgres),
+    "  SELECT /* outer /* it's $$ */ ' */ 'a\nb' AS v, $$c\nd$$ AS w, E'it''s\\\\'\n  FROM t",
+  )
+  let raw_bq_triple = "SELECT # '\n'''a'b\nc''' AS v\nFROM t"
+  assert_eq(
+    indent_raw_sql_quote_aware(raw_bq_triple, "  ", Bigquery),
+    "  SELECT # '\n  '''a'b\nc''' AS v\n  FROM t",
+  )
+  // PG identifier containing `$b$`, MySQL arithmetic `1--1` (not a comment!), ClickHouse `$$...$$` & nested `/* /* */ */`
+  let raw_pg_ident_dollar = "SELECT a$b$ AS x, 'p $b$\nline2' AS v\nFROM t"
+  assert_eq(
+    indent_raw_sql_quote_aware(raw_pg_ident_dollar, "  ", Postgres),
+    "  SELECT a$b$ AS x, 'p $b$\nline2' AS v\n  FROM t",
+  )
+  let raw_my_arith = "SELECT 1--1 AS n, 'a\nb' AS v\nFROM t"
+  assert_eq(
+    indent_raw_sql_quote_aware(raw_my_arith, "  ", Mysql),
+    "  SELECT 1--1 AS n, 'a\nb' AS v\n  FROM t",
+  )
+  let raw_ch_dollar = "SELECT /* /* ' */ ' */ $$a\nb$$ AS v, 'c\nd' AS w\nFROM t"
+  assert_eq(
+    indent_raw_sql_quote_aware(raw_ch_dollar, "  ", Clickhouse),
+    "  SELECT /* /* ' */ ' */ $$a\nb$$ AS v, 'c\nd' AS w\n  FROM t",
+  )
+
+  // 8. render_interval_literal: PG quarter->month, MySQL ms->us, fractional & overflow rejections
+  assert_eq(
+    render_interval_literal("2", "quarters", Postgres, z),
+    Ok("INTERVAL '6 MONTH'"),
+  )
+  assert_eq(
+    render_interval_literal("1.5", "days", Postgres, z),
+    Ok("INTERVAL '1.5 DAY'"),
+  )
+  assert_eq(
+    render_interval_literal("500", "milliseconds", Mysql, z),
+    Ok("INTERVAL 500000 MICROSECOND"),
+  )
+  guard render_interval_literal("1.5", "quarters", Postgres, z) is Err(e_pg_fq) else {
+    fail("expected Err for PG 1.5quarters")
+  }
+  assert_eq(e_pg_fq.code, UnsupportedExpression)
+  guard render_interval_literal("9223372036854775807", "quarters", Postgres, z)
+    is Err(e_pg_ov) else {
+    fail("expected Err for PG quarter overflow")
+  }
+  assert_eq(e_pg_ov.code, UnsupportedExpression)
+  guard render_interval_literal("9223372036854775807", "milliseconds", Mysql, z)
+    is Err(e_my_ov) else {
+    fail("expected Err for MySQL ms overflow")
+  }
+  assert_eq(e_my_ov.code, UnsupportedExpression)
+
+  // Float intervals rejected on MySQL, ClickHouse, BigQuery in BOTH normal and validate_only modes
+  let q_empty : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [],
+    columns: [],
+    relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: z, },
+  }
+  let float_iv : @rq.Expr = {
+    kind: Literal(ValueAndUnit("1.5", "days")),
+    span: z,
+  }
+  for d in [Clickhouse, Bigquery] {
+    for val_only in [false, true] {
+      let ctx : ExprRenderCtx = {
+        query: q_empty,
+        dialect: d,
+        bindings: Map([]),
+        qualify_source_cols: false,
+        allow_aggregates: false,
+        allow_windows: false,
+        order_by_aliases: None,
+        order_by_has_wildcard: false,
+        expanding_cids: [],
+        known_float_cids: Map([]),
+        validate_only: val_only,
+        budget: RenderBudget::new(@rq.CompileLimits::default()),
+      }
+      guard render_expr(float_iv, ctx) is Err(ef) else {
+        fail("expected fractional interval rejection on \{d.as_str()}")
+      }
+      assert_eq(ef.code, UnsupportedExpression)
+    }
+  }
+  // MySQL rejects standalone intervals (both normal and validate_only) AND fractional intervals in date arithmetic
+  for val_only in [false, true] {
+    let ctx : ExprRenderCtx = {
+      query: q_empty,
+      dialect: Mysql,
+      bindings: Map([]),
+      qualify_source_cols: false,
+      allow_aggregates: false,
+      allow_windows: false,
+      order_by_aliases: None,
+      order_by_has_wildcard: false,
+      expanding_cids: [],
+      known_float_cids: Map([]),
+      validate_only: val_only,
+      budget: RenderBudget::new(@rq.CompileLimits::default()),
+    }
+    guard render_expr(float_iv, ctx) is Err(e_my_iv) else {
+      fail("expected standalone interval rejection on mysql")
+    }
+    assert_eq(e_my_iv.code, UnsupportedFeature)
+    let my_add_float : @rq.Expr = {
+      kind: Binary(
+        Add,
+        { kind: Literal(Date("2024-01-15")), span: z, },
+        float_iv,
+      ),
+      span: z,
+    }
+    guard render_expr(my_add_float, ctx) is Err(e_my_flt) else {
+      fail("expected fractional interval rejection in mysql date arithmetic")
+    }
+    assert_eq(e_my_flt.code, UnsupportedExpression)
+  }
+
+  // 9. GROUP BY constant CAST guard across all 7 dialects
+  let q_gb : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [
+      {
+        id: 0,
+        name: Some("e"),
+        relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      {
+        id: 1,
+        name: Some("k"),
+        origin: Computed({ kind: Literal(Int("1")), span: z, }, Derived),
+        span: z,
+      },
+      {
+        id: 2,
+        name: Some("n"),
+        origin: Computed(
+          { kind: BuiltinCall("std.count", []), span: z, },
+          Aggregated,
+        ),
+        span: z,
+      },
+    ],
+    relation: { kind: ExternRef(["e"]), columns: [Wildcard], span: z, },
+  }
+  let expected_gb : Array[(Dialect, String)] = [
+    (Generic, "CAST(1 AS INT)"),
+    (Sqlite, "CAST(1 AS INTEGER)"),
+    (Postgres, "CAST(1 AS BIGINT)"),
+    (Duckdb, "CAST(1 AS BIGINT)"),
+    (Mysql, "CAST(1 AS SIGNED)"),
+    (Clickhouse, "CAST(1 AS Int64)"),
+    (Bigquery, "CAST(1 AS INT64)"),
+  ]
+  for pair in expected_gb {
+    let (d, exp_gb) = pair
+    let st : StageState = {
+      from_sql: "e",
+      joins: [],
+      has_join_on_sstring: false,
+      used_stage_aliases: Map([("e", true)]),
+      active_tref_quals: Map([(0, "e")]),
+      inlined_tref_map: Map([]),
+      inlined_remapped_cids: Map([]),
+      setop_wc_owners: Map([]),
+      inlined_setop_trefs: Map([]),
+      unmat_sstring_source: NoUnmatSString,
+      source_cols: Map([]),
+      wildcard_cids: Map([]),
+      stage_computes: Map([
+        (
+          1,
+          {
+            id: 1,
+            expr: { kind: Literal(Int("1")), span: z, },
+            window: None,
+            is_aggregation: false,
+            name: Some("k"),
+            span: z,
+          },
+        ),
+      ]),
+      window_computes: Map([]),
+      wheres: [],
+      has_aggregate: true,
+      group_by: [1],
+      agg_computes: Map([
+        (
+          2,
+          {
+            id: 2,
+            expr: { kind: BuiltinCall("std.count", []), span: z, },
+            window: None,
+            is_aggregation: true,
+            name: Some("n"),
+            span: z,
+          },
+        ),
+      ]),
+      post_agg_computes: Map([]),
+      havings: [],
+      qualifies: [],
+      distinct_on: [],
+      distinct_on_order: [],
+      order_by: [],
+      take: None,
+      has_take: false,
+    }
+    let planner = Planner::new(q_gb, d, @rq.CompileLimits::default())
+    guard planner.render_stage_select(
+        st,
+        [2],
+        false,
+        false,
+        false,
+        false,
+        None,
+        z,
+      )
+      is Ok((sel, _, _)) else {
+      fail("expected render_stage_select Ok for \{d.as_str()}")
+    }
+    assert_eq(sel.group_by, [exp_gb])
+  }
 }

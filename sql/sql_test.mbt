@@ -36,33 +36,60 @@ fn compile_prql_err(
 }
 
 ///|
-test "Dialect API, implemented_dialects, target resolution priority, and unimplemented dialects" {
-  assert_eq(@sql.implemented_dialects(), ["sql.generic", "sql.sqlite"])
+test "Dialect API, implemented_dialects, target resolution priority, and unsupported dialects" {
+  assert_eq(@sql.implemented_dialects(), [
+    "sql.generic", "sql.sqlite", "sql.postgres", "sql.mysql", "sql.duckdb", "sql.clickhouse",
+    "sql.bigquery",
+  ])
   assert_eq(@sql.Dialect::Generic.as_str(), "sql.generic")
   assert_eq(@sql.Dialect::Sqlite.as_str(), "sql.sqlite")
+  assert_eq(@sql.Dialect::Postgres.as_str(), "sql.postgres")
+  assert_eq(@sql.Dialect::Mysql.as_str(), "sql.mysql")
+  assert_eq(@sql.Dialect::Duckdb.as_str(), "sql.duckdb")
+  assert_eq(@sql.Dialect::Clickhouse.as_str(), "sql.clickhouse")
+  assert_eq(@sql.Dialect::Bigquery.as_str(), "sql.bigquery")
   assert_eq(@sql.Dialect::from_target("sql.generic"), Ok(@sql.Dialect::Generic))
   assert_eq(@sql.Dialect::from_target("generic"), Ok(@sql.Dialect::Generic))
   assert_eq(@sql.Dialect::from_target("sql.sqlite"), Ok(@sql.Dialect::Sqlite))
   assert_eq(@sql.Dialect::from_target("sqlite"), Ok(@sql.Dialect::Sqlite))
+  assert_eq(
+    @sql.Dialect::from_target("sql.postgres"),
+    Ok(@sql.Dialect::Postgres),
+  )
+  assert_eq(@sql.Dialect::from_target("postgres"), Ok(@sql.Dialect::Postgres))
+  assert_eq(@sql.Dialect::from_target("sql.mysql"), Ok(@sql.Dialect::Mysql))
+  assert_eq(@sql.Dialect::from_target("mysql"), Ok(@sql.Dialect::Mysql))
+  assert_eq(@sql.Dialect::from_target("sql.duckdb"), Ok(@sql.Dialect::Duckdb))
+  assert_eq(@sql.Dialect::from_target("duckdb"), Ok(@sql.Dialect::Duckdb))
+  assert_eq(
+    @sql.Dialect::from_target("sql.clickhouse"),
+    Ok(@sql.Dialect::Clickhouse),
+  )
+  assert_eq(
+    @sql.Dialect::from_target("clickhouse"),
+    Ok(@sql.Dialect::Clickhouse),
+  )
+  assert_eq(
+    @sql.Dialect::from_target("sql.bigquery"),
+    Ok(@sql.Dialect::Bigquery),
+  )
+  assert_eq(@sql.Dialect::from_target("bigquery"), Ok(@sql.Dialect::Bigquery))
 
-  let unimplemented = [
-    "sql.postgres", "postgres", "sql.mysql", "mysql", "sql.duckdb", "duckdb", "sql.clickhouse",
-    "clickhouse", "sql.bigquery", "bigquery", "sql.oracle", "",
-  ]
-  for t in unimplemented {
+  let unsupported = ["sql.oracle", "oracle", "sql.mssql", "sql.snowflake", ""]
+  for t in unsupported {
     guard @sql.Dialect::from_target(t) is Err(err) else {
       fail("expected UnsupportedDialect for `\{t}`")
     }
     assert_eq(err.code, @sql.SqlErrorCode::UnsupportedDialect)
     assert_true(err.message.contains("sql.generic"))
-    assert_true(err.message.contains("sql.sqlite"))
+    assert_true(err.message.contains("sql.bigquery"))
   }
 
-  // `prql target:sql.postgres` fails when options.target is None
-  let _ = compile_prql_err(
+  // `prql target:sql.postgres` works directly when options.target is None
+  let pg_from_header = compile_prql_ok(
     "prql target:sql.postgres\nfrom employees | select { name }",
-    UnsupportedDialect,
   )
+  assert_eq(pg_from_header, "SELECT\n  name\nFROM\n  employees")
   // `options.target` explicitly overrides `query.def.target`
   let overridden = compile_prql_ok(
     "prql target:sql.postgres\nfrom employees | take 5.. | select { name }",
@@ -7494,4 +7521,1643 @@ test "Commit 7: Stage 2 c7-auditor regressions (B-1 open lost_affinity, B-2 shad
   let b4_plain_sql = compile_prql_ok(b4_reused_plain_sort, options=s_opts)
   assert_true(b4_plain_sql.contains("AS MATERIALIZED ("))
   assert_false(b4_plain_sql.contains("table_5"))
+}
+
+///|
+test "Commit 8: 7-dialect identifier quoting, string escaping, injection safety, and params" {
+  // Backtick dialects (MySQL, ClickHouse, BigQuery) vs double-quote dialects (Generic, SQLite, Postgres, DuckDB)
+  let ident_src =
+    #|from `My Schema`.`order`
+    #|select { `First Name`, rank, struct, prewhere, ilike, pivot }
+  let pg_sql = compile_prql_ok(
+    ident_src,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  assert_eq(
+    pg_sql,
+    (
+      #|SELECT
+      #|  "First Name",
+      #|  rank,
+      #|  struct,
+      #|  prewhere,
+      #|  "ilike",
+      #|  pivot
+      #|FROM
+      #|  "My Schema"."order" AS "order"
+    ),
+  )
+  let my_sql = compile_prql_ok(
+    ident_src,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  assert_eq(
+    my_sql,
+    (
+      #|SELECT
+      #|  `First Name`,
+      #|  `rank`,
+      #|  struct,
+      #|  prewhere,
+      #|  ilike,
+      #|  pivot
+      #|FROM
+      #|  `My Schema`.`order` AS `order`
+    ),
+  )
+  let duck_sql = compile_prql_ok(
+    ident_src,
+    options=@sql.CompileOptions::for_dialect(Duckdb),
+  )
+  assert_eq(
+    duck_sql,
+    (
+      #|SELECT
+      #|  "First Name",
+      #|  rank,
+      #|  struct,
+      #|  prewhere,
+      #|  "ilike",
+      #|  "pivot"
+      #|FROM
+      #|  "My Schema"."order" AS "order"
+    ),
+  )
+  let ch_sql = compile_prql_ok(
+    ident_src,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_eq(
+    ch_sql,
+    (
+      #|SELECT
+      #|  `First Name`,
+      #|  rank,
+      #|  struct,
+      #|  `prewhere`,
+      #|  `ilike`,
+      #|  pivot
+      #|FROM
+      #|  `My Schema`.`order` AS `order`
+    ),
+  )
+  let bq_sql = compile_prql_ok(
+    ident_src,
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  assert_eq(
+    bq_sql,
+    (
+      #|SELECT
+      #|  `First Name`,
+      #|  rank,
+      #|  `struct`,
+      #|  prewhere,
+      #|  ilike,
+      #|  pivot
+      #|FROM
+      #|  `My Schema`.`order` AS `order`
+    ),
+  )
+
+  // String literal session-mode-independent escaping per dialect
+  let plain_quote_src =
+    #|from t
+    #|select { s = "O'Brien" }
+  assert_eq(
+    compile_prql_ok(
+      plain_quote_src,
+      options=@sql.CompileOptions::for_dialect(Postgres),
+    ),
+    "SELECT\n  'O''Brien' AS s\nFROM\n  t",
+  )
+  assert_eq(
+    compile_prql_ok(
+      plain_quote_src,
+      options=@sql.CompileOptions::for_dialect(Mysql),
+    ),
+    "SELECT\n  'O''Brien' AS s\nFROM\n  t",
+  )
+  let str_src =
+    #|from t
+    #|select { s = "it's \\path\n" }
+  assert_eq(
+    compile_prql_ok(str_src, options=@sql.CompileOptions::for_dialect(Postgres)),
+    "SELECT\n  E'it''s \\\\path\\n' AS s\nFROM\n  t",
+  )
+  assert_eq(
+    compile_prql_ok(str_src, options=@sql.CompileOptions::for_dialect(Mysql)),
+    "SELECT\n  CONVERT(X'69742773205C706174680A' USING utf8mb4) AS s\nFROM\n  t",
+  )
+  assert_eq(
+    compile_prql_ok(
+      str_src,
+      options=@sql.CompileOptions::for_dialect(Clickhouse),
+    ),
+    "SELECT\n  'it\\'s \\\\path\\n' AS s\nFROM\n  t",
+  )
+  assert_eq(
+    compile_prql_ok(str_src, options=@sql.CompileOptions::for_dialect(Bigquery)),
+    "SELECT\n  'it\\'s \\\\path\\n' AS s\nFROM\n  t",
+  )
+
+  // Official reserved keywords (Postgres `current_role`, MySQL `accessible`)
+  assert_eq(
+    compile_prql_ok(
+      "from t | select { current_role }",
+      options=@sql.CompileOptions::for_dialect(Postgres),
+    ),
+    "SELECT\n  \"current_role\"\nFROM\n  t",
+  )
+  assert_eq(
+    compile_prql_ok(
+      "from accessible | select { id }",
+      options=@sql.CompileOptions::for_dialect(Mysql),
+    ),
+    "SELECT\n  id\nFROM\n  `accessible`",
+  )
+  assert_eq(
+    compile_prql_ok(
+      "from tablesample | select { tablesample }",
+      options=@sql.CompileOptions::for_dialect(Mysql),
+    ),
+    "SELECT\n  `tablesample`\nFROM\n  `tablesample`",
+  )
+
+  // NUL string literal rejected on all 6 non-SQLite dialects (including validate_only inside count)
+  let nul_src = "from t | aggregate { n = count \"a\\u{0000}b\" }"
+  let non_sq : Array[@sql.Dialect] = [
+    Generic,
+    Postgres,
+    Mysql,
+    Duckdb,
+    Clickhouse,
+    Bigquery,
+  ]
+  for d in non_sq {
+    let _ = compile_prql_err(
+      nul_src,
+      UnsupportedExpression,
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+  }
+
+  // BigQuery `@param`, Postgres 1-based positional `$1`/`$2`, and MySQL/ClickHouse param rejections
+  let bq_param = compile_prql_ok(
+    "from t | filter (x > $min_x && y < $min_x) | take $lim | select { x }",
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  assert_eq(
+    bq_param,
+    (
+      #|SELECT
+      #|  x
+      #|FROM
+      #|  t
+      #|WHERE
+      #|  x > @min_x AND y < @min_x
+      #|LIMIT @lim
+    ),
+  )
+  let pg_param = compile_prql_ok(
+    "from t | filter (x > $1 && y < $1) | take $65535 | select { x }",
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  assert_eq(
+    pg_param,
+    (
+      #|SELECT
+      #|  x
+      #|FROM
+      #|  t
+      #|WHERE
+      #|  x > $1 AND y < $1
+      #|LIMIT $65535
+    ),
+  )
+  let _ = compile_prql_err(
+    "from t | filter x > $min_x | select { x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  let _ = compile_prql_err(
+    "from t | filter x > $0 | select { x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  let _ = compile_prql_err(
+    "from t | filter x > $65536 | select { x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  let _ = compile_prql_err(
+    "from t | take $65536 | select { x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  for d in [@sql.Dialect::Mysql, Clickhouse] {
+    let _ = compile_prql_err(
+      "from t | filter x > $min_x | select { x }",
+      UnsupportedFeature,
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    let _ = compile_prql_err(
+      "from t | filter x > $1 | take $2 | select { x }",
+      UnsupportedFeature,
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+  }
+  let _ = compile_prql_err(
+    "from t | filter x > $1 | select { x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  let _ = compile_prql_err(
+    "from t | take $1 | select { x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  let _ = compile_prql_err(
+    "from t | group k (sort x | take $1) | select { k, x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+}
+
+///|
+test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and builtins" {
+  // Operators: DivFloat, DivInt (+ precedence 2 * (a // b) and -(a // b)), Mod, Pow, Regex, FString concat
+  let ops_src =
+    #|from t
+    #|select {
+    #|  df = a / b,
+    #|  di = a // b,
+    #|  di_mul = 2 * (a // b),
+    #|  di_neg = -(a // b),
+    #|  md = a % b,
+    #|  pw = a ** 2,
+    #|  rx = (name ~= "^foo"),
+    #|  ct = f"{name}-{id}",
+    #|}
+  let pg_ops = compile_prql_ok(
+    ops_src,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  assert_eq(
+    pg_ops,
+    (
+      #|SELECT
+      #|  CAST(a AS DOUBLE PRECISION) / b AS df,
+      #|  CAST(DIV(CAST(a AS NUMERIC), CAST(b AS NUMERIC)) AS BIGINT) AS di,
+      #|  2 * CAST(DIV(CAST(a AS NUMERIC), CAST(b AS NUMERIC)) AS BIGINT) AS di_mul,
+      #|  -CAST(DIV(CAST(a AS NUMERIC), CAST(b AS NUMERIC)) AS BIGINT) AS di_neg,
+      #|  a % b AS md,
+      #|  POWER(a, 2) AS pw,
+      #|  name ~ '^foo' AS rx,
+      #|  name || '-' || id AS ct
+      #|FROM
+      #|  t
+    ),
+  )
+  let my_ops = compile_prql_ok(
+    ops_src,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  assert_eq(
+    my_ops,
+    (
+      #|SELECT
+      #|  a / b AS df,
+      #|  a DIV b AS di,
+      #|  2 * (a DIV b) AS di_mul,
+      #|  -(a DIV b) AS di_neg,
+      #|  a % b AS md,
+      #|  POWER(a, 2) AS pw,
+      #|  REGEXP_LIKE(name, '^foo') AS rx,
+      #|  CONCAT(name, '-', id) AS ct
+      #|FROM
+      #|  t
+    ),
+  )
+  let duck_ops = compile_prql_ok(
+    ops_src,
+    options=@sql.CompileOptions::for_dialect(Duckdb),
+  )
+  assert_eq(
+    duck_ops,
+    (
+      #|SELECT
+      #|  a / b AS df,
+      #|  a // b AS di,
+      #|  2 * (a // b) AS di_mul,
+      #|  -(a // b) AS di_neg,
+      #|  a % b AS md,
+      #|  POWER(a, 2) AS pw,
+      #|  REGEXP_MATCHES(name, '^foo') AS rx,
+      #|  name || '-' || id AS ct
+      #|FROM
+      #|  t
+    ),
+  )
+  let ch_ops = compile_prql_ok(
+    ops_src,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_eq(
+    ch_ops,
+    (
+      #|SELECT
+      #|  a / b AS df,
+      #|  intDiv(a, b) AS di,
+      #|  2 * intDiv(a, b) AS di_mul,
+      #|  -intDiv(a, b) AS di_neg,
+      #|  a % b AS md,
+      #|  POWER(a, 2) AS pw,
+      #|  match(name, '^foo') AS rx,
+      #|  name || '-' || id AS ct
+      #|FROM
+      #|  t
+    ),
+  )
+  let bq_ops = compile_prql_ok(
+    ops_src,
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  assert_eq(
+    bq_ops,
+    (
+      #|SELECT
+      #|  a / b AS df,
+      #|  DIV(a, b) AS di,
+      #|  2 * DIV(a, b) AS di_mul,
+      #|  -DIV(a, b) AS di_neg,
+      #|  MOD(a, b) AS md,
+      #|  POWER(a, 2) AS pw,
+      #|  REGEXP_CONTAINS(name, '^foo') AS rx,
+      #|  name || '-' || id AS ct
+      #|FROM
+      #|  t
+    ),
+  )
+  // 64-bit integer precision (`2^53+1`, `INT64_MAX`, negative toward zero) + BigQuery float fallback
+  let int64_div_src =
+    #|from t
+    #|select {
+    #|  big = 9007199254740993 // 1,
+    #|  max64 = 9223372036854775807 // 1,
+    #|  neg = -9 // 4,
+    #|  flt = 5.5 // 2.0,
+    #|}
+  assert_eq(
+    compile_prql_ok(
+      int64_div_src,
+      options=@sql.CompileOptions::for_dialect(Postgres),
+    ),
+    (
+      #|SELECT
+      #|  CAST(DIV(CAST(9007199254740993 AS NUMERIC), CAST(1 AS NUMERIC)) AS BIGINT) AS big,
+      #|  CAST(DIV(CAST(9223372036854775807 AS NUMERIC), CAST(1 AS NUMERIC)) AS BIGINT) AS max64,
+      #|  CAST(DIV(CAST(-9 AS NUMERIC), CAST(4 AS NUMERIC)) AS BIGINT) AS neg,
+      #|  CAST(DIV(CAST(5.5 AS NUMERIC), CAST(2.0 AS NUMERIC)) AS BIGINT) AS flt
+      #|FROM
+      #|  t
+    ),
+  )
+  assert_eq(
+    compile_prql_ok(
+      int64_div_src,
+      options=@sql.CompileOptions::for_dialect(Bigquery),
+    ),
+    (
+      #|SELECT
+      #|  DIV(9007199254740993, 1) AS big,
+      #|  DIV(9223372036854775807, 1) AS max64,
+      #|  DIV(-9, 4) AS neg,
+      #|  CAST(TRUNC(5.5 / 2.0) AS INT64) AS flt
+      #|FROM
+      #|  t
+    ),
+  )
+  // DuckDB & BigQuery float-provenance DivInt across CTEs, Literal tables, casts, and builtins (while keeping 64-bit ints exact)
+  let cte_float_div_src = "from [{v = 1.5}] | select { q = v // 1 }"
+  assert_true(
+    compile_prql_ok(
+      cte_float_div_src,
+      options=@sql.CompileOptions::for_dialect(Bigquery),
+    ).contains("CAST(TRUNC(v / 1) AS INT64) AS q"),
+  )
+  assert_true(
+    compile_prql_ok(
+      cte_float_div_src,
+      options=@sql.CompileOptions::for_dialect(Duckdb),
+    ).contains("CAST(TRUNC(v / 1) AS BIGINT) AS q"),
+  )
+  let bi_float_div_src =
+    #|from t
+    #|select {
+    #|  sq = (9.0 | math.sqrt) // 2,
+    #|  cf = (5 | as float) // 2,
+    #|  co = (coalesce (x | as float) 0) // 2,
+    #|  fl = (5 | math.floor) // 2,
+    #|  big = 9007199254740993 // 1,
+    #|}
+  assert_eq(
+    compile_prql_ok(
+      bi_float_div_src,
+      options=@sql.CompileOptions::for_dialect(Bigquery),
+    ),
+    (
+      #|SELECT
+      #|  CAST(TRUNC(SQRT(9.0) / 2) AS INT64) AS sq,
+      #|  CAST(TRUNC(CAST(5 AS FLOAT64) / 2) AS INT64) AS cf,
+      #|  CAST(TRUNC(COALESCE(CAST(x AS FLOAT64), 0) / 2) AS INT64) AS co,
+      #|  CAST(TRUNC(FLOOR(5) / 2) AS INT64) AS fl,
+      #|  DIV(9007199254740993, 1) AS big
+      #|FROM
+      #|  t
+    ),
+  )
+  assert_eq(
+    compile_prql_ok(
+      bi_float_div_src,
+      options=@sql.CompileOptions::for_dialect(Duckdb),
+    ),
+    (
+      #|SELECT
+      #|  CAST(TRUNC(SQRT(9.0) / 2) AS BIGINT) AS sq,
+      #|  CAST(TRUNC(CAST(5 AS FLOAT) / 2) AS BIGINT) AS cf,
+      #|  CAST(TRUNC(COALESCE(CAST(x AS FLOAT), 0) / 2) AS BIGINT) AS co,
+      #|  CAST(TRUNC(FLOOR(5) / 2) AS BIGINT) AS fl,
+      #|  9007199254740993 // 1 AS big
+      #|FROM
+      #|  t
+    ),
+  )
+
+  // Builtins: text.{length, extract, contains, starts_with, ends_with}, math.round (PG 2-arg NUMERIC cast), date.to_text
+  let bi_src =
+    #|from t
+    #|select {
+    #|  ln = (name | text.length),
+    #|  ex = (name | text.extract 1 3),
+    #|  ct = (name | text.contains "ab"),
+    #|  sw = (name | text.starts_with "ab"),
+    #|  ew = (name | text.ends_with "yz"),
+    #|  r1 = (score | math.round),
+    #|  r2 = (score | math.round 2),
+    #|  dt = (ts | date.to_text "%Y-%m-%d"),
+    #|}
+  let pg_bi = compile_prql_ok(
+    bi_src,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  assert_eq(
+    pg_bi,
+    (
+      #|SELECT
+      #|  LENGTH(name) AS ln,
+      #|  SUBSTRING(name, 1, 3) AS ex,
+      #|  POSITION('ab' IN name) > 0 AS ct,
+      #|  STARTS_WITH(name, 'ab') AS sw,
+      #|  RIGHT(name, LENGTH('yz')) = 'yz' AS ew,
+      #|  ROUND(score) AS r1,
+      #|  ROUND(CAST(score AS NUMERIC), 2) AS r2,
+      #|  TO_CHAR(ts, 'YYYY-MM-DD') AS dt
+      #|FROM
+      #|  t
+    ),
+  )
+  // Postgres chrono -> TO_CHAR literal quoting (`"T"`), adjacent token boundary (`SS""SS`), & unsupported specifier rejection
+  assert_eq(
+    compile_prql_ok(
+      "from t | select { s = (@2024-01-15 | date.to_text \"%Y-%m-%d\"), iso = (ts | date.to_text \"%Y-%m-%dT%H:%M:%S\"), ss = (ts | date.to_text \"%S%S\") }",
+      options=@sql.CompileOptions::for_dialect(Postgres),
+    ),
+    (
+      #|SELECT
+      #|  TO_CHAR(DATE '2024-01-15', 'YYYY-MM-DD') AS s,
+      #|  TO_CHAR(ts, 'YYYY-MM-DD"T"HH24:MI:SS') AS iso,
+      #|  TO_CHAR(ts, 'SS""SS') AS ss
+      #|FROM
+      #|  t
+    ),
+  )
+  // MySQL chrono -> DATE_FORMAT translation (`%M` minutes -> `%i`, `%B` -> `%M`, `%A` -> `%W`, `%F` -> `%Y-%m-%d`)
+  assert_eq(
+    compile_prql_ok(
+      "from t | select { hms = (ts | date.to_text \"%H:%M:%S\"), fmt_full = (ts | date.to_text \"%F %B %A\") }",
+      options=@sql.CompileOptions::for_dialect(Mysql),
+    ),
+    (
+      #|SELECT
+      #|  DATE_FORMAT(ts, '%H:%i:%S') AS hms,
+      #|  DATE_FORMAT(ts, '%Y-%m-%d %M %W') AS fmt_full
+      #|FROM
+      #|  t
+    ),
+  )
+  let _ = compile_prql_err(
+    "from t | select { s = (ts | date.to_text \"%u\") }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  let _ = compile_prql_err(
+    "from t | select { s = (ts | date.to_text fmt_col) }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  let _ = compile_prql_err(
+    "from t | select { s = (ts | date.to_text \"%Z\") }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  let _ = compile_prql_err(
+    "from t | select { s = (ts | date.to_text fmt_col) }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  let my_bi = compile_prql_ok(
+    bi_src,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  assert_eq(
+    my_bi,
+    (
+      #|SELECT
+      #|  CHAR_LENGTH(name) AS ln,
+      #|  SUBSTRING(name, 1, 3) AS ex,
+      #|  POSITION('ab' IN name) > 0 AS ct,
+      #|  LEFT(name, CHAR_LENGTH('ab')) = 'ab' AS sw,
+      #|  RIGHT(name, CHAR_LENGTH('yz')) = 'yz' AS ew,
+      #|  ROUND(score) AS r1,
+      #|  ROUND(score, 2) AS r2,
+      #|  DATE_FORMAT(ts, '%Y-%m-%d') AS dt
+      #|FROM
+      #|  t
+    ),
+  )
+  let duck_bi = compile_prql_ok(
+    bi_src,
+    options=@sql.CompileOptions::for_dialect(Duckdb),
+  )
+  assert_eq(
+    duck_bi,
+    (
+      #|SELECT
+      #|  LENGTH(name) AS ln,
+      #|  SUBSTRING(name, 1, 3) AS ex,
+      #|  POSITION('ab' IN name) > 0 AS ct,
+      #|  STARTS_WITH(name, 'ab') AS sw,
+      #|  ENDS_WITH(name, 'yz') AS ew,
+      #|  ROUND(score) AS r1,
+      #|  ROUND(score, 2) AS r2,
+      #|  STRFTIME(ts, '%Y-%m-%d') AS dt
+      #|FROM
+      #|  t
+    ),
+  )
+  let ch_bi = compile_prql_ok(
+    bi_src,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_eq(
+    ch_bi,
+    (
+      #|SELECT
+      #|  CHAR_LENGTH(name) AS ln,
+      #|  substringUTF8(name, 1, 3) AS ex,
+      #|  position(name, 'ab') > 0 AS ct,
+      #|  startsWith(name, 'ab') AS sw,
+      #|  endsWith(name, 'yz') AS ew,
+      #|  ROUND(score) AS r1,
+      #|  ROUND(score, 2) AS r2,
+      #|  formatDateTime(ts, '%Y-%m-%d') AS dt
+      #|FROM
+      #|  t
+    ),
+  )
+  let bq_bi = compile_prql_ok(
+    bi_src,
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  assert_eq(
+    bq_bi,
+    (
+      #|SELECT
+      #|  LENGTH(name) AS ln,
+      #|  SUBSTR(name, 1, 3) AS ex,
+      #|  STRPOS(name, 'ab') > 0 AS ct,
+      #|  STARTS_WITH(name, 'ab') AS sw,
+      #|  ENDS_WITH(name, 'yz') AS ew,
+      #|  ROUND(score) AS r1,
+      #|  ROUND(score, 2) AS r2,
+      #|  FORMAT_TIMESTAMP('%Y-%m-%d', ts) AS dt
+      #|FROM
+      #|  t
+    ),
+  )
+  // BigQuery `date.to_text` dispatches DATE/TIME/DATETIME to FORMAT_DATE/FORMAT_TIME/FORMAT_DATETIME
+  assert_eq(
+    compile_prql_ok(
+      "from t | select { d = (@2024-01-15 | date.to_text \"%Y-%m-%d\"), tm = (@10:30:00 | date.to_text \"%H:%M:%S\"), ts = (@2024-01-15T10:30:00Z | date.to_text \"%Y-%m-%d\"), dc = ((d_col | as date) | date.to_text \"%Y-%m-%d\") }",
+      options=@sql.CompileOptions::for_dialect(Bigquery),
+    ),
+    (
+      #|SELECT
+      #|  FORMAT_DATE('%Y-%m-%d', DATE '2024-01-15') AS d,
+      #|  FORMAT_TIME('%H:%M:%S', TIME '10:30:00') AS tm,
+      #|  FORMAT_TIMESTAMP('%Y-%m-%d', TIMESTAMP '2024-01-15T10:30:00Z') AS ts,
+      #|  FORMAT_DATE('%Y-%m-%d', CAST(d_col AS DATE)) AS dc
+      #|FROM
+      #|  t
+    ),
+  )
+
+  // Aggregates & Windows: any, every, stddev, ClickHouse lagInFrame/leadInFrame + full frame
+  let agg_src =
+    #|from t
+    #|aggregate { a = any ok, e = every ok, sd = stddev val }
+  assert_true(
+    compile_prql_ok(agg_src, options=@sql.CompileOptions::for_dialect(Postgres)).contains(
+      "BOOL_OR(ok)",
+    ),
+  )
+  assert_true(
+    compile_prql_ok(agg_src, options=@sql.CompileOptions::for_dialect(Bigquery)).contains(
+      "LOGICAL_OR(ok)",
+    ),
+  )
+  assert_true(
+    compile_prql_ok(agg_src, options=@sql.CompileOptions::for_dialect(Bigquery)).contains(
+      "LOGICAL_AND(ok)",
+    ),
+  )
+  let ch_agg = compile_prql_ok(
+    agg_src,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_true(ch_agg.contains("MAX(ok <> 0)"))
+  assert_true(ch_agg.contains("MIN(ok <> 0)"))
+  assert_true(ch_agg.contains("stddevSamp(val)"))
+  // MySQL `stddev` uses sample standard deviation `STDDEV_SAMP` on BOTH aggregate and window paths
+  let my_agg = compile_prql_ok(
+    agg_src,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  assert_true(my_agg.contains("STDDEV_SAMP(val)"))
+  let my_win = compile_prql_ok(
+    "from t | group dept (window sort:id (derive { sd = stddev val })) | select { id, sd }",
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  assert_true(my_win.contains("STDDEV_SAMP(val) OVER ("))
+  // ClickHouse UTF-8 text.extract on CJK & 4-byte emoji
+  assert_eq(
+    compile_prql_ok(
+      "from t | select { zh = (\"中文\" | text.extract 1 1), em = (\"🚀a\" | text.extract 1 1) }",
+      options=@sql.CompileOptions::for_dialect(Clickhouse),
+    ),
+    "SELECT\n  substringUTF8('中文', 1, 1) AS zh,\n  substringUTF8('🚀a', 1, 1) AS em\nFROM\n  t",
+  )
+
+  let win_src =
+    #|from t
+    #|group dept (
+    #|  window sort:id (
+    #|    derive {
+    #|      prev_v = lag 1 val,
+    #|      next_v = lead 2 val,
+    #|      sd = stddev val,
+    #|      a = any ok,
+    #|    }
+    #|  )
+    #|)
+    #|select { id, prev_v, next_v, sd, a }
+  let ch_win = compile_prql_ok(
+    win_src,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_eq(
+    ch_win,
+    (
+      #|SELECT
+      #|  id,
+      #|  lagInFrame(toNullable(val), 1, NULL) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev_v,
+      #|  leadInFrame(toNullable(val), 2, NULL) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS next_v,
+      #|  stddevSamp(val) OVER (PARTITION BY dept ORDER BY id) AS sd,
+      #|  MAX(ok <> 0) OVER (PARTITION BY dept ORDER BY id) AS a
+      #|FROM
+      #|  t
+    ),
+  )
+
+  // Intervals & Date/Timestamp literals across dialects (PG timestamptz vs naive, MySQL date arithmetic vs standalone rejection)
+  let iv_pg = compile_prql_ok(
+    "from t | select { d = 3days, m = 2months, dt = @2024-01-15, tz = @2024-01-15T10:30:00Z, tz2 = @2024-01-15T10:30:00+02:00, naive = @2024-01-15T10:30:00 }",
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  assert_eq(
+    iv_pg,
+    (
+      #|SELECT
+      #|  INTERVAL '3 DAY' AS d,
+      #|  INTERVAL '2 MONTH' AS m,
+      #|  DATE '2024-01-15' AS dt,
+      #|  TIMESTAMP WITH TIME ZONE '2024-01-15T10:30:00Z' AS tz,
+      #|  TIMESTAMP WITH TIME ZONE '2024-01-15T10:30:00+02:00' AS tz2,
+      #|  TIMESTAMP '2024-01-15T10:30:00' AS naive
+      #|FROM
+      #|  t
+    ),
+  )
+  let iv_my = compile_prql_ok(
+    "from t | select { p1 = dt + 3days, p2 = 3days + dt, m1 = dt - 500milliseconds, assoc_r = 1month + (@2023-02-28 + 1day), assoc_l = (1month + @2023-02-28) + 1day }",
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  assert_eq(
+    iv_my,
+    (
+      #|SELECT
+      #|  DATE_ADD(dt, INTERVAL 3 DAY) AS p1,
+      #|  DATE_ADD(dt, INTERVAL 3 DAY) AS p2,
+      #|  DATE_SUB(dt, INTERVAL 500000 MICROSECOND) AS m1,
+      #|  DATE_ADD(DATE_ADD(DATE '2023-02-28', INTERVAL 1 DAY), INTERVAL 1 MONTH) AS assoc_r,
+      #|  DATE_ADD(DATE_ADD(DATE '2023-02-28', INTERVAL 1 MONTH), INTERVAL 1 DAY) AS assoc_l
+      #|FROM
+      #|  t
+    ),
+  )
+  // Standalone MySQL interval rejected in both projection and validate_only (`count`), and `3days - dt` / `3days + 1day` rejected
+  let _ = compile_prql_err(
+    "from t | select { d = 3days }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  let _ = compile_prql_err(
+    "from t | aggregate { n = count 3days }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  let _ = compile_prql_err(
+    "from t | select { d = 3days + 1day }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  let _ = compile_prql_err(
+    "from t | select { d = 3days - dt }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  let iv_ch = compile_prql_ok(
+    "from t | select { d = 3days, dt = @2024-01-15, ts = @2024-01-15T10:30:00Z, ts64 = @2024-01-15T10:30:00.123Z }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_eq(
+    iv_ch,
+    (
+      #|SELECT
+      #|  INTERVAL 3 DAY AS d,
+      #|  toDate('2024-01-15') AS dt,
+      #|  parseDateTimeBestEffort('2024-01-15T10:30:00Z') AS ts,
+      #|  parseDateTime64BestEffort('2024-01-15T10:30:00.123Z', 6) AS ts64
+      #|FROM
+      #|  t
+    ),
+  )
+  // ClickHouse / BigQuery integer intervals
+  let iv_bq = compile_prql_ok(
+    "from t | select { d = 3days, ms = 500milliseconds }",
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  assert_eq(
+    iv_bq,
+    (
+      #|SELECT
+      #|  INTERVAL 3 DAY AS d,
+      #|  INTERVAL 500 MILLISECOND AS ms
+      #|FROM
+      #|  t
+    ),
+  )
+}
+
+///|
+test "Commit 8: LIMIT/OFFSET, MySQL FULL JOIN rejection, ClickHouse CYCLIC_ALIASES, and 7-dialect loop" {
+  // Open OFFSET across dialects
+  let off_src = "from t | select { id } | take 6.."
+  assert_true(
+    compile_prql_ok(off_src, options=@sql.CompileOptions::for_dialect(Postgres)).contains(
+      "OFFSET 5",
+    ),
+  )
+  assert_true(
+    compile_prql_ok(off_src, options=@sql.CompileOptions::for_dialect(Duckdb)).contains(
+      "OFFSET 5",
+    ),
+  )
+  assert_true(
+    compile_prql_ok(off_src, options=@sql.CompileOptions::for_dialect(Mysql)).contains(
+      "LIMIT 18446744073709551615 OFFSET 5",
+    ),
+  )
+  assert_true(
+    compile_prql_ok(
+      off_src,
+      options=@sql.CompileOptions::for_dialect(Clickhouse),
+    ).contains("LIMIT 18446744073709551615 OFFSET 5"),
+  )
+  // BigQuery rejects open OFFSET (both plain and compound suffix!)
+  let _ = compile_prql_err(
+    off_src,
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  let _ = compile_prql_err(
+    "from a | select { id } | append (from b | select { id }) | take 6..",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+
+  // MySQL rejects FULL OUTER JOIN
+  let _ = compile_prql_err(
+    "from a | join side:full b (==id) | select { a.id }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  // Other 5 new/existing dialects accept FULL OUTER JOIN (ClickHouse appends `SETTINGS join_use_nulls = 1`)
+  for
+    d in [@sql.Dialect::Generic, Sqlite, Postgres, Duckdb, Clickhouse, Bigquery] {
+    let jsql = compile_prql_ok(
+      "from a | join side:full b (==id) | select { a.id }",
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    assert_true(jsql.contains("FULL OUTER JOIN"))
+    if d == Clickhouse {
+      assert_true(jsql.contains("\nSETTINGS join_use_nulls = 1"))
+    } else {
+      assert_false(jsql.contains("SETTINGS join_use_nulls"))
+    }
+  }
+  // ClickHouse LEFT/RIGHT JOINs emit `SETTINGS join_use_nulls = 1` (pretty & compact); INNER JOIN does not
+  let ch_left = compile_prql_ok(
+    "from a | join side:left b (a.id == b.id) | filter b.id == null | select { a.id }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_true(ch_left.contains("LEFT JOIN"))
+  assert_true(ch_left.contains("\nSETTINGS join_use_nulls = 1"))
+  let ch_left_compact = compile_prql_ok(
+    "from a | join side:left b (a.id == b.id) | filter b.id == null | select { a.id }",
+    options={ ..@sql.CompileOptions::for_dialect(Clickhouse), format: false, },
+  )
+  assert_true(ch_left_compact.contains(" SETTINGS join_use_nulls = 1"))
+  let ch_inner = compile_prql_ok(
+    "from a | join b (a.id == b.id && a.ts < b.ts) | select { a.id }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_false(ch_inner.contains("SETTINGS join_use_nulls"))
+  // ClickHouse outer join with cross-table non-equality in ON rejected (incompatible with `join_use_nulls = 1` in CH 25.8)
+  let _ = compile_prql_err(
+    "from a | join side:left b (a.id == b.id && a.ts < b.ts) | select { a.id }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  let _ = compile_prql_err(
+    "from a | join side:full b (a.id == b.id || a.k == b.k) | select { a.id }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  // ClickHouse query combining an equi outer join (`SETTINGS join_use_nulls = 1`) with a cross-table non-equi INNER JOIN also rejected
+  let _ = compile_prql_err(
+    "from a | join side:left b (a.id == b.id) | join c (a.id == c.id && a.ts < c.ts) | select { a.id }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  let _ = compile_prql_err(
+    "from a | join c (a.id == c.id && a.ts < c.ts) | join side:left b (a.id == b.id) | select { a.id }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  // Single-side filter + equi-join in ClickHouse LEFT JOIN still succeeds with `SETTINGS join_use_nulls = 1`
+  let ch_left_single = compile_prql_ok(
+    "from a | join side:left b (a.id == b.id && b.active == true) | select { a.id }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_true(ch_left_single.contains("SETTINGS join_use_nulls = 1"))
+
+  // Verbatim RawSql body preserves comments + multiline strings + dollar quotes byte-for-byte in pretty vs compact modes across SQLite & Postgres
+  let sq_comment_src =
+    #|from s"""SELECT /* ` */ 'x`a
+    #|b' AS v"""
+    #|select { v }
+  assert_true(
+    compile_prql_ok(
+      sq_comment_src,
+      options=@sql.CompileOptions::for_dialect(Sqlite),
+    ).contains("'x`a\nb'"),
+  )
+  assert_false(
+    compile_prql_ok(
+      sq_comment_src,
+      options=@sql.CompileOptions::for_dialect(Sqlite),
+    ).contains("'x`a\n  b'"),
+  )
+  let pg_comment_src =
+    #|from s"""SELECT /* it's */ 'a
+    #|b' AS v, $$c
+    #|d$$ AS w"""
+    #|select { v, w }
+  let pg_dollar_pretty = compile_prql_ok(
+    pg_comment_src,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  let pg_dollar_compact = compile_prql_ok(pg_comment_src, options={
+    ..@sql.CompileOptions::for_dialect(Postgres),
+    format: false,
+  })
+  assert_true(pg_dollar_pretty.contains("'a\nb'"))
+  assert_true(pg_dollar_pretty.contains("$$c\nd$$"))
+  assert_false(pg_dollar_pretty.contains("'a\n  b'"))
+  assert_false(pg_dollar_pretty.contains("$$c\n  d$$"))
+  assert_true(pg_dollar_compact.contains("$$c\nd$$"))
+  // PG identifier with `$b$`, MySQL `1--1` arithmetic, ClickHouse `$$a\nb$$` & nested block comments stay byte-identical
+  let pg_id_dollar = compile_prql_ok(
+    "from s\"\"\"SELECT a$b$ AS x, 'p $b$\nline2' AS v\"\"\"\nselect { x, v }",
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  assert_true(pg_id_dollar.contains("'p $b$\nline2'"))
+  assert_false(pg_id_dollar.contains("'p $b$\n  line2'"))
+  let my_dash_arith = compile_prql_ok(
+    "from s\"\"\"SELECT 1--1 AS n, 'a\nb' AS v\"\"\"\nselect { n, v }",
+    options=@sql.CompileOptions::for_dialect(Mysql),
+  )
+  assert_true(my_dash_arith.contains("'a\nb'"))
+  assert_false(my_dash_arith.contains("'a\n  b'"))
+  let ch_dollar_raw = compile_prql_ok(
+    "from s\"\"\"SELECT /* /* ' */ ' */ $$a\nb$$ AS v\"\"\"\nselect { v }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_true(ch_dollar_raw.contains("$$a\nb$$"))
+  assert_false(ch_dollar_raw.contains("$$a\n  b$$"))
+
+  // ClickHouse CYCLIC_ALIASES protection: qualifies ONLY colliding columns, keeps clean queries bare
+  let ch_cyclic = compile_prql_ok(
+    "from t | filter x > 0 | select { x = x + 1, y }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_eq(
+    ch_cyclic,
+    (
+      #|SELECT
+      #|  t.x + 1 AS x,
+      #|  y
+      #|FROM
+      #|  t
+      #|WHERE
+      #|  t.x > 0
+    ),
+  )
+  // ClickHouse cross-column alias capture in SELECT: `select { y = a + 1, x = y }`
+  let ch_cross = compile_prql_ok(
+    "from t | select { y = a + 1, x = y }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_eq(
+    ch_cross,
+    (
+      #|SELECT
+      #|  a + 1 AS y,
+      #|  t.y AS x
+      #|FROM
+      #|  t
+    ),
+  )
+  // ClickHouse non-conflicting query stays bare
+  let ch_clean = compile_prql_ok(
+    "from t | filter x > 0 | select { x, y }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_eq(ch_clean, "SELECT\n  x,\n  y\nFROM\n  t\nWHERE\n  x > 0")
+
+  // `AS MATERIALIZED` strictly absent on all 6 non-SQLite dialects even with volatile s-strings
+  let ss_src = "let x = (from t | derive { v = s\"rand()\" } | select { id, v })\nfrom x | select { a = v + 1, b = v + 2 }"
+  for
+    d in [@sql.Dialect::Generic, Postgres, Mysql, Duckdb, Clickhouse, Bigquery] {
+    let out = compile_prql_ok(
+      ss_src,
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    assert_false(out.contains("MATERIALIZED"))
+  }
+
+  // `WITH RECURSIVE` loop works cleanly across all 7 dialects
+  let loop_src = "from [{n = 1}] | loop (filter n < 5 | select {n = n + 1})"
+  for
+    d in [
+      @sql.Dialect::Generic,
+      Sqlite,
+      Postgres,
+      Mysql,
+      Duckdb,
+      Clickhouse,
+      Bigquery,
+    ] {
+    let lsql = compile_prql_ok(
+      loop_src,
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    assert_true(lsql.contains("WITH RECURSIVE table_0 AS ("))
+    assert_true(lsql.contains("UNION ALL"))
+  }
+}
+
+///|
+test "Commit 8: PostgreSQL DISTINCT ON (open/closed, follow-up transforms, prior sort, constant fallback, alias capture)" {
+  let pg = @sql.CompileOptions::for_dialect(Postgres)
+
+  // 1. Open wildcard `*` top-1 per group -> ZERO CTEs!
+  let open_sql = compile_prql_ok(
+    "from employees | group dept (sort {-salary} | take 1)",
+    options=pg,
+  )
+  assert_eq(
+    open_sql,
+    (
+      #|SELECT DISTINCT ON (dept)
+      #|  *
+      #|FROM
+      #|  employees
+      #|ORDER BY
+      #|  dept,
+      #|  salary DESC
+    ),
+  )
+  // Compact mode check
+  let compact_pg : @sql.CompileOptions = { ..pg, format: false, }
+  assert_eq(
+    compile_prql_ok(
+      "from employees | group dept (sort {-salary} | take 1)",
+      options=compact_pg,
+    ),
+    "SELECT DISTINCT ON (dept) * FROM employees ORDER BY dept, salary DESC",
+  )
+
+  // 2. Closed schema multi-key + matching sort direction
+  let closed_sql = compile_prql_ok(
+    "from employees | group { dept, team } (sort { -dept, -salary } | take 1) | select { dept, team, name, salary }",
+    options=pg,
+  )
+  assert_eq(
+    closed_sql,
+    (
+      #|SELECT DISTINCT ON (dept, team)
+      #|  dept,
+      #|  team,
+      #|  name,
+      #|  salary
+      #|FROM
+      #|  employees
+      #|ORDER BY
+      #|  dept DESC,
+      #|  team,
+      #|  salary DESC
+    ),
+  )
+
+  // 3. Follow-up `sort` / `filter` / `take` splits CTE first so `distinct_on_order` never leaks
+  let post_sort = compile_prql_ok(
+    "from employees | group dept (sort {-salary} | take 1) | filter salary > 100 | sort name | take 5 | select { dept, name, salary }",
+    options=pg,
+  )
+  assert_eq(
+    post_sort,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT DISTINCT ON (dept)
+      #|    dept,
+      #|    name,
+      #|    salary
+      #|  FROM
+      #|    employees
+      #|  ORDER BY
+      #|    dept,
+      #|    salary DESC
+      #|)
+      #|SELECT
+      #|  dept,
+      #|  name,
+      #|  salary
+      #|FROM
+      #|  table_0
+      #|WHERE
+      #|  salary > 100
+      #|ORDER BY
+      #|  name
+      #|LIMIT 5
+    ),
+  )
+
+  // 4. Prior outer `sort` preserved via CTE while DISTINCT ON runs inside CTE
+  let prior_sort = compile_prql_ok(
+    "from employees | sort id | group dept (sort {-salary} | take 1) | select { dept, name }",
+    options=pg,
+  )
+  assert_eq(
+    prior_sort,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT DISTINCT ON (dept)
+      #|    dept,
+      #|    name,
+      #|    id
+      #|  FROM
+      #|    employees
+      #|  ORDER BY
+      #|    dept,
+      #|    salary DESC
+      #|)
+      #|SELECT
+      #|  dept,
+      #|  name
+      #|FROM
+      #|  table_0
+      #|ORDER BY
+      #|  id
+    ),
+  )
+
+  // 5a. Post-DISTINCT-ON computed expression splits CTE cleanly so it runs only on winning rows
+  let post_derive = compile_prql_ok(
+    "from employees | group dept (sort {-salary} | take 1) | select { dept = dept + 1, name }",
+    options=pg,
+  )
+  assert_true(post_derive.contains("WITH table_0 AS ("))
+  assert_true(post_derive.contains("SELECT DISTINCT ON (dept)"))
+
+  // 5b. Direct alias rename after DISTINCT ON splits CTE cleanly so `name AS dept` never captures `DISTINCT ON (dept)`
+  let alias_cap = compile_prql_ok(
+    "from employees | group dept (sort {-salary} | take 1) | select { dept = name, orig_dept = dept }",
+    options=pg,
+  )
+  assert_eq(
+    alias_cap,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT DISTINCT ON (dept)
+      #|    name,
+      #|    dept
+      #|  FROM
+      #|    employees
+      #|  ORDER BY
+      #|    dept,
+      #|    salary DESC
+      #|)
+      #|SELECT
+      #|  name AS dept,
+      #|  dept AS orig_dept
+      #|FROM
+      #|  table_0
+    ),
+  )
+
+  // 6. Constant literal key falls back safely to ROW_NUMBER() CTE (never emits PG ordinal `DISTINCT ON (1)`)
+  let const_fallback = compile_prql_ok(
+    "from employees | derive { k = 1 } | group k (sort {-salary} | take 1) | select { name, salary }",
+    options=pg,
+  )
+  assert_false(const_fallback.contains("DISTINCT ON"))
+  assert_true(const_fallback.contains("ROW_NUMBER() OVER ("))
+
+  // 7. Top-2 (`take 2`) uses ROW_NUMBER() CTE, NOT DISTINCT ON
+  let top2 = compile_prql_ok(
+    "from employees | group dept (sort {-salary} | take 2) | select { dept, name }",
+    options=pg,
+  )
+  assert_false(top2.contains("DISTINCT ON"))
+  assert_true(top2.contains("ROW_NUMBER() OVER ("))
+
+  // 8. Window `ROW_NUMBER()` is NOT a pure constant: open `*` and closed top-1 after window both succeed!
+  let win_open_top1 = compile_prql_ok(
+    "from t | window sort:id (derive { rn = row_number this }) | group k (sort rn | take 1)",
+    options=pg,
+  )
+  assert_eq(
+    win_open_top1,
+    (
+      #|SELECT DISTINCT ON (k)
+      #|  *,
+      #|  ROW_NUMBER() OVER (ORDER BY id) AS rn
+      #|FROM
+      #|  t
+      #|ORDER BY
+      #|  k,
+      #|  ROW_NUMBER() OVER (ORDER BY id)
+    ),
+  )
+  let win_closed_top1 = compile_prql_ok(
+    "from t | window sort:id (derive { rn = row_number this }) | group k (sort rn | take 1) | select { k, id, rn }",
+    options=pg,
+  )
+  assert_eq(
+    win_closed_top1,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT
+      #|    k,
+      #|    id,
+      #|    ROW_NUMBER() OVER (ORDER BY id) AS rn
+      #|  FROM
+      #|    t
+      #|)
+      #|SELECT DISTINCT ON (k)
+      #|  k,
+      #|  id,
+      #|  rn
+      #|FROM
+      #|  table_0
+      #|ORDER BY
+      #|  k,
+      #|  rn
+    ),
+  )
+}
+
+///|
+test "Commit 8: DuckDB & BigQuery QUALIFY (window filter, partitioned take open/closed, no-live-window fold, SString fallback)" {
+  let duck = @sql.CompileOptions::for_dialect(Duckdb)
+  let bq = @sql.CompileOptions::for_dialect(Bigquery)
+
+  // 1. Open `*` partitioned `take 2` -> ZERO CTEs with QUALIFY on both DuckDB and BigQuery!
+  let ptake_open_src = "from employees | group dept (sort {-salary} | take 2) | sort name | take 10"
+  let expected_ptake_open =
+    #|SELECT
+    #|  *
+    #|FROM
+    #|  employees
+    #|QUALIFY
+    #|  ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) <= 2
+    #|ORDER BY
+    #|  name
+    #|LIMIT 10
+  assert_eq(compile_prql_ok(ptake_open_src, options=duck), expected_ptake_open)
+  assert_eq(compile_prql_ok(ptake_open_src, options=bq), expected_ptake_open)
+
+  // Compact mode check
+  let compact_bq : @sql.CompileOptions = { ..bq, format: false, }
+  assert_eq(
+    compile_prql_ok(ptake_open_src, options=compact_bq),
+    "SELECT * FROM employees QUALIFY ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) <= 2 ORDER BY name LIMIT 10",
+  )
+
+  // 2. Partitioned `take $n` on BigQuery -> `@n` inside QUALIFY
+  let bq_param_ptake = compile_prql_ok(
+    "from employees | group dept (sort {-salary} | take $top_n)",
+    options=bq,
+  )
+  assert_eq(
+    bq_param_ptake,
+    (
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  employees
+      #|QUALIFY
+      #|  ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) <= @top_n
+    ),
+  )
+
+  // 3. Window + chained filters (including OR parens) -> single QUALIFY, ZERO CTEs
+  let win_filt_src =
+    #|from employees
+    #|group dept (window sort:{-salary} (derive { rn = row_number this }))
+    #|filter (rn == 1 || rn == 2)
+    #|filter active
+    #|select { dept, name, rn }
+  let expected_win_filt =
+    #|SELECT
+    #|  dept,
+    #|  name,
+    #|  ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS rn
+    #|FROM
+    #|  employees
+    #|QUALIFY
+    #|  (ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) = 1 OR ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) = 2)
+    #|  AND active
+  assert_eq(compile_prql_ok(win_filt_src, options=duck), expected_win_filt)
+  assert_eq(compile_prql_ok(win_filt_src, options=bq), expected_win_filt)
+
+  // 4. BigQuery no-live-window safety: window dropped by `select` -> folds `qualifies` into `WHERE` (with OR parens!)
+  let fold_src =
+    #|from employees
+    #|filter (dept == "eng" || dept == "ops")
+    #|group dept (window sort:{-salary} (derive { rn = row_number this }))
+    #|filter active
+    #|select { dept, name }
+  let expected_fold =
+    #|SELECT
+    #|  dept,
+    #|  name
+    #|FROM
+    #|  employees
+    #|WHERE
+    #|  (dept = 'eng' OR dept = 'ops')
+    #|  AND active
+  assert_eq(compile_prql_ok(fold_src, options=bq), expected_fold)
+  assert_eq(compile_prql_ok(fold_src, options=duck), expected_fold)
+
+  // 5. Filter with SString falls back cleanly to CTE split (never duplicates volatile SString in QUALIFY)
+  let ss_filt = compile_prql_ok(
+    "from employees | group dept (window sort:{-salary} (derive { rn = row_number this })) | filter (rn <= 2 && s\"rand()\" > 0.5) | select { dept, name, rn }",
+    options=bq,
+  )
+  assert_true(ss_filt.contains("WITH table_0 AS ("))
+  assert_false(ss_filt.contains("QUALIFY"))
+
+  // 6. QUALIFY followed by second window or aggregate splits CTE properly
+  let post_qual_agg = compile_prql_ok(
+    "from employees | group dept (sort {-salary} | take 2) | group dept (aggregate { avg_top2 = average salary })",
+    options=duck,
+  )
+  assert_true(post_qual_agg.contains("WITH table_0 AS ("))
+  assert_true(post_qual_agg.contains("QUALIFY"))
+  assert_true(post_qual_agg.contains("GROUP BY"))
+
+  // 7. BigQuery QUALIFY with window ONLY in ORDER BY splits CTE projecting `rn` so QUALIFY stays valid and outer hides `rn`
+  let bq_qual_ord = compile_prql_ok(
+    "from t | group k (window sort:id (derive { rn = row_number this })) | filter active | sort rn | select { k }",
+    options=bq,
+  )
+  assert_eq(
+    bq_qual_ord,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT
+      #|    k,
+      #|    ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn
+      #|  FROM
+      #|    t
+      #|  QUALIFY
+      #|    active
+      #|)
+      #|SELECT
+      #|  k
+      #|FROM
+      #|  table_0
+      #|ORDER BY
+      #|  rn
+    ),
+  )
+  // Also when `take 5` precedes `aggregate` (`carry_sort = false` closed CTE): hidden window column keeps QUALIFY valid!
+  let bq_qual_ord_agg = compile_prql_ok(
+    "from t | group k (window sort:id (derive { rn = row_number this })) | filter active | sort rn | take 5 | aggregate { c = count this }",
+    options=bq,
+  )
+  assert_true(bq_qual_ord_agg.contains("WITH table_0 AS ("))
+  assert_true(
+    bq_qual_ord_agg.contains(
+      "ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS _expr_1",
+    ),
+  )
+  assert_true(bq_qual_ord_agg.contains("QUALIFY\n    active"))
+  assert_true(bq_qual_ord_agg.contains("ORDER BY\n    _expr_1\n  LIMIT 5"))
+
+  // 8. BigQuery omits pure constant keys from window `PARTITION BY` (never emits `PARTITION BY 1`)
+  let bq_const_part = compile_prql_ok(
+    "from t | derive { k = 1 } | group k (sort id | take 2) | select { id }",
+    options=bq,
+  )
+  assert_eq(
+    bq_const_part,
+    (
+      #|SELECT
+      #|  id
+      #|FROM
+      #|  t
+      #|QUALIFY
+      #|  ROW_NUMBER() OVER (ORDER BY id) <= 2
+    ),
+  )
+  let bq_mixed_part = compile_prql_ok(
+    "from t | derive { k = 1 } | group { k, dept } (sort id | take 2) | select { id }",
+    options=bq,
+  )
+  assert_true(bq_mixed_part.contains("PARTITION BY dept ORDER BY id"))
+
+  // 9. BigQuery requires explicit `ORDER BY` for rank/rank_dense/lag/lead/first/last (selected AND dropped), while allowing empty OVER () for row_number
+  assert_eq(
+    compile_prql_ok(
+      "from t | window (derive { rn = row_number this }) | select { id, rn }",
+      options=bq,
+    ),
+    "SELECT\n  id,\n  ROW_NUMBER() OVER () AS rn\nFROM\n  t",
+  )
+  for
+    bad_win in [
+      "from t | window (derive { r = rank this }) | select { id, r }", "from t | window (derive { r = rank this }) | select { id }",
+      "from t | window (derive { r = rank_dense this }) | select { id, r }", "from t | window (derive { p = lag 1 x }) | select { id, p }",
+      "from t | window (derive { p = lag 1 x }) | select { id }", "from t | window (derive { p = lead 1 x }) | select { id, p }",
+      "from t | window (derive { p = first x }) | select { id, p }", "from t | window (derive { p = last x }) | select { id, p }",
+    ] {
+    let _ = compile_prql_err(bad_win, UnsupportedFeature, options=bq)
+  }
+
+  // 10. BigQuery rejects statically-float `PARTITION BY` keys (direct CAST, CTE-projected, Literal table, and dropped window!)
+  for
+    bad_float_part in [
+      "from t | derive { k = x | as float } | group k (sort id | take 1) | select { id }",
+      "from t | derive { k = x | as float } | take 5 | group k (sort id | take 1) | select { id }",
+      "from [{k = 1.5, id = 1}] | group k (sort id | take 1) | select { id }", "let f = (from t | select { id, k = x | as float })\nfrom f | group k (sort id | take 1) | select { id }",
+      "from t | derive { k = x | as float } | group k (window sort:id (derive { rn = row_number this })) | select { id }",
+      "from t | derive { k = coalesce (x | as float) 0 } | group k (sort id | take 1) | select { id }",
+      "from t | derive { k = id | math.floor } | group k (sort id | take 1) | select { id }",
+    ] {
+    let _ = compile_prql_err(bad_float_part, UnsupportedFeature, options=bq)
+  }
+}
+
+///|
+test "Commit 8: 7-dialect set operations (native EXCEPT/INTERSECT ALL vs ClickHouse/BigQuery 2-CTE no-_lid multiset)" {
+  let rem_src = "from a | select { id, name } | remove (from b | select { id, name })"
+  let int_src = "from a | select { id, name } | intersect (from b | select { id, name })"
+
+  // Native EXCEPT ALL / INTERSECT ALL on Generic, Postgres, MySQL, DuckDB
+  for d in [@sql.Dialect::Generic, Postgres, Mysql, Duckdb] {
+    let opts = @sql.CompileOptions::for_dialect(d)
+    assert_true(compile_prql_ok(rem_src, options=opts).contains("EXCEPT ALL"))
+    assert_true(
+      compile_prql_ok(int_src, options=opts).contains("INTERSECT ALL"),
+    )
+  }
+
+  // ClickHouse & BigQuery: exact 2-CTE no-_lid window-count lowering for closed remove & intersect
+  let expected_ch_rem =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    name,
+    #|    0 AS _expr_0
+    #|  FROM
+    #|    a
+    #|  UNION ALL
+    #|  SELECT
+    #|    id,
+    #|    name,
+    #|    1 AS _expr_0
+    #|  FROM
+    #|    b
+    #|),
+    #|table_1 AS (
+    #|  SELECT
+    #|    id,
+    #|    name,
+    #|    _expr_0,
+    #|    SUM(_expr_0) OVER (PARTITION BY id, name) AS _expr_1,
+    #|    ROW_NUMBER() OVER (PARTITION BY id, name, _expr_0 ORDER BY _expr_0) AS _expr_2
+    #|  FROM
+    #|    table_0
+    #|)
+    #|SELECT
+    #|  id,
+    #|  name
+    #|FROM
+    #|  table_1
+    #|WHERE
+    #|  _expr_0 = 0
+    #|  AND _expr_2 > _expr_1
+  assert_eq(
+    compile_prql_ok(
+      rem_src,
+      options=@sql.CompileOptions::for_dialect(Clickhouse),
+    ),
+    expected_ch_rem,
+  )
+  // BigQuery: single-scan `GROUP BY` + `HAVING` + 2-level correlated `CROSS JOIN UNNEST(GENERATE_ARRAY(...))`
+  // (scans `table_0` ONCE for volatile UUIDs, supports FLOAT64/NULL/NaN/STRUCT/ARRAY without PARTITION BY or IS NOT DISTINCT FROM!)
+  let expected_bq_rem =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    id,
+    #|    name,
+    #|    0 AS _expr_0
+    #|  FROM
+    #|    a
+    #|  UNION ALL
+    #|  SELECT
+    #|    id,
+    #|    name,
+    #|    1 AS _expr_0
+    #|  FROM
+    #|    b
+    #|),
+    #|table_1 AS (
+    #|  SELECT
+    #|    id,
+    #|    name,
+    #|    SUM(CASE WHEN _expr_0 = 0 THEN 1 ELSE -1 END) AS _expr_1
+    #|  FROM
+    #|    table_0
+    #|  GROUP BY
+    #|    id,
+    #|    name
+    #|  HAVING
+    #|    SUM(CASE WHEN _expr_0 = 0 THEN 1 ELSE -1 END) > 0
+    #|)
+    #|SELECT
+    #|  id,
+    #|  name
+    #|FROM
+    #|  table_1
+    #|  CROSS JOIN UNNEST(GENERATE_ARRAY(0, DIV(_expr_1 - 1, 1000000))) AS _expr_2
+    #|  CROSS JOIN UNNEST(GENERATE_ARRAY(1, LEAST(1000000, _expr_1 - _expr_2 * 1000000))) AS _expr_3
+  assert_eq(
+    compile_prql_ok(rem_src, options=@sql.CompileOptions::for_dialect(Bigquery)),
+    expected_bq_rem,
+  )
+  // BigQuery volatile `GENERATE_UUID()` + FLOAT64 + STRUCT/ARRAY: `table_0` scanned strictly once, no `IS NOT DISTINCT FROM` or `PARTITION BY`
+  let bq_uuid_rem = compile_prql_ok(
+    "from a | select { v = s\"GENERATE_UUID()\" } | remove (from b | filter false | select { v = s\"GENERATE_UUID()\" })",
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  assert_true(bq_uuid_rem.contains("GROUP BY\n    v"))
+  assert_true(bq_uuid_rem.contains("CROSS JOIN UNNEST(GENERATE_ARRAY("))
+  assert_false(bq_uuid_rem.contains("IS NOT DISTINCT FROM"))
+  assert_false(bq_uuid_rem.contains("PARTITION BY"))
+  assert_false(bq_uuid_rem.contains("FROM\n  table_0"))
+  let bq_struct_int = compile_prql_ok(
+    "from a | select { x = s\"STRUCT(1 AS a)\", arr = s\"[1, 2]\" } | intersect (from b | select { x = s\"STRUCT(1 AS a)\", arr = s\"[1, 2]\" })",
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  assert_true(bq_struct_int.contains("GROUP BY\n    x,\n    arr"))
+  assert_true(
+    bq_struct_int.contains(
+      "LEAST(SUM(CASE WHEN _expr_0 = 0 THEN 1 ELSE 0 END), SUM(CASE WHEN _expr_0 = 1 THEN 1 ELSE 0 END))",
+    ),
+  )
+  assert_false(bq_struct_int.contains("IS NOT DISTINCT FROM"))
+
+  // BigQuery `intersect` with post-setop filter/sort/take cleanly wraps UNNEST expansion in `table_2`
+  let bq_int_post = compile_prql_ok(
+    "from a | select { id, name } | intersect (from b | select { id, name }) | filter id > 10 | sort id | take 5",
+    options=@sql.CompileOptions::for_dialect(Bigquery),
+  )
+  assert_true(bq_int_post.contains("WITH table_0 AS ("))
+  assert_true(bq_int_post.contains("table_1 AS ("))
+  assert_true(bq_int_post.contains("table_2 AS ("))
+  assert_true(bq_int_post.contains("CROSS JOIN UNNEST(GENERATE_ARRAY("))
+  assert_true(bq_int_post.contains("WHERE\n  id > 10"))
+  assert_true(bq_int_post.contains("ORDER BY\n  id\nLIMIT 5"))
+  assert_false(bq_int_post.contains("MATERIALIZED"))
+
+  // ClickHouse `intersect` stays strictly 2 CTEs even with post-setop filter/sort/take!
+  let ch_int_post = compile_prql_ok(
+    "from a | select { id, name } | intersect (from b | select { id, name }) | filter id > 10 | sort id | take 5",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_true(ch_int_post.contains("WITH table_0 AS ("))
+  assert_true(ch_int_post.contains("table_1 AS ("))
+  assert_false(ch_int_post.contains("table_2"))
+  assert_true(ch_int_post.contains("_expr_2 <= _expr_1"))
+  assert_true(ch_int_post.contains("AND id > 10"))
+  assert_true(ch_int_post.contains("ORDER BY\n  id\nLIMIT 5"))
+  assert_false(ch_int_post.contains("MATERIALIZED"))
+
+  // Branch with LIMIT isolates branch into precursor CTE before UNION ALL (scanned once!)
+  let ch_lim_rem = compile_prql_ok(
+    "from a | sort id | take 3 | select { id } | remove (from b | sort id | take 2 | select { id })",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_true(ch_lim_rem.contains("LIMIT 3"))
+  assert_true(ch_lim_rem.contains("LIMIT 2"))
+  assert_true(ch_lim_rem.contains("UNION ALL"))
+  assert_true(ch_lim_rem.contains("SUM(_expr_0) OVER (PARTITION BY id)"))
+
+  // Open-wildcard remove / intersect rejected explicitly on ClickHouse & BigQuery
+  for d in [@sql.Dialect::Clickhouse, Bigquery] {
+    let _ = compile_prql_err(
+      "from a | remove b",
+      UnsupportedFeature,
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    let _ = compile_prql_err(
+      "from a | intersect b",
+      UnsupportedFeature,
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+  }
+
+  // Open-wildcard append works across all 7 dialects
+  for
+    d in [
+      @sql.Dialect::Generic,
+      Sqlite,
+      Postgres,
+      Mysql,
+      Duckdb,
+      Clickhouse,
+      Bigquery,
+    ] {
+    let app_sql = compile_prql_ok(
+      "from a | append b",
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    assert_true(app_sql.contains("UNION ALL"))
+  }
 }

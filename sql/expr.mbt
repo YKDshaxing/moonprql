@@ -159,6 +159,8 @@ priv struct ExprRenderCtx {
   order_by_has_wildcard : Bool
   /// Active `cid` expansion stack preventing cyclic inline expansion.
   expanding_cids : Array[Int32]
+  /// Statically known floating-point column IDs (propagated across CTEs, `Literal` tables, `let`s, joins, set-ops, and loops).
+  known_float_cids : Map[Int32, Bool]
   /// When `true`, perform full semantic/scope/arity/frame/dialect/node-budget validation
   /// without allocating discarded SQL strings or charging output bytes against `max_output_bytes`.
   validate_only : Bool
@@ -277,8 +279,9 @@ fn count_expr_cid_refs_weighted(
     }
     BuiltinCall(name, args) =>
       match (name, dialect, args) {
-        ("std.text.starts_with", Generic, [prefix, col]) => {
-          // Generic emits `SUBSTRING(col, 1, LENGTH(prefix)) = prefix` (`prefix` x2, `col` x1).
+        ("std.text.starts_with", Generic | Mysql, [prefix, col]) => {
+          // Generic emits `SUBSTRING(col, 1, LENGTH(prefix)) = prefix`;
+          // MySQL emits `LEFT(col, CHAR_LENGTH(prefix)) = prefix` (`prefix` x2, `col` x1).
           count_expr_cid_refs_weighted(
             prefix,
             dialect,
@@ -287,8 +290,16 @@ fn count_expr_cid_refs_weighted(
           )
           count_expr_cid_refs_weighted(col, dialect, weight, counts)
         }
-        ("std.text.starts_with", Sqlite, [prefix, col]) => {
-          // SQLite emits `INSTR(col, prefix) = 1` (`prefix` x1, `col` x1).
+        (
+          "std.text.starts_with",
+          Sqlite
+          | Postgres
+          | Duckdb
+          | Clickhouse
+          | Bigquery,
+          [prefix, col],
+        ) => {
+          // Single evaluation of both arguments (`INSTR`, `STARTS_WITH`, `startsWith`).
           count_expr_cid_refs_weighted(prefix, dialect, weight, counts)
           count_expr_cid_refs_weighted(col, dialect, weight, counts)
         }
@@ -306,6 +317,22 @@ fn count_expr_cid_refs_weighted(
             sat_mul_pos(weight, 3),
             counts,
           )
+        }
+        ("std.text.ends_with", Postgres | Mysql, [suffix, col]) => {
+          // PostgreSQL emits `RIGHT(col, LENGTH(suffix)) = suffix`;
+          // MySQL emits `RIGHT(col, CHAR_LENGTH(suffix)) = suffix` (`suffix` x2, `col` x1).
+          count_expr_cid_refs_weighted(
+            suffix,
+            dialect,
+            sat_mul_pos(weight, 2),
+            counts,
+          )
+          count_expr_cid_refs_weighted(col, dialect, weight, counts)
+        }
+        ("std.text.ends_with", Duckdb | Clickhouse | Bigquery, [suffix, col]) => {
+          // Single evaluation of both arguments (`ENDS_WITH`, `endsWith`).
+          count_expr_cid_refs_weighted(suffix, dialect, weight, counts)
+          count_expr_cid_refs_weighted(col, dialect, weight, counts)
         }
         ("std.text.ends_with", Sqlite, [suffix, col]) =>
           match suffix.kind {
@@ -622,6 +649,111 @@ fn map_interval_unit(
 }
 
 ///|
+/// Validate and render a PRQL `ValueAndUnit` interval literal for `dialect`.
+/// Shared by both `validate_only` and normal expression rendering so validation never diverges.
+fn render_interval_literal(
+  val : String,
+  unit : String,
+  dialect : Dialect,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  match dialect {
+    Sqlite =>
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "interval literal `\{val}\{unit}` is not supported in `sql.sqlite`",
+          span,
+          hint="use `sql.generic` or SQLite date modifier expressions",
+        ),
+      )
+    _ => ()
+  }
+  let sql_unit = match map_interval_unit(unit, span) {
+    Ok(u) => u
+    Err(e) => return Err(e)
+  }
+  let (norm_val, is_float, int_val_opt) = match
+    normalize_int_literal(val, span) {
+    Ok(v) => (v, false, parse_uint64_literal(val))
+    Err(_) =>
+      match normalize_float_literal(val, span) {
+        Ok(v) => (v, true, None)
+        Err(e) => return Err(e)
+      }
+  }
+  match dialect {
+    Mysql | Clickhouse | Bigquery if is_float =>
+      return Err(
+        SqlError::new(
+          UnsupportedExpression,
+          "fractional interval literal `\{val}\{unit}` is not supported in `\{dialect.as_str()}`",
+          span,
+          hint="use an integer interval value or a smaller unit",
+        ),
+      )
+    _ => ()
+  }
+  match dialect {
+    Postgres =>
+      if sql_unit == "QUARTER" {
+        if is_float {
+          Err(
+            SqlError::new(
+              UnsupportedExpression,
+              "fractional `quarter` interval literal `\{val}\{unit}` is not supported in `sql.postgres`",
+              span,
+              hint="express fractional quarters in months or days",
+            ),
+          )
+        } else {
+          match int_val_opt {
+            Some(n) if n <= 9223372036854775807L / 3L =>
+              Ok("INTERVAL '" + (n * 3L).to_string() + " MONTH'")
+            _ =>
+              Err(
+                SqlError::new(
+                  UnsupportedExpression,
+                  "interval literal `\{val}\{unit}` overflows 64-bit integer when converted to months for `sql.postgres`",
+                  span,
+                ),
+              )
+          }
+        }
+      } else {
+        Ok("INTERVAL '" + norm_val + " " + sql_unit + "'")
+      }
+    Mysql =>
+      if sql_unit == "MILLISECOND" {
+        match int_val_opt {
+          Some(n) if n <= 9223372036854775807L / 1000L =>
+            Ok("INTERVAL " + (n * 1000L).to_string() + " MICROSECOND")
+          _ =>
+            Err(
+              SqlError::new(
+                UnsupportedExpression,
+                "interval literal `\{val}\{unit}` overflows 64-bit integer when converted to microseconds for `sql.mysql`",
+                span,
+              ),
+            )
+        }
+      } else {
+        Ok("INTERVAL " + norm_val + " " + sql_unit)
+      }
+    Generic | Duckdb | Clickhouse | Bigquery =>
+      Ok("INTERVAL " + norm_val + " " + sql_unit)
+    Sqlite =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "interval literal `\{val}\{unit}` is not supported in `sql.sqlite`",
+          span,
+        ),
+      )
+  }
+}
+
+///|
 fn is_null_literal(expr : @rq.Expr) -> Bool {
   match expr.kind {
     Literal(Null) => true
@@ -923,7 +1055,7 @@ fn render_expr(
     ColumnRef(cid) => render_column_ref(cid, expr.span, ctx)
     Literal(lit) => render_literal(lit, expr.span, ctx)
     Param(name) =>
-      match validate_param_name(name, expr.span) {
+      match validate_param_name(name, ctx.dialect, expr.span) {
         Ok(p) =>
           if ctx.validate_only {
             Ok(atom_expr("0"))
@@ -987,7 +1119,7 @@ fn render_column_ref(
 ) -> Result[RenderedExpr, SqlError] {
   match ctx.bindings.get(cid) {
     Some(Source(phys_name, table_qual)) => {
-      let q_col = match quote_ident(phys_name, span) {
+      let q_col = match quote_ident(phys_name, ctx.dialect, span) {
         Ok(q) => q
         Err(e) => return Err(e)
       }
@@ -1092,11 +1224,11 @@ fn render_literal(
           Err(e) => Err(e)
         }
       String(s) | RawString(s) =>
-        if ctx.dialect == Generic && contains_nul(s) {
+        if ctx.dialect != Sqlite && contains_nul(s) {
           return Err(
             SqlError::new(
               UnsupportedExpression,
-              "string literal containing NUL byte (\\u0000) is not supported in `sql.generic`",
+              "string literal containing NUL byte (\\u0000) is not supported in `\{ctx.dialect.as_str()}`",
               span,
               hint="use `sql.sqlite` or remove NUL bytes from string literals",
             ),
@@ -1142,29 +1274,20 @@ fn render_literal(
         }
       ValueAndUnit(val, unit) =>
         match ctx.dialect {
-          Sqlite =>
+          Mysql =>
             return Err(
               SqlError::new(
                 UnsupportedFeature,
-                "interval literal `\{val}\{unit}` is not supported in `sql.sqlite`",
+                "standalone interval literal `\{val}\{unit}` is not supported in `sql.mysql` (MySQL `INTERVAL` is only valid in date `+`/`-` arithmetic)",
                 span,
-                hint="use `sql.generic` or SQLite date modifier expressions",
+                hint="combine the interval with a date/timestamp expression using `+` or `-` (e.g. `dt + 3days`)",
               ),
             )
-          Generic => {
-            match normalize_int_literal(val, span) {
-              Ok(_) => ()
-              Err(_) =>
-                match normalize_float_literal(val, span) {
-                  Ok(_) => ()
-                  Err(e) => return Err(e)
-                }
+          _ =>
+            return match render_interval_literal(val, unit, ctx.dialect, span) {
+              Ok(_) => Ok(atom_expr("0"))
+              Err(e) => Err(e)
             }
-            match map_interval_unit(unit, span) {
-              Ok(_) => return Ok(atom_expr("0"))
-              Err(e) => return Err(e)
-            }
-          }
         }
     }
   }
@@ -1207,10 +1330,13 @@ fn render_literal(
           ),
         )
       }
-      let q = quote_simple_sql_string(s)
+      let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
-        Generic => atom_expr("DATE " + q)
         Sqlite => atom_expr(q)
+        Clickhouse => atom_expr("toDate(" + q + ")")
+        Mysql if has_backslash_or_ctrl(s) =>
+          atom_expr("CAST(" + q + " AS DATE)")
+        Generic | Postgres | Mysql | Duckdb | Bigquery => atom_expr("DATE " + q)
       }
     }
     Time(s) => {
@@ -1223,10 +1349,12 @@ fn render_literal(
           ),
         )
       }
-      let q = quote_simple_sql_string(s)
+      let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
-        Generic => atom_expr("TIME " + q)
-        Sqlite => atom_expr(q)
+        Sqlite | Clickhouse => atom_expr(q)
+        Mysql if has_backslash_or_ctrl(s) =>
+          atom_expr("CAST(" + q + " AS TIME)")
+        Generic | Postgres | Mysql | Duckdb | Bigquery => atom_expr("TIME " + q)
       }
     }
     Timestamp(s) => {
@@ -1239,43 +1367,562 @@ fn render_literal(
           ),
         )
       }
-      let q = quote_simple_sql_string(s)
+      let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
-        Generic => atom_expr("TIMESTAMP " + q)
         Sqlite => atom_expr(q)
+        Clickhouse => {
+          let mut has_dot = false
+          for ch in s {
+            if ch == '.' {
+              has_dot = true
+              break
+            }
+          }
+          if has_dot {
+            atom_expr("parseDateTime64BestEffort(" + q + ", 6)")
+          } else {
+            atom_expr("parseDateTimeBestEffort(" + q + ")")
+          }
+        }
+        Postgres =>
+          if timestamp_has_explicit_tz(s) {
+            atom_expr("TIMESTAMP WITH TIME ZONE " + q)
+          } else {
+            atom_expr("TIMESTAMP " + q)
+          }
+        Mysql if has_backslash_or_ctrl(s) =>
+          atom_expr("CAST(" + q + " AS DATETIME)")
+        Generic | Mysql | Duckdb | Bigquery => atom_expr("TIMESTAMP " + q)
       }
     }
     ValueAndUnit(val, unit) =>
       match ctx.dialect {
-        Sqlite =>
+        Mysql =>
           return Err(
             SqlError::new(
               UnsupportedFeature,
-              "interval literal `\{val}\{unit}` is not supported in `sql.sqlite`",
+              "standalone interval literal `\{val}\{unit}` is not supported in `sql.mysql` (MySQL `INTERVAL` is only valid in date `+`/`-` arithmetic)",
               span,
-              hint="use `sql.generic` or SQLite date modifier expressions",
+              hint="combine the interval with a date/timestamp expression using `+` or `-` (e.g. `dt + 3days`)",
             ),
           )
-        Generic => {
-          let norm_val = match normalize_int_literal(val, span) {
-            Ok(v) => v
-            Err(_) =>
-              match normalize_float_literal(val, span) {
-                Ok(v) => v
-                Err(e) => return Err(e)
-              }
-          }
-          let sql_unit = match map_interval_unit(unit, span) {
-            Ok(u) => u
+        _ =>
+          match render_interval_literal(val, unit, ctx.dialect, span) {
+            Ok(s) => atom_expr(s)
             Err(e) => return Err(e)
           }
-          atom_expr("INTERVAL " + norm_val + " " + sql_unit)
-        }
       }
   }
   match ctx.budget.charge_bytes(utf8_byte_len(rendered.sql), span) {
     Ok(_) => Ok(rendered)
     Err(e) => Err(e)
+  }
+}
+
+///|
+/// Return `true` if a PRQL timestamp string carries an explicit timezone designator
+/// (`Z`/`z` or trailing `+HH[:MM]`/`-HH[:MM]` after the `T`/` ` date-time separator).
+fn timestamp_has_explicit_tz(s : String) -> Bool {
+  let mut after_sep = false
+  for ch in s {
+    if !after_sep {
+      if ch == 'T' || ch == 't' || ch == ' ' {
+        after_sep = true
+      }
+    } else if ch == 'Z' || ch == 'z' || ch == '+' || ch == '-' {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Resolve an `@rq.Expr` through inlined bindings (cycle-safe) to check whether it is a direct
+/// `Literal(ValueAndUnit(val, unit))` interval operand for MySQL date `+`/`-` arithmetic.
+fn resolve_mysql_interval_literal(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visiting : Array[Int32],
+) -> (String, String, @syntax.Span)? {
+  match expr.kind {
+    Literal(ValueAndUnit(val, unit)) => Some((val, unit, expr.span))
+    ColumnRef(cid) =>
+      if visiting.contains(cid) {
+        None
+      } else {
+        match bindings.get(cid) {
+          Some(Inline(inner)) => {
+            visiting.push(cid)
+            let res = resolve_mysql_interval_literal(inner, bindings, visiting)
+            let _ = visiting.pop()
+            res
+          }
+          _ => None
+        }
+      }
+    _ => None
+  }
+}
+
+///|
+fn is_float_cast_type(raw_ty : String) -> Bool {
+  let lower = ascii_to_lower(trim_ascii_ws(raw_ty))
+  match lower {
+    "float"
+    | "float32"
+    | "float64"
+    | "float4"
+    | "float8"
+    | "double"
+    | "double precision"
+    | "real" => true
+    _ =>
+      match lower.find("(") {
+        Some(lp) if lower.has_suffix(")") => {
+          let base = trim_ascii_ws(lower[0:lp].to_owned())
+          base == "float" || base == "double" || base == "real"
+        }
+        _ => false
+      }
+  }
+}
+
+///|
+fn is_decimal_cast_type(raw_ty : String) -> Bool {
+  let lower = ascii_to_lower(trim_ascii_ws(raw_ty))
+  match lower {
+    "decimal" | "numeric" | "bignumeric" | "dec" => true
+    _ =>
+      match lower.find("(") {
+        Some(lp) if lower.has_suffix(")") => {
+          let base = trim_ascii_ws(lower[0:lp].to_owned())
+          base == "decimal" || base == "numeric" || base == "bignumeric"
+        }
+        _ => false
+      }
+  }
+}
+
+///|
+fn expr_is_statically_decimal(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visiting : Array[Int32],
+) -> Bool {
+  match expr.kind {
+    Cast(_, ty) => is_decimal_cast_type(ty)
+    Unary(Neg | Pos, inner) =>
+      expr_is_statically_decimal(inner, bindings, visiting)
+    ColumnRef(cid) =>
+      if visiting.contains(cid) {
+        false
+      } else {
+        match bindings.get(cid) {
+          Some(Inline(inner)) => {
+            visiting.push(cid)
+            let res = expr_is_statically_decimal(inner, bindings, visiting)
+            let _ = visiting.pop()
+            res
+          }
+          _ => false
+        }
+      }
+    _ => false
+  }
+}
+
+///|
+/// Return `true` when `expr` is statically floating-point (covering literals, casts, float operators,
+/// float-returning/preserving builtins, `Case`, `Coalesce`, inline computes, and CTE-propagated
+/// `known_float_cids`). Used for BigQuery/DuckDB `DivInt` and BigQuery `PARTITION BY` validation.
+fn expr_is_statically_float(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  known_float_cids : Map[Int32, Bool],
+  visiting : Array[Int32],
+) -> Bool {
+  match expr.kind {
+    Literal(Float(_)) => true
+    Unary(Neg | Pos, inner) =>
+      expr_is_statically_float(inner, bindings, known_float_cids, visiting)
+    Binary(DivFloat | Pow, _, _) => true
+    Binary(Add | Sub | Mul | Mod | Coalesce, l, r) =>
+      expr_is_statically_float(l, bindings, known_float_cids, visiting) ||
+      expr_is_statically_float(r, bindings, known_float_cids, visiting)
+    Cast(_, ty) => is_float_cast_type(ty)
+    BuiltinCall(name, args) =>
+      match name {
+        "std.math.sqrt"
+        | "std.math.ln"
+        | "std.math.log10"
+        | "std.math.exp"
+        | "std.math.pow"
+        | "std.average"
+        | "std.stddev" => true
+        "std.math.floor" | "std.math.ceil" =>
+          // In BigQuery and DuckDB, `FLOOR`/`CEIL` return FLOAT64/DOUBLE even for integer inputs
+          // (only preserving DECIMAL/NUMERIC when the input is explicitly decimal).
+          args.length() == 1 &&
+          !expr_is_statically_decimal(args[0], bindings, [])
+        "std.math.round" =>
+          // In BigQuery and DuckDB, `ROUND` returns FLOAT64/DOUBLE for integer & float inputs
+          // (preserving DECIMAL/NUMERIC only when the value operand is explicitly decimal).
+          (
+            args.length() == 1 &&
+            !expr_is_statically_decimal(args[0], bindings, [])
+          ) ||
+          (
+            args.length() == 2 &&
+            !expr_is_statically_decimal(args[1], bindings, [])
+          )
+        "std.coalesce" => {
+          for a in args {
+            if expr_is_statically_float(a, bindings, known_float_cids, visiting) {
+              return true
+            }
+          }
+          false
+        }
+        "std.math.abs"
+        | "std.min"
+        | "std.max"
+        | "std.sum"
+        | "std.first"
+        | "std.last" =>
+          args.length() == 1 &&
+          expr_is_statically_float(
+            args[0],
+            bindings,
+            known_float_cids,
+            visiting,
+          )
+        "std.lag" | "std.lead" =>
+          args.length() == 2 &&
+          expr_is_statically_float(
+            args[1],
+            bindings,
+            known_float_cids,
+            visiting,
+          )
+        _ => false
+      }
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (_, v) = br
+        if expr_is_statically_float(v, bindings, known_float_cids, visiting) {
+          return true
+        }
+      }
+      match otherwise {
+        Some(o) =>
+          expr_is_statically_float(o, bindings, known_float_cids, visiting)
+        None => false
+      }
+    }
+    ColumnRef(cid) =>
+      if known_float_cids.contains(cid) {
+        true
+      } else if visiting.contains(cid) {
+        false
+      } else {
+        match bindings.get(cid) {
+          Some(Inline(inner)) => {
+            visiting.push(cid)
+            let res = expr_is_statically_float(
+              inner, bindings, known_float_cids, visiting,
+            )
+            let _ = visiting.pop()
+            res
+          }
+          Some(InlineWindow(comp)) => {
+            visiting.push(cid)
+            let res = expr_is_statically_float(
+              comp.expr,
+              bindings,
+              known_float_cids,
+              visiting,
+            )
+            let _ = visiting.pop()
+            res
+          }
+          _ => false
+        }
+      }
+    _ => false
+  }
+}
+
+///|
+/// Translate a PRQL chrono/strftime format string literal into a PostgreSQL `TO_CHAR` pattern.
+/// Inserts `""` zero-width literal boundaries between adjacent tokens so `%S%S` (`SS""SS`) or
+/// `%y%y` (`YY""YY`) never merge into unintended tokens (`SSSS`, `YYYY`), and rejects unsupported
+/// specifiers with `UnsupportedFeature`.
+fn translate_chrono_to_pg_to_char(
+  fmt : String,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  let chars : Array[Char] = []
+  for ch in fmt {
+    chars.push(ch)
+  }
+  let n = chars.length()
+  let out = StringBuilder()
+  let lit_buf : Array[Char] = []
+  let mut lit_needs_quote = false
+  let mut prev_was_token = false
+  let flush_lit = fn() -> Unit {
+    if lit_buf.is_empty() {
+      return
+    }
+    if !lit_needs_quote {
+      for c in lit_buf {
+        out.write_char(c)
+      }
+    } else {
+      out.write_char('"')
+      for c in lit_buf {
+        if c == '"' {
+          out.write_string("\\\"")
+        } else if c == '\\' {
+          out.write_string("\\\\")
+        } else {
+          out.write_char(c)
+        }
+      }
+      out.write_char('"')
+    }
+    lit_buf.clear()
+    lit_needs_quote = false
+    prev_was_token = false
+  }
+  let mut i : Int32 = 0
+  while i < n {
+    let ch = chars[i]
+    if ch == '%' {
+      if i + 1 >= n {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "trailing `%` in `date.to_text` format string is not supported in `sql.postgres`",
+            span,
+          ),
+        )
+      }
+      let spec = chars[i + 1]
+      if spec == '%' {
+        lit_buf.push('%')
+        i += 2
+        continue
+      }
+      let pg_tok : String? = match spec {
+        'Y' => Some("YYYY")
+        'y' => Some("YY")
+        'm' => Some("MM")
+        'd' => Some("DD")
+        'H' => Some("HH24")
+        'I' => Some("HH12")
+        'M' => Some("MI")
+        'S' => Some("SS")
+        'p' => Some("AM")
+        'b' => Some("Mon")
+        'B' => Some("FMMonth")
+        'a' => Some("Dy")
+        'A' => Some("FMDay")
+        'j' => Some("DDD")
+        'D' => Some("MM/DD/YY")
+        'F' => Some("YYYY-MM-DD")
+        'T' => Some("HH24:MI:SS")
+        'R' => Some("HH24:MI")
+        'V' => Some("IW")
+        'G' => Some("IYYY")
+        'u' => Some("ID")
+        _ => None
+      }
+      match pg_tok {
+        Some(tok) => {
+          flush_lit()
+          if prev_was_token {
+            out.write_string("\"\"")
+          }
+          out.write_string(tok)
+          prev_was_token = true
+          i += 2
+        }
+        None =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "unsupported `date.to_text` format specifier `%\{spec}` for `sql.postgres` `TO_CHAR`",
+              span,
+              hint="use standard directives such as `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`",
+            ),
+          )
+      }
+    } else {
+      if (ch >= 'a' && ch <= 'z') ||
+        (ch >= 'A' && ch <= 'Z') ||
+        ch == '"' ||
+        ch == '\\' {
+        lit_needs_quote = true
+      }
+      lit_buf.push(ch)
+      i += 1
+    }
+  }
+  flush_lit()
+  Ok(out.to_string())
+}
+
+///|
+/// Translate a PRQL chrono/strftime format string literal into a MySQL `DATE_FORMAT` pattern
+/// (e.g. `%M` minutes -> `%i`, `%B` month name -> `%M`, `%A` weekday -> `%W`, `%F` -> `%Y-%m-%d`).
+/// Rejects unsupported specifiers (such as `%u`, `%Z`) with `UnsupportedFeature`.
+fn translate_chrono_to_mysql_date_format(
+  fmt : String,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  let chars : Array[Char] = []
+  for ch in fmt {
+    chars.push(ch)
+  }
+  let n = chars.length()
+  let out = StringBuilder()
+  let mut i : Int32 = 0
+  while i < n {
+    let ch = chars[i]
+    if ch == '%' {
+      if i + 1 >= n {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "trailing `%` in `date.to_text` format string is not supported in `sql.mysql`",
+            span,
+          ),
+        )
+      }
+      let spec = chars[i + 1]
+      let my_tok : String? = match spec {
+        '%' => Some("%%")
+        'Y' => Some("%Y")
+        'y' => Some("%y")
+        'm' => Some("%m")
+        'd' => Some("%d")
+        'H' => Some("%H")
+        'I' => Some("%I")
+        'M' => Some("%i")
+        'S' => Some("%S")
+        'p' => Some("%p")
+        'b' => Some("%b")
+        'B' => Some("%M")
+        'a' => Some("%a")
+        'A' => Some("%W")
+        'j' => Some("%j")
+        'D' => Some("%m/%d/%y")
+        'F' => Some("%Y-%m-%d")
+        'T' => Some("%T")
+        'R' => Some("%H:%i")
+        'V' => Some("%v")
+        'G' => Some("%x")
+        'w' => Some("%w")
+        _ => None
+      }
+      match my_tok {
+        Some(tok) => {
+          out.write_string(tok)
+          i += 2
+        }
+        None =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "unsupported `date.to_text` format specifier `%\{spec}` for `sql.mysql` `DATE_FORMAT`",
+              span,
+              hint="use standard directives such as `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`",
+            ),
+          )
+      }
+    } else {
+      out.write_char(ch)
+      i += 1
+    }
+  }
+  Ok(out.to_string())
+}
+
+///|
+/// Return `true` when `expr` (expanding `Inline` bindings cycle-safely) contains no
+/// column/window/s-string reference — i.e. is a pure constant forbidden in BigQuery `PARTITION BY`.
+fn binding_expr_is_pure_constant(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visiting : Array[Int32],
+) -> Bool {
+  match expr.kind {
+    Literal(_) | Param(_) => true
+    SString(_) => false
+    ColumnRef(cid) =>
+      if visiting.contains(cid) {
+        false
+      } else {
+        match bindings.get(cid) {
+          Some(Inline(inner)) => {
+            visiting.push(cid)
+            let res = binding_expr_is_pure_constant(inner, bindings, visiting)
+            let _ = visiting.pop()
+            res
+          }
+          Some(Source(_, _)) | Some(InlineWindow(_)) | None => false
+        }
+      }
+    Unary(_, inner) | Cast(inner, _) =>
+      binding_expr_is_pure_constant(inner, bindings, visiting)
+    Binary(_, l, r) =>
+      binding_expr_is_pure_constant(l, bindings, visiting) &&
+      binding_expr_is_pure_constant(r, bindings, visiting)
+    BuiltinCall(_, args) | Array(args) => {
+      for a in args {
+        if !binding_expr_is_pure_constant(a, bindings, visiting) {
+          return false
+        }
+      }
+      true
+    }
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (c, v) = br
+        if !binding_expr_is_pure_constant(c, bindings, visiting) ||
+          !binding_expr_is_pure_constant(v, bindings, visiting) {
+          return false
+        }
+      }
+      match otherwise {
+        Some(o) => binding_expr_is_pure_constant(o, bindings, visiting)
+        None => true
+      }
+    }
+    FString(parts) => {
+      for p in parts {
+        match p {
+          Literal(_) => ()
+          Expr(e, _) =>
+            if !binding_expr_is_pure_constant(e, bindings, visiting) {
+              return false
+            }
+        }
+      }
+      true
+    }
+    Range(s_opt, e_opt) => {
+      let s_ok = match s_opt {
+        Some(s) => binding_expr_is_pure_constant(s, bindings, visiting)
+        None => true
+      }
+      let e_ok = match e_opt {
+        Some(e) => binding_expr_is_pure_constant(e, bindings, visiting)
+        None => true
+      }
+      s_ok && e_ok
+    }
   }
 }
 
@@ -1466,15 +2113,97 @@ fn render_binary(
     Lte => render_infix(" <= ", PREC_CMP, true, false, lhs, rhs, span, ctx)
     Gt => render_infix(" > ", PREC_CMP, true, false, lhs, rhs, span, ctx)
     Gte => render_infix(" >= ", PREC_CMP, true, false, lhs, rhs, span, ctx)
-    Add => render_infix(" + ", PREC_ADD, false, false, lhs, rhs, span, ctx)
-    Sub => render_infix(" - ", PREC_ADD, false, true, lhs, rhs, span, ctx)
+    Add => {
+      if ctx.dialect == Mysql {
+        let l_iv = resolve_mysql_interval_literal(lhs, ctx.bindings, [])
+        let r_iv = resolve_mysql_interval_literal(rhs, ctx.bindings, [])
+        match (l_iv, r_iv) {
+          (None, Some((val, unit, iv_span))) => {
+            let l = match render_expr(lhs, ctx) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            let iv_sql = match
+              render_interval_literal(val, unit, Mysql, iv_span) {
+              Ok(s) => s
+              Err(e) => return Err(e)
+            }
+            if ctx.validate_only {
+              return Ok(atom_expr("0"))
+            }
+            // Emit nested `DATE_ADD(dt, INTERVAL ...)` so expression-tree associativity
+            // (e.g. `1month + (@2023-02-28 + 1day)` vs `(1month + @2023-02-28) + 1day`) is exact.
+            let sql = "DATE_ADD(" + l.sql + ", " + iv_sql + ")"
+            return match
+              ctx.budget.charge_bytes(utf8_byte_len(iv_sql) + 14, span) {
+              Ok(_) => Ok(atom_expr(sql))
+              Err(e) => Err(e)
+            }
+          }
+          (Some((val, unit, iv_span)), None) => {
+            let iv_sql = match
+              render_interval_literal(val, unit, Mysql, iv_span) {
+              Ok(s) => s
+              Err(e) => return Err(e)
+            }
+            let r = match render_expr(rhs, ctx) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            if ctx.validate_only {
+              return Ok(atom_expr("0"))
+            }
+            let sql = "DATE_ADD(" + r.sql + ", " + iv_sql + ")"
+            return match
+              ctx.budget.charge_bytes(utf8_byte_len(iv_sql) + 14, span) {
+              Ok(_) => Ok(atom_expr(sql))
+              Err(e) => Err(e)
+            }
+          }
+          _ => ()
+        }
+      }
+      render_infix(" + ", PREC_ADD, false, false, lhs, rhs, span, ctx)
+    }
+    Sub => {
+      if ctx.dialect == Mysql {
+        let l_iv = resolve_mysql_interval_literal(lhs, ctx.bindings, [])
+        let r_iv = resolve_mysql_interval_literal(rhs, ctx.bindings, [])
+        match (l_iv, r_iv) {
+          (None, Some((val, unit, iv_span))) => {
+            let l = match render_expr(lhs, ctx) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            let iv_sql = match
+              render_interval_literal(val, unit, Mysql, iv_span) {
+              Ok(s) => s
+              Err(e) => return Err(e)
+            }
+            if ctx.validate_only {
+              return Ok(atom_expr("0"))
+            }
+            let sql = "DATE_SUB(" + l.sql + ", " + iv_sql + ")"
+            return match
+              ctx.budget.charge_bytes(utf8_byte_len(iv_sql) + 14, span) {
+              Ok(_) => Ok(atom_expr(sql))
+              Err(e) => Err(e)
+            }
+          }
+          _ => ()
+        }
+      }
+      render_infix(" - ", PREC_ADD, false, true, lhs, rhs, span, ctx)
+    }
     Mul => render_infix(" * ", PREC_MUL, false, true, lhs, rhs, span, ctx)
-    Mod => render_infix(" % ", PREC_MUL, false, true, lhs, rhs, span, ctx)
+    Mod =>
+      match ctx.dialect {
+        Bigquery => render_sql_func("MOD", [lhs, rhs], span, ctx)
+        _ => render_infix(" % ", PREC_MUL, false, true, lhs, rhs, span, ctx)
+      }
     DivFloat =>
       match ctx.dialect {
-        Generic =>
-          render_infix(" / ", PREC_MUL, false, true, lhs, rhs, span, ctx)
-        Sqlite => {
+        Sqlite | Postgres => {
           let l = match render_expr(lhs, ctx) {
             Ok(v) => v
             Err(e) => return Err(e)
@@ -1487,8 +2216,12 @@ fn render_binary(
             return Ok(atom_expr("0"))
           }
           let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
-          let sql = "CAST(" + l.sql + " AS REAL) / " + r_sql
-          match ctx.budget.charge_bytes(18, span) {
+          let cast_ty = match ctx.dialect {
+            Sqlite => "REAL"
+            _ => "DOUBLE PRECISION"
+          }
+          let sql = "CAST(" + l.sql + " AS " + cast_ty + ") / " + r_sql
+          match ctx.budget.charge_bytes(30, span) {
             Ok(_) =>
               Ok({
                 sql,
@@ -1499,34 +2232,132 @@ fn render_binary(
             Err(e) => Err(e)
           }
         }
+        Generic | Mysql | Duckdb | Clickhouse | Bigquery =>
+          render_infix(" / ", PREC_MUL, false, true, lhs, rhs, span, ctx)
       }
-    DivInt => {
-      let l = match render_expr(lhs, ctx) {
-        Ok(v) => v
-        Err(e) => return Err(e)
+    DivInt =>
+      match ctx.dialect {
+        Mysql =>
+          render_infix(" DIV ", PREC_MUL, false, true, lhs, rhs, span, ctx)
+        Duckdb =>
+          if expr_is_statically_float(lhs, ctx.bindings, ctx.known_float_cids, []) ||
+            expr_is_statically_float(rhs, ctx.bindings, ctx.known_float_cids, []) {
+            // DuckDB `//` behaves like `/` (returning DOUBLE) on floating-point operands;
+            // explicitly truncate toward zero to BIGINT while keeping exact 64-bit `//` for ints.
+            let l = match render_expr(lhs, ctx) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            let r = match render_expr(rhs, ctx) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            if ctx.validate_only {
+              return Ok(atom_expr("0"))
+            }
+            let l_sql = if l.prec < PREC_MUL {
+              "(" + l.sql + ")"
+            } else {
+              l.sql
+            }
+            let r_sql = if r.prec <= PREC_MUL {
+              "(" + r.sql + ")"
+            } else {
+              r.sql
+            }
+            let sql = "CAST(TRUNC(" + l_sql + " / " + r_sql + ") AS BIGINT)"
+            match ctx.budget.charge_bytes(32, span) {
+              Ok(_) => Ok(atom_expr(sql))
+              Err(e) => Err(e)
+            }
+          } else {
+            render_infix(" // ", PREC_MUL, false, true, lhs, rhs, span, ctx)
+          }
+        Clickhouse => render_sql_func("intDiv", [lhs, rhs], span, ctx)
+        Postgres => {
+          // Exact arbitrary-precision integer quotient truncated toward zero via `DIV(NUMERIC, NUMERIC)`
+          // (avoids IEEE-754 FLOAT8 53-bit precision loss on 64-bit integers like `2^53 + 1`).
+          let l = match render_expr(lhs, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let r = match render_expr(rhs, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          if ctx.validate_only {
+            return Ok(atom_expr("0"))
+          }
+          let sql = "CAST(DIV(CAST(" +
+            l.sql +
+            " AS NUMERIC), CAST(" +
+            r.sql +
+            " AS NUMERIC)) AS BIGINT)"
+          match ctx.budget.charge_bytes(54, span) {
+            Ok(_) => Ok(atom_expr(sql))
+            Err(e) => Err(e)
+          }
+        }
+        Bigquery =>
+          if expr_is_statically_float(lhs, ctx.bindings, ctx.known_float_cids, []) ||
+            expr_is_statically_float(rhs, ctx.bindings, ctx.known_float_cids, []) {
+            let l = match render_expr(lhs, ctx) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            let r = match render_expr(rhs, ctx) {
+              Ok(v) => v
+              Err(e) => return Err(e)
+            }
+            if ctx.validate_only {
+              return Ok(atom_expr("0"))
+            }
+            let l_sql = if l.prec < PREC_MUL {
+              "(" + l.sql + ")"
+            } else {
+              l.sql
+            }
+            let r_sql = if r.prec <= PREC_MUL {
+              "(" + r.sql + ")"
+            } else {
+              r.sql
+            }
+            let sql = "CAST(TRUNC(" + l_sql + " / " + r_sql + ") AS INT64)"
+            match ctx.budget.charge_bytes(32, span) {
+              Ok(_) => Ok(atom_expr(sql))
+              Err(e) => Err(e)
+            }
+          } else {
+            // Exact 64-bit integer/NUMERIC division truncated toward zero without FLOAT64 rounding.
+            render_sql_func("DIV", [lhs, rhs], span, ctx)
+          }
+        Generic | Sqlite => {
+          let l = match render_expr(lhs, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let r = match render_expr(rhs, ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          if ctx.validate_only {
+            return Ok(atom_expr("0"))
+          }
+          let l_sql = if l.prec < PREC_MUL { "(" + l.sql + ")" } else { l.sql }
+          let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
+          let target_ty = match ctx.dialect {
+            Generic => "INT"
+            _ => "INTEGER"
+          }
+          let sql = "CAST(" + l_sql + " / " + r_sql + " AS " + target_ty + ")"
+          match ctx.budget.charge_bytes(20, span) {
+            Ok(_) => Ok(atom_expr(sql))
+            Err(e) => Err(e)
+          }
+        }
       }
-      let r = match render_expr(rhs, ctx) {
-        Ok(v) => v
-        Err(e) => return Err(e)
-      }
-      if ctx.validate_only {
-        return Ok(atom_expr("0"))
-      }
-      let l_sql = if l.prec < PREC_MUL { "(" + l.sql + ")" } else { l.sql }
-      let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
-      let target_ty = match ctx.dialect {
-        Generic => "INT"
-        Sqlite => "INTEGER"
-      }
-      let sql = "CAST(" + l_sql + " / " + r_sql + " AS " + target_ty + ")"
-      match ctx.budget.charge_bytes(20, span) {
-        Ok(_) => Ok(atom_expr(sql))
-        Err(e) => Err(e)
-      }
-    }
     Pow =>
       match ctx.dialect {
-        Generic => render_sql_func("POWER", [lhs, rhs], span, ctx)
         Sqlite =>
           Err(
             SqlError::new(
@@ -1536,6 +2367,7 @@ fn render_binary(
               hint="use `sql.generic` or rewrite small integer powers via multiplication",
             ),
           )
+        _ => render_sql_func("POWER", [lhs, rhs], span, ctx)
       }
     RegexSearch => render_regex(lhs, rhs, span, ctx)
     In => render_in(lhs, rhs, span, ctx)
@@ -1642,8 +2474,14 @@ fn render_regex(
           hint="use `sql.generic` or `std.text.contains` / `starts_with` / `ends_with`",
         ),
       )
-    Generic =>
+    Generic | Postgres =>
       render_infix(" ~ ", PREC_CMP, true, false, text_expr, pat_expr, span, ctx)
+    Mysql => render_sql_func("REGEXP_LIKE", [text_expr, pat_expr], span, ctx)
+    Duckdb =>
+      render_sql_func("REGEXP_MATCHES", [text_expr, pat_expr], span, ctx)
+    Clickhouse => render_sql_func("match", [text_expr, pat_expr], span, ctx)
+    Bigquery =>
+      render_sql_func("REGEXP_CONTAINS", [text_expr, pat_expr], span, ctx)
   }
 }
 
@@ -1836,6 +2674,21 @@ fn join_concat_pieces(
   if pieces.length() == 1 {
     return Ok(pieces[0])
   }
+  if ctx.dialect == Mysql {
+    let sb = StringBuilder()
+    sb.write_string("CONCAT(")
+    for i in 0..<pieces.length() {
+      if i > 0 {
+        sb.write_string(", ")
+      }
+      sb.write_string(pieces[i].sql)
+    }
+    sb.write_char(')')
+    return match ctx.budget.charge_bytes(10 + pieces.length() * 2, span) {
+      Ok(_) => Ok(atom_expr(sb.to_string()))
+      Err(e) => Err(e)
+    }
+  }
   let sb = StringBuilder()
   for i in 0..<pieces.length() {
     if i > 0 {
@@ -1919,7 +2772,13 @@ fn render_builtin_call(
     "std.text.trim" => expect_1_func("TRIM", name, args, span, ctx)
     "std.text.ltrim" => expect_1_func("LTRIM", name, args, span, ctx)
     "std.text.rtrim" => expect_1_func("RTRIM", name, args, span, ctx)
-    "std.text.length" => expect_1_func("LENGTH", name, args, span, ctx)
+    "std.text.length" => {
+      let fname = match ctx.dialect {
+        Mysql | Clickhouse => "CHAR_LENGTH"
+        _ => "LENGTH"
+      }
+      expect_1_func(fname, name, args, span, ctx)
+    }
     "std.text.replace" =>
       // RQ order: [pattern, replacement, column] -> SQL: REPLACE(column, pattern, replacement)
       match args {
@@ -1939,8 +2798,9 @@ fn render_builtin_call(
       match args {
         [offset, length, col] => {
           let fname = match ctx.dialect {
-            Sqlite => "SUBSTR"
-            Generic => "SUBSTRING"
+            Sqlite | Bigquery => "SUBSTR"
+            Clickhouse => "substringUTF8"
+            Generic | Postgres | Mysql | Duckdb => "SUBSTRING"
           }
           render_sql_func(fname, [col, offset, length], span, ctx)
         }
@@ -1970,7 +2830,9 @@ fn render_builtin_call(
           }
           let sql = match ctx.dialect {
             Sqlite => "INSTR(" + col_r.sql + ", " + sub_r.sql + ") > 0"
-            Generic => {
+            Clickhouse => "position(" + col_r.sql + ", " + sub_r.sql + ") > 0"
+            Bigquery => "STRPOS(" + col_r.sql + ", " + sub_r.sql + ") > 0"
+            Generic | Postgres | Mysql | Duckdb => {
               let sub_sql = if sub_r.prec <= PREC_CMP {
                 "(" + sub_r.sql + ")"
               } else {
@@ -2021,6 +2883,43 @@ fn render_builtin_call(
               // TEXT vs INTEGER/REAL affinity mismatches.
               let sql = "INSTR(" + c_r.sql + ", " + p_r.sql + ") = 1"
               match ctx.budget.charge_bytes(16, span) {
+                Ok(_) =>
+                  Ok({
+                    sql,
+                    prec: PREC_CMP,
+                    starts_with_minus: false,
+                    starts_with_plus: false,
+                  })
+                Err(e) => Err(e)
+              }
+            }
+            Postgres | Duckdb | Bigquery => {
+              let sql = "STARTS_WITH(" + c_r.sql + ", " + p_r.sql + ")"
+              match ctx.budget.charge_bytes(16, span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+            Clickhouse => {
+              let sql = "startsWith(" + c_r.sql + ", " + p_r.sql + ")"
+              match ctx.budget.charge_bytes(15, span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+            Mysql => {
+              let p_eq = if p_r.prec <= PREC_CMP {
+                "(" + p_r.sql + ")"
+              } else {
+                p_r.sql
+              }
+              let sql = "LEFT(" +
+                c_r.sql +
+                ", CHAR_LENGTH(" +
+                p_r.sql +
+                ")) = " +
+                p_eq
+              match ctx.budget.charge_bytes(26 + utf8_byte_len(p_r.sql), span) {
                 Ok(_) =>
                   Ok({
                     sql,
@@ -2169,6 +3068,49 @@ fn render_builtin_call(
                 }
               }
             }
+            Duckdb | Bigquery => {
+              let sql = "ENDS_WITH(" + c_r.sql + ", " + s_r.sql + ")"
+              match ctx.budget.charge_bytes(14, span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+            Clickhouse => {
+              let sql = "endsWith(" + c_r.sql + ", " + s_r.sql + ")"
+              match ctx.budget.charge_bytes(13, span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+            Postgres | Mysql => {
+              let s_eq = if s_r.prec <= PREC_CMP {
+                "(" + s_r.sql + ")"
+              } else {
+                s_r.sql
+              }
+              let len_fn = match ctx.dialect {
+                Mysql => "CHAR_LENGTH"
+                _ => "LENGTH"
+              }
+              let sql = "RIGHT(" +
+                c_r.sql +
+                ", " +
+                len_fn +
+                "(" +
+                s_r.sql +
+                ")) = " +
+                s_eq
+              match ctx.budget.charge_bytes(28 + utf8_byte_len(s_r.sql), span) {
+                Ok(_) =>
+                  Ok({
+                    sql,
+                    prec: PREC_CMP,
+                    starts_with_minus: false,
+                    starts_with_plus: false,
+                  })
+                Err(e) => Err(e)
+              }
+            }
             Generic => {
               let s_eq = if s_r.prec <= PREC_CMP {
                 "(" + s_r.sql + ")"
@@ -2218,9 +3160,35 @@ fn render_builtin_call(
     "std.math.abs" => expect_1_func("ABS", name, args, span, ctx)
     "std.math.round" =>
       // 1-arg: [col] -> ROUND(col); 2-arg: [digits, col] -> ROUND(col, digits)
+      // PostgreSQL requires `NUMERIC` as first argument for 2-arg `ROUND(val, digits)`.
       match args {
         [col] => render_sql_func("ROUND", [col], span, ctx)
-        [digits, col] => render_sql_func("ROUND", [col, digits], span, ctx)
+        [digits, col] =>
+          match ctx.dialect {
+            Postgres => {
+              let col_r = match render_expr(col, ctx) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+              let digits_r = match render_expr(digits, ctx) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+              if ctx.validate_only {
+                return Ok(atom_expr("0"))
+              }
+              let sql = "ROUND(CAST(" +
+                col_r.sql +
+                " AS NUMERIC), " +
+                digits_r.sql +
+                ")"
+              match ctx.budget.charge_bytes(26, span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+            _ => render_sql_func("ROUND", [col, digits], span, ctx)
+          }
         _ =>
           Err(
             SqlError::new(
@@ -2237,7 +3205,7 @@ fn render_builtin_call(
     "std.math.log10" => generic_only_math_1("LOG10", name, args, span, ctx)
     "std.math.exp" => generic_only_math_1("EXP", name, args, span, ctx)
     "std.math.pow" =>
-      // RQ order: [exp, base] -> Generic SQL: POWER(base, exp)
+      // RQ order: [exp, base] -> SQL: POWER(base, exp)
       match ctx.dialect {
         Sqlite =>
           Err(
@@ -2248,7 +3216,7 @@ fn render_builtin_call(
               hint="use `sql.generic`",
             ),
           )
-        Generic =>
+        _ =>
           match args {
             [exp, base] => render_sql_func("POWER", [base, exp], span, ctx)
             _ =>
@@ -2268,6 +3236,156 @@ fn render_builtin_call(
           match ctx.dialect {
             Sqlite => render_sql_func("STRFTIME", [fmt, col], span, ctx)
             Generic => render_sql_func("TO_CHAR", [col, fmt], span, ctx)
+            Postgres => {
+              let mut fmt_expr = fmt
+              let fmt_visited : Array[Int32] = []
+              while true {
+                match fmt_expr.kind {
+                  ColumnRef(cid) =>
+                    if fmt_visited.contains(cid) {
+                      break
+                    } else {
+                      match ctx.bindings.get(cid) {
+                        Some(Inline(inner)) => {
+                          fmt_visited.push(cid)
+                          fmt_expr = inner
+                        }
+                        _ => break
+                      }
+                    }
+                  _ => break
+                }
+              }
+              let raw_fmt : String = match fmt_expr.kind {
+                Literal(String(s)) | Literal(RawString(s)) => s
+                _ =>
+                  return Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`std.date.to_text` requires a static format string literal in `sql.postgres` to translate PRQL chrono directives to `TO_CHAR`",
+                      fmt.span,
+                      hint="pass a string literal such as `\"%Y-%m-%d\"`",
+                    ),
+                  )
+              }
+              let pg_pat = match
+                translate_chrono_to_pg_to_char(raw_fmt, fmt.span) {
+                Ok(p) => p
+                Err(e) => return Err(e)
+              }
+              let col_r = match render_expr(col, ctx) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+              let (q_pat, _) = match
+                quote_string_literal(pg_pat, Postgres, fmt.span) {
+                Ok(p) => p
+                Err(e) => return Err(e)
+              }
+              if ctx.validate_only {
+                return Ok(atom_expr("0"))
+              }
+              let sql = "TO_CHAR(" + col_r.sql + ", " + q_pat + ")"
+              match ctx.budget.charge_bytes(12 + utf8_byte_len(q_pat), span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+            Mysql => {
+              let mut fmt_expr = fmt
+              let fmt_visited : Array[Int32] = []
+              while true {
+                match fmt_expr.kind {
+                  ColumnRef(cid) =>
+                    if fmt_visited.contains(cid) {
+                      break
+                    } else {
+                      match ctx.bindings.get(cid) {
+                        Some(Inline(inner)) => {
+                          fmt_visited.push(cid)
+                          fmt_expr = inner
+                        }
+                        _ => break
+                      }
+                    }
+                  _ => break
+                }
+              }
+              let raw_fmt : String = match fmt_expr.kind {
+                Literal(String(s)) | Literal(RawString(s)) => s
+                _ =>
+                  return Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`std.date.to_text` requires a static format string literal in `sql.mysql` to translate PRQL chrono directives to `DATE_FORMAT`",
+                      fmt.span,
+                      hint="pass a string literal such as `\"%Y-%m-%d\"`",
+                    ),
+                  )
+              }
+              let my_pat = match
+                translate_chrono_to_mysql_date_format(raw_fmt, fmt.span) {
+                Ok(p) => p
+                Err(e) => return Err(e)
+              }
+              let col_r = match render_expr(col, ctx) {
+                Ok(v) => v
+                Err(e) => return Err(e)
+              }
+              let (q_pat, _) = match
+                quote_string_literal(my_pat, Mysql, fmt.span) {
+                Ok(p) => p
+                Err(e) => return Err(e)
+              }
+              if ctx.validate_only {
+                return Ok(atom_expr("0"))
+              }
+              let sql = "DATE_FORMAT(" + col_r.sql + ", " + q_pat + ")"
+              match ctx.budget.charge_bytes(16 + utf8_byte_len(q_pat), span) {
+                Ok(_) => Ok(atom_expr(sql))
+                Err(e) => Err(e)
+              }
+            }
+            Duckdb => render_sql_func("STRFTIME", [col, fmt], span, ctx)
+            Clickhouse =>
+              render_sql_func("formatDateTime", [col, fmt], span, ctx)
+            Bigquery => {
+              // BigQuery `FORMAT_TIMESTAMP` rejects `DATE` / `TIME` / `DATETIME` arguments
+              // (no implicit cast from DATE/TIME to TIMESTAMP); dispatch to `FORMAT_DATE`,
+              // `FORMAT_TIME`, or `FORMAT_DATETIME` when statically known.
+              let mut col_expr = col
+              let col_visited : Array[Int32] = []
+              while true {
+                match col_expr.kind {
+                  ColumnRef(cid) =>
+                    if col_visited.contains(cid) {
+                      break
+                    } else {
+                      match ctx.bindings.get(cid) {
+                        Some(Inline(inner)) => {
+                          col_visited.push(cid)
+                          col_expr = inner
+                        }
+                        _ => break
+                      }
+                    }
+                  _ => break
+                }
+              }
+              let bq_fn = match col_expr.kind {
+                Literal(Date(_)) => "FORMAT_DATE"
+                Literal(Time(_)) => "FORMAT_TIME"
+                Cast(_, ty) =>
+                  match ascii_to_lower(trim_ascii_ws(ty)) {
+                    "date" => "FORMAT_DATE"
+                    "time" => "FORMAT_TIME"
+                    "datetime" => "FORMAT_DATETIME"
+                    _ => "FORMAT_TIMESTAMP"
+                  }
+                _ => "FORMAT_TIMESTAMP"
+              }
+              render_sql_func(bq_fn, [fmt, col], span, ctx)
+            }
           }
         _ =>
           Err(
@@ -2368,10 +3486,12 @@ fn render_builtin_call(
       match args {
         [x] =>
           match ctx.dialect {
-            Generic => render_sql_func("BOOL_OR", [x], span, arg_ctx)
-            Sqlite => {
-              // SQLite boolean-OR aggregate: expects a boolean or numeric expression
-              // (non-zero => 1, zero => 0, NULL ignored, all-NULL/empty => NULL).
+            Generic | Postgres | Duckdb =>
+              render_sql_func("BOOL_OR", [x], span, arg_ctx)
+            Bigquery => render_sql_func("LOGICAL_OR", [x], span, arg_ctx)
+            Sqlite | Mysql | Clickhouse => {
+              // Boolean-OR aggregate for dialects without `BOOL_OR` / `LOGICAL_OR`:
+              // non-zero => 1, zero => 0, NULL ignored, all-NULL/empty => NULL.
               let r = match render_expr(x, arg_ctx) {
                 Ok(v) => v
                 Err(e) => return Err(e)
@@ -2409,10 +3529,12 @@ fn render_builtin_call(
       match args {
         [x] =>
           match ctx.dialect {
-            Generic => render_sql_func("BOOL_AND", [x], span, arg_ctx)
-            Sqlite => {
-              // SQLite boolean-AND aggregate: expects a boolean or numeric expression
-              // (all non-zero => 1, any zero => 0, NULL ignored, all-NULL/empty => NULL).
+            Generic | Postgres | Duckdb =>
+              render_sql_func("BOOL_AND", [x], span, arg_ctx)
+            Bigquery => render_sql_func("LOGICAL_AND", [x], span, arg_ctx)
+            Sqlite | Mysql | Clickhouse => {
+              // Boolean-AND aggregate for dialects without `BOOL_AND` / `LOGICAL_AND`:
+              // all non-zero => 1, any zero => 0, NULL ignored, all-NULL/empty => NULL.
               let r = match render_expr(x, arg_ctx) {
                 Ok(v) => v
                 Err(e) => return Err(e)
@@ -2457,7 +3579,10 @@ fn render_builtin_call(
               hint="use `sql.generic`",
             ),
           )
-        Generic => expect_1_func("STDDEV", name, args, span, arg_ctx)
+        Clickhouse => expect_1_func("stddevSamp", name, args, span, arg_ctx)
+        Mysql => expect_1_func("STDDEV_SAMP", name, args, span, arg_ctx)
+        Generic | Postgres | Duckdb | Bigquery =>
+          expect_1_func("STDDEV", name, args, span, arg_ctx)
       }
     }
     "std.lag"
@@ -2561,18 +3686,70 @@ fn render_over_clause(
   span : @syntax.Span,
   ctx : ExprRenderCtx,
 ) -> Result[String, SqlError] {
+  let keep_alias_guard = match ctx.dialect {
+    Clickhouse | Duckdb | Bigquery => true
+    _ => false
+  }
   let over_ctx : ExprRenderCtx = {
     ..ctx,
     allow_aggregates: false,
     allow_windows: false,
-    order_by_aliases: None,
-    order_by_has_wildcard: false,
+    order_by_aliases: if keep_alias_guard {
+      ctx.order_by_aliases
+    } else {
+      None
+    },
+    order_by_has_wildcard: if keep_alias_guard {
+      ctx.order_by_has_wildcard
+    } else {
+      false
+    },
   }
   let parts : Array[String] = []
   let mut overhead : Int32 = 8
   if !partition.is_empty() {
+    // BigQuery forbids BOTH constant/literal expressions AND `FLOAT64` expressions in window
+    // `PARTITION BY`. Validate every key in BOTH `validate_only` and emission modes, omit pure
+    // constants (semantically single partition), and explicitly reject statically-float keys.
+    let eff_partition : Array[Int32] = []
+    for pcid in partition {
+      let pspan = match over_ctx.query.column_meta(pcid) {
+        Some(m) => m.span
+        None => span
+      }
+      if ctx.dialect == Bigquery {
+        let key_ref : @rq.Expr = { kind: ColumnRef(pcid), span: pspan, }
+        if binding_expr_is_pure_constant(key_ref, over_ctx.bindings, []) {
+          let val_over_ctx : ExprRenderCtx = {
+            ..over_ctx,
+            validate_only: true,
+          }
+          match render_expr(key_ref, val_over_ctx) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          continue
+        }
+        if expr_is_statically_float(
+            key_ref,
+            over_ctx.bindings,
+            over_ctx.known_float_cids,
+            [],
+          ) {
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "BigQuery window `PARTITION BY` does not support `FLOAT64` expressions",
+              pspan,
+              hint="cast the partition key to `INT64`, `NUMERIC`, or `STRING` before `group`",
+            ),
+          )
+        }
+      }
+      eff_partition.push(pcid)
+    }
     if ctx.validate_only {
-      for pcid in partition {
+      for pcid in eff_partition {
         let pspan = match over_ctx.query.column_meta(pcid) {
           Some(m) => m.span
           None => span
@@ -2582,14 +3759,14 @@ fn render_over_clause(
           Err(e) => return Err(e)
         }
       }
-    } else {
+    } else if !eff_partition.is_empty() {
       let pb = StringBuilder()
       pb.write_string("PARTITION BY ")
-      for i in 0..<partition.length() {
+      for i in 0..<eff_partition.length() {
         if i > 0 {
           pb.write_string(", ")
         }
-        let pcid = partition[i]
+        let pcid = eff_partition[i]
         let pspan = match over_ctx.query.column_meta(pcid) {
           Some(m) => m.span
           None => span
@@ -2602,7 +3779,7 @@ fn render_over_clause(
         pb.write_string(r.sql)
       }
       parts.push(pb.to_string())
-      overhead += 14 + partition.length() * 2
+      overhead += 14 + eff_partition.length() * 2
     }
   }
   if !sort.is_empty() {
@@ -2766,6 +3943,25 @@ fn render_window_compute(
       )
   }
   let span = comp.expr.span
+  if ctx.dialect == Bigquery && win.sort.is_empty() {
+    match name {
+      "std.rank"
+      | "std.rank_dense"
+      | "std.lag"
+      | "std.lead"
+      | "std.first"
+      | "std.last" =>
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "window function `\{name}` requires an explicit `ORDER BY` (`window sort:...`) in `sql.bigquery`",
+            comp.span,
+            hint="specify ordering via `window sort:<col> (...)`",
+          ),
+        )
+      _ => ()
+    }
+  }
   let arg_ctx : ExprRenderCtx = {
     ..ctx,
     allow_aggregates: false,
@@ -2856,11 +4052,36 @@ fn render_window_compute(
           if ctx.validate_only {
             ""
           } else {
-            let sql_name = if name == "std.lag" { "LAG" } else { "LEAD" }
             let off_str = offset_val.to_string()
-            match ctx.budget.charge_bytes(10 + utf8_byte_len(off_str), span) {
-              Ok(_) => sql_name + "(" + col_r.sql + ", " + off_str + ")"
-              Err(e) => return Err(e)
+            match ctx.dialect {
+              Clickhouse => {
+                // ClickHouse `lagInFrame`/`leadInFrame` honor the window frame and default
+                // non-Nullable out-of-frame rows to 0/'' unless wrapped in `toNullable(..., NULL)`.
+                let sql_name = if name == "std.lag" {
+                  "lagInFrame"
+                } else {
+                  "leadInFrame"
+                }
+                match
+                  ctx.budget.charge_bytes(32 + utf8_byte_len(off_str), span) {
+                  Ok(_) =>
+                    sql_name +
+                    "(toNullable(" +
+                    col_r.sql +
+                    "), " +
+                    off_str +
+                    ", NULL)"
+                  Err(e) => return Err(e)
+                }
+              }
+              _ => {
+                let sql_name = if name == "std.lag" { "LAG" } else { "LEAD" }
+                match
+                  ctx.budget.charge_bytes(10 + utf8_byte_len(off_str), span) {
+                  Ok(_) => sql_name + "(" + col_r.sql + ", " + off_str + ")"
+                  Err(e) => return Err(e)
+                }
+              }
             }
           }
         }
@@ -2944,12 +4165,17 @@ fn render_window_compute(
       match args {
         [x] =>
           match ctx.dialect {
-            Generic =>
+            Generic | Postgres | Duckdb =>
               match render_sql_func("BOOL_OR", [x], span, arg_ctx) {
                 Ok(r) => r.sql
                 Err(e) => return Err(e)
               }
-            Sqlite => {
+            Bigquery =>
+              match render_sql_func("LOGICAL_OR", [x], span, arg_ctx) {
+                Ok(r) => r.sql
+                Err(e) => return Err(e)
+              }
+            Sqlite | Mysql | Clickhouse => {
               let r = match render_expr(x, arg_ctx) {
                 Ok(v) => v
                 Err(e) => return Err(e)
@@ -2982,12 +4208,17 @@ fn render_window_compute(
       match args {
         [x] =>
           match ctx.dialect {
-            Generic =>
+            Generic | Postgres | Duckdb =>
               match render_sql_func("BOOL_AND", [x], span, arg_ctx) {
                 Ok(r) => r.sql
                 Err(e) => return Err(e)
               }
-            Sqlite => {
+            Bigquery =>
+              match render_sql_func("LOGICAL_AND", [x], span, arg_ctx) {
+                Ok(r) => r.sql
+                Err(e) => return Err(e)
+              }
+            Sqlite | Mysql | Clickhouse => {
               let r = match render_expr(x, arg_ctx) {
                 Ok(v) => v
                 Err(e) => return Err(e)
@@ -3027,7 +4258,17 @@ fn render_window_compute(
               hint="use `sql.generic`",
             ),
           )
-        Generic =>
+        Clickhouse =>
+          match expect_1_func("stddevSamp", name, args, span, arg_ctx) {
+            Ok(r) => r.sql
+            Err(e) => return Err(e)
+          }
+        Mysql =>
+          match expect_1_func("STDDEV_SAMP", name, args, span, arg_ctx) {
+            Ok(r) => r.sql
+            Err(e) => return Err(e)
+          }
+        Generic | Postgres | Duckdb | Bigquery =>
           match expect_1_func("STDDEV", name, args, span, arg_ctx) {
             Ok(r) => r.sql
             Err(e) => return Err(e)
@@ -3042,8 +4283,14 @@ fn render_window_compute(
         ),
       )
   }
+  let effective_frame : @rq.WindowFrame? = if ctx.dialect == Clickhouse &&
+    (name == "std.lag" || name == "std.lead") {
+    Some({ kind: Rows, start: None, end: None, })
+  } else {
+    win.frame
+  }
   let over_sql = match
-    render_over_clause(win.partition, win.sort, win.frame, comp.span, ctx) {
+    render_over_clause(win.partition, win.sort, effective_frame, comp.span, ctx) {
     Ok(s) => s
     Err(e) => return Err(e)
   }
@@ -3093,7 +4340,7 @@ fn generic_only_math_1(
           hint="use `sql.generic`",
         ),
       )
-    Generic => expect_1_func(sql_name, prql_name, args, span, ctx)
+    _ => expect_1_func(sql_name, prql_name, args, span, ctx)
   }
 }
 
@@ -3296,11 +4543,11 @@ fn render_fstring_expr(
     for p in parts {
       match p {
         Literal(s) =>
-          if ctx.dialect == Generic && contains_nul(s) {
+          if ctx.dialect != Sqlite && contains_nul(s) {
             return Err(
               SqlError::new(
                 UnsupportedExpression,
-                "string literal containing NUL byte (\\u0000) is not supported in `sql.generic`",
+                "string literal containing NUL byte (\\u0000) is not supported in `\{ctx.dialect.as_str()}`",
                 span,
                 hint="use `sql.sqlite` or remove NUL bytes from string literals",
               ),
@@ -3384,6 +4631,7 @@ priv enum LimitClause {
 /// guarding against `Int64` overflow (`take 1..INT64_MAX` handled without subtraction).
 fn eval_take_clause(
   take : @rq.Take,
+  dialect : Dialect,
   span : @syntax.Span,
 ) -> Result[LimitClause, SqlError] {
   if !take.partition.is_empty() {
@@ -3407,7 +4655,7 @@ fn eval_take_clause(
     (None, Some(end_expr)) =>
       match end_expr.kind {
         Param(name) =>
-          match validate_param_name(name, end_expr.span) {
+          match validate_param_name(name, dialect, end_expr.span) {
             Ok(p) => Ok(ParamLimit(p))
             Err(e) => Err(e)
           }
@@ -3445,7 +4693,19 @@ fn eval_take_clause(
         _ =>
           match eval_const_int64(start_expr) {
             Some(1L) => Ok(NoOp)
-            Some(s) if s >= 2L => Ok(Static(None, Some(s - 1L)))
+            Some(s) if s >= 2L =>
+              match dialect {
+                Bigquery =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "open-ended `take \{s}..` (OFFSET without LIMIT) is not supported in `sql.bigquery`",
+                      span,
+                      hint="specify an explicit upper bound such as `take \{s}..1000`",
+                    ),
+                  )
+                _ => Ok(Static(None, Some(s - 1L)))
+              }
             Some(s) =>
               Err(
                 SqlError::new(
@@ -3554,7 +4814,10 @@ fn render_limit_clause(clause : LimitClause, dialect : Dialect) -> String? {
     Static(None, Some(off)) =>
       match dialect {
         Sqlite => Some("LIMIT -1 OFFSET " + off.to_string())
-        Generic => Some("OFFSET " + off.to_string())
+        Mysql | Clickhouse =>
+          Some("LIMIT 18446744073709551615 OFFSET " + off.to_string())
+        Generic | Postgres | Duckdb | Bigquery =>
+          Some("OFFSET " + off.to_string())
       }
     Static(None, None) => None
   }
@@ -3582,6 +4845,7 @@ priv enum PartitionTakeRange {
 /// Validate and evaluate a 1-based inclusive partitioned `@rq.Take` directly into a `PartitionTakeRange`.
 fn eval_partition_take_range(
   take : @rq.Take,
+  dialect : Dialect,
   span : @syntax.Span,
 ) -> Result[PartitionTakeRange, SqlError] {
   match (take.range_start, take.range_end) {
@@ -3596,7 +4860,7 @@ fn eval_partition_take_range(
     (None, Some(end_expr)) =>
       match end_expr.kind {
         Param(name) =>
-          match validate_param_name(name, end_expr.span) {
+          match validate_param_name(name, dialect, end_expr.span) {
             Ok(_) => Ok(AtMostParam(name))
             Err(e) => Err(e)
           }
@@ -3769,7 +5033,7 @@ fn build_partition_take_pred(
             }),
             span,
           }
-        Generic =>
+        Generic | Postgres | Mysql | Duckdb | Clickhouse | Bigquery =>
           { kind: Binary(Lte, rank_ref, { kind: Param(name), span, }), span, }
       }
     NoOp => { kind: Binary(Gte, rank_ref, int_lit(1L)), span, }

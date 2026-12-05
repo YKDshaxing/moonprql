@@ -44,7 +44,11 @@ test "root facade resolves PRQL to RQ IR, JSON, and distinguishes semantic vs sq
   assert_true(sem_targets.contains("sql.duckdb"))
 
   let backend_targets = @moonprql.sql_targets()
-  assert_eq(backend_targets, ["sql.generic", "sql.sqlite"])
+  assert_eq(backend_targets, [
+    "sql.generic", "sql.sqlite", "sql.postgres", "sql.mysql", "sql.duckdb", "sql.clickhouse",
+    "sql.bigquery",
+  ])
+  assert_eq(backend_targets, sem_targets)
 
   let src =
     #|prql target:sql.sqlite version:"0.13"
@@ -131,14 +135,20 @@ test "root facade compiles PRQL end-to-end to Generic and SQLite SQL" {
 
 ///|
 test "root facade returns explicit diagnostics for unsupported dialects, transforms, and limits" {
-  // Unimplemented SQL dialect accepted by semantic but rejected by the SQL backend
-  let pg_src = "prql target:sql.postgres\nfrom employees | select {name}"
-  guard @moonprql.compile(pg_src) is Err(err_pg) else {
-    fail("expected UnsupportedDialect for sql.postgres")
+  // Unknown SQL dialect rejected by the SQL backend with explicit UnsupportedDialect
+  guard @moonprql.resolve("from employees | select {name}") is Ok(base_q) else {
+    fail("resolve failed")
   }
-  assert_eq(err_pg.code_str(), "unsupported_dialect")
-  assert_true(err_pg.message().contains("sql.postgres"))
-  assert_true(err_pg.to_json().contains("\"code\":\"unsupported_dialect\""))
+  let oracle_q : @rq.Query = {
+    ..base_q,
+    def: { ..base_q.def, target: Some("sql.oracle"), },
+  }
+  guard @moonprql.compile_query(oracle_q) is Err(err_ora) else {
+    fail("expected UnsupportedDialect for sql.oracle")
+  }
+  assert_eq(err_ora.code.as_str(), "unsupported_dialect")
+  assert_true(err_ora.message.contains("sql.oracle"))
+  assert_true(err_ora.to_json().contains("\"code\":\"unsupported_dialect\""))
 
   // Unsupported transforms / features remain explicitly diagnosed (never silently dropped)
   let unsupported_cases : Array[(String, String)] = [
@@ -394,4 +404,75 @@ test "root facade Commit 7 recursive loop (Generic and SQLite)" {
   )
   assert_true(!hier_sql.contains("+("))
   assert_true(hier_sql.contains("ORDER BY"))
+}
+
+///|
+test "root facade Commit 8 compiles all 7 SQL dialects (postgres, mysql, duckdb, clickhouse, bigquery)" {
+  // PostgreSQL DISTINCT ON
+  let pg_src =
+    #|prql target:sql.postgres
+    #|from employees
+    #|group dept (sort {-salary} | take 1)
+  guard @moonprql.compile(pg_src) is Ok(pg_sql) else {
+    fail("expected Postgres DISTINCT ON compilation to succeed")
+  }
+  assert_true(pg_sql.contains("SELECT DISTINCT ON (dept)"))
+  assert_true(pg_sql.contains("ORDER BY"))
+  assert_false(pg_sql.contains("WITH "))
+
+  // MySQL backtick quoting + CONCAT + DIV + REGEXP_LIKE + open OFFSET
+  let my_src =
+    #|prql target:sql.mysql
+    #|from employees
+    #|filter (name ~= "^A")
+    #|derive { label = f"{name}:{dept}", q = salary // 100 }
+    #|select { rank = id, label, q }
+    #|take 6..
+  guard @moonprql.compile(my_src) is Ok(my_sql) else {
+    fail("expected MySQL compilation to succeed")
+  }
+  assert_true(my_sql.contains("`rank`"))
+  assert_true(my_sql.contains("CONCAT("))
+  assert_true(my_sql.contains(" DIV "))
+  assert_true(my_sql.contains("REGEXP_LIKE("))
+  assert_true(my_sql.contains("LIMIT 18446744073709551615 OFFSET 5"))
+
+  // DuckDB QUALIFY + //
+  let duck_src =
+    #|prql target:sql.duckdb
+    #|from employees
+    #|derive { q = salary // 100 }
+    #|group dept (sort {-salary} | take 2)
+  guard @moonprql.compile(duck_src) is Ok(duck_sql) else {
+    fail("expected DuckDB QUALIFY compilation to succeed")
+  }
+  assert_true(duck_sql.contains("QUALIFY"))
+  assert_true(duck_sql.contains(" // "))
+  assert_false(duck_sql.contains("WITH "))
+
+  // ClickHouse lagInFrame + 2-CTE multiset remove
+  let ch_src =
+    #|prql target:sql.clickhouse
+    #|from a | select { id } | remove (from b | select { id })
+  guard @moonprql.compile(ch_src) is Ok(ch_sql) else {
+    fail("expected ClickHouse multiset remove compilation to succeed")
+  }
+  assert_true(ch_sql.contains("WITH table_0 AS ("))
+  assert_true(ch_sql.contains("table_1 AS ("))
+  assert_false(ch_sql.contains("table_2"))
+  assert_false(ch_sql.contains("AS MATERIALIZED"))
+
+  // BigQuery @param + MOD + QUALIFY
+  let bq_src =
+    #|prql target:sql.bigquery
+    #|from employees
+    #|filter salary > $min_sal
+    #|derive { bucket = id % 4 }
+    #|group dept (sort {-salary} | take 2)
+  guard @moonprql.compile(bq_src) is Ok(bq_sql) else {
+    fail("expected BigQuery compilation to succeed")
+  }
+  assert_true(bq_sql.contains("@min_sal"))
+  assert_true(bq_sql.contains("MOD(id, 4)"))
+  assert_true(bq_sql.contains("QUALIFY"))
 }
