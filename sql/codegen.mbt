@@ -123,6 +123,15 @@ fn indent_raw_sql_quote_aware(raw : String, indent : String) -> String {
 }
 
 ///|
+fn format_set_op_keyword(op : SqlSetOp) -> String {
+  match op {
+    UnionAll => "UNION ALL"
+    ExceptAll => "EXCEPT ALL"
+    IntersectAll => "INTERSECT ALL"
+  }
+}
+
+///|
 fn format_sql_body(body : SqlBody, pretty : Bool, indent : String) -> String {
   match body {
     Select(sel) => format_sql_select(sel, pretty, indent)
@@ -139,6 +148,62 @@ fn format_sql_body(body : SqlBody, pretty : Bool, indent : String) -> String {
           }
         }
         sb.write_string(format_sql_select(selects[i], pretty, indent))
+      }
+      sb.to_string()
+    }
+    Compound(first, rest, order_by, limit) => {
+      let sb = StringBuilder()
+      sb.write_string(format_sql_select(first, pretty, indent))
+      for pair in rest {
+        let (op, sel) = pair
+        let kw = format_set_op_keyword(op)
+        if pretty {
+          sb.write_char('\n')
+          sb.write_string(indent)
+          sb.write_string(kw)
+          sb.write_char('\n')
+        } else {
+          sb.write_char(' ')
+          sb.write_string(kw)
+          sb.write_char(' ')
+        }
+        sb.write_string(format_sql_select(sel, pretty, indent))
+      }
+      if !order_by.is_empty() {
+        if pretty {
+          let inner = indent + "  "
+          sb.write_char('\n')
+          sb.write_string(indent)
+          sb.write_string("ORDER BY\n")
+          sb.write_string(inner)
+          for i in 0..<order_by.length() {
+            if i > 0 {
+              sb.write_string(",\n")
+              sb.write_string(inner)
+            }
+            sb.write_string(format_order_item(order_by[i]))
+          }
+        } else {
+          sb.write_string(" ORDER BY ")
+          for i in 0..<order_by.length() {
+            if i > 0 {
+              sb.write_string(", ")
+            }
+            sb.write_string(format_order_item(order_by[i]))
+          }
+        }
+      }
+      match limit {
+        Some(lim) =>
+          if pretty {
+            sb.write_char('\n')
+            sb.write_string(indent)
+            sb.write_string(lim)
+          } else {
+            sb.write_char(' ')
+            sb.write_string(lim)
+          }
+        None => ()
       }
       sb.to_string()
     }

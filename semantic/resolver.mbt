@@ -3580,6 +3580,16 @@ fn Resolver::apply_set_op(
       }
     }
   }
+  if !top_closed && !top_frame.columns.is_empty() {
+    let top_cids : Array[Int32] = []
+    for fc in top_frame.columns {
+      match fc {
+        Single(_, c, _) => top_cids.push(c)
+        All(_, _, _, c) => top_cids.push(c)
+      }
+    }
+    state.transforms.push(Select(top_cids))
+  }
   state.transforms.push(SetOp(kind, bottom_tref, mapping, span))
   state.frame = {
     columns: new_cols,

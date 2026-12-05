@@ -835,10 +835,26 @@ test "std.* argument reordering and Generic vs SQLite dialect matrix" {
 
 ///|
 test "Explicit rejection of unsupported transforms and features (never silently dropped)" {
-  // SetOp (append / remove / intersect)
-  let _ = compile_prql_err("from a | append b", UnsupportedTransform)
-  let _ = compile_prql_err("from a | remove b", UnsupportedTransform)
-  let _ = compile_prql_err("from a | intersect b", UnsupportedTransform)
+  // SetOp unsupported boundaries (open wildcard on SQLite remove/intersect/CTE-append, mixed schemas)
+  let _ = compile_prql_err(
+    "from a | remove b",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Sqlite),
+  )
+  let _ = compile_prql_err(
+    "from a | intersect b",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Sqlite),
+  )
+  let _ = compile_prql_err(
+    "from a | append b | filter x > 10 | select { x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Sqlite),
+  )
+  let _ = compile_prql_err(
+    "from a | select { x, this.* } | append (from b | select { x })",
+    UnsupportedFeature,
+  )
   // Loop
   let _ = compile_prql_err(
     "from [{n = 1}] | loop (filter n < 5 | select { n = n + 1 })",
@@ -5377,4 +5393,1084 @@ test "Commit 5 Round-3 audit fixes (#1-#5 + Non-blocking): sort-take window guar
   }
   assert_eq(count_substr(gen_take_shared_sql, "LAG(tick(), 0) OVER"), 1)
   assert_true(gen_take_shared_sql.has_suffix("ORDER BY\n  x\nLIMIT 2"))
+}
+
+///|
+test "Commit 6: Generic append/remove/intersect zero-CTE, branch LIMIT, precedence, and open-* post-filter" {
+  let g_opts = @sql.CompileOptions::for_dialect(Generic)
+  let zero_cte_generic : @sql.CompileOptions = {
+    ..g_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 0, },
+  }
+  // 1. Zero-CTE open-* append/remove/intersect on Generic
+  assert_eq(
+    compile_prql_ok("from a | append b", options=zero_cte_generic),
+    (
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  a
+      #|UNION ALL
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  b
+    ),
+  )
+  assert_eq(
+    compile_prql_ok("from a | remove b", options=zero_cte_generic),
+    (
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  a
+      #|EXCEPT ALL
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  b
+    ),
+  )
+  assert_eq(
+    compile_prql_ok("from a | intersect b", options=zero_cte_generic),
+    (
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  a
+      #|INTERSECT ALL
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  b
+    ),
+  )
+  // 2. Zero-CTE closed append + unnamed left taking right column name
+  assert_eq(
+    compile_prql_ok(
+      "from a | select { id + 1, name } | append (from b | select { total = id, name })",
+      options=zero_cte_generic,
+    ),
+    (
+      #|SELECT
+      #|  id + 1 AS total,
+      #|  name
+      #|FROM
+      #|  a
+      #|UNION ALL
+      #|SELECT
+      #|  id AS total,
+      #|  name
+      #|FROM
+      #|  b
+    ),
+  )
+  // 3. Branch-internal sort + take isolates both branches in CTEs
+  let branch_lim = compile_prql_ok(
+    "from a | sort id | take 2 | select { id } | append (from b | sort -id | take 1 | select { id })",
+    options=g_opts,
+  )
+  assert_true(branch_lim.contains("WITH table_0 AS ("))
+  assert_true(branch_lim.contains("LIMIT 2"))
+  assert_true(branch_lim.contains("LIMIT 1"))
+  assert_true(branch_lim.contains("UNION ALL"))
+
+  // 4. Left-to-right chained precedence: `append | intersect` wraps left `UNION ALL` in CTE
+  //    so ANSI SQL's tighter `INTERSECT` binding never reorders evaluation.
+  let chained = compile_prql_ok(
+    "from a | select { id } | append (from b | select { id }) | intersect (from c | select { id })",
+    options=g_opts,
+  )
+  assert_true(chained.contains("WITH table_0 AS ("))
+  assert_true(chained.contains("UNION ALL"))
+  assert_true(chained.contains("INTERSECT ALL"))
+
+  // 5. Open-* post-filter, chained open-* append, open-* join, and inlined `let` with trailing sort
+  let open_filter = compile_prql_ok(
+    "from a | append b | filter x > 10 | select { x }",
+    options=g_opts,
+  )
+  assert_eq(
+    open_filter,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT
+      #|    *
+      #|  FROM
+      #|    a
+      #|  UNION ALL
+      #|  SELECT
+      #|    *
+      #|  FROM
+      #|    b
+      #|)
+      #|SELECT
+      #|  x
+      #|FROM
+      #|  table_0
+      #|WHERE
+      #|  x > 10
+    ),
+  )
+  let open_chain_join = compile_prql_ok(
+    "from a | append b | append c | join d (this.dept_id == d.id) | select { d.name }",
+    options=g_opts,
+  )
+  assert_true(
+    open_chain_join.contains("INNER JOIN d ON table_1.dept_id = d.id"),
+  )
+  let open_chain_join_alias = compile_prql_ok(
+    "let u = (from a | append b | append c)\nfrom u | join d (==id) | select { u.id, d.name }",
+    options=g_opts,
+  )
+  assert_true(
+    open_chain_join_alias.contains("INNER JOIN d ON table_1.id = d.id"),
+  )
+  let inlined_let_sort = compile_prql_ok(
+    "let u = (from a | append b | sort id)\nfrom u | filter x > 10 | select { x }",
+    options=g_opts,
+  )
+  assert_true(inlined_let_sort.contains("WHERE\n  x > 10"))
+  assert_true(inlined_let_sort.contains("ORDER BY\n  id"))
+
+  // 6. Named `let` repeated reuse hits CTE cache (only 1 CTE for `b`, plus 1 for chained compound)
+  let cached_let = compile_prql_ok(
+    "let b = (from employees | select { id })\nfrom a | select { id } | append b | append b",
+    options=g_opts,
+  )
+  assert_true(cached_let.contains("WITH table_0 AS ("))
+  assert_true(cached_let.contains("table_1 AS ("))
+  assert_true(!cached_let.contains("table_2"))
+
+  // 7. Legal duplicate output column names via `select { e.id, d.id }`
+  let dup_cols = compile_prql_ok(
+    "from e=a | join d=b (==id) | select { e.id, d.id } | append (from e2=c | join d2=f (==id) | select { e2.id, d2.id })",
+    options=zero_cte_generic,
+  )
+  assert_true(dup_cols.contains("e.id AS id,\n  d.id AS id"))
+  assert_true(dup_cols.contains("UNION ALL"))
+}
+
+///|
+test "Commit 6: SQLite multiset remove/intersect, affinity/collation guards, budgets, and cyclic RQ defense" {
+  let s_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let zero_cte_sqlite : @sql.CompileOptions = {
+    ..s_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 0, },
+  }
+  // 1. Zero-CTE top-level open-* append (direct and via inlined `let`) and direct resolvable ORDER BY
+  assert_eq(
+    compile_prql_ok("from a | append b", options=zero_cte_sqlite),
+    (
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  a
+      #|UNION ALL
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  b
+    ),
+  )
+  assert_eq(
+    compile_prql_ok(
+      "let u = (from a | append b)\nfrom u",
+      options=zero_cte_sqlite,
+    ),
+    (
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  a
+      #|UNION ALL
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  b
+    ),
+  )
+  assert_eq(
+    compile_prql_ok(
+      "from a | append b | sort id | take 2",
+      options=zero_cte_sqlite,
+    ),
+    (
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  a
+      #|UNION ALL
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  b
+      #|ORDER BY
+      #|  id
+      #|LIMIT 2
+    ),
+  )
+  // Non-resolvable expression ORDER BY (`sort (x + 1)`) on SQLite open-* append cannot fold -> rejects CTE wrap
+  let _ = compile_prql_err(
+    "from a | append b | derive { k = x + 1 } | sort k | select { x }",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+
+  // 2. Mixed open/closed and open Wildcard+Single are strictly rejected on both dialects
+  let bad_shapes = [
+    "from a | select { x, this.* } | append (from b | select { x })", "from a | derive { y = 1 } | append (from b | select { x })",
+    "from a | select { x } | append b", "from a | derive { extra = 1 } | append (from b | derive { extra = 2 })",
+    "from a | select { x } | append (from b | sort x | select { x })",
+  ]
+  for q in bad_shapes {
+    let _ = compile_prql_err(q, UnsupportedFeature, options=s_opts)
+    let _ = compile_prql_err(
+      q,
+      UnsupportedFeature,
+      options=@sql.CompileOptions::for_dialect(Generic),
+    )
+  }
+
+  // 3. `let` with `sort` BEFORE `SetOp` does not leak trailing sort (truncated by `SetOp`)
+  let pre_sort_let = compile_prql_ok(
+    "let t = (from a | sort id | select { id } | append (from b | select { id }))\nfrom t",
+    options=s_opts,
+  )
+  assert_true(pre_sort_let.contains("UNION ALL"))
+
+  // 4. SQLite closed `append` affinity rules:
+  //    (a) Same table+col -> bare projection (no `+(...)`), allows `$p` comparison
+  let same_tbl_append = compile_prql_ok(
+    "from i1 | filter x > 0 | select { x } | append (from i1 | filter x < 10 | select { x }) | filter x == $p",
+    options=s_opts,
+  )
+  assert_true(!same_tbl_append.contains("+(x)"))
+  assert_true(same_tbl_append.contains("WHERE\n  x = $p"))
+  //    (b) Explicit matching `as int` -> bare projection, allows `$p` comparison
+  let cast_append = compile_prql_ok(
+    "from a | select { x = (x | as int) } | append (from b | select { x = (x | as int) }) | filter x == $p",
+    options=s_opts,
+  )
+  assert_true(!cast_append.contains("+("))
+  assert_true(cast_append.contains("WHERE\n  x = $p"))
+  //    (c) Heterogeneous external tables -> top-level allowed without CTE, CTE non-comparison uses `+(...)`,
+  //        CTE affinity-sensitive comparison (`==`, `>`, `in`, `join ON`, or via `let`) explicitly rejected
+  let hetero_top = compile_prql_ok(
+    "from t_real | select { x } | append (from t_int | select { x })",
+    options=zero_cte_sqlite,
+  )
+  assert_true(!hetero_top.contains("WITH"))
+  let hetero_group = compile_prql_ok(
+    "from t_real | select { x } | append (from t_int | select { x }) | group { x } (aggregate { n = count this })",
+    options=s_opts,
+  )
+  assert_true(hetero_group.contains("+(x)"))
+  let hetero_rejected = [
+    "from t_real | select { x } | append (from t_int | select { x }) | filter x == $p",
+    "from t_real | select { x } | append (from t_int | select { x }) | filter x > 1",
+    "from t_real | select { x } | append (from t_int | select { x }) | filter (x | in [1, 2])",
+    "from t_real | select { x } | append (from t_int | select { x }) | join c (==x) | select { c.x }",
+    "let u = (from t_real | select { x } | append (from t_int | select { x }))\nfrom u | filter x == $p",
+  ]
+  for q in hetero_rejected {
+    let _ = compile_prql_err(q, UnsupportedFeature, options=s_opts)
+  }
+
+  // 5. SQLite closed `remove` / `intersect`: unified tagged stream + `_lid` join-back
+  let sq_rem = compile_prql_ok(
+    "from a | select { x } | remove (from b | select { x })",
+    options=s_opts,
+  )
+  assert_true(sq_rem.contains("AS MATERIALIZED ("))
+  assert_true(sq_rem.contains("ROW_NUMBER() OVER ()"))
+  assert_true(sq_rem.contains("SUM("))
+  assert_true(sq_rem.contains("INNER JOIN"))
+  assert_true(!sq_rem.contains("EXCEPT"))
+  // Single-column left `NoCollation` (`text.upper x`) vs right `HasCollation` (`r_nc.x`) emits 0-row header!
+  let sq_hdr = compile_prql_ok(
+    "from l_u | select { x = text.upper x } | intersect (from r_nc | select { x })",
+    options=s_opts,
+  )
+  assert_true(sq_hdr.contains("WHERE\n    0"))
+  // Left `CAST(l_nc.x AS TEXT)` inherits `HasCollation` -> no 0-row right header!
+  let sq_cast_coll = compile_prql_ok(
+    "from l_nc | select { x = (x | as text) } | intersect (from r_bin | select { x })",
+    options=s_opts,
+  )
+  assert_true(!sq_cast_coll.contains("WHERE\n    0"))
+  // Ambiguous scalar `SString` vs table column collation on SQLite `intersect` -> UnsupportedFeature
+  let _ = compile_prql_err(
+    "from a | select { x = s\"tick()\" } | intersect (from r_nc | select { x })",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  // Ordinary `RelationKind::SString` consumer (`from raw | take 1`) stays non-MATERIALIZED
+  let raw_take = compile_prql_ok(
+    "let raw = (from s\"SELECT tick() AS x FROM a\")\nfrom raw | take 1",
+    options=s_opts,
+  )
+  assert_true(!raw_take.contains("AS MATERIALIZED"))
+
+  // 6. Exact CTE budget boundary: `N` passes and `N - 1` returns `CteLimitExceeded`
+  //    SQLite closed `remove`: `table_0` (right) + `table_1` (left_num) + `table_2` (tagged) + `table_3` (counted) = 4 CTEs
+  let ok_4_opts : @sql.CompileOptions = {
+    ..s_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 4, },
+  }
+  let fail_3_opts : @sql.CompileOptions = {
+    ..s_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 3, },
+  }
+  let _ = compile_prql_ok(
+    "from a | select { x } | remove (from b | select { x })",
+    options=ok_4_opts,
+  )
+  let _ = compile_prql_err(
+    "from a | select { x } | remove (from b | select { x })",
+    CteLimitExceeded,
+    options=fail_3_opts,
+  )
+
+  // 7. Hand-crafted cyclic `SetOp` `ColumnOrigin` rejected with `InvalidIr` (never loops infinitely)
+  let z = @syntax.Span::empty(0)
+  let cyclic_q : @rq.Query = {
+    def: { version: None, target: None, other: [], },
+    tables: [
+      {
+        id: 0,
+        name: Some("a"),
+        relation: { kind: ExternRef(["a"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: Some("b"),
+        relation: { kind: ExternRef(["b"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: SetOp(Append, 0, 1), span: z, },
+      { id: 1, name: None, origin: SetOp(Append, 1, 0), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({ id: 0, source: 0, columns: [(Wildcard, 0)], name: None, }),
+        SetOp(
+          Append,
+          { id: 1, source: 1, columns: [(Wildcard, 1)], name: None, },
+          [(0, 0, 1)],
+          z,
+        ),
+        Select([0]),
+      ]),
+      columns: [Wildcard],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(cyclic_q, options=s_opts) is Err(cyc_err) else {
+    fail("expected InvalidIr for cyclic SetOp ColumnOrigin")
+  }
+  assert_eq(cyc_err.code, InvalidIr)
+}
+
+///|
+test "Commit 6 Codex Stage 2 Round 1 fixes (#1-#9): literal mixed CAST, COALESCE/CASE COLLATE, raw SString lost_affinity, compound MATERIALIZED, SString branch barrier, closed ExternRef, anon cycle, let open sort|take, unary + compare" {
+  let g_opts = @sql.CompileOptions::for_dialect(Generic)
+  let s_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let zero_cte_sqlite : @sql.CompileOptions = {
+    ..s_opts,
+    limits: { ..@rq.CompileLimits::default(), max_cte_count: 0, },
+  }
+
+  // #1: Mixed-CAST inline literal table wraps mixed columns in `+(...)` before entering SQLite CTE
+  //     (both row orders) and marks `lost_affinity = true` downstream.
+  let lit_mix_1 = compile_prql_ok(
+    "from [{x = 9007199254740993}, {x = (1 | as float)}] | append [{x = 1}]",
+    options=s_opts,
+  )
+  assert_true(lit_mix_1.contains("+(9007199254740993) AS x"))
+  assert_true(lit_mix_1.contains("+(CAST(1 AS REAL))"))
+  let lit_mix_2 = compile_prql_ok(
+    "from [{x = (1 | as float)}, {x = 9007199254740993}] | intersect [{x = 9007199254740993}]",
+    options=s_opts,
+  )
+  assert_true(lit_mix_2.contains("+(CAST(1 AS REAL)) AS x"))
+  assert_true(lit_mix_2.contains("+(9007199254740993)"))
+  // Downstream comparison on mixed-CAST literal table rejects with `UnsupportedFeature`.
+  let _ = compile_prql_err(
+    "from [{x = 9007199254740993}, {x = (1 | as float)}] | filter x == '1'",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+
+  // #2: Explicit `COLLATE` inside `COALESCE` / `CASE` (`SString` subexpression) returns `UnsupportedFeature`
+  //     when paired with a collated table column on SQLite `intersect` / `remove`.
+  let coll_rejected = [
+    "from l | select { x = s\"{x} COLLATE NOCASE\" ?? \"z\" } | intersect (from r | select { x })",
+    "from l | select { x = case [true => s\"{x} COLLATE NOCASE\", true => \"z\"] } | intersect (from r | select { x })",
+    "from l | select { x = case [true => \"a\", true => s\"{x} COLLATE NOCASE\"] } | remove (from r | select { x })",
+  ]
+  for q in coll_rejected {
+    let _ = compile_prql_err(q, UnsupportedFeature, options=s_opts)
+  }
+  // When right side is a literal (`NoCollation`), `COALESCE(s"{x} COLLATE NOCASE", 'z')` is unambiguous.
+  let coll_vs_lit = compile_prql_ok(
+    "from l | select { x = s\"{x} COLLATE NOCASE\" ?? \"z\" } | intersect [{ x = \"A\" }]",
+    options=s_opts,
+  )
+  assert_true(coll_vs_lit.contains("COALESCE(x COLLATE NOCASE, 'z')"))
+
+  // #3: Raw column name in scalar `SString` (`s"x = '1'"`) and interpolated `s"{x} = '1'"`
+  //     both rejected when a `lost_affinity` column is visible.
+  let _ = compile_prql_err(
+    "from a | select { x } | append (from b | select { x }) | filter s\"x = '1'\"",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  let _ = compile_prql_err(
+    "from a | select { x } | append (from b | select { x }) | filter s\"{x} = '1'\"",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+
+  // #4: SQLite `append` CTE containing volatile `SString` emits `AS MATERIALIZED` on both
+  //     inline `Continue` and named-`let` `Done` paths.
+  let comp_mat_inline = compile_prql_ok(
+    "from a | select { v = s\"tick()\" } | append (from b | select { v = 10 }) | filter (v + 0) == 1",
+    options=s_opts,
+  )
+  assert_true(comp_mat_inline.contains("AS MATERIALIZED ("))
+  let comp_mat_let = compile_prql_ok(
+    "let u = (from a | select { v = s\"tick()\" } | append (from b | select { v = 10 }))\nfrom u | filter (v + 0) == 1",
+    options=s_opts,
+  )
+  assert_true(comp_mat_let.contains("AS MATERIALIZED ("))
+
+  // #5: Branch-local `AS MATERIALIZED` barrier before first repeated reference to unmaterialized
+  //     `RelationKind::SString` (right branch `select {x, y=x+0}` and left branch `filter (x+0)==1`),
+  //     while keeping `from raw | take 1` unmaterialized.
+  let raw_rhs_dup = compile_prql_ok(
+    "let raw = (from s\"SELECT tick() AS x FROM a\")\nfrom [{x = 1, y = 1}] | intersect (from raw | select { x, y = x + 0 })",
+    options=s_opts,
+  )
+  assert_true(
+    raw_rhs_dup.contains(
+      "AS MATERIALIZED (\n  SELECT\n    *\n  FROM\n    table_",
+    ),
+  )
+  let raw_lhs_filter = compile_prql_ok(
+    "let raw = (from s\"SELECT tick() AS x FROM a\")\nfrom raw | filter (x + 0) == 1 | select { x } | intersect [{ x = 1 }]",
+    options=s_opts,
+  )
+  assert_true(
+    raw_lhs_filter.contains(
+      "AS MATERIALIZED (\n  SELECT\n    *\n  FROM\n    table_",
+    ),
+  )
+  let raw_take_still_unmat = compile_prql_ok(
+    "let raw = (from s\"SELECT tick() AS x FROM a\")\nfrom raw | take 1",
+    options=s_opts,
+  )
+  assert_true(!raw_take_still_unmat.contains("AS MATERIALIZED"))
+
+  // #6: Public `compile_query` handles closed right-hand `ExternRef(["b"])` cleanly without panic
+  //     on both Generic and SQLite (`append` and `intersect`), and rejects unnamed columns with `InvalidIr`.
+  let z = @syntax.Span::empty(0)
+  let closed_ext_q : @rq.Query = {
+    def: { version: None, target: None, other: [], },
+    tables: [
+      {
+        id: 0,
+        name: Some("a"),
+        relation: { kind: ExternRef(["a"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: Some("b"),
+        relation: {
+          kind: ExternRef(["b"]),
+          columns: [Single(Some("x"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+      { id: 2, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 3, name: Some("x"), origin: SetOp(Append, 1, 2), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 0,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: Some("a"),
+        }),
+        SetOp(
+          Append,
+          {
+            id: 1,
+            source: 1,
+            columns: [(Single(Some("x")), 2)],
+            name: Some("b"),
+          },
+          [(3, 1, 2)],
+          z,
+        ),
+        Select([3]),
+      ]),
+      columns: [Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(closed_ext_q, options=g_opts) is Ok(ce_gen) else {
+    fail("expected Generic closed right ExternRef append to compile")
+  }
+  assert_eq(ce_gen, "SELECT\n  x\nFROM\n  a\nUNION ALL\nSELECT\n  x\nFROM\n  b")
+  guard @sql.compile_query(closed_ext_q, options=s_opts) is Ok(ce_sq) else {
+    fail("expected SQLite closed right ExternRef append to compile")
+  }
+  assert_eq(ce_sq, "SELECT\n  x\nFROM\n  a\nUNION ALL\nSELECT\n  x\nFROM\n  b")
+  let closed_ext_inter_q : @rq.Query = {
+    ..closed_ext_q,
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+      { id: 2, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 3, name: Some("x"), origin: SetOp(Intersect, 1, 2), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 0,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: Some("a"),
+        }),
+        SetOp(
+          Intersect,
+          {
+            id: 1,
+            source: 1,
+            columns: [(Single(Some("x")), 2)],
+            name: Some("b"),
+          },
+          [(3, 1, 2)],
+          z,
+        ),
+        Select([3]),
+      ]),
+      columns: [Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(closed_ext_inter_q, options=s_opts) is Ok(ci_sq) else {
+    fail("expected SQLite closed right ExternRef intersect to compile")
+  }
+  assert_true(ci_sq.contains("FROM\n    b"))
+
+  // #7: Anonymous right-hand pipeline cycle detection returns `InvalidIr`, while acyclic shared
+  //     anonymous right-hand `TableDecl` reuse succeeds cleanly.
+  let anon_cyc_q : @rq.Query = {
+    def: { version: None, target: None, other: [], },
+    tables: [
+      {
+        id: 0,
+        name: Some("a"),
+        relation: { kind: ExternRef(["a"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: None,
+        relation: {
+          kind: Pipeline([
+            From({
+              id: 2,
+              source: 0,
+              columns: [(Wildcard, 2), (Single(Some("x")), 3)],
+              name: None,
+            }),
+            SetOp(
+              Append,
+              {
+                id: 3,
+                source: 1,
+                columns: [(Single(Some("x")), 4)],
+                name: None,
+              },
+              [(5, 3, 4)],
+              z,
+            ),
+            Select([5]),
+          ]),
+          columns: [Single(Some("x"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+      { id: 2, name: None, origin: TableWildcard(0, 2), span: z, },
+      { id: 3, name: Some("x"), origin: TableColumn(0, 2, "x"), span: z, },
+      { id: 4, name: Some("x"), origin: TableColumn(1, 3, "x"), span: z, },
+      { id: 5, name: Some("x"), origin: SetOp(Append, 3, 4), span: z, },
+      { id: 6, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 7, name: Some("x"), origin: SetOp(Append, 1, 6), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 0,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: Some("a"),
+        }),
+        SetOp(
+          Append,
+          { id: 1, source: 1, columns: [(Single(Some("x")), 6)], name: None, },
+          [(7, 1, 6)],
+          z,
+        ),
+        Select([7]),
+      ]),
+      columns: [Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(anon_cyc_q, options=g_opts) is Err(ac_g_err) else {
+    fail("expected InvalidIr for cyclic anonymous right pipeline on Generic")
+  }
+  assert_eq(ac_g_err.code, InvalidIr)
+  guard @sql.compile_query(anon_cyc_q, options=s_opts) is Err(ac_s_err) else {
+    fail("expected InvalidIr for cyclic anonymous right pipeline on SQLite")
+  }
+  assert_eq(ac_s_err.code, InvalidIr)
+  // Acyclic shared anonymous right-hand `TableDecl` reused in two `append`s succeeds cleanly.
+  let anon_shared_q : @rq.Query = {
+    def: { version: None, target: None, other: [], },
+    tables: [
+      {
+        id: 0,
+        name: Some("a"),
+        relation: { kind: ExternRef(["a"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: None,
+        relation: {
+          kind: Pipeline([
+            From({
+              id: 2,
+              source: 0,
+              columns: [(Wildcard, 2), (Single(Some("x")), 3)],
+              name: None,
+            }),
+            Select([3]),
+          ]),
+          columns: [Single(Some("x"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+      { id: 2, name: None, origin: TableWildcard(0, 2), span: z, },
+      { id: 3, name: Some("x"), origin: TableColumn(0, 2, "x"), span: z, },
+      { id: 4, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 5, name: Some("x"), origin: SetOp(Append, 1, 4), span: z, },
+      { id: 6, name: Some("x"), origin: TableColumn(1, 3, "x"), span: z, },
+      { id: 7, name: Some("x"), origin: SetOp(Append, 5, 6), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 0,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: Some("a"),
+        }),
+        SetOp(
+          Append,
+          { id: 1, source: 1, columns: [(Single(Some("x")), 4)], name: None, },
+          [(5, 1, 4)],
+          z,
+        ),
+        SetOp(
+          Append,
+          { id: 3, source: 1, columns: [(Single(Some("x")), 6)], name: None, },
+          [(7, 5, 6)],
+          z,
+        ),
+        Select([7]),
+      ]),
+      columns: [Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(anon_shared_q, options=s_opts) is Ok(as_sql) else {
+    fail("expected acyclic shared anonymous right pipeline to compile")
+  }
+  assert_true(as_sql.contains("UNION ALL"))
+
+  // #8: Open-wildcard `append` behind `let` (1-layer and 2-layer) folds top-level `sort | take`
+  //     with 0 CTEs on SQLite (`max_cte_count = 0`), identical to direct `from a | append b | sort x | take 1`.
+  let direct_open = compile_prql_ok(
+    "from a | append b | sort x | take 1",
+    options=zero_cte_sqlite,
+  )
+  let let1_open = compile_prql_ok(
+    "let u = (from a | append b)\nfrom u | sort x | take 1",
+    options=zero_cte_sqlite,
+  )
+  let let2_open = compile_prql_ok(
+    "let u = (from a | append b)\nlet v = (from u)\nfrom v | sort x | take 1",
+    options=zero_cte_sqlite,
+  )
+  assert_eq(let1_open, direct_open)
+  assert_eq(let2_open, direct_open)
+  assert_true(!let1_open.contains("WITH"))
+
+  // #9: Explicit unary `+` terminates comparison operand `lost_affinity` tracking on SQLite.
+  let unary_pos_cmp = compile_prql_ok(
+    "from a | select { x } | append (from b | select { x }) | filter (+x) == $p",
+    options=s_opts,
+  )
+  assert_true(unary_pos_cmp.contains("WHERE\n  +x = $p"))
+}
+
+///|
+test "Commit 6 Swarm c6-auditor Round 2 fixes (#1-#6 + Non-blocking): dynamic ends_with & ptake SString barrier, post_agg/agg/having/live-window SString propagation, std.any/every lost_affinity, SetOp shared window/SString split, DivInt affinity" {
+  let g_opts = @sql.CompileOptions::for_dialect(Generic)
+  let s_opts = @sql.CompileOptions::for_dialect(Sqlite)
+
+  // #1A: Dynamic SQLite `std.text.ends_with` (3x expansion) on unmaterialized `RelationKind::SString`
+  //      inserts branch-local `AS MATERIALIZED` barrier.
+  let raw_ew = compile_prql_ok(
+    "let raw = (from s\"SELECT vtick() AS x FROM one_row\")\nfrom raw | select { ok = (x | std.text.ends_with $p) }",
+    options=s_opts,
+  )
+  assert_true(
+    raw_ew.contains("AS MATERIALIZED (\n  SELECT\n    *\n  FROM\n    table_"),
+  )
+  // #1B: Partitioned `take` referencing `raw` column in both `OVER (...)` and projection pins barrier BEFORE `OVER`.
+  let raw_ptake = compile_prql_ok(
+    "let raw = (from s\"SELECT 1 AS id, tick() AS x FROM two_rows\")\nfrom raw | group { id } (sort (-x) | take 1) | select { x }",
+    options=s_opts,
+  )
+  assert_true(
+    raw_ptake.contains("AS MATERIALIZED (\n  SELECT\n    *\n  FROM\n    table_"),
+  )
+
+  // #2A: `post_agg_computes` volatile `SString` in `append` compound CTE emits `AS MATERIALIZED`.
+  let post_agg_append = compile_prql_ok(
+    "from one_row | group { id } (aggregate { n = count this }) | derive { v = s\"tick()\" } | select { v } | append [{ v = 99 }] | filter (v + 0) == 1 | select { v }",
+    options=s_opts,
+  )
+  assert_true(post_agg_append.contains("AS MATERIALIZED ("))
+  // #2B: Aggregate / post-agg / HAVING CTE with `SString` joined onto outer table gets branch-local `AS MATERIALIZED`.
+  let agg_join_srcs = [
+    "let u = (from one_row | group { id } (aggregate { n = count this }) | derive { v = s\"tick()\" } | select { id, v })\nfrom two_rows | join u (true) | select { two_rows.id, u.v }",
+    "let u = (from one_row | group { id } (aggregate { v = s\"max(tick())\" }) | select { id, v })\nfrom two_rows | join u (true) | select { two_rows.id, u.v }",
+    "let u = (from one_row | group { id } (aggregate { n = count this }) | filter s\"tick() > 0\" | select { id, n })\nfrom two_rows | join u (true) | select { two_rows.id, u.n }",
+  ]
+  for q in agg_join_srcs {
+    let sql = compile_prql_ok(q, options=s_opts)
+    assert_true(
+      sql.contains("AS MATERIALIZED (\n  SELECT\n    *\n  FROM\n    table_"),
+    )
+  }
+
+  // #3: Live-window + `SString` CTE stays non-MATERIALIZED for single-table scan,
+  //     but pins branch-local `AS MATERIALIZED` when scanned inside a `JOIN`.
+  let win_join = compile_prql_ok(
+    "let w = (from one_row | derive { x = s\"tick()\", rn = row_number this } | select { id, x, rn })\nfrom two_rows | join w (true) | select { two_rows.id, w.x }",
+    options=s_opts,
+  )
+  assert_true(
+    win_join.contains("AS MATERIALIZED (\n  SELECT\n    *\n  FROM\n    table_"),
+  )
+  let win_single = compile_prql_ok(
+    "from one_row | derive { x = s\"tick()\" } | window sort:id (derive { r = row_number this }) | filter id > 0 | select { id, x, r }",
+    options=s_opts,
+  )
+  assert_true(!win_single.contains("MATERIALIZED"))
+
+  // #4: `std.any` / `std.every` rejected on SQLite `lost_affinity` columns (aggregate & window),
+  //     allowed with explicit unary `+`.
+  let _ = compile_prql_err(
+    "from t_txt1 | select { x } | append (from t_txt2 | select { x }) | aggregate { a = any x, e = every x }",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  let _ = compile_prql_err(
+    "from t_txt1 | select { x } | append (from t_txt2 | select { x }) | window (derive { a = any x, e = every x }) | select { a, e }",
+    UnsupportedFeature,
+    options=s_opts,
+  )
+  let any_pos_ok = compile_prql_ok(
+    "from t_txt1 | select { x } | append (from t_txt2 | select { x }) | aggregate { a = any (+x), e = every (+x) }",
+    options=s_opts,
+  )
+  assert_true(any_pos_ok.contains("MAX(+x <> 0)"))
+
+  // #5: Fused `Select` before `SetOp` splits shared anonymous window (`RQ 1`) and
+  //     shared `SString` compute (`RQ 2`) cleanly into a single evaluation.
+  let z = @syntax.Span::empty(0)
+  let tick_lag : @rq.Expr = {
+    kind: BuiltinCall("std.lag", [
+      { kind: Literal(Int("0")), span: z, },
+      { kind: SString([Literal("tick()")]), span: z, },
+    ]),
+    span: z,
+  }
+  let x_plus1 : @rq.Expr = {
+    kind: Binary(Add, { kind: ColumnRef(2), span: z, }, {
+      kind: Literal(Int("1")),
+      span: z,
+    }),
+    span: z,
+  }
+  let rq1_shared_win_setop : @rq.Query = {
+    def: { version: None, target: None, other: [], },
+    tables: [
+      {
+        id: 0,
+        name: Some("one_row"),
+        relation: {
+          kind: ExternRef(["one_row"]),
+          columns: [Wildcard],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: Some("i2_one"),
+        relation: {
+          kind: ExternRef(["i2_one"]),
+          columns: [Single(Some("x")), Single(Some("x"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      { id: 2, name: None, origin: Computed(tick_lag, Windowed), span: z, },
+      { id: 3, name: Some("x"), origin: Computed(x_plus1, Derived), span: z, },
+      { id: 4, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 5, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 6, name: None, origin: SetOp(Append, 2, 4), span: z, },
+      { id: 7, name: Some("x"), origin: SetOp(Append, 3, 5), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 0,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("id")), 1)],
+          name: Some("one_row"),
+        }),
+        Compute({
+          id: 2,
+          expr: tick_lag,
+          window: Some({
+            frame: None,
+            partition: [],
+            sort: [{ direction: Asc, column: 1, }],
+          }),
+          is_aggregation: false,
+          name: None,
+          span: z,
+        }),
+        Compute({
+          id: 3,
+          expr: x_plus1,
+          window: None,
+          is_aggregation: false,
+          name: Some("x"),
+          span: z,
+        }),
+        Select([2, 3]),
+        SetOp(
+          Append,
+          {
+            id: 1,
+            source: 1,
+            columns: [(Single(Some("x")), 4), (Single(Some("x")), 5)],
+            name: Some("i2_one"),
+          },
+          [(6, 2, 4), (7, 3, 5)],
+          z,
+        ),
+        Select([6, 7]),
+      ]),
+      columns: [Single(None), Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(rq1_shared_win_setop, options=s_opts) is Ok(rq1_sql) else {
+    fail("expected RQ1 shared anon window before SetOp to compile")
+  }
+  assert_eq(count_substr(rq1_sql, "OVER ("), 1)
+  assert_eq(count_substr(rq1_sql, "tick()"), 1)
+
+  let tick_expr : @rq.Expr = { kind: SString([Literal("tick()")]), span: z, }
+  let rq2_dup_sstring_setop : @rq.Query = {
+    def: { version: None, target: None, other: [], },
+    tables: [
+      {
+        id: 0,
+        name: Some("one_row"),
+        relation: {
+          kind: ExternRef(["one_row"]),
+          columns: [Wildcard],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: Some("i2_one"),
+        relation: {
+          kind: ExternRef(["i2_one"]),
+          columns: [Single(Some("x")), Single(Some("x"))],
+          span: z,
+        },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("s"), origin: Computed(tick_expr, Derived), span: z, },
+      { id: 2, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 3, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 4, name: Some("s"), origin: SetOp(Append, 1, 2), span: z, },
+      { id: 5, name: Some("s2"), origin: SetOp(Append, 1, 3), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 0,
+          source: 0,
+          columns: [(Wildcard, 0)],
+          name: Some("one_row"),
+        }),
+        Compute({
+          id: 1,
+          expr: tick_expr,
+          window: None,
+          is_aggregation: false,
+          name: Some("s"),
+          span: z,
+        }),
+        Select([1, 1]),
+        SetOp(
+          Append,
+          {
+            id: 1,
+            source: 1,
+            columns: [(Single(Some("x")), 2), (Single(Some("x")), 3)],
+            name: Some("i2_one"),
+          },
+          [(4, 1, 2), (5, 1, 3)],
+          z,
+        ),
+        Select([4, 5]),
+      ]),
+      columns: [Single(Some("s")), Single(Some("s2"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(rq2_dup_sstring_setop, options=s_opts) is Ok(rq2_sql) else {
+    fail("expected RQ2 dup SString compute before SetOp to compile")
+  }
+  assert_eq(count_substr(rq2_sql, "tick()"), 1)
+  assert_true(rq2_sql.contains("AS MATERIALIZED ("))
+  // Non-blocking #2: top-level `out_meta.name` ("s2") overrides left arm alias ("s") on slot 1.
+  assert_true(rq2_sql.contains("AS s2"))
+
+  // #6: SQLite `DivInt` (`//` -> `CAST(... AS INTEGER)`) recognized as `KnownCast("INTEGER")`.
+  let divint_rejected = [
+    "from [{ x = 1 // 1 }, { x = 1 }] | filter x == '1'", "from [{ x = 1 // 1 }, { x = 1 }] | take 10 | filter x == '1'",
+    "from one_row | select { x = 1 // 1 } | append (from one_row | select { x = 1 }) | take 10 | filter x == '1'",
+    "from [{ x = 1 // 1 }] | append [{ x = 1 }] | take 10 | filter x == '1'",
+  ]
+  for q in divint_rejected {
+    let _ = compile_prql_err(q, UnsupportedFeature, options=s_opts)
+  }
+  let divint_same_ok = compile_prql_ok(
+    "from [{ x = 1 // 1 }] | append [{ x = 2 // 1 }] | take 10 | filter x == '1'",
+    options=s_opts,
+  )
+  assert_true(!divint_same_ok.contains("+("))
+
+  // Non-blocking #1: closed right-hand `ExternRef` with `Single(None)` in `decl.relation.columns`
+  // rejects with `InvalidIr` consistently on `append` as well as `intersect`.
+  let bad_ext_q : @rq.Query = {
+    def: { version: None, target: None, other: [], },
+    tables: [
+      {
+        id: 0,
+        name: Some("a"),
+        relation: { kind: ExternRef(["a"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+      {
+        id: 1,
+        name: Some("b"),
+        relation: { kind: ExternRef(["b"]), columns: [Single(None)], span: z, },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+      { id: 2, name: Some("x"), origin: TableColumn(1, 1, "x"), span: z, },
+      { id: 3, name: Some("x"), origin: SetOp(Append, 1, 2), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 0,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: Some("a"),
+        }),
+        SetOp(
+          Append,
+          {
+            id: 1,
+            source: 1,
+            columns: [(Single(Some("x")), 2)],
+            name: Some("b"),
+          },
+          [(3, 1, 2)],
+          z,
+        ),
+        Select([3]),
+      ]),
+      columns: [Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(bad_ext_q, options=g_opts) is Err(bad_ext_err) else {
+    fail(
+      "expected InvalidIr for closed ExternRef with Single(None) in decl.relation.columns",
+    )
+  }
+  assert_eq(bad_ext_err.code, InvalidIr)
 }

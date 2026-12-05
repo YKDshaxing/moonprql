@@ -152,7 +152,18 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
       "from employees | window sort:{-salary, id} range:-10..0 (derive { s = sum salary }) | select {s}",
       "unsupported_feature",
     ),
-    ("from a | append b", "unsupported_transform"),
+    ("prql target:sql.sqlite\nfrom a | remove b", "unsupported_feature"),
+    ("prql target:sql.sqlite\nfrom a | intersect b", "unsupported_feature"),
+    (
+      "prql target:sql.sqlite\nfrom a | append b | filter x > 10 | select {x}", "unsupported_feature",
+    ),
+    (
+      "from a | select {x, this.*} | append (from b | select {x})", "unsupported_feature",
+    ),
+    (
+      "prql target:sql.sqlite\nfrom a | select {x} | append (from b | select {x}) | filter x == $p",
+      "unsupported_feature",
+    ),
     (
       "from [{n = 1}] | loop (filter n < 5 | select {n = n + 1})", "unsupported_transform",
     ),
@@ -323,4 +334,27 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   assert_false(r3_let_sql.contains("SELECT\n  *"))
   assert_false(r3_let_sql.contains(".*"))
   assert_false(r3_let_sql.contains("_expr_0"))
+}
+
+///|
+test "root facade Commit 6 set operations (Generic and SQLite)" {
+  let g_res = @moonprql.compile(
+    "from a | select { id, name } | append (from b | select { id, name }) | remove (from c | select { id, name })",
+  )
+  guard g_res is Ok(g_sql) else {
+    fail("expected Generic set operations compilation to succeed")
+  }
+  assert_true(g_sql.contains("UNION ALL"))
+  assert_true(g_sql.contains("EXCEPT ALL"))
+
+  let s_res = @moonprql.compile(
+    "prql target:sql.sqlite\nfrom a | select { id, name } | intersect (from b | select { id, name }) | sort id",
+  )
+  guard s_res is Ok(s_sql) else {
+    fail("expected SQLite closed intersect compilation to succeed")
+  }
+  assert_true(s_sql.contains("AS MATERIALIZED ("))
+  assert_true(s_sql.contains("INNER JOIN"))
+  assert_true(!s_sql.contains("INTERSECT ALL"))
+  assert_true(s_sql.contains("ORDER BY"))
 }

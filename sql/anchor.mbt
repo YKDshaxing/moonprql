@@ -37,11 +37,53 @@ priv struct SqlSelect {
 }
 
 ///|
+/// SQL compound set operator rendered between `SELECT` arms.
+priv enum SqlSetOp {
+  UnionAll
+  ExceptAll
+  IntersectAll
+}
+
+///|
 /// Body of a CTE or top-level query.
 priv enum SqlBody {
   Select(SqlSelect)
   UnionAll(Array[SqlSelect])
+  /// Compound set-op query (`first <op> arm ...`) with optional compound-level
+  /// `ORDER BY` / `LIMIT` (only populated for direct top-level compound queries).
+  Compound(
+    SqlSelect,
+    Array[(SqlSetOp, SqlSelect)],
+    Array[SqlOrderItem],
+    String?,
+  )
   RawSql(String)
+}
+
+///|
+/// Static SQLite column affinity provenance used to guard closed `append` CTEs
+/// against both `RealAffinity` corruption (`REAL` + `INTEGER`) and implicit-affinity regressions.
+priv enum SqliteAffinityProv {
+  /// Direct column from an external table `(lower_table_path, lower_col_name)`.
+  ExternCol(String, String)
+  /// Explicit PRQL `Cast` mapped to SQLite affinity (`"INTEGER"`, `"REAL"`, `"TEXT"`, `"NUMERIC"`, `"NONE"`).
+  KnownCast(String)
+  /// Pure non-`Cast` PRQL expression / literal / aggregate / window (`NONE` affinity in SQLite).
+  KnownNone
+  /// Unknown external/s-string/heterogeneous provenance.
+  Unknown
+}
+
+///|
+/// Static SQLite collation provenance used to preserve `multiSelectCollSeq` priority
+/// in the unified tagged stream for SQLite multiset `remove`/`intersect`.
+priv enum SqliteCollationProv {
+  /// Direct column or `Cast`-of-column carrying a table/CTE collation.
+  HasCollation
+  /// Expression/literal carrying no explicit SQLite collation (`pColl == NULL`).
+  NoCollation
+  /// Scalar `SString` expression whose collation cannot be statically verified.
+  OpaqueSString
 }
 
 ///|
@@ -64,6 +106,39 @@ priv struct SqlPlan {
 priv struct CtePosCol {
   phys_name : String
   projected_with_wildcard_same_name : Bool
+  lost_affinity : Bool
+  affinity_prov : SqliteAffinityProv
+  collation_prov : SqliteCollationProv
+}
+
+///|
+/// Tracks whether a CTE / stage source contains an unmaterialized `SString` on SQLite:
+/// - `NoUnmatSString`: no unmaterialized `SString` upstream (or already materialized).
+/// - `CoroutineUnmatSString`: produced by a live-window CTE (SQLite runs window CTEs as a
+///   coroutine and never flattens/duplicates expressions in a single scan, so single-table
+///   `SELECT`/`WHERE` needs no barrier; MUST materialize before `JOIN` or set-op boundaries
+///   so SQLite does not restart the coroutine per outer row).
+/// - `FlattenableUnmatSString`: flattenable CTE (`RelationKind::SString`, plain/aggregate/
+///   `LIMIT`/`Literal` CTE); MUST materialize before weighted multi-ref, `JOIN`, or set-op CTEs.
+#derive(Eq)
+priv enum UnmatSStringKind {
+  NoUnmatSString
+  CoroutineUnmatSString
+  FlattenableUnmatSString
+}
+
+///|
+fn merge_unmat_sstring(
+  a : UnmatSStringKind,
+  b : UnmatSStringKind,
+) -> UnmatSStringKind {
+  match (a, b) {
+    (FlattenableUnmatSString, _) | (_, FlattenableUnmatSString) =>
+      FlattenableUnmatSString
+    (CoroutineUnmatSString, _) | (_, CoroutineUnmatSString) =>
+      CoroutineUnmatSString
+    (NoUnmatSString, NoUnmatSString) => NoUnmatSString
+  }
 }
 
 ///|
@@ -72,6 +147,9 @@ priv struct MaterializedTable {
   cte_name : String
   /// Aligned 1-to-1 with `decl.relation.columns` (`None` for `Wildcard` slots).
   pos_cols : Array[CtePosCol?]
+  /// Unmaterialized `SString` propagation state for SQLite branch-local materialization
+  /// without mutating this shared CTE for ordinary consumers.
+  unmat_sstring : UnmatSStringKind
 }
 
 ///|
@@ -85,6 +163,11 @@ priv struct SourceColInfo {
   skip_when_wildcard_selected : Bool
   /// Owning `TableRef.id` (for wildcard deduplication check).
   owner_tref_id : Int32?
+  /// True if this column was emitted with unary `+` in a SQLite compound `append` CTE
+  /// (forbidding downstream affinity-sensitive comparisons on SQLite).
+  lost_affinity : Bool
+  affinity_prov : SqliteAffinityProv
+  collation_prov : SqliteCollationProv
 }
 
 ///|
@@ -102,6 +185,12 @@ priv struct StageState {
   inlined_tref_map : Map[Int32, Int32]
   /// Outer `TableRef` column IDs remapped when inlining `let` `TableDecl`s (excluded from base-table shadowing checks).
   inlined_remapped_cids : Map[Int32, Bool]
+  /// Active `SetOp` wildcard `cid` -> synthetic negative owning `tref_id` for post-`SetOp` column lookup.
+  setop_wc_owners : Map[Int32, Int32]
+  /// Mapping from inlined `SetOp` wildcard `inner_cid` -> outer `TableRef.id`s that aliased it.
+  inlined_setop_trefs : Map[Int32, Array[Int32]]
+  /// Unmaterialized `SString` propagation state of this stage's `FROM`/`JOIN` source.
+  mut unmat_sstring_source : UnmatSStringKind
   /// Explicit `cid` -> `SourceColInfo` mappings exposed by `FROM`/`JOIN` sources.
   source_cols : Map[Int32, SourceColInfo]
   /// `cid`s representing wildcards exposed by `FROM`/`JOIN` sources, mapped to their owning `TableRef.id`.
@@ -143,6 +232,9 @@ fn StageState::new_from_cte(
   wildcard_cids : Map[Int32, Int32],
   stage_computes : Map[Int32, @rq.Compute],
   order_by : Array[@rq.ColumnSort],
+  setop_wc_owners~ : Map[Int32, Int32] = Map([]),
+  inlined_setop_trefs~ : Map[Int32, Array[Int32]] = Map([]),
+  unmat_sstring_source~ : UnmatSStringKind = NoUnmatSString,
 ) -> StageState {
   let used_aliases : Map[String, Bool] = Map([])
   used_aliases.set(ascii_to_lower(cte_name), true)
@@ -153,6 +245,9 @@ fn StageState::new_from_cte(
     active_tref_quals,
     inlined_tref_map,
     inlined_remapped_cids,
+    setop_wc_owners,
+    inlined_setop_trefs,
+    unmat_sstring_source,
     source_cols,
     wildcard_cids,
     stage_computes,
@@ -239,6 +334,10 @@ priv struct Planner {
   mut next_expr_idx : Int32
   /// Monotonically decreasing negative synthetic column IDs (`-1`, `-2`, ...) for internal rank columns.
   mut next_synth_cid : Int32
+  /// Monotonically decreasing negative synthetic `TableRef.id`s (`-1`, `-2`, ...) for `SetOp` wildcard owners.
+  mut next_synth_tref_id : Int32
+  /// Memoized cache for cycle-safe `is_wildcard_cid`.
+  is_wc_cache : Map[Int32, Bool]
   /// Cached CTEs for `TableDecl.id` when `force_alias_extra_singles == false`.
   materialized_open : Map[Int32, MaterializedTable]
   /// Cached CTEs for `TableDecl.id` when `force_alias_extra_singles == true` (closed consumers).
@@ -274,6 +373,8 @@ fn Planner::new(
     next_cte_idx: 0,
     next_expr_idx: 0,
     next_synth_cid: -1,
+    next_synth_tref_id: -1,
+    is_wc_cache: Map([]),
     materialized_open: Map([]),
     materialized_closed: Map([]),
     active_table_decls: [],
@@ -335,15 +436,128 @@ fn Planner::alloc_synth_cid(self : Planner) -> Int32 {
 }
 
 ///|
-/// Check whether `cid` refers to a `TableWildcard` column in `query.columns`.
+/// Allocate a fresh negative synthetic `TableRef.id` (`-1`, `-2`, ...) owning a `SetOp` wildcard CTE.
+fn Planner::alloc_synth_tref_id(self : Planner) -> Int32 {
+  let tid = self.next_synth_tref_id
+  self.next_synth_tref_id -= 1
+  tid
+}
+
+///|
+/// Check whether `cid` refers to a `TableWildcard` or a `SetOp` wildcard
+/// (`origin = SetOp(_, l, r)` with `name == None` and both sides wildcards),
+/// memoized and cycle-safe against malformed hand-crafted RQ.
 fn Planner::is_wildcard_cid(self : Planner, cid : Int32) -> Bool {
+  match self.is_wc_cache.get(cid) {
+    Some(v) => return v
+    None => ()
+  }
+  let res = self.is_wildcard_cid_inner(cid, Map([]))
+  self.is_wc_cache.set(cid, res)
+  res
+}
+
+///|
+fn Planner::is_wildcard_cid_inner(
+  self : Planner,
+  cid : Int32,
+  visited : Map[Int32, Bool],
+) -> Bool {
+  match self.is_wc_cache.get(cid) {
+    Some(v) => return v
+    None => ()
+  }
+  if visited.contains(cid) {
+    return false
+  }
   match self.query.column_meta(cid) {
     Some(meta) =>
       match meta.origin {
         TableWildcard(_, _) => true
+        SetOp(_, l_cid, r_cid) =>
+          match meta.name {
+            None => {
+              visited.set(cid, true)
+              let ok = self.is_wildcard_cid_inner(l_cid, visited) &&
+                self.is_wildcard_cid_inner(r_cid, visited)
+              visited.remove(cid)
+              ok
+            }
+            Some(_) => false
+          }
         _ => false
       }
     None => false
+  }
+}
+
+///|
+/// Validate that `SetOp` column origins reachable from `cid` contain no cycles
+/// (defending `compile_query` against malformed hand-crafted cyclic RQ).
+fn Planner::validate_setop_origin_acyclic(
+  self : Planner,
+  cid : Int32,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  self.validate_setop_origin_acyclic_inner(cid, Map([]), Map([]), span)
+}
+
+///|
+fn Planner::validate_setop_origin_acyclic_inner(
+  self : Planner,
+  cid : Int32,
+  visiting : Map[Int32, Bool],
+  done : Map[Int32, Bool],
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  if done.contains(cid) {
+    return Ok(())
+  }
+  if visiting.contains(cid) {
+    return Err(
+      SqlError::new(
+        InvalidIr,
+        "cyclic `SetOp` column origin detected at column id \{cid}",
+        span,
+      ),
+    )
+  }
+  match self.query.column_meta(cid) {
+    Some(meta) =>
+      match meta.origin {
+        SetOp(_, l_cid, r_cid) => {
+          visiting.set(cid, true)
+          match
+            self.validate_setop_origin_acyclic_inner(
+              l_cid, visiting, done, span,
+            ) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          match
+            self.validate_setop_origin_acyclic_inner(
+              r_cid, visiting, done, span,
+            ) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          visiting.remove(cid)
+          done.set(cid, true)
+          Ok(())
+        }
+        _ => {
+          done.set(cid, true)
+          Ok(())
+        }
+      }
+    None =>
+      Err(
+        SqlError::new(
+          InvalidIr,
+          "column id \{cid} does not exist in Query.columns",
+          span,
+        ),
+      )
   }
 }
 
@@ -432,11 +646,11 @@ fn Planner::plan_relation(
       )
     }
     Literal(col_names, rows) =>
-      self.build_literal_union_all(col_names, rows, rel.span)
+      self.build_literal_union_all(col_names, rows, is_cte, rel.span)
     SString(parts) => self.build_sstring_body(parts, rel.span)
     Pipeline(transforms) =>
       match self.plan_pipeline(transforms, rel.span, is_cte, false) {
-        Ok((body, _, _)) => Ok(body)
+        Ok((body, _, _, _)) => Ok(body)
         Err(e) => Err(e)
       }
   }
@@ -444,10 +658,15 @@ fn Planner::plan_relation(
 
 ///|
 /// Build a `SELECT v1 AS c1, ... UNION ALL SELECT ...` body from `RelationKind::Literal`.
+/// When `self.dialect == Sqlite && in_cte && rows.length() > 1`, columns whose rows have
+/// mixed SQLite affinities (e.g. `INTEGER` literal + `CAST(... AS REAL)`) are wrapped in
+/// `+(expr)` on every row so SQLite's compound-CTE column affinity does not silently coerce
+/// 64-bit integers to `REAL`.
 fn Planner::build_literal_union_all(
   self : Planner,
   col_names : Array[String],
   rows : Array[Array[@rq.Expr]],
+  in_cte : Bool,
   span : @syntax.Span,
 ) -> Result[SqlBody, SqlError] {
   if col_names.is_empty() || rows.is_empty() {
@@ -460,10 +679,19 @@ fn Planner::build_literal_union_all(
     )
   }
   let quoted_cols : Array[String] = []
-  for cname in col_names {
+  let wrap_col_plus : Array[Bool] = []
+  let check_mixed = self.dialect == Sqlite && in_cte && rows.length() > 1
+  for col_idx in 0..<col_names.length() {
+    let cname = col_names[col_idx]
     match quote_ident(cname, span) {
       Ok(q) => quoted_cols.push(q)
       Err(e) => return Err(e)
+    }
+    if check_mixed {
+      let (_, _, _, is_mixed) = literal_col_info(rows, col_idx)
+      wrap_col_plus.push(is_mixed)
+    } else {
+      wrap_col_plus.push(false)
     }
   }
   let empty_ctx : ExprRenderCtx = {
@@ -497,12 +725,21 @@ fn Planner::build_literal_union_all(
         Ok(r) => r
         Err(e) => return Err(e)
       }
+      let expr_sql = if wrap_col_plus[col_idx] {
+        match self.budget.charge_bytes(3, span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        "+(" + rendered.sql + ")"
+      } else {
+        rendered.sql
+      }
       let alias_opt : String? = if row_idx == 0 {
         Some(quoted_cols[col_idx])
       } else {
         None
       }
-      items.push(Expr(rendered.sql, alias_opt))
+      items.push(Expr(expr_sql, alias_opt))
     }
     selects.push({
       items,
@@ -663,14 +900,36 @@ fn Planner::validate_pipeline(
           Ok(_) => ()
           Err(e) => return Err(e)
         }
-      SetOp(_, _, _, sspan) =>
-        return Err(
-          SqlError::new(
-            UnsupportedTransform,
-            "set operations (`append`/`remove`/`intersect`) are not supported yet in SQL backend",
-            sspan,
-          ),
-        )
+      SetOp(_, bottom_tref, mapping, sspan) => {
+        match self.require_table_decl(bottom_tref.source, sspan) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        if mapping.is_empty() {
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "`SetOp` transform cannot have an empty column mapping",
+              sspan,
+            ),
+          )
+        }
+        for triple in mapping {
+          let (out_cid, l_cid, r_cid) = triple
+          match self.validate_setop_origin_acyclic(out_cid, sspan) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          match self.validate_setop_origin_acyclic(l_cid, sspan) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          match self.validate_setop_origin_acyclic(r_cid, sspan) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+      }
       Take(take) => {
         for pcid in take.partition {
           match self.require_column_meta(pcid, span) {
@@ -755,6 +1014,23 @@ fn Planner::downstream_selects_tref_wildcard(
         }
         return false
       }
+      SetOp(_, _, mapping, _) => {
+        for triple in mapping {
+          let (_, l_cid, _) = triple
+          if wc_cids.contains(l_cid) {
+            return true
+          }
+          match self.query.column_meta(l_cid) {
+            Some(meta) =>
+              match meta.origin {
+                TableWildcard(_, tid) if tid == tref.id => return true
+                _ => ()
+              }
+            None => ()
+          }
+        }
+        return false
+      }
       _ => ()
     }
   }
@@ -785,6 +1061,17 @@ fn Planner::collect_live_cids(
           defined_after.set(cid, true)
         }
       }
+      SetOp(_, bottom_tref, mapping, _) => {
+        right_tref_ids.set(bottom_tref.id, true)
+        for pair in bottom_tref.columns {
+          let (_, cid) = pair
+          defined_after.set(cid, true)
+        }
+        for triple in mapping {
+          let (out_cid, _, _) = triple
+          defined_after.set(out_cid, true)
+        }
+      }
       _ => ()
     }
   }
@@ -797,6 +1084,24 @@ fn Planner::collect_live_cids(
         _ => ()
       }
     }
+    // Propagate `defined_after` across `SetOp`-origin wildcard-materialized columns
+    // (fixed-point bounded by column count so hand-crafted out-of-order RQ is covered too).
+    let mut changed = true
+    while changed {
+      changed = false
+      for meta in self.query.columns {
+        if !defined_after.contains(meta.id) {
+          match meta.origin {
+            SetOp(_, l_cid, r_cid) if defined_after.contains(l_cid) ||
+              defined_after.contains(r_cid) => {
+              defined_after.set(meta.id, true)
+              changed = true
+            }
+            _ => ()
+          }
+        }
+      }
+    }
   }
   let needed_all : Array[Int32] = []
   let seen : Map[Int32, Bool] = Map([])
@@ -806,12 +1111,19 @@ fn Planner::collect_live_cids(
       needed_all.push(cid)
     }
   }
-  // Prefer final/next Select order first for cleaner CTE projection lists.
+  // Prefer final/next Select order first for cleaner CTE projection lists, stopping at `SetOp`.
   for i in from_idx..<transforms.length() {
     match transforms[i] {
       Select(cids) => {
         for cid in cids {
           add_if_live(cid)
+        }
+        break
+      }
+      SetOp(_, _, mapping, _) => {
+        for triple in mapping {
+          let (_, l_cid, _) = triple
+          add_if_live(l_cid)
         }
         break
       }
@@ -927,6 +1239,11 @@ fn Planner::collect_live_cids(
       Select(cids) =>
         for cid in cids {
           add_if_live(cid)
+        }
+      SetOp(_, _, mapping, _) =>
+        for triple in mapping {
+          let (_, l_cid, _) = triple
+          add_if_live(l_cid)
         }
       _ => ()
     }
@@ -1125,6 +1442,18 @@ fn remap_transform(
         }
       }
       Aggregate(next_part, next_agg)
+    }
+    SetOp(kind, bottom_tref, mapping, sspan) => {
+      let next_map : Array[(Int32, Int32, Int32)] = []
+      for triple in mapping {
+        let (out_cid, l_cid, r_cid) = triple
+        let next_l = match remap.get(l_cid) {
+          Some(m) => m
+          None => l_cid
+        }
+        next_map.push((out_cid, next_l, r_cid))
+      }
+      SetOp(kind, bottom_tref, next_map, sspan)
     }
     other => other
   }
@@ -1416,6 +1745,13 @@ fn Planner::open_consumer_must_inline_table_decl(
           }
         }
       }
+      SetOp(_, _, mapping, _) =>
+        for triple in mapping {
+          let (_, l_cid, _) = triple
+          if extra_single_cids.contains(l_cid) {
+            return true
+          }
+        }
       _ => ()
     }
   }
@@ -1455,6 +1791,14 @@ fn Planner::table_decl_has_window_inner(
             }
           Join(_, right_tref, _, _) =>
             match self.query.table_decl(right_tref.source) {
+              Some(rhs_decl) =>
+                if self.table_decl_has_window_inner(rhs_decl, next_visited) {
+                  return true
+                }
+              None => ()
+            }
+          SetOp(_, bottom_tref, _, _) =>
+            match self.query.table_decl(bottom_tref.source) {
               Some(rhs_decl) =>
                 if self.table_decl_has_window_inner(rhs_decl, next_visited) {
                   return true
@@ -1528,6 +1872,12 @@ fn Planner::table_decl_has_trailing_untaken_sort_inner(
             stage_has_take = false
             saw_aggregate = true
           }
+          SetOp(_, _, _, _) => {
+            // `SetOp` clears sort order in PRQL and isolates any upstream `From` sort.
+            has_active_sort = false
+            stage_has_take = false
+            saw_aggregate = true
+          }
           Join(_, _, _, _) => if stage_has_take { stage_has_take = false }
           Filter(_) | Compute(_) | Select(_) =>
             if stage_has_take {
@@ -1547,6 +1897,223 @@ fn Planner::table_decl_has_trailing_untaken_sort_inner(
                 let next_visited = visited.copy()
                 next_visited.push(decl.id)
                 return self.table_decl_has_trailing_untaken_sort_inner(
+                  upstream, next_visited,
+                )
+              }
+              None => ()
+            }
+          _ => ()
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// Build a canonical lowercased table path key for external-table affinity provenance.
+fn extern_table_path_key(parts : Array[String]) -> String {
+  let sb = StringBuilder()
+  for i in 0..<parts.length() {
+    if i > 0 {
+      sb.write_char('.')
+    }
+    sb.write_string(ascii_to_lower(parts[i]))
+  }
+  sb.to_string()
+}
+
+///|
+/// Map a SQLite `CAST(... AS <ty>)` type name to SQLite's exact 5-rule type affinity.
+fn sqlite_cast_affinity(raw_ty : String, span : @syntax.Span) -> String {
+  match map_cast_type(raw_ty, Sqlite, span) {
+    Ok(sql_ty) => {
+      let upper = sql_ty.to_upper()
+      if upper.contains("INT") {
+        "INTEGER"
+      } else if upper.contains("CHAR") ||
+        upper.contains("CLOB") ||
+        upper.contains("TEXT") {
+        "TEXT"
+      } else if upper.contains("BLOB") || upper.is_empty() {
+        "NONE"
+      } else if upper.contains("REAL") ||
+        upper.contains("FLOA") ||
+        upper.contains("DOUB") {
+        "REAL"
+      } else {
+        "NUMERIC"
+      }
+    }
+    Err(_) => "NONE"
+  }
+}
+
+///|
+/// Check whether an expression contains a raw `SString` without needing a `StageState`.
+fn expr_contains_sstring_plain(expr : @rq.Expr) -> Bool {
+  match expr.kind {
+    SString(_) => true
+    Unary(_, inner) | Cast(inner, _) => expr_contains_sstring_plain(inner)
+    Binary(_, l, r) =>
+      expr_contains_sstring_plain(l) || expr_contains_sstring_plain(r)
+    BuiltinCall(_, args) | Array(args) => {
+      for a in args {
+        if expr_contains_sstring_plain(a) {
+          return true
+        }
+      }
+      false
+    }
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (c, v) = br
+        if expr_contains_sstring_plain(c) || expr_contains_sstring_plain(v) {
+          return true
+        }
+      }
+      match otherwise {
+        Some(o) => expr_contains_sstring_plain(o)
+        None => false
+      }
+    }
+    FString(parts) => {
+      for p in parts {
+        match p {
+          Expr(e, _) => if expr_contains_sstring_plain(e) { return true }
+          Literal(_) => ()
+        }
+      }
+      false
+    }
+    Range(s, e) => {
+      let s_has = match s {
+        Some(se) => expr_contains_sstring_plain(se)
+        None => false
+      }
+      let e_has = match e {
+        Some(ee) => expr_contains_sstring_plain(ee)
+        None => false
+      }
+      s_has || e_has
+    }
+    ColumnRef(_) | Literal(_) | Param(_) => false
+  }
+}
+
+///|
+/// Determine `(affinity_prov, collation_prov, has_sstring, is_mixed_affinity)` for column
+/// `col_idx` of a `RelationKind::Literal`.
+/// `is_mixed_affinity` is `true` when `rows.length() > 1` and the rows do not all share
+/// a provably identical SQLite affinity (e.g. a plain `INTEGER` literal mixed with
+/// `CAST(... AS REAL)` or an opaque `SString`), requiring `+(expr)` on every row when
+/// materialized as a SQLite CTE.
+fn literal_col_info(
+  rows : Array[Array[@rq.Expr]],
+  col_idx : Int32,
+) -> (SqliteAffinityProv, SqliteCollationProv, Bool, Bool) {
+  let mut has_sstring = false
+  let mut first_aff : SqliteAffinityProv? = None
+  let mut is_mixed = false
+  for row in rows {
+    if col_idx < row.length() {
+      let e = row[col_idx]
+      if expr_contains_sstring_plain(e) {
+        has_sstring = true
+      }
+      let row_aff : SqliteAffinityProv = match e.kind {
+        Cast(_, ty) => {
+          let aff = sqlite_cast_affinity(ty, e.span)
+          if aff == "NONE" {
+            KnownNone
+          } else {
+            KnownCast(aff)
+          }
+        }
+        Binary(DivInt, _, _) => KnownCast("INTEGER")
+        SString(_) => Unknown
+        _ => KnownNone
+      }
+      match first_aff {
+        None => first_aff = Some(row_aff)
+        Some(prev) =>
+          if !sqlite_affinities_provably_same(prev, row_aff) {
+            is_mixed = true
+          }
+      }
+    }
+  }
+  let coll : SqliteCollationProv = if has_sstring {
+    OpaqueSString
+  } else {
+    NoCollation
+  }
+  if rows.length() <= 1 {
+    let aff : SqliteAffinityProv = match first_aff {
+      Some(a) => a
+      None => KnownNone
+    }
+    (aff, coll, has_sstring, false)
+  } else if is_mixed {
+    (Unknown, coll, has_sstring, true)
+  } else {
+    let aff : SqliteAffinityProv = match first_aff {
+      Some(a) => a
+      None => KnownNone
+    }
+    (aff, coll, has_sstring, false)
+  }
+}
+
+///|
+/// Check whether a `Pipeline` `TableDecl` exposes an open wildcard AND contains (or wraps via
+/// `From`) an open-wildcard `SetOp` (cycle-safe).
+fn Planner::table_decl_is_open_setop(
+  self : Planner,
+  decl : @rq.TableDecl,
+) -> Bool {
+  self.table_decl_is_open_setop_inner(decl, [])
+}
+
+///|
+fn Planner::table_decl_is_open_setop_inner(
+  self : Planner,
+  decl : @rq.TableDecl,
+  visited : Array[Int32],
+) -> Bool {
+  if visited.contains(decl.id) {
+    return false
+  }
+  let mut has_wc = false
+  for col in decl.relation.columns {
+    match col {
+      Wildcard => {
+        has_wc = true
+        break
+      }
+      Single(_) => ()
+    }
+  }
+  if !has_wc {
+    return false
+  }
+  match decl.relation.kind {
+    Pipeline(trs) => {
+      for tr in trs {
+        match tr {
+          SetOp(_, _, _, _) => return true
+          _ => ()
+        }
+      }
+      if !trs.is_empty() {
+        match trs[0] {
+          From(inner_tref) =>
+            match self.query.table_decl(inner_tref.source) {
+              Some(upstream) => {
+                let next_visited = visited.copy()
+                next_visited.push(decl.id)
+                return self.table_decl_is_open_setop_inner(
                   upstream, next_visited,
                 )
               }
@@ -1605,6 +2172,103 @@ fn Planner::materialize_table_decl(
           return Err(e)
         }
       }
+      let path_key = extern_table_path_key(parts)
+      let mut has_wc = false
+      for col in decl.relation.columns {
+        match col {
+          Wildcard => {
+            has_wc = true
+            break
+          }
+          Single(_) => ()
+        }
+      }
+      let items : Array[SqlSelectItem] = []
+      let pos_cols : Array[CtePosCol?] = []
+      if has_wc || decl.relation.columns.is_empty() {
+        items.push(Wildcard)
+        for col in decl.relation.columns {
+          match col {
+            Wildcard => pos_cols.push(None)
+            Single(Some(cname)) if !cname.is_empty() =>
+              pos_cols.push(
+                Some({
+                  phys_name: cname,
+                  projected_with_wildcard_same_name: false,
+                  lost_affinity: false,
+                  affinity_prov: ExternCol(path_key, ascii_to_lower(cname)),
+                  collation_prov: HasCollation,
+                }),
+              )
+            Single(_) => {
+              let _ = self.active_table_decls.pop()
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "external table column cannot have an empty/anonymous name",
+                  decl.relation.span,
+                ),
+              )
+            }
+          }
+        }
+        if pos_cols.is_empty() {
+          pos_cols.push(None)
+        }
+      } else {
+        let reserved = self.collect_reserved_internal_names()
+        let used_names : Map[String, Bool] = Map([])
+        for col in decl.relation.columns {
+          match col {
+            Single(Some(cname)) if !cname.is_empty() => {
+              let q_src = match quote_ident(cname, decl.relation.span) {
+                Ok(q) => q
+                Err(e) => {
+                  let _ = self.active_table_decls.pop()
+                  return Err(e)
+                }
+              }
+              let phys_name = if !used_names.contains(ascii_to_lower(cname)) {
+                used_names.set(ascii_to_lower(cname), true)
+                cname
+              } else {
+                self.alloc_internal_col_name(used_names, reserved)
+              }
+              let q_out = match quote_ident(phys_name, decl.relation.span) {
+                Ok(q) => q
+                Err(e) => {
+                  let _ = self.active_table_decls.pop()
+                  return Err(e)
+                }
+              }
+              if phys_name == cname {
+                items.push(Expr(q_src, None))
+              } else {
+                items.push(Expr(q_src, Some(q_out)))
+              }
+              pos_cols.push(
+                Some({
+                  phys_name,
+                  projected_with_wildcard_same_name: false,
+                  lost_affinity: false,
+                  affinity_prov: ExternCol(path_key, ascii_to_lower(cname)),
+                  collation_prov: HasCollation,
+                }),
+              )
+            }
+            _ => {
+              let _ = self.active_table_decls.pop()
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "closed external table column must have a non-empty name",
+                  decl.relation.span,
+                ),
+              )
+            }
+          }
+        }
+      }
       let cte_name = match self.alloc_cte_name(span) {
         Ok(n) => n
         Err(e) => {
@@ -1615,7 +2279,7 @@ fn Planner::materialize_table_decl(
       self.ctes.push({
         name: cte_name,
         body: Select({
-          items: [Wildcard],
+          items,
           from: Some(from_sql),
           joins: [],
           wheres: [],
@@ -1626,11 +2290,11 @@ fn Planner::materialize_table_decl(
         }),
         materialized: false,
       })
-      Ok({ cte_name, pos_cols: [None], })
+      Ok({ cte_name, pos_cols, unmat_sstring: NoUnmatSString, })
     }
     Literal(col_names, rows) => {
       let body = match
-        self.build_literal_union_all(col_names, rows, decl.relation.span) {
+        self.build_literal_union_all(col_names, rows, true, decl.relation.span) {
         Ok(b) => b
         Err(e) => {
           let _ = self.active_table_decls.pop()
@@ -1646,12 +2310,32 @@ fn Planner::materialize_table_decl(
       }
       self.ctes.push({ name: cte_name, body, materialized: false, })
       let pos_cols : Array[CtePosCol?] = []
-      for cname in col_names {
+      let mut any_sstring = false
+      for i in 0..<col_names.length() {
+        let cname = col_names[i]
+        let (aff, coll, col_has_ss, is_mixed) = literal_col_info(rows, i)
+        if col_has_ss {
+          any_sstring = true
+        }
         pos_cols.push(
-          Some({ phys_name: cname, projected_with_wildcard_same_name: false, }),
+          Some({
+            phys_name: cname,
+            projected_with_wildcard_same_name: false,
+            lost_affinity: self.dialect == Sqlite && is_mixed,
+            affinity_prov: aff,
+            collation_prov: coll,
+          }),
         )
       }
-      Ok({ cte_name, pos_cols, })
+      Ok({
+        cte_name,
+        pos_cols,
+        unmat_sstring: if any_sstring {
+          FlattenableUnmatSString
+        } else {
+          NoUnmatSString
+        },
+      })
     }
     SString(parts) => {
       let body = match self.build_sstring_body(parts, decl.relation.span) {
@@ -1668,8 +2352,11 @@ fn Planner::materialize_table_decl(
           return Err(e)
         }
       }
+      // Keep `materialized: false` here so ordinary consumers (e.g. `from raw | take 1`)
+      // do not force full materialization; record `FlattenableUnmatSString` so consumers
+      // with multi-ref, `JOIN`, or set operations materialize branch-locally.
       self.ctes.push({ name: cte_name, body, materialized: false, })
-      Ok({ cte_name, pos_cols: [None], })
+      Ok({ cte_name, pos_cols: [None], unmat_sstring: FlattenableUnmatSString, })
     }
     Pipeline(inner_trs) =>
       match
@@ -1679,7 +2366,7 @@ fn Planner::materialize_table_decl(
           true,
           force_alias_extra_singles,
         ) {
-        Ok((body, pos_cols, needs_mat)) => {
+        Ok((body, pos_cols, needs_mat, unmat_ss)) => {
           let cte_name = match self.alloc_cte_name(span) {
             Ok(n) => n
             Err(e) => {
@@ -1688,7 +2375,15 @@ fn Planner::materialize_table_decl(
             }
           }
           self.ctes.push({ name: cte_name, body, materialized: needs_mat, })
-          Ok({ cte_name, pos_cols, })
+          Ok({
+            cte_name,
+            pos_cols,
+            unmat_sstring: if needs_mat {
+              NoUnmatSString
+            } else {
+              unmat_ss
+            },
+          })
         }
         Err(e) => Err(e)
       }
@@ -1767,7 +2462,7 @@ fn is_passthrough_sstring_pipeline(
 
 ///|
 /// Core Anchor CTE planner for a `RelationKind::Pipeline(transforms)`.
-/// Returns `(body, positional_cte_columns, sqlite_needs_materialized)` where
+/// Returns `(body, positional_cte_columns, sqlite_needs_materialized, unmat_sstring)` where
 /// `positional_cte_columns` is populated when `is_cte == true` to support positional
 /// `TableDecl` column mapping in outer queries.
 fn Planner::plan_pipeline(
@@ -1776,7 +2471,7 @@ fn Planner::plan_pipeline(
   span : @syntax.Span,
   is_cte : Bool,
   force_alias_extra_singles : Bool,
-) -> Result[(SqlBody, Array[CtePosCol?], Bool), SqlError] {
+) -> Result[(SqlBody, Array[CtePosCol?], Bool, UnmatSStringKind), SqlError] {
   match self.validate_pipeline(raw_transforms, span) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -1784,10 +2479,12 @@ fn Planner::plan_pipeline(
   // Iteratively inline `From(tref)` pointing to a `Pipeline` `TableDecl` when:
   // 1. `decl` has an unconsumed trailing `Sort` (preserving sort order in both SQLite and ANSI SQL
   //    whether the consumer is closed or open), OR
-  // 2. the consumer is open on `tref`'s wildcard and materializing the CTE would cause shadowing or `_expr_N` leakage.
+  // 2. the consumer is open on `tref`'s wildcard and materializing the CTE would cause shadowing or `_expr_N` leakage, OR
+  // 3. on SQLite top-level, `decl` is an open-wildcard `SetOp` (so `let u = (from a | append b) | from u` emits zero-CTE top-level UNION ALL).
   let mut transforms = raw_transforms
   let inlined_tref_map : Map[Int32, Int32] = Map([])
   let inlined_remapped_cids : Map[Int32, Bool] = Map([])
+  let inlined_setop_trefs : Map[Int32, Array[Int32]] = Map([])
   let inlined_decls : Array[Int32] = []
   let mut inline_steps : Int32 = 0
   while true {
@@ -1806,10 +2503,14 @@ fn Planner::plan_pipeline(
       table_decl_has_wildcard_and_singles(decl)
     let must_inline_for_window = table_decl_has_wildcard_and_singles(decl) &&
       self.table_decl_has_window(decl)
+    let must_inline_for_open_setop = !is_cte &&
+      self.dialect == Sqlite &&
+      self.table_decl_is_open_setop(decl)
     if must_inline_for_sort ||
       must_inline_for_open ||
       must_inline_for_closed_wc ||
-      must_inline_for_window {
+      must_inline_for_window ||
+      must_inline_for_open_setop {
       guard decl.relation.kind is Pipeline(inner_trs) else { break }
       if inlined_decls.contains(decl.id) ||
         self.active_table_decls.contains(decl.id) {
@@ -1874,6 +2575,11 @@ fn Planner::plan_pipeline(
                       Some(prev) if prev == inner_tref_id => ()
                       Some(_) => multi_wc_targets = true
                     }
+                  SetOp(_, _, _) if self.is_wildcard_cid(inner_cid) =>
+                    match inlined_setop_trefs.get(inner_cid) {
+                      Some(arr) => arr.push(tref.id)
+                      None => inlined_setop_trefs.set(inner_cid, [tref.id])
+                    }
                   _ => ()
                 }
               None => ()
@@ -1923,16 +2629,17 @@ fn Planner::plan_pipeline(
           self.build_literal_union_all(
             col_names,
             rows,
+            false,
             initial_decl.relation.span,
           ) {
-          Ok(body) => return Ok((body, [], false))
+          Ok(body) => return Ok((body, [], false, NoUnmatSString))
           Err(e) => return Err(e)
         }
       SString(parts) if is_passthrough_sstring_pipeline(
           initial_tref, transforms,
         ) =>
         match self.build_sstring_body(parts, initial_decl.relation.span) {
-          Ok(body) => return Ok((body, [], false))
+          Ok(body) => return Ok((body, [], false, FlattenableUnmatSString))
           Err(e) => return Err(e)
         }
       _ => ()
@@ -1945,7 +2652,7 @@ fn Planner::plan_pipeline(
   let stage = match
     self.init_stage_from_tref(
       initial_tref, initial_decl, consumer_is_closed, inlined_tref_map, inlined_remapped_cids,
-      span,
+      inlined_setop_trefs, span,
     ) {
     Ok(s) => s
     Err(e) => return Err(e)
@@ -1954,6 +2661,7 @@ fn Planner::plan_pipeline(
   let mut cur = stage
   let pending_agg_computes : Array[@rq.Compute] = []
   let mut pending_agg_start_idx : Int32 = -1
+  let mut pending_pre_setop_select : Array[Int32]? = None
   let ensure_no_pending_agg = fn(sp : @syntax.Span) -> Result[Unit, SqlError] {
     if !pending_agg_computes.is_empty() {
       return Err(
@@ -1971,6 +2679,13 @@ fn Planner::plan_pipeline(
     let tr = transforms[i]
     match tr {
       Compute(comp) => {
+        if self.dialect == Sqlite {
+          match
+            self.check_sqlite_lost_affinity_expr(cur, comp.expr, comp.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
         if comp.is_aggregation {
           if comp.window is Some(_) {
             return Err(
@@ -2200,6 +2915,12 @@ fn Planner::plan_pipeline(
         match ensure_no_pending_agg(pred.span) {
           Ok(_) => ()
           Err(e) => return Err(e)
+        }
+        if self.dialect == Sqlite {
+          match self.check_sqlite_lost_affinity_expr(cur, pred, pred.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
         }
         let open_after = self.stage_has_live_wildcard_before(
           transforms,
@@ -2466,6 +3187,33 @@ fn Planner::plan_pipeline(
           for cs in take.sort {
             over_cids.push(cs.column)
           }
+          let carried_sort = cur.order_by.copy()
+          let after_live_cids = self.collect_live_cids(
+            transforms,
+            i + 1,
+            carried_sort,
+          )
+          // Pin an unmaterialized SQLite `SString` source BEFORE building `over_ctx`
+          // when `after_live_cids` + `over_cids` reference any source column multiple times
+          // (or via weighted multi-eval builtins), so `ROW_NUMBER() OVER (...)` and projected
+          // columns both read from the materialized barrier.
+          let ptake_combined_cids : Array[Int32] = []
+          for cid in after_live_cids {
+            ptake_combined_cids.push(cid)
+          }
+          for cid in over_cids {
+            ptake_combined_cids.push(cid)
+          }
+          cur = match
+            self.maybe_pin_unmat_sstring_source(
+              cur,
+              ptake_combined_cids,
+              cur.has_take,
+              span,
+            ) {
+            Ok(s) => s
+            Err(e) => return Err(e)
+          }
           let over_ctx = self.build_stage_expr_ctx(
             cur,
             over_cids,
@@ -2485,12 +3233,6 @@ fn Planner::plan_pipeline(
             Err(e) => return Err(e)
           }
           let rn_sql = "ROW_NUMBER() " + over_sql
-          let carried_sort = cur.order_by.copy()
-          let after_live_cids = self.collect_live_cids(
-            transforms,
-            i + 1,
-            carried_sort,
-          )
           let rank_cid = self.alloc_synth_cid()
           let cte_name = match self.alloc_cte_name(span) {
             Ok(n) => n
@@ -2557,6 +3299,9 @@ fn Planner::plan_pipeline(
                   table_qualifier: q_cte,
                   skip_when_wildcard_selected: false,
                   owner_tref_id: None,
+                  lost_affinity: pcol.lost_affinity,
+                  affinity_prov: pcol.affinity_prov,
+                  collation_prov: pcol.collation_prov,
                 })
               None =>
                 return Err(
@@ -2573,7 +3318,17 @@ fn Planner::plan_pipeline(
             table_qualifier: q_cte,
             skip_when_wildcard_selected: false,
             owner_tref_id: None,
+            lost_affinity: false,
+            affinity_prov: KnownNone,
+            collation_prov: NoCollation,
           })
+          let ptake_unmat_ss : UnmatSStringKind = if cur.unmat_sstring_source !=
+            NoUnmatSString ||
+            stage_projects_sstring(cur, ptake_combined_cids, span) {
+            CoroutineUnmatSString
+          } else {
+            NoUnmatSString
+          }
           let next_stage = StageState::new_from_cte(
             cte_name,
             q_cte,
@@ -2584,6 +3339,8 @@ fn Planner::plan_pipeline(
             Map([]),
             Map([]),
             carried_sort,
+            inlined_setop_trefs=cur.inlined_setop_trefs,
+            unmat_sstring_source=ptake_unmat_ss,
           )
           next_stage.wheres.push(
             build_partition_take_pred(rank_cid, part_range, self.dialect, span),
@@ -2677,10 +3434,39 @@ fn Planner::plan_pipeline(
           Ok(_) => ()
           Err(e) => return Err(e)
         }
+        if i + 1 < last_idx {
+          match transforms[i + 1] {
+            SetOp(_, _, _, _) => {
+              // Fuse pre-`SetOp` shape-preserving `Select` directly into `apply_setop_transform`
+              // so zero-CTE top-level `append` never spends a CTE budget on a shape marker.
+              pending_pre_setop_select = Some(mid_cids)
+              continue
+            }
+            _ => ()
+          }
+        }
         // Intermediate non-final `Select` splits a CTE boundary.
         cur = match
           self.split_intermediate_select(cur, mid_cids, transforms, i, span) {
           Ok(next) => next
+          Err(e) => return Err(e)
+        }
+      }
+      SetOp(kind, bottom_tref, mapping, sspan) => {
+        match ensure_no_pending_agg(sspan) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        let pre_sel = pending_pre_setop_select
+        pending_pre_setop_select = None
+        match
+          self.apply_setop_transform(
+            cur, kind, bottom_tref, mapping, pre_sel, transforms, i, last_idx, is_cte,
+            sspan,
+          ) {
+          Ok(Done(body, pos_cols, needs_mat, has_unmat_ss)) =>
+            return Ok((body, pos_cols, needs_mat, has_unmat_ss))
+          Ok(Continue(next)) => cur = next
           Err(e) => return Err(e)
         }
       }
@@ -2816,6 +3602,9 @@ fn Planner::plan_pipeline(
             table_qualifier: q_cte,
             skip_when_wildcard_selected: false,
             owner_tref_id: None,
+            lost_affinity: pcol.lost_affinity,
+            affinity_prov: pcol.affinity_prov,
+            collation_prov: pcol.collation_prov,
           })
         None =>
           return Err(
@@ -2832,6 +3621,9 @@ fn Planner::plan_pipeline(
     } else {
       []
     }
+    let inner_unmat_ss = classify_stage_cte_unmat_sstring(
+      cur, inner_cids, false, span,
+    )
     let outer_stage = StageState::new_from_cte(
       cte_name,
       q_cte,
@@ -2842,6 +3634,7 @@ fn Planner::plan_pipeline(
       Map([]),
       Map([]),
       outer_order,
+      unmat_sstring_source=inner_unmat_ss,
     )
     let (outer_sel, outer_pos_cols, _) = match
       self.render_stage_select(
@@ -2857,7 +3650,10 @@ fn Planner::plan_pipeline(
       Ok(triple) => triple
       Err(e) => return Err(e)
     }
-    return Ok((Select(outer_sel), outer_pos_cols, false))
+    let outer_unmat_ss = classify_stage_cte_unmat_sstring(
+      outer_stage, final_cids, false, span,
+    )
+    return Ok((Select(outer_sel), outer_pos_cols, false, outer_unmat_ss))
   }
   let (sel, pos_cols, _) = match
     self.render_stage_select(
@@ -2878,7 +3674,10 @@ fn Planner::plan_pipeline(
   } else {
     false
   }
-  Ok((Select(sel), pos_cols, needs_mat))
+  let unmat_ss = classify_stage_cte_unmat_sstring(
+    cur, final_cids, needs_mat, span,
+  )
+  Ok((Select(sel), pos_cols, needs_mat, unmat_ss))
 }
 
 ///|
@@ -2909,6 +3708,7 @@ fn Planner::init_stage_from_tref(
   consumer_is_closed : Bool,
   inlined_tref_map : Map[Int32, Int32],
   inlined_remapped_cids : Map[Int32, Bool],
+  inlined_setop_trefs : Map[Int32, Array[Int32]],
   span : @syntax.Span,
 ) -> Result[StageState, SqlError] {
   let source_cols : Map[Int32, SourceColInfo] = Map([])
@@ -2929,6 +3729,7 @@ fn Planner::init_stage_from_tref(
         Ok(q) => q
         Err(e) => return Err(e)
       }
+      let path_key = extern_table_path_key(parts)
       let last_seg = parts[parts.length() - 1]
       let preferred_raw = match tref.name {
         Some(n) if !n.is_empty() => n
@@ -2954,6 +3755,9 @@ fn Planner::init_stage_from_tref(
               table_qualifier: q_alias,
               skip_when_wildcard_selected: false,
               owner_tref_id: Some(tref.id),
+              lost_affinity: false,
+              affinity_prov: ExternCol(path_key, ascii_to_lower(col_name)),
+              collation_prov: HasCollation,
             })
           (Single(None), _) =>
             return Err(
@@ -2972,6 +3776,9 @@ fn Planner::init_stage_from_tref(
         active_tref_quals,
         inlined_tref_map,
         inlined_remapped_cids,
+        setop_wc_owners: Map([]),
+        inlined_setop_trefs,
+        unmat_sstring_source: NoUnmatSString,
         source_cols,
         wildcard_cids,
         stage_computes: Map([]),
@@ -3024,6 +3831,9 @@ fn Planner::init_stage_from_tref(
                 table_qualifier: q_cte,
                 skip_when_wildcard_selected: pcol.projected_with_wildcard_same_name,
                 owner_tref_id: Some(tref.id),
+                lost_affinity: pcol.lost_affinity,
+                affinity_prov: pcol.affinity_prov,
+                collation_prov: pcol.collation_prov,
               })
             (Single(Some(cname)), None) =>
               source_cols.set(cid, {
@@ -3031,6 +3841,9 @@ fn Planner::init_stage_from_tref(
                 table_qualifier: q_cte,
                 skip_when_wildcard_selected: false,
                 owner_tref_id: Some(tref.id),
+                lost_affinity: false,
+                affinity_prov: Unknown,
+                collation_prov: HasCollation,
               })
             (Single(None), None) =>
               return Err(
@@ -3051,6 +3864,9 @@ fn Planner::init_stage_from_tref(
                 table_qualifier: q_cte,
                 skip_when_wildcard_selected: false,
                 owner_tref_id: Some(tref.id),
+                lost_affinity: false,
+                affinity_prov: self.decl_wildcard_col_affinity(decl, cname),
+                collation_prov: HasCollation,
               })
             Single(None) =>
               return Err(
@@ -3070,6 +3886,9 @@ fn Planner::init_stage_from_tref(
         active_tref_quals,
         inlined_tref_map,
         inlined_remapped_cids,
+        setop_wc_owners: Map([]),
+        inlined_setop_trefs,
+        unmat_sstring_source: mat.unmat_sstring,
         source_cols,
         wildcard_cids,
         stage_computes: Map([]),
@@ -3149,6 +3968,14 @@ fn Planner::apply_join_transform(
       Err(e) => return Err(e)
     }
   }
+  if self.dialect == Sqlite &&
+    cur.unmat_sstring_source != NoUnmatSString &&
+    cur.joins.is_empty() {
+    cur = match self.pin_unmat_sstring_source(cur, jspan) {
+      Ok(next) => next
+      Err(e) => return Err(e)
+    }
+  }
   // Right-side `TableDecl` resolution & materialization (B3b, B3c, B3d)
   let right_decl = match self.require_table_decl(right_tref.source, jspan) {
     Ok(d) => d
@@ -3169,6 +3996,7 @@ fn Planner::apply_join_transform(
         Ok(q) => q
         Err(e) => return Err(e)
       }
+      let path_key = extern_table_path_key(parts)
       let last_seg = parts[parts.length() - 1]
       let preferred_raw = match right_tref.name {
         Some(n) if !n.is_empty() => n
@@ -3198,6 +4026,9 @@ fn Planner::apply_join_transform(
               table_qualifier: q_alias,
               skip_when_wildcard_selected: false,
               owner_tref_id: Some(right_tref.id),
+              lost_affinity: false,
+              affinity_prov: ExternCol(path_key, ascii_to_lower(col_name)),
+              collation_prov: HasCollation,
             })
           (Single(None), _) =>
             return Err(
@@ -3260,20 +4091,54 @@ fn Planner::apply_join_transform(
         Ok(m) => m
         Err(e) => return Err(e)
       }
-      let q_cte = match quote_ident(mat.cte_name, jspan) {
+      let mut join_cte_name = mat.cte_name
+      if self.dialect == Sqlite && mat.unmat_sstring != NoUnmatSString {
+        // Pin a branch-local `AS MATERIALIZED` barrier for the joined `SString` CTE
+        // (including live-window coroutine CTEs whose coroutine SQLite would restart
+        // per outer row in nested-loop joins) without mutating the shared `TableDecl` cache.
+        let q_orig = match quote_ident(mat.cte_name, jspan) {
+          Ok(q) => q
+          Err(e) => return Err(e)
+        }
+        let r_mat_cte = match self.alloc_cte_name(jspan) {
+          Ok(n) => n
+          Err(e) => return Err(e)
+        }
+        self.ctes.push({
+          name: r_mat_cte,
+          body: Select({
+            items: [Wildcard],
+            from: Some(q_orig),
+            joins: [],
+            wheres: [],
+            group_by: [],
+            havings: [],
+            order_by: [],
+            limit: None,
+          }),
+          materialized: true,
+        })
+        join_cte_name = r_mat_cte
+      } else if mat.unmat_sstring != NoUnmatSString {
+        cur.unmat_sstring_source = merge_unmat_sstring(
+          cur.unmat_sstring_source,
+          mat.unmat_sstring,
+        )
+      }
+      let q_cte = match quote_ident(join_cte_name, jspan) {
         Ok(q) => q
         Err(e) => return Err(e)
       }
       let preferred_raw = match right_tref.name {
         Some(n) if !n.is_empty() => n
-        _ => mat.cte_name
+        _ => join_cte_name
       }
       let (raw_alias, q_alias) = match
         alloc_stage_alias(cur.used_stage_aliases, preferred_raw, jspan) {
         Ok(pair) => pair
         Err(e) => return Err(e)
       }
-      let table_sql = if raw_alias == mat.cte_name {
+      let table_sql = if raw_alias == join_cte_name {
         q_cte
       } else {
         q_cte + " AS " + q_alias
@@ -3300,6 +4165,9 @@ fn Planner::apply_join_transform(
                 table_qualifier: q_alias,
                 skip_when_wildcard_selected: pcol.projected_with_wildcard_same_name,
                 owner_tref_id: Some(right_tref.id),
+                lost_affinity: pcol.lost_affinity,
+                affinity_prov: pcol.affinity_prov,
+                collation_prov: pcol.collation_prov,
               })
             (Single(Some(cname)), None) =>
               cur.source_cols.set(cid, {
@@ -3307,6 +4175,9 @@ fn Planner::apply_join_transform(
                 table_qualifier: q_alias,
                 skip_when_wildcard_selected: false,
                 owner_tref_id: Some(right_tref.id),
+                lost_affinity: false,
+                affinity_prov: Unknown,
+                collation_prov: HasCollation,
               })
             (Single(None), None) =>
               return Err(
@@ -3326,6 +4197,11 @@ fn Planner::apply_join_transform(
                 table_qualifier: q_alias,
                 skip_when_wildcard_selected: false,
                 owner_tref_id: Some(right_tref.id),
+                lost_affinity: false,
+                affinity_prov: self.decl_wildcard_col_affinity(
+                  right_decl, cname,
+                ),
+                collation_prov: HasCollation,
               })
             Single(None) =>
               return Err(
@@ -3342,6 +4218,12 @@ fn Planner::apply_join_transform(
     }
   }
   let _ = right_qual
+  if self.dialect == Sqlite {
+    match self.check_sqlite_lost_affinity_expr(cur, cond, jspan) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
   // Render `ON` condition with full table qualification and aggregates disallowed (B6).
   let cond_cids : Array[Int32] = []
   let cond_seen : Map[Int32, Bool] = Map([])
@@ -3460,6 +4342,51 @@ fn window_compute_depends_on_window(
     None => ()
   }
   false
+}
+
+///|
+/// Return `true` when `stage` projects at least one live window function on `proj_cids`,
+/// which SQLite executes as a coroutine (never flattened in a single scan, though restarted
+/// per outer row if scanned inside a `JOIN` nested loop).
+fn stage_cte_has_live_window(
+  stage : StageState,
+  proj_cids : Array[Int32],
+) -> Bool {
+  if stage.window_computes.is_empty() {
+    return false
+  }
+  for cid in proj_cids {
+    if depends_on_window(stage, cid) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Classify the unmaterialized `SString` state exposed by a CTE emitted from `stage`
+/// projecting `proj_cids` with `was_mat` (`AS MATERIALIZED`).
+fn classify_stage_cte_unmat_sstring(
+  stage : StageState,
+  proj_cids : Array[Int32],
+  was_mat : Bool,
+  span : @syntax.Span,
+) -> UnmatSStringKind {
+  if was_mat {
+    return NoUnmatSString
+  }
+  let own_ss = stage_projects_sstring(stage, proj_cids, span)
+  if !own_ss && stage.unmat_sstring_source == NoUnmatSString {
+    return NoUnmatSString
+  }
+  if stage_cte_has_live_window(stage, proj_cids) {
+    return CoroutineUnmatSString
+  }
+  if own_ss || stage.unmat_sstring_source == FlattenableUnmatSString {
+    FlattenableUnmatSString
+  } else {
+    CoroutineUnmatSString
+  }
 }
 
 ///|
@@ -3997,8 +4924,94 @@ fn Planner::stage_needs_global_agg_wrapper(
 }
 
 ///|
+/// Cycle-safe check whether `cid` (a `TableColumn` or `SetOp`-origin materialized column)
+/// belongs to the wildcard lineage rooted at `wc_cid` (`TableWildcard` or `SetOp` wildcard).
+fn Planner::cid_matches_setop_wildcard(
+  self : Planner,
+  stage : StageState,
+  cid : Int32,
+  wc_cid : Int32,
+) -> Bool {
+  self.cid_matches_setop_wildcard_inner(stage, cid, wc_cid, Map([]))
+}
+
+///|
+fn Planner::cid_matches_setop_wildcard_inner(
+  self : Planner,
+  stage : StageState,
+  cid : Int32,
+  wc_cid : Int32,
+  visited : Map[Int32, Bool],
+) -> Bool {
+  if visited.contains(cid) {
+    return false
+  }
+  match (self.query.column_meta(cid), self.query.column_meta(wc_cid)) {
+    (Some(cmeta), Some(wmeta)) =>
+      match (cmeta.origin, wmeta.origin) {
+        (TableColumn(_, tid1, _), TableWildcard(_, tid2)) =>
+          tid1 == tid2 ||
+          resolve_inlined_tref_id(tid1, stage.inlined_tref_map) ==
+          resolve_inlined_tref_id(tid2, stage.inlined_tref_map)
+        (TableColumn(_, tid1, _), SetOp(_, _, _)) => {
+          let resolved_tid1 = resolve_inlined_tref_id(
+            tid1,
+            stage.inlined_tref_map,
+          )
+          match stage.inlined_setop_trefs.get(wc_cid) {
+            Some(outer_tids) => {
+              let mut matched = false
+              for otid in outer_tids {
+                if tid1 == otid ||
+                  resolved_tid1 ==
+                  resolve_inlined_tref_id(otid, stage.inlined_tref_map) {
+                  matched = true
+                  break
+                }
+              }
+              matched
+            }
+            None => false
+          }
+        }
+        (SetOp(k1, l1, r1), SetOp(k2, l2, r2)) =>
+          if k1 != k2 {
+            false
+          } else {
+            visited.set(cid, true)
+            let ok = self.cid_matches_setop_wildcard_inner(
+                stage, l1, l2, visited,
+              ) &&
+              self.cid_matches_setop_wildcard_inner(stage, r1, r2, visited)
+            visited.remove(cid)
+            ok
+          }
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Resolve affinity provenance for a wildcard-materialized column `col_name` on `decl`.
+fn Planner::decl_wildcard_col_affinity(
+  self : Planner,
+  decl : @rq.TableDecl,
+  col_name : String,
+) -> SqliteAffinityProv {
+  let _ = self
+  match decl.relation.kind {
+    ExternRef(parts) =>
+      ExternCol(extern_table_path_key(parts), ascii_to_lower(col_name))
+    Literal(_, _) => KnownNone
+    _ => Unknown
+  }
+}
+
+///|
 /// Resolve a `cid` into a `SourceColInfo` if it comes from `stage`'s `FROM`/`JOIN` sources
-/// (including wildcard-origin columns belonging to `stage.active_tref_quals` via `inlined_tref_map`).
+/// (including wildcard-origin columns belonging to `stage.active_tref_quals` via `inlined_tref_map`
+/// and post-`SetOp` wildcard-materialized columns belonging to `stage.setop_wc_owners`).
 fn Planner::lookup_stage_source_col(
   self : Planner,
   stage : StageState,
@@ -4010,22 +5023,57 @@ fn Planner::lookup_stage_source_col(
       match self.query.column_meta(cid) {
         Some(meta) =>
           match meta.origin {
-            TableColumn(_, tref_id, col_name) if !col_name.is_empty() => {
+            TableColumn(table_id, tref_id, col_name) if !col_name.is_empty() => {
               let resolved_tid = resolve_inlined_tref_id(
                 tref_id,
                 stage.inlined_tref_map,
               )
               match stage.active_tref_quals.get(resolved_tid) {
-                Some(qual) =>
+                Some(qual) => {
+                  let aff : SqliteAffinityProv = match
+                    self.query.table_decl(table_id) {
+                    Some(decl) =>
+                      self.decl_wildcard_col_affinity(decl, col_name)
+                    None => Unknown
+                  }
                   Some({
                     phys_name: col_name,
                     table_qualifier: qual,
                     skip_when_wildcard_selected: false,
                     owner_tref_id: Some(resolved_tid),
+                    lost_affinity: false,
+                    affinity_prov: aff,
+                    collation_prov: HasCollation,
                   })
+                }
                 None => None
               }
             }
+            SetOp(_, _, _) =>
+              match meta.name {
+                Some(col_name) if !col_name.is_empty() &&
+                  !stage.setop_wc_owners.is_empty() => {
+                  for wc_cid, synth_tid in stage.setop_wc_owners {
+                    if self.cid_matches_setop_wildcard(stage, cid, wc_cid) {
+                      match stage.active_tref_quals.get(synth_tid) {
+                        Some(qual) =>
+                          return Some({
+                            phys_name: col_name,
+                            table_qualifier: qual,
+                            skip_when_wildcard_selected: false,
+                            owner_tref_id: Some(synth_tid),
+                            lost_affinity: false,
+                            affinity_prov: Unknown,
+                            collation_prov: HasCollation,
+                          })
+                        None => ()
+                      }
+                    }
+                  }
+                  None
+                }
+                _ => None
+              }
             _ => None
           }
         None => None
@@ -4075,7 +5123,8 @@ fn Planner::build_stage_expr_ctx(
     }
   }
   // Also scan `query.columns` for any TableColumn belonging to `active_tref_quals`
-  // (resolved through `inlined_tref_map`) so deeply nested inlined expressions find their source columns.
+  // (resolved through `inlined_tref_map`) and any `SetOp`-origin column owned by `setop_wc_owners`
+  // so deeply nested inlined expressions find their source columns.
   if !stage.active_tref_quals.is_empty() {
     for meta in self.query.columns {
       if !bindings.contains(meta.id) {
@@ -4090,6 +5139,22 @@ fn Planner::build_stage_expr_ctx(
               None => ()
             }
           }
+          SetOp(_, _, _) if !stage.setop_wc_owners.is_empty() =>
+            match meta.name {
+              Some(col_name) if !col_name.is_empty() =>
+                for wc_cid, synth_tid in stage.setop_wc_owners {
+                  if self.cid_matches_setop_wildcard(stage, meta.id, wc_cid) {
+                    match stage.active_tref_quals.get(synth_tid) {
+                      Some(qual) => {
+                        bindings.set(meta.id, Source(col_name, qual))
+                        break
+                      }
+                      None => ()
+                    }
+                  }
+                }
+              _ => ()
+            }
           _ => ()
         }
       }
@@ -4501,10 +5566,11 @@ fn Planner::split_stage_into_cte(
       Ok(triple) => triple
       Err(e) => return Err(e)
     }
+    let was_mat = self.cte_needs_sqlite_materialized(stage, [wc_cid], span)
     self.ctes.push({
       name: cte_name,
       body: Select(cte_select),
-      materialized: self.cte_needs_sqlite_materialized(stage, [wc_cid], span),
+      materialized: was_mat,
     })
     let next_source_cols : Map[Int32, SourceColInfo] = Map([])
     for cid, info in stage.source_cols {
@@ -4538,12 +5604,20 @@ fn Planner::split_stage_into_cte(
       next_inlined_remapped.set(k, v)
     }
     let next_wcs : Map[Int32, Int32] = Map([])
+    let next_setop_wcs : Map[Int32, Int32] = Map([])
     if stage.joins.is_empty() {
       for cid, tid in stage.wildcard_cids {
         next_wcs.set(cid, tid)
       }
+      for cid, tid in stage.setop_wc_owners {
+        next_setop_wcs.set(cid, tid)
+      }
     } else {
       next_wcs.set(wc_cid, wc_tref_id)
+      match stage.setop_wc_owners.get(wc_cid) {
+        Some(tid) => next_setop_wcs.set(wc_cid, tid)
+        None => ()
+      }
     }
     let next_computes : Map[Int32, @rq.Compute] = Map([])
     for cid, comp in stage.stage_computes {
@@ -4553,8 +5627,23 @@ fn Planner::split_stage_into_cte(
     }
     return Ok(
       StageState::new_from_cte(
-        cte_name, q_cte, next_source_cols, next_active_tref_quals, next_inlined_map,
-        next_inlined_remapped, next_wcs, next_computes, carried_sort,
+        cte_name,
+        q_cte,
+        next_source_cols,
+        next_active_tref_quals,
+        next_inlined_map,
+        next_inlined_remapped,
+        next_wcs,
+        next_computes,
+        carried_sort,
+        setop_wc_owners=next_setop_wcs,
+        inlined_setop_trefs=stage.inlined_setop_trefs,
+        unmat_sstring_source=classify_stage_cte_unmat_sstring(
+          stage,
+          [wc_cid],
+          was_mat,
+          span,
+        ),
       ),
     )
   }
@@ -4587,10 +5676,11 @@ fn Planner::split_stage_into_cte(
     Ok(triple) => triple
     Err(e) => return Err(e)
   }
+  let was_mat = self.cte_needs_sqlite_materialized(stage, cte_proj_cids, span)
   self.ctes.push({
     name: cte_name,
     body: Select(cte_select),
-    materialized: self.cte_needs_sqlite_materialized(stage, cte_proj_cids, span),
+    materialized: was_mat,
   })
   let next_source_cols : Map[Int32, SourceColInfo] = Map([])
   for i in 0..<cte_proj_cids.length() {
@@ -4602,6 +5692,9 @@ fn Planner::split_stage_into_cte(
           table_qualifier: q_cte,
           skip_when_wildcard_selected: false,
           owner_tref_id: None,
+          lost_affinity: pcol.lost_affinity,
+          affinity_prov: pcol.affinity_prov,
+          collation_prov: pcol.collation_prov,
         })
       None =>
         return Err(
@@ -4624,6 +5717,10 @@ fn Planner::split_stage_into_cte(
       Map([]),
       next_deferred_computes,
       carried_sort,
+      inlined_setop_trefs=stage.inlined_setop_trefs,
+      unmat_sstring_source=classify_stage_cte_unmat_sstring(
+        stage, cte_proj_cids, was_mat, span,
+      ),
     ),
   )
 }
@@ -4722,10 +5819,11 @@ fn Planner::split_intermediate_select(
       Ok(triple) => triple
       Err(e) => return Err(e)
     }
+    let was_mat = self.cte_needs_sqlite_materialized(stage, [wc_cid], span)
     self.ctes.push({
       name: cte_name,
       body: Select(cte_select),
-      materialized: self.cte_needs_sqlite_materialized(stage, [wc_cid], span),
+      materialized: was_mat,
     })
     let next_computes : Map[Int32, @rq.Compute] = Map([])
     for cid, comp in stage.stage_computes {
@@ -4763,12 +5861,20 @@ fn Planner::split_intermediate_select(
       next_inlined_remapped.set(k, v)
     }
     let next_wcs : Map[Int32, Int32] = Map([])
+    let next_setop_wcs : Map[Int32, Int32] = Map([])
     if stage.joins.is_empty() {
       for cid, tid in stage.wildcard_cids {
         next_wcs.set(cid, tid)
       }
+      for cid, tid in stage.setop_wc_owners {
+        next_setop_wcs.set(cid, tid)
+      }
     } else {
       next_wcs.set(wc_cid, wc_tref_id)
+      match stage.setop_wc_owners.get(wc_cid) {
+        Some(tid) => next_setop_wcs.set(wc_cid, tid)
+        None => ()
+      }
     }
     return Ok(
       StageState::new_from_cte(
@@ -4781,6 +5887,14 @@ fn Planner::split_intermediate_select(
         next_wcs,
         next_computes,
         stage.order_by.copy(),
+        setop_wc_owners=next_setop_wcs,
+        inlined_setop_trefs=stage.inlined_setop_trefs,
+        unmat_sstring_source=classify_stage_cte_unmat_sstring(
+          stage,
+          [wc_cid],
+          was_mat,
+          span,
+        ),
       ),
     )
   }
@@ -4901,10 +6015,11 @@ fn Planner::split_intermediate_select(
     Ok(triple) => triple
     Err(e) => return Err(e)
   }
+  let was_mat = self.cte_needs_sqlite_materialized(stage, cte_proj_cids, span)
   self.ctes.push({
     name: cte_name,
     body: Select(cte_select),
-    materialized: self.cte_needs_sqlite_materialized(stage, cte_proj_cids, span),
+    materialized: was_mat,
   })
   let next_source_cols : Map[Int32, SourceColInfo] = Map([])
   for i in 0..<cte_proj_cids.length() {
@@ -4916,6 +6031,9 @@ fn Planner::split_intermediate_select(
           table_qualifier: q_cte,
           skip_when_wildcard_selected: false,
           owner_tref_id: None,
+          lost_affinity: pcol.lost_affinity,
+          affinity_prov: pcol.affinity_prov,
+          collation_prov: pcol.collation_prov,
         })
       None => ()
     }
@@ -4931,6 +6049,10 @@ fn Planner::split_intermediate_select(
       Map([]),
       next_deferred_computes,
       stage.order_by.copy(),
+      inlined_setop_trefs=stage.inlined_setop_trefs,
+      unmat_sstring_source=classify_stage_cte_unmat_sstring(
+        stage, cte_proj_cids, was_mat, span,
+      ),
     ),
   )
 }
@@ -4946,6 +6068,467 @@ fn Planner::split_intermediate_select(
 /// - B5 `GROUP BY` integer constant `CAST` guard
 /// - B1/B2 Alias Capture protection across `GROUP BY`, `HAVING`, and `ORDER BY` (and disabling
 ///   bare output-alias reuse in `ORDER BY` on multi-table `JOIN` stages)
+
+///|
+/// Dialect-weighted occurrence counter for source-column references reachable from `expr`
+/// after expanding in-stage computes (cycle-safe), matching `count_expr_cid_refs_weighted`
+/// (e.g. SQLite dynamic `std.text.ends_with` 3x expansion) and also reporting whether any
+/// raw `SString` appears in `expr` or its inlined computes.
+fn count_stage_source_refs_in_expr(
+  stage : StageState,
+  dialect : Dialect,
+  expr : @rq.Expr,
+  weight : Int32,
+  counts : Map[Int32, Int32],
+  visiting : Map[Int32, Bool],
+) -> Bool {
+  if weight <= 0 {
+    return false
+  }
+  match expr.kind {
+    ColumnRef(cid) => {
+      if visiting.contains(cid) {
+        return false
+      }
+      let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
+        Some(c) => Some(c)
+        None =>
+          match stage.agg_computes.get(cid) {
+            Some(c) => Some(c)
+            None =>
+              match stage.window_computes.get(cid) {
+                Some(c) => Some(c)
+                None => stage.stage_computes.get(cid)
+              }
+          }
+      }
+      match comp_opt {
+        Some(comp) => {
+          visiting.set(cid, true)
+          let mut has_ss = count_stage_source_refs_in_expr(
+            stage,
+            dialect,
+            comp.expr,
+            weight,
+            counts,
+            visiting,
+          )
+          match comp.window {
+            Some(win) => {
+              for pcid in win.partition {
+                if count_stage_source_refs_in_expr(
+                    stage,
+                    dialect,
+                    { kind: ColumnRef(pcid), span: comp.span, },
+                    weight,
+                    counts,
+                    visiting,
+                  ) {
+                  has_ss = true
+                }
+              }
+              for cs in win.sort {
+                if count_stage_source_refs_in_expr(
+                    stage,
+                    dialect,
+                    { kind: ColumnRef(cs.column), span: comp.span, },
+                    weight,
+                    counts,
+                    visiting,
+                  ) {
+                  has_ss = true
+                }
+              }
+            }
+            None => ()
+          }
+          visiting.remove(cid)
+          has_ss
+        }
+        None => {
+          let prev = match counts.get(cid) {
+            Some(v) => v
+            None => 0
+          }
+          counts.set(cid, sat_add_pos(prev, weight))
+          false
+        }
+      }
+    }
+    SString(parts) => {
+      for p in parts {
+        match p {
+          Expr(e, _) => {
+            let _ = count_stage_source_refs_in_expr(
+              stage, dialect, e, weight, counts, visiting,
+            )
+          }
+          Literal(_) => ()
+        }
+      }
+      true
+    }
+    Unary(_, inner) | Cast(inner, _) =>
+      count_stage_source_refs_in_expr(
+        stage, dialect, inner, weight, counts, visiting,
+      )
+    Binary(_, l, r) => {
+      let a = count_stage_source_refs_in_expr(
+        stage, dialect, l, weight, counts, visiting,
+      )
+      let b = count_stage_source_refs_in_expr(
+        stage, dialect, r, weight, counts, visiting,
+      )
+      a || b
+    }
+    BuiltinCall(name, args) =>
+      match (name, dialect, args) {
+        ("std.text.starts_with", Generic, [prefix, col]) => {
+          let a = count_stage_source_refs_in_expr(
+            stage,
+            dialect,
+            prefix,
+            sat_mul_pos(weight, 2),
+            counts,
+            visiting,
+          )
+          let b = count_stage_source_refs_in_expr(
+            stage, dialect, col, weight, counts, visiting,
+          )
+          a || b
+        }
+        ("std.text.starts_with", Sqlite, [prefix, col]) => {
+          let a = count_stage_source_refs_in_expr(
+            stage, dialect, prefix, weight, counts, visiting,
+          )
+          let b = count_stage_source_refs_in_expr(
+            stage, dialect, col, weight, counts, visiting,
+          )
+          a || b
+        }
+        ("std.text.ends_with", Generic, [suffix, col]) => {
+          let a = count_stage_source_refs_in_expr(
+            stage,
+            dialect,
+            suffix,
+            sat_mul_pos(weight, 4),
+            counts,
+            visiting,
+          )
+          let b = count_stage_source_refs_in_expr(
+            stage,
+            dialect,
+            col,
+            sat_mul_pos(weight, 3),
+            counts,
+            visiting,
+          )
+          a || b
+        }
+        ("std.text.ends_with", Sqlite, [suffix, col]) =>
+          match suffix.kind {
+            Literal(String(_)) | Literal(RawString(_)) =>
+              count_stage_source_refs_in_expr(
+                stage, dialect, col, weight, counts, visiting,
+              )
+            _ => {
+              let a = count_stage_source_refs_in_expr(
+                stage,
+                dialect,
+                suffix,
+                sat_mul_pos(weight, 3),
+                counts,
+                visiting,
+              )
+              let b = count_stage_source_refs_in_expr(
+                stage,
+                dialect,
+                col,
+                sat_mul_pos(weight, 3),
+                counts,
+                visiting,
+              )
+              a || b
+            }
+          }
+        _ => {
+          let mut any_ss = false
+          for a in args {
+            if count_stage_source_refs_in_expr(
+                stage, dialect, a, weight, counts, visiting,
+              ) {
+              any_ss = true
+            }
+          }
+          any_ss
+        }
+      }
+    Array(args) => {
+      let mut any_ss = false
+      for a in args {
+        if count_stage_source_refs_in_expr(
+            stage, dialect, a, weight, counts, visiting,
+          ) {
+          any_ss = true
+        }
+      }
+      any_ss
+    }
+    Case(branches, otherwise) => {
+      let mut any_ss = false
+      for br in branches {
+        let (c, v) = br
+        if count_stage_source_refs_in_expr(
+            stage, dialect, c, weight, counts, visiting,
+          ) {
+          any_ss = true
+        }
+        if count_stage_source_refs_in_expr(
+            stage, dialect, v, weight, counts, visiting,
+          ) {
+          any_ss = true
+        }
+      }
+      match otherwise {
+        Some(o) =>
+          if count_stage_source_refs_in_expr(
+              stage, dialect, o, weight, counts, visiting,
+            ) {
+            any_ss = true
+          }
+        None => ()
+      }
+      any_ss
+    }
+    FString(parts) => {
+      let mut any_ss = false
+      for p in parts {
+        match p {
+          Expr(e, _) =>
+            if count_stage_source_refs_in_expr(
+                stage, dialect, e, weight, counts, visiting,
+              ) {
+              any_ss = true
+            }
+          Literal(_) => ()
+        }
+      }
+      any_ss
+    }
+    Range(s_opt, e_opt) => {
+      let mut any_ss = false
+      match s_opt {
+        Some(s) =>
+          if count_stage_source_refs_in_expr(
+              stage, dialect, s, weight, counts, visiting,
+            ) {
+            any_ss = true
+          }
+        None => ()
+      }
+      match e_opt {
+        Some(e) =>
+          if count_stage_source_refs_in_expr(
+              stage, dialect, e, weight, counts, visiting,
+            ) {
+            any_ss = true
+          }
+        None => ()
+      }
+      any_ss
+    }
+    Literal(_) | Param(_) => false
+  }
+}
+
+///|
+/// Return `true` when `stage` reads from a flattenable unmaterialized SQLite `SString` CTE and
+/// references any source column `>= 2` weighted times (across `SELECT`, `WHERE`, `GROUP BY`,
+/// `HAVING`, `ORDER BY`, dynamic `ends_with`, or windows), combines `*` with filtering/sorting/
+/// extra columns, or embeds raw `SString` expressions that could reference the source column.
+fn Planner::stage_needs_unmat_sstring_source_barrier(
+  self : Planner,
+  stage : StageState,
+  select_cids : Array[Int32],
+  emit_order_by : Bool,
+  span : @syntax.Span,
+) -> Bool {
+  if self.dialect != Sqlite ||
+    stage.unmat_sstring_source != FlattenableUnmatSString ||
+    !stage.joins.is_empty() {
+    return false
+  }
+  let counts : Map[Int32, Int32] = Map([])
+  let mut has_wc = false
+  let mut has_ss = false
+  for cid in select_cids {
+    if self.is_wildcard_cid(cid) {
+      has_wc = true
+    } else if count_stage_source_refs_in_expr(
+        stage,
+        self.dialect,
+        { kind: ColumnRef(cid), span, },
+        1,
+        counts,
+        Map([]),
+      ) {
+      has_ss = true
+    }
+  }
+  for pred in stage.wheres {
+    if count_stage_source_refs_in_expr(
+        stage,
+        self.dialect,
+        pred,
+        1,
+        counts,
+        Map([]),
+      ) {
+      has_ss = true
+    }
+  }
+  for pred in stage.havings {
+    if count_stage_source_refs_in_expr(
+        stage,
+        self.dialect,
+        pred,
+        1,
+        counts,
+        Map([]),
+      ) {
+      has_ss = true
+    }
+  }
+  for gcid in stage.group_by {
+    if count_stage_source_refs_in_expr(
+        stage,
+        self.dialect,
+        { kind: ColumnRef(gcid), span, },
+        1,
+        counts,
+        Map([]),
+      ) {
+      has_ss = true
+    }
+  }
+  if emit_order_by {
+    for cs in stage.order_by {
+      if count_stage_source_refs_in_expr(
+          stage,
+          self.dialect,
+          { kind: ColumnRef(cs.column), span, },
+          1,
+          counts,
+          Map([]),
+        ) {
+        has_ss = true
+      }
+    }
+  }
+  if has_ss {
+    return true
+  }
+  if has_wc &&
+    (
+      !stage.wheres.is_empty() ||
+      !stage.havings.is_empty() ||
+      !stage.group_by.is_empty() ||
+      (emit_order_by && !stage.order_by.is_empty()) ||
+      select_cids.length() > 1 ||
+      !stage.window_computes.is_empty()
+    ) {
+    return true
+  }
+  for _, cnt in counts {
+    if cnt >= 2 {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Emit a branch-local `AS MATERIALIZED (SELECT * FROM <stage.from_sql>)` CTE so SQLite
+/// evaluates an upstream unmaterialized `SString` CTE at most once per row without mutating
+/// the shared `TableDecl` cache.
+fn Planner::pin_unmat_sstring_source(
+  self : Planner,
+  stage : StageState,
+  span : @syntax.Span,
+) -> Result[StageState, SqlError] {
+  let old_from = stage.from_sql
+  let mat_cte = match self.alloc_cte_name(span) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let q_mat = match quote_ident(mat_cte, span) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  self.ctes.push({
+    name: mat_cte,
+    body: Select({
+      items: [Wildcard],
+      from: Some(old_from),
+      joins: [],
+      wheres: [],
+      group_by: [],
+      havings: [],
+      order_by: [],
+      limit: None,
+    }),
+    materialized: true,
+  })
+  let next_used : Map[String, Bool] = Map([])
+  for k_name, v_bool in stage.used_stage_aliases {
+    next_used.set(k_name, v_bool)
+  }
+  next_used.set(ascii_to_lower(mat_cte), true)
+  let next_active_quals : Map[Int32, String] = Map([])
+  for tid, q in stage.active_tref_quals {
+    if q == old_from {
+      next_active_quals.set(tid, q_mat)
+    } else {
+      next_active_quals.set(tid, q)
+    }
+  }
+  let next_src : Map[Int32, SourceColInfo] = Map([])
+  for cid, info in stage.source_cols {
+    if info.table_qualifier == old_from {
+      next_src.set(cid, { ..info, table_qualifier: q_mat, })
+    } else {
+      next_src.set(cid, info)
+    }
+  }
+  stage.unmat_sstring_source = NoUnmatSString
+  Ok({
+    ..stage,
+    from_sql: q_mat,
+    used_stage_aliases: next_used,
+    active_tref_quals: next_active_quals,
+    source_cols: next_src,
+    unmat_sstring_source: NoUnmatSString,
+  })
+}
+
+///|
+fn Planner::maybe_pin_unmat_sstring_source(
+  self : Planner,
+  stage : StageState,
+  select_cids : Array[Int32],
+  emit_order_by : Bool,
+  span : @syntax.Span,
+) -> Result[StageState, SqlError] {
+  if self.stage_needs_unmat_sstring_source_barrier(
+      stage, select_cids, emit_order_by, span,
+    ) {
+    self.pin_unmat_sstring_source(stage, span)
+  } else {
+    Ok(stage)
+  }
+}
+
+///|
 /// - B6 `allow_aggregates` context guardrails.
 fn Planner::render_stage_select(
   self : Planner,
@@ -4958,6 +6541,11 @@ fn Planner::render_stage_select(
   extra_rank_proj : (String, Int32)?,
   span : @syntax.Span,
 ) -> Result[(SqlSelect, Array[CtePosCol?], String?), SqlError] {
+  let stage = match
+    self.maybe_pin_unmat_sstring_source(stage, select_cids, emit_order_by, span) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
   let is_multi_table = !stage.joins.is_empty()
   // Determine which owning `TableRef.id`s have a `Wildcard` selected in `select_cids`.
   let selected_wc_trefs : Map[Int32, Bool] = Map([])
@@ -5139,11 +6727,19 @@ fn Planner::render_stage_select(
               items.push(Expr(rendered.sql, Some(q_alias)))
             }
             record_output_alias(out_name, cid)
+            let (aff_p, coll_p, lost_a) = self.stage_col_provenance(
+              stage,
+              cid,
+              comp.span,
+            )
             pos_cols.push(
               Some({
                 phys_name: out_name,
                 projected_with_wildcard_same_name: select_has_wildcard &&
                 !force_alias_extra_singles,
+                lost_affinity: lost_a,
+                affinity_prov: aff_p,
+                collation_prov: coll_p,
               }),
             )
           }
@@ -5187,6 +6783,9 @@ fn Planner::render_stage_select(
           Some({
             phys_name: src_info.phys_name,
             projected_with_wildcard_same_name: true,
+            lost_affinity: src_info.lost_affinity,
+            affinity_prov: src_info.affinity_prov,
+            collation_prov: src_info.collation_prov,
           }),
         )
         continue
@@ -5243,6 +6842,9 @@ fn Planner::render_stage_select(
             phys_name: out_name,
             projected_with_wildcard_same_name: select_has_wildcard &&
             !force_alias_extra_singles,
+            lost_affinity: src_info.lost_affinity,
+            affinity_prov: src_info.affinity_prov,
+            collation_prov: src_info.collation_prov,
           }),
         )
       }
@@ -5254,6 +6856,9 @@ fn Planner::render_stage_select(
             phys_name: src_info.phys_name,
             projected_with_wildcard_same_name: select_has_wildcard &&
             !force_alias_extra_singles,
+            lost_affinity: src_info.lost_affinity,
+            affinity_prov: src_info.affinity_prov,
+            collation_prov: src_info.collation_prov,
           }),
         )
       }
@@ -5497,6 +7102,2538 @@ fn Planner::render_stage_select(
       },
       pos_cols,
       extra_rank_phys,
+    ),
+  )
+}
+
+///|
+/// Recursively check whether `expr` contains any raw `SString` after expanding all in-stage
+/// compute maps (`post_agg_computes`, `agg_computes`, `window_computes` incl. `partition`/`sort`,
+/// and `stage_computes`), cycle-safely.
+fn stage_expr_contains_any_sstring(
+  stage : StageState,
+  expr : @rq.Expr,
+  visited : Map[Int32, Bool],
+) -> Bool {
+  match expr.kind {
+    SString(_) => true
+    ColumnRef(cid) => {
+      if visited.contains(cid) {
+        return false
+      }
+      let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
+        Some(c) => Some(c)
+        None =>
+          match stage.agg_computes.get(cid) {
+            Some(c) => Some(c)
+            None =>
+              match stage.window_computes.get(cid) {
+                Some(c) => Some(c)
+                None => stage.stage_computes.get(cid)
+              }
+          }
+      }
+      match comp_opt {
+        Some(comp) => {
+          visited.set(cid, true)
+          let mut found = stage_expr_contains_any_sstring(
+            stage,
+            comp.expr,
+            visited,
+          )
+          if !found {
+            match comp.window {
+              Some(win) => {
+                for pcid in win.partition {
+                  if stage_expr_contains_any_sstring(
+                      stage,
+                      { kind: ColumnRef(pcid), span: comp.span, },
+                      visited,
+                    ) {
+                    found = true
+                    break
+                  }
+                }
+                if !found {
+                  for cs in win.sort {
+                    if stage_expr_contains_any_sstring(
+                        stage,
+                        { kind: ColumnRef(cs.column), span: comp.span, },
+                        visited,
+                      ) {
+                      found = true
+                      break
+                    }
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          visited.remove(cid)
+          found
+        }
+        None => false
+      }
+    }
+    Unary(_, inner) | Cast(inner, _) =>
+      stage_expr_contains_any_sstring(stage, inner, visited)
+    Binary(_, l, r) =>
+      stage_expr_contains_any_sstring(stage, l, visited) ||
+      stage_expr_contains_any_sstring(stage, r, visited)
+    BuiltinCall(_, args) | Array(args) => {
+      for a in args {
+        if stage_expr_contains_any_sstring(stage, a, visited) {
+          return true
+        }
+      }
+      false
+    }
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (c, v) = br
+        if stage_expr_contains_any_sstring(stage, c, visited) ||
+          stage_expr_contains_any_sstring(stage, v, visited) {
+          return true
+        }
+      }
+      match otherwise {
+        Some(o) => stage_expr_contains_any_sstring(stage, o, visited)
+        None => false
+      }
+    }
+    FString(parts) => {
+      for p in parts {
+        match p {
+          Expr(e, _) =>
+            if stage_expr_contains_any_sstring(stage, e, visited) {
+              return true
+            }
+          Literal(_) => ()
+        }
+      }
+      false
+    }
+    Range(s_opt, e_opt) => {
+      let s_has = match s_opt {
+        Some(s) => stage_expr_contains_any_sstring(stage, s, visited)
+        None => false
+      }
+      let e_has = match e_opt {
+        Some(e) => stage_expr_contains_any_sstring(stage, e, visited)
+        None => false
+      }
+      s_has || e_has
+    }
+    Literal(_) | Param(_) => false
+  }
+}
+
+///|
+/// Check whether `stage` projects, filters, groups, or has `HAVING`/aggregate/window
+/// expressions containing any raw `SString` on `cids`.
+fn stage_projects_sstring(
+  stage : StageState,
+  cids : Array[Int32],
+  span : @syntax.Span,
+) -> Bool {
+  for pred in stage.wheres {
+    if stage_expr_contains_any_sstring(stage, pred, Map([])) {
+      return true
+    }
+  }
+  for pred in stage.havings {
+    if stage_expr_contains_any_sstring(stage, pred, Map([])) {
+      return true
+    }
+  }
+  for gcid in stage.group_by {
+    if stage_expr_contains_any_sstring(
+        stage,
+        { kind: ColumnRef(gcid), span, },
+        Map([]),
+      ) {
+      return true
+    }
+  }
+  for cid in cids {
+    if stage_expr_contains_any_sstring(
+        stage,
+        { kind: ColumnRef(cid), span, },
+        Map([]),
+      ) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Compute `(affinity_prov, collation_prov, lost_affinity)` for `cid` in `stage`
+/// (cycle-safe against malformed compute chains).
+fn Planner::stage_col_provenance(
+  self : Planner,
+  stage : StageState,
+  cid : Int32,
+  span : @syntax.Span,
+) -> (SqliteAffinityProv, SqliteCollationProv, Bool) {
+  self.stage_col_provenance_inner(stage, cid, span, Map([]))
+}
+
+///|
+fn Planner::stage_col_provenance_inner(
+  self : Planner,
+  stage : StageState,
+  cid : Int32,
+  span : @syntax.Span,
+  visited : Map[Int32, Bool],
+) -> (SqliteAffinityProv, SqliteCollationProv, Bool) {
+  if visited.contains(cid) {
+    return (Unknown, NoCollation, false)
+  }
+  let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
+    Some(c) => Some(c)
+    None =>
+      match stage.agg_computes.get(cid) {
+        Some(c) => Some(c)
+        None =>
+          match stage.window_computes.get(cid) {
+            Some(c) => Some(c)
+            None => stage.stage_computes.get(cid)
+          }
+      }
+  }
+  match comp_opt {
+    Some(comp) => {
+      if comp.window is Some(_) || comp.is_aggregation {
+        visited.set(cid, true)
+        let has_ss = self.expr_has_explicit_sstring_in_stage(
+          stage,
+          comp.expr,
+          visited,
+        )
+        visited.remove(cid)
+        let coll : SqliteCollationProv = if has_ss {
+          OpaqueSString
+        } else {
+          NoCollation
+        }
+        return (KnownNone, coll, false)
+      }
+      visited.set(cid, true)
+      let res = self.expr_col_provenance_inner(stage, comp.expr, visited)
+      visited.remove(cid)
+      res
+    }
+    None =>
+      match self.lookup_stage_source_col(stage, cid) {
+        Some(info) =>
+          (info.affinity_prov, info.collation_prov, info.lost_affinity)
+        None => {
+          let _ = span
+          (Unknown, NoCollation, false)
+        }
+      }
+  }
+}
+
+///|
+/// Check whether `expr` (recursively expanding in-stage computes, cycle-safely) contains
+/// any raw `SString` subexpression. In SQLite, an explicit `COLLATE` clause inside a
+/// subexpression (e.g. `COALESCE(x COLLATE NOCASE, 'z')`, `CASE ...`, `lower(x COLLATE NOCASE)`,
+/// `MAX(x COLLATE NOCASE)`) propagates `EP_Collate` upward through compound expressions.
+fn Planner::expr_has_explicit_sstring_in_stage(
+  self : Planner,
+  stage : StageState,
+  expr : @rq.Expr,
+  visited : Map[Int32, Bool],
+) -> Bool {
+  match expr.kind {
+    SString(_) => true
+    ColumnRef(inner_cid) => {
+      if visited.contains(inner_cid) {
+        return false
+      }
+      let comp_opt : @rq.Compute? = match
+        stage.post_agg_computes.get(inner_cid) {
+        Some(c) => Some(c)
+        None =>
+          match stage.agg_computes.get(inner_cid) {
+            Some(c) => Some(c)
+            None =>
+              match stage.window_computes.get(inner_cid) {
+                Some(c) => Some(c)
+                None => stage.stage_computes.get(inner_cid)
+              }
+          }
+      }
+      match comp_opt {
+        Some(comp) => {
+          visited.set(inner_cid, true)
+          let has_ss = self.expr_has_explicit_sstring_in_stage(
+            stage,
+            comp.expr,
+            visited,
+          )
+          visited.remove(inner_cid)
+          has_ss
+        }
+        None => false
+      }
+    }
+    Unary(_, inner) | Cast(inner, _) =>
+      self.expr_has_explicit_sstring_in_stage(stage, inner, visited)
+    Binary(_, l, r) =>
+      self.expr_has_explicit_sstring_in_stage(stage, l, visited) ||
+      self.expr_has_explicit_sstring_in_stage(stage, r, visited)
+    BuiltinCall(_, args) | Array(args) => {
+      for a in args {
+        if self.expr_has_explicit_sstring_in_stage(stage, a, visited) {
+          return true
+        }
+      }
+      false
+    }
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (c, v) = br
+        if self.expr_has_explicit_sstring_in_stage(stage, c, visited) ||
+          self.expr_has_explicit_sstring_in_stage(stage, v, visited) {
+          return true
+        }
+      }
+      match otherwise {
+        Some(o) => self.expr_has_explicit_sstring_in_stage(stage, o, visited)
+        None => false
+      }
+    }
+    FString(parts) => {
+      for p in parts {
+        match p {
+          Expr(e, _) =>
+            if self.expr_has_explicit_sstring_in_stage(stage, e, visited) {
+              return true
+            }
+          Literal(_) => ()
+        }
+      }
+      false
+    }
+    Range(s_opt, e_opt) => {
+      let s_has = match s_opt {
+        Some(s) => self.expr_has_explicit_sstring_in_stage(stage, s, visited)
+        None => false
+      }
+      let e_has = match e_opt {
+        Some(e) => self.expr_has_explicit_sstring_in_stage(stage, e, visited)
+        None => false
+      }
+      s_has || e_has
+    }
+    Literal(_) | Param(_) => false
+  }
+}
+
+///|
+fn Planner::expr_col_provenance_inner(
+  self : Planner,
+  stage : StageState,
+  expr : @rq.Expr,
+  visited : Map[Int32, Bool],
+) -> (SqliteAffinityProv, SqliteCollationProv, Bool) {
+  match expr.kind {
+    ColumnRef(inner_cid) =>
+      self.stage_col_provenance_inner(stage, inner_cid, expr.span, visited)
+    Unary(Pos, inner) => {
+      let (_, coll, _) = self.expr_col_provenance_inner(stage, inner, visited)
+      // Unary `+` strips affinity (`NONE`) while preserving SQLite collation.
+      (KnownNone, coll, false)
+    }
+    Cast(inner, raw_ty) => {
+      let (_, inner_coll, _) = self.expr_col_provenance_inner(
+        stage, inner, visited,
+      )
+      // In SQLite, `CAST(col AS type)` preserves `col`'s collation while imposing `type`'s affinity.
+      let aff = sqlite_cast_affinity(raw_ty, expr.span)
+      let aff_prov : SqliteAffinityProv = if aff == "NONE" {
+        KnownNone
+      } else {
+        KnownCast(aff)
+      }
+      (aff_prov, inner_coll, false)
+    }
+    Binary(DivInt, _, _) => {
+      // On SQLite, `//` compiles to `CAST(a / b AS INTEGER)` (`INTEGER` affinity).
+      let coll : SqliteCollationProv = if self.expr_has_explicit_sstring_in_stage(
+          stage, expr, visited,
+        ) {
+        OpaqueSString
+      } else {
+        NoCollation
+      }
+      (KnownCast("INTEGER"), coll, false)
+    }
+    SString(_) => (Unknown, OpaqueSString, false)
+    _ =>
+      if self.expr_has_explicit_sstring_in_stage(stage, expr, visited) {
+        (KnownNone, OpaqueSString, false)
+      } else {
+        (KnownNone, NoCollation, false)
+      }
+  }
+}
+
+///|
+/// Return `true` when `expr` directly references a SQLite `lost_affinity` column
+/// (unwrapped through pass-through `ColumnRef` computes; explicit unary `+` terminates
+/// affinity tracking because `+x` already strips comparison affinity in SQLite).
+fn Planner::expr_is_lost_affinity_col(
+  self : Planner,
+  stage : StageState,
+  expr : @rq.Expr,
+  visited : Map[Int32, Bool],
+) -> Bool {
+  match expr.kind {
+    ColumnRef(cid) => {
+      if visited.contains(cid) {
+        return false
+      }
+      let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
+        Some(c) => Some(c)
+        None => stage.stage_computes.get(cid)
+      }
+      match comp_opt {
+        Some(comp) => {
+          visited.set(cid, true)
+          let r = self.expr_is_lost_affinity_col(stage, comp.expr, visited)
+          visited.remove(cid)
+          r
+        }
+        None =>
+          match self.lookup_stage_source_col(stage, cid) {
+            Some(info) => info.lost_affinity
+            None => false
+          }
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// Reject SQLite affinity-sensitive comparisons (`==`/`!=`/`<`/`<=`/`>`/`>=`/`std.in`)
+/// or opaque `SString` expressions while a column whose affinity was stripped with `+`
+/// remains visible in scope.
+fn Planner::check_sqlite_lost_affinity_expr(
+  self : Planner,
+  stage : StageState,
+  expr : @rq.Expr,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  let mut any_lost = false
+  for _, info in stage.source_cols {
+    if info.lost_affinity {
+      any_lost = true
+      break
+    }
+  }
+  if !any_lost {
+    return Ok(())
+  }
+  self.check_sqlite_lost_affinity_expr_inner(stage, expr, span)
+}
+
+///|
+fn Planner::check_sqlite_lost_affinity_expr_inner(
+  self : Planner,
+  stage : StageState,
+  expr : @rq.Expr,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  let reject = fn(sp : @syntax.Span) -> Result[Unit, SqlError] {
+    Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "SQLite cannot prove comparison affinity equivalence on a column produced by `append` across different external tables",
+        sp,
+        hint="explicitly cast both branches (e.g. `as int` or `as text`) or filter before `append`",
+      ),
+    )
+  }
+  match expr.kind {
+    Binary(op, lhs, rhs) => {
+      let is_cmp = match op {
+        Eq | Ne | Lt | Lte | Gt | Gte | In => true
+        _ => false
+      }
+      let is_null_cmp = match (lhs.kind, rhs.kind) {
+        (Literal(Null), _) | (_, Literal(Null)) => true
+        _ => false
+      }
+      if is_cmp && !is_null_cmp {
+        if self.expr_is_lost_affinity_col(stage, lhs, Map([])) ||
+          self.expr_is_lost_affinity_col(stage, rhs, Map([])) {
+          return reject(expr.span)
+        }
+        if op == In {
+          match rhs.kind {
+            Array(items) =>
+              for it in items {
+                if self.expr_is_lost_affinity_col(stage, it, Map([])) {
+                  return reject(expr.span)
+                }
+              }
+            Range(s_opt, e_opt) => {
+              match s_opt {
+                Some(s) if self.expr_is_lost_affinity_col(stage, s, Map([])) =>
+                  return reject(expr.span)
+                _ => ()
+              }
+              match e_opt {
+                Some(e) if self.expr_is_lost_affinity_col(stage, e, Map([])) =>
+                  return reject(expr.span)
+                _ => ()
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      match self.check_sqlite_lost_affinity_expr_inner(stage, lhs, span) {
+        Ok(_) => self.check_sqlite_lost_affinity_expr_inner(stage, rhs, span)
+        Err(e) => Err(e)
+      }
+    }
+    BuiltinCall(name, args) => {
+      if (name == "std.any" || name == "std.every") && !args.is_empty() {
+        // On SQLite, `std.any` / `std.every` compile to `MAX(x <> 0)` / `MIN(x <> 0)`,
+        // which depend on `x`'s column affinity (e.g. TEXT `'0' <> 0` is FALSE vs `+'0' <> 0` TRUE).
+        if self.expr_is_lost_affinity_col(stage, args[0], Map([])) {
+          return reject(expr.span)
+        }
+      }
+      if name == "std.in" && !args.is_empty() {
+        if self.expr_is_lost_affinity_col(stage, args[0], Map([])) {
+          return reject(expr.span)
+        }
+        if args.length() >= 2 {
+          match args[1].kind {
+            Array(items) =>
+              for it in items {
+                if self.expr_is_lost_affinity_col(stage, it, Map([])) {
+                  return reject(expr.span)
+                }
+              }
+            Range(s_opt, e_opt) => {
+              match s_opt {
+                Some(s) if self.expr_is_lost_affinity_col(stage, s, Map([])) =>
+                  return reject(expr.span)
+                _ => ()
+              }
+              match e_opt {
+                Some(e) if self.expr_is_lost_affinity_col(stage, e, Map([])) =>
+                  return reject(expr.span)
+                _ => ()
+              }
+            }
+            _ =>
+              if self.expr_is_lost_affinity_col(stage, args[1], Map([])) {
+                return reject(expr.span)
+              }
+          }
+        }
+      }
+      for a in args {
+        match self.check_sqlite_lost_affinity_expr_inner(stage, a, span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    }
+    Unary(_, inner) | Cast(inner, _) =>
+      self.check_sqlite_lost_affinity_expr_inner(stage, inner, span)
+    Case(branches, otherwise) => {
+      for br in branches {
+        let (c, v) = br
+        match self.check_sqlite_lost_affinity_expr_inner(stage, c, span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match self.check_sqlite_lost_affinity_expr_inner(stage, v, span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      match otherwise {
+        Some(o) => self.check_sqlite_lost_affinity_expr_inner(stage, o, span)
+        None => Ok(())
+      }
+    }
+    SString(_) =>
+      // A `lost_affinity` column is visible in the current SQL scope (checked by caller);
+      // raw SQL text inside `SString` can reference visible columns directly (e.g. `s"x = '1'"`)
+      // as well as via interpolation (`s"{x} = '1'"`), so treat any scalar `SString` as opaque.
+      reject(expr.span)
+    FString(parts) => {
+      for p in parts {
+        match p {
+          Expr(e, _) =>
+            match self.check_sqlite_lost_affinity_expr_inner(stage, e, span) {
+              Ok(_) => ()
+              Err(e2) => return Err(e2)
+            }
+          Literal(_) => ()
+        }
+      }
+      Ok(())
+    }
+    Array(items) => {
+      for it in items {
+        match self.check_sqlite_lost_affinity_expr_inner(stage, it, span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(())
+    }
+    Range(s_opt, e_opt) => {
+      match s_opt {
+        Some(s) =>
+          match self.check_sqlite_lost_affinity_expr_inner(stage, s, span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        None => ()
+      }
+      match e_opt {
+        Some(e) => self.check_sqlite_lost_affinity_expr_inner(stage, e, span)
+        None => Ok(())
+      }
+    }
+    ColumnRef(_) | Literal(_) | Param(_) => Ok(())
+  }
+}
+
+///|
+/// Return `true` when `left_aff` and `right_aff` are provably identical SQLite affinities,
+/// allowing bare column projection in a SQLite compound `append` CTE without `+col`.
+fn sqlite_affinities_provably_same(
+  left_aff : SqliteAffinityProv,
+  right_aff : SqliteAffinityProv,
+) -> Bool {
+  match (left_aff, right_aff) {
+    (ExternCol(p1, c1), ExternCol(p2, c2)) => p1 == p2 && c1 == c2
+    (KnownCast(a1), KnownCast(a2)) => a1 == a2
+    (KnownNone, KnownNone) => true
+    _ => false
+  }
+}
+
+///|
+/// Wrap a `SqlSelectItem::Expr` in SQLite unary `+(...)` to suppress compound-view
+/// `RealAffinity` coercion while preserving exact runtime storage class and `COLLATE`.
+fn wrap_select_item_unary_plus(
+  item : SqlSelectItem,
+  alias_sql_opt : String?,
+) -> SqlSelectItem {
+  match item {
+    Expr(expr_sql, existing_alias) => {
+      let target_alias = match alias_sql_opt {
+        Some(_) => alias_sql_opt
+        None => existing_alias
+      }
+      Expr("+(" + expr_sql + ")", target_alias)
+    }
+    other => other
+  }
+}
+
+///|
+/// Result of planning a `Transform::SetOp`.
+priv enum SetOpOutcome {
+  Done(SqlBody, Array[CtePosCol?], Bool, UnmatSStringKind)
+  Continue(StageState)
+}
+
+///|
+/// Check whether `stage` has any shared window computation across `proj_cids`.
+fn stage_has_shared_window_on(
+  stage : StageState,
+  dialect : Dialect,
+  proj_cids : Array[Int32],
+) -> Bool {
+  if stage.window_computes.is_empty() {
+    return false
+  }
+  let win_uses : Map[Int32, Int32] = Map([])
+  for cid in proj_cids {
+    count_stage_window_uses(stage, dialect, cid, win_uses)
+  }
+  for _, cnt in win_uses {
+    if cnt >= 2 {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Dialect-weighted transitive counter for non-window computes (`post_agg_computes`,
+/// `agg_computes`, `stage_computes`) reachable from `cid` (cycle-safe).
+fn count_stage_compute_uses_inner(
+  stage : StageState,
+  dialect : Dialect,
+  cid : Int32,
+  weight : Int32,
+  counts : Map[Int32, Int32],
+  visiting : Map[Int32, Bool],
+) -> Unit {
+  if weight <= 0 || visiting.contains(cid) {
+    return
+  }
+  let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
+    Some(c) => Some(c)
+    None =>
+      match stage.agg_computes.get(cid) {
+        Some(c) => Some(c)
+        None => stage.stage_computes.get(cid)
+      }
+  }
+  match comp_opt {
+    Some(comp) => {
+      let prev = match counts.get(cid) {
+        Some(v) => v
+        None => 0
+      }
+      counts.set(cid, sat_add_pos(prev, weight))
+      visiting.set(cid, true)
+      let child_counts : Map[Int32, Int32] = Map([])
+      count_expr_cid_refs(comp.expr, dialect, child_counts)
+      for rcid, mult in child_counts {
+        count_stage_compute_uses_inner(
+          stage,
+          dialect,
+          rcid,
+          sat_mul_pos(weight, mult),
+          counts,
+          visiting,
+        )
+      }
+      visiting.remove(cid)
+    }
+    None => ()
+  }
+}
+
+///|
+/// Check whether `cid` (in `post_agg_computes` / `agg_computes` / `stage_computes`)
+/// transitively references any `cid` in `targets`.
+fn stage_compute_depends_on_set(
+  stage : StageState,
+  cid : Int32,
+  targets : Map[Int32, Bool],
+  visiting : Map[Int32, Bool],
+) -> Bool {
+  if targets.contains(cid) {
+    return true
+  }
+  if visiting.contains(cid) {
+    return false
+  }
+  let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
+    Some(c) => Some(c)
+    None => stage.stage_computes.get(cid)
+  }
+  match comp_opt {
+    Some(comp) => {
+      visiting.set(cid, true)
+      let refs : Array[Int32] = []
+      let rseen : Map[Int32, Bool] = Map([])
+      collect_expr_cids(comp.expr, refs, rseen)
+      let mut found = false
+      for rcid in refs {
+        if stage_compute_depends_on_set(stage, rcid, targets, visiting) {
+          found = true
+          break
+        }
+      }
+      visiting.remove(cid)
+      found
+    }
+    None => false
+  }
+}
+
+///|
+/// Split a closed left-hand `SetOp` stage into a preliminary CTE whenever `left_cids`
+/// evaluates any `window_compute` or `SString`-containing compute `>= 2` weighted times,
+/// deferring outer wrapper computes to a fresh stage so every window and volatile UDF
+/// evaluates at most once.
+fn Planner::prepare_closed_left_setop_stage(
+  self : Planner,
+  stage : StageState,
+  left_cids : Array[Int32],
+  sspan : @syntax.Span,
+) -> Result[StageState, SqlError] {
+  let mut cur = stage
+  // 1. Split shared window computations (matching `compute_closed_cte_window_split`).
+  if stage_has_shared_window_on(cur, self.dialect, left_cids) {
+    let (base_cids, next_deferred) = compute_closed_cte_window_split(
+      cur,
+      self.dialect,
+      left_cids,
+    )
+    let (base_sel, base_pcols, _) = match
+      self.render_stage_select(
+        cur,
+        base_cids,
+        cur.has_take,
+        true,
+        false,
+        true,
+        None,
+        sspan,
+      ) {
+      Ok(t) => t
+      Err(e) => return Err(e)
+    }
+    let cte_name = match self.alloc_cte_name(sspan) {
+      Ok(n) => n
+      Err(e) => return Err(e)
+    }
+    let q_cte = match quote_ident(cte_name, sspan) {
+      Ok(q) => q
+      Err(e) => return Err(e)
+    }
+    let was_mat = self.cte_needs_sqlite_materialized(cur, base_cids, sspan)
+    self.ctes.push({
+      name: cte_name,
+      body: Select(base_sel),
+      materialized: was_mat,
+    })
+    let next_src : Map[Int32, SourceColInfo] = Map([])
+    for idx in 0..<base_cids.length() {
+      match base_pcols[idx] {
+        Some(pcol) =>
+          next_src.set(base_cids[idx], {
+            phys_name: pcol.phys_name,
+            table_qualifier: q_cte,
+            skip_when_wildcard_selected: false,
+            owner_tref_id: None,
+            lost_affinity: pcol.lost_affinity,
+            affinity_prov: pcol.affinity_prov,
+            collation_prov: pcol.collation_prov,
+          })
+        None =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "missing physical CTE column name for left set-op shared window cid \{base_cids[idx]}",
+              sspan,
+            ),
+          )
+      }
+    }
+    cur = StageState::new_from_cte(
+      cte_name,
+      q_cte,
+      next_src,
+      Map([]),
+      Map([]),
+      Map([]),
+      Map([]),
+      next_deferred,
+      [],
+      inlined_setop_trefs=cur.inlined_setop_trefs,
+      unmat_sstring_source=classify_stage_cte_unmat_sstring(
+        cur, base_cids, was_mat, sspan,
+      ),
+    )
+  }
+  // 2. Split shared `SString` computes (weighted across `stage_computes`, `agg_computes`, `post_agg_computes`).
+  if !cur.stage_computes.is_empty() ||
+    !cur.agg_computes.is_empty() ||
+    !cur.post_agg_computes.is_empty() {
+    let counts : Map[Int32, Int32] = Map([])
+    for cid in left_cids {
+      count_stage_compute_uses_inner(cur, self.dialect, cid, 1, counts, Map([]))
+    }
+    let reused_ss : Map[Int32, Bool] = Map([])
+    for cid, cnt in counts {
+      if cnt >= 2 &&
+        stage_expr_contains_any_sstring(
+          cur,
+          { kind: ColumnRef(cid), span: sspan, },
+          Map([]),
+        ) {
+        reused_ss.set(cid, true)
+      }
+    }
+    if !reused_ss.is_empty() {
+      let base_cids : Array[Int32] = []
+      let proj_seen : Map[Int32, Bool] = Map([])
+      let next_deferred : Map[Int32, @rq.Compute] = Map([])
+      let defer_visited : Map[Int32, Bool] = Map([])
+      let worklist : Array[Int32] = []
+      for cid in left_cids {
+        worklist.push(cid)
+      }
+      let mut cursor : Int32 = 0
+      while cursor < worklist.length() {
+        let cid = worklist[cursor]
+        cursor += 1
+        let wrapper_opt : @rq.Compute? = if reused_ss.contains(cid) ||
+          cur.agg_computes.contains(cid) {
+          None
+        } else {
+          match cur.post_agg_computes.get(cid) {
+            Some(c) => Some(c)
+            None => cur.stage_computes.get(cid)
+          }
+        }
+        match wrapper_opt {
+          Some(comp) if stage_compute_depends_on_set(
+              cur,
+              cid,
+              reused_ss,
+              Map([]),
+            ) =>
+            if !defer_visited.contains(cid) {
+              defer_visited.set(cid, true)
+              next_deferred.set(cid, comp)
+              let refs : Array[Int32] = []
+              let rseen : Map[Int32, Bool] = Map([])
+              collect_expr_cids(comp.expr, refs, rseen)
+              for rcid in refs {
+                worklist.push(rcid)
+              }
+            }
+          _ =>
+            if !proj_seen.contains(cid) {
+              proj_seen.set(cid, true)
+              base_cids.push(cid)
+            }
+        }
+      }
+      let (base_sel, base_pcols, _) = match
+        self.render_stage_select(
+          cur,
+          base_cids,
+          cur.has_take,
+          true,
+          false,
+          true,
+          None,
+          sspan,
+        ) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      let cte_name = match self.alloc_cte_name(sspan) {
+        Ok(n) => n
+        Err(e) => return Err(e)
+      }
+      let q_cte = match quote_ident(cte_name, sspan) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      let was_mat = self.dialect == Sqlite
+      self.ctes.push({
+        name: cte_name,
+        body: Select(base_sel),
+        materialized: was_mat,
+      })
+      let next_src : Map[Int32, SourceColInfo] = Map([])
+      for idx in 0..<base_cids.length() {
+        match base_pcols[idx] {
+          Some(pcol) =>
+            next_src.set(base_cids[idx], {
+              phys_name: pcol.phys_name,
+              table_qualifier: q_cte,
+              skip_when_wildcard_selected: false,
+              owner_tref_id: None,
+              lost_affinity: pcol.lost_affinity,
+              affinity_prov: pcol.affinity_prov,
+              collation_prov: pcol.collation_prov,
+            })
+          None =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "missing physical CTE column name for left set-op shared s-string cid \{base_cids[idx]}",
+                sspan,
+              ),
+            )
+        }
+      }
+      cur = StageState::new_from_cte(
+        cte_name,
+        q_cte,
+        next_src,
+        Map([]),
+        Map([]),
+        Map([]),
+        Map([]),
+        next_deferred,
+        [],
+        inlined_setop_trefs=cur.inlined_setop_trefs,
+        unmat_sstring_source=classify_stage_cte_unmat_sstring(
+          cur, base_cids, was_mat, sspan,
+        ),
+      )
+    }
+  }
+  Ok(cur)
+}
+
+///|
+/// Collect all reserved lowercased column names across `self.query.columns` to guard
+/// synthesized internal CTE column names (`_expr_N`) against collisions.
+fn Planner::collect_reserved_internal_names(
+  self : Planner,
+) -> Map[String, Bool] {
+  let reserved : Map[String, Bool] = Map([])
+  for col_meta in self.query.columns {
+    match col_meta.name {
+      Some(n) if !n.is_empty() => reserved.set(ascii_to_lower(n), true)
+      _ => ()
+    }
+    match col_meta.origin {
+      TableColumn(_, _, cname) if !cname.is_empty() =>
+        reserved.set(ascii_to_lower(cname), true)
+      _ => ()
+    }
+  }
+  reserved
+}
+
+///|
+/// Map a closed `right_cids` list from `mapping` onto `mat_r`'s positional CTE columns
+/// via `bottom_tref.columns` (supporting arbitrary positional alignment or hand-crafted RQ order).
+fn map_closed_right_cids_to_pos_cols(
+  bottom_tref : @rq.TableRef,
+  mat_r : MaterializedTable,
+  right_cids : Array[Int32],
+  span : @syntax.Span,
+) -> Result[Array[CtePosCol], SqlError] {
+  let by_cid : Map[Int32, CtePosCol] = Map([])
+  let pos_count = mat_r.pos_cols.length()
+  for i in 0..<bottom_tref.columns.length() {
+    if i < pos_count {
+      let (_, cid) = bottom_tref.columns[i]
+      match mat_r.pos_cols[i] {
+        Some(pcol) => by_cid.set(cid, pcol)
+        None => ()
+      }
+    }
+  }
+  let out : Array[CtePosCol] = []
+  for rcid in right_cids {
+    match by_cid.get(rcid) {
+      Some(pcol) => out.push(pcol)
+      None =>
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "right-hand set operation column cid \{rcid} is missing from materialized table",
+            span,
+          ),
+        )
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// Check whether `right_cids` matches `bottom_tref.columns[0..<k]` in exact 1-to-1 order.
+fn right_cids_match_tref_identity(
+  bottom_tref : @rq.TableRef,
+  right_cids : Array[Int32],
+) -> Bool {
+  if bottom_tref.columns.length() < right_cids.length() {
+    return false
+  }
+  for i in 0..<right_cids.length() {
+    let (_, tref_cid) = bottom_tref.columns[i]
+    if tref_cid != right_cids[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Plan a `Transform::SetOp(kind, bottom_tref, mapping, sspan)` for `Generic` and `Sqlite`.
+fn Planner::apply_setop_transform(
+  self : Planner,
+  stage : StageState,
+  kind : @rq.SetOpKind,
+  bottom_tref : @rq.TableRef,
+  mapping : Array[(Int32, Int32, Int32)],
+  explicit_left_shape : Array[Int32]?,
+  transforms : Array[@rq.Transform],
+  setop_idx : Int32,
+  last_idx : Int32,
+  is_cte : Bool,
+  sspan : @syntax.Span,
+) -> Result[SetOpOutcome, SqlError] {
+  let op_name = kind.as_str()
+  let bottom_decl = match self.require_table_decl(bottom_tref.source, sspan) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  match bottom_decl.relation.kind {
+    Loop(_, _, _) =>
+      return Err(
+        SqlError::new(
+          UnsupportedTransform,
+          "recursive `loop` table is not supported yet in SQL backend",
+          bottom_decl.relation.span,
+        ),
+      )
+    _ => ()
+  }
+  // 1. Validate left shape strictly from `explicit_left_shape` (emitted by resolver when `!top_closed`)
+  //    or `mapping`'s `l_cid`s, and right shape strictly from `bottom_decl.relation.columns`
+  //    (ignoring on-demand materialized columns appended to `bottom_tref.columns`).
+  let left_cids : Array[Int32] = []
+  let right_cids : Array[Int32] = []
+  let out_cids : Array[Int32] = []
+  for triple in mapping {
+    let (out_cid, l_cid, r_cid) = triple
+    out_cids.push(out_cid)
+    left_cids.push(l_cid)
+    right_cids.push(r_cid)
+  }
+  let mut left_wc_count : Int32 = 0
+  let mut left_single_count : Int32 = 0
+  match explicit_left_shape {
+    Some(pre_cids) => {
+      for cid in pre_cids {
+        if self.is_wildcard_cid(cid) {
+          left_wc_count += 1
+        } else {
+          left_single_count += 1
+        }
+      }
+      if left_wc_count == 0 && left_single_count != mapping.length() {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "set operation `\{op_name}` left projection count (\{left_single_count}) does not match set-op mapping (\{mapping.length()})",
+            sspan,
+          ),
+        )
+      }
+    }
+    None =>
+      for cid in left_cids {
+        if self.is_wildcard_cid(cid) {
+          left_wc_count += 1
+        } else {
+          left_single_count += 1
+        }
+      }
+  }
+  let left_is_closed = left_wc_count == 0 && left_single_count >= 1
+  let left_is_pure_wc = left_wc_count == 1 && left_single_count == 0
+  let mut right_wc_count : Int32 = 0
+  let mut right_single_count : Int32 = 0
+  for rel_col in bottom_decl.relation.columns {
+    match rel_col {
+      Wildcard => right_wc_count += 1
+      Single(_) => right_single_count += 1
+    }
+  }
+  let right_is_closed = right_wc_count == 0 && right_single_count >= 1
+  let right_is_pure_wc = right_wc_count == 1 && right_single_count == 0
+  if left_is_closed && right_is_closed {
+    if right_single_count != mapping.length() {
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "set operation `\{op_name}` requires matching column counts on both sides",
+          sspan,
+        ),
+      )
+    }
+    for i in 0..<mapping.length() {
+      if self.is_wildcard_cid(left_cids[i]) ||
+        self.is_wildcard_cid(right_cids[i]) {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "set operation `\{op_name}` requires closed schemas on both sides without wildcards",
+            sspan,
+            hint="close both inputs with an explicit `select { ... }`",
+          ),
+        )
+      }
+    }
+  } else if left_is_pure_wc && right_is_pure_wc {
+    if mapping.length() != 1 ||
+      !self.is_wildcard_cid(left_cids[0]) ||
+      !self.is_wildcard_cid(right_cids[0]) {
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "open-wildcard `\{op_name}` requires plain single-table wildcards on both sides without extra derived columns",
+          sspan,
+          hint="close both inputs with an explicit `select { ... }`",
+        ),
+      )
+    }
+    if self.dialect == Sqlite && (kind == Remove || kind == Intersect) {
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "SQLite does not support multiset `\{op_name}` on open-wildcard relations",
+          sspan,
+          hint="close both inputs with an explicit `select { ... }` so SQLite can preserve multiset semantics",
+        ),
+      )
+    }
+  } else {
+    return Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "set operation `\{op_name}` requires both inputs to be either closed schemas (`select { ... }`) or plain single-table wildcards without extra derived columns",
+        sspan,
+        hint="close both inputs with an explicit `select { ... }`",
+      ),
+    )
+  }
+  let is_open_wildcard = left_is_pure_wc
+  // Reject right-hand branch with unconsumed trailing `sort` without `take` (consistent with `join`).
+  if self.table_decl_has_trailing_untaken_sort(bottom_decl) {
+    return Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "right-hand table of `\{op_name}` has an unconsumed trailing `sort` without `take`",
+        sspan,
+        hint="pair `sort` with `take` inside the branch or apply `sort` after `\{op_name}`",
+      ),
+    )
+  }
+  // 2. Route SQLite closed `remove` / `intersect` to the unified tagged-stream + `_lid` join-back lowering.
+  if self.dialect == Sqlite && (kind == Remove || kind == Intersect) {
+    return self.apply_sqlite_multiset_setop(
+      stage, kind, bottom_tref, bottom_decl, out_cids, left_cids, right_cids, transforms,
+      setop_idx, last_idx, is_cte, sspan,
+    )
+  }
+  // 3. Plan `Append` (Generic & SQLite) and `Remove`/`Intersect` (Generic) via compound SQL.
+  self.apply_compound_setop(
+    stage, kind, bottom_tref, bottom_decl, out_cids, left_cids, right_cids, is_open_wildcard,
+    transforms, setop_idx, last_idx, is_cte, sspan,
+  )
+}
+
+///|
+/// Exact multiset SQLite lowering for closed `remove` (`EXCEPT ALL`) and `intersect` (`INTERSECT ALL`):
+/// 1. Materialize left with `ROW_NUMBER() OVER () AS _lid` (`AS MATERIALIZED`), preserving exact
+///    left values, affinities, and collations.
+/// 2. Materialize right (pinning branch-local `AS MATERIALIZED` if `has_unmaterialized_sstring` without
+///    mutating shared `TableDecl` caches).
+/// 3. Emit unified tagged stream (`+col` + optional 0-row per-column collation header preserving SQLite
+///    `multiSelectCollSeq` across `Cast`/aliases/pass-throughs).
+/// 4. Count right occurrences (`SUM(_side) OVER (PARTITION BY keys)`) and left duplicates
+///    (`ROW_NUMBER() OVER (PARTITION BY keys, _side)`).
+/// 5. Join back to left by `_lid` to recover original left columns (preserving affinity, collation,
+///    64-bit integer precision, and single UDF evaluation).
+fn Planner::apply_sqlite_multiset_setop(
+  self : Planner,
+  stage : StageState,
+  kind : @rq.SetOpKind,
+  bottom_tref : @rq.TableRef,
+  bottom_decl : @rq.TableDecl,
+  out_cids : Array[Int32],
+  left_cids : Array[Int32],
+  right_cids : Array[Int32],
+  transforms : Array[@rq.Transform],
+  setop_idx : Int32,
+  last_idx : Int32,
+  is_cte : Bool,
+  sspan : @syntax.Span,
+) -> Result[SetOpOutcome, SqlError] {
+  let op_name = kind.as_str()
+  let k = out_cids.length()
+  // Plan child right branch FIRST so its CTEs are registered before outer CTE allocation
+  // and its positional column collation provenance is available for validation.
+  let mat_r = match self.materialize_table_decl(bottom_decl, false, sspan) {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  let r_pcols = match
+    map_closed_right_cids_to_pos_cols(bottom_tref, mat_r, right_cids, sspan) {
+    Ok(cols) => cols
+    Err(e) => return Err(e)
+  }
+  // Validate per-column SQLite collation precedence before allocating outer CTEs.
+  let header_from_right : Array[Bool] = []
+  let mut any_header_from_right = false
+  let left_provs : Array[(SqliteAffinityProv, SqliteCollationProv, Bool)] = []
+  for idx in 0..<k {
+    let l_prov = self.stage_col_provenance(stage, left_cids[idx], sspan)
+    let (_, l_coll, _) = l_prov
+    let r_coll = r_pcols[idx].collation_prov
+    left_provs.push(l_prov)
+    match (l_coll, r_coll) {
+      (HasCollation, _) | (NoCollation, NoCollation) =>
+        header_from_right.push(false)
+      (NoCollation, HasCollation) => {
+        header_from_right.push(true)
+        any_header_from_right = true
+      }
+      (OpaqueSString, NoCollation) => header_from_right.push(false)
+      (OpaqueSString, HasCollation)
+      | (OpaqueSString, OpaqueSString)
+      | (NoCollation, OpaqueSString) =>
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "SQLite multiset `\{op_name}` cannot statically determine collation precedence involving a scalar s-string expression",
+            sspan,
+            hint="avoid mixing scalar s-strings with table columns in SQLite `remove`/`intersect` keys",
+          ),
+        )
+    }
+  }
+  let reserved = self.collect_reserved_internal_names()
+  // Step 1: Split shared windows / shared `SString` computes, then materialize Left with
+  // unique `_lid = ROW_NUMBER() OVER ()` (`AS MATERIALIZED`).
+  let stage = match
+    self.prepare_closed_left_setop_stage(stage, left_cids, sspan) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let left_needs_base_cte = stage.has_take ||
+    stage.has_aggregate ||
+    !stage.window_computes.is_empty() ||
+    self.stage_needs_global_agg_wrapper(stage, left_cids, sspan)
+  let mut cur_left = stage
+  if left_needs_base_cte {
+    let (base_sel, base_pcols, _) = match
+      self.render_stage_select(
+        stage,
+        left_cids,
+        stage.has_take,
+        true,
+        false,
+        true,
+        None,
+        sspan,
+      ) {
+      Ok(t) => t
+      Err(e) => return Err(e)
+    }
+    let base_cte_name = match self.alloc_cte_name(sspan) {
+      Ok(n) => n
+      Err(e) => return Err(e)
+    }
+    let q_base = match quote_ident(base_cte_name, sspan) {
+      Ok(q) => q
+      Err(e) => return Err(e)
+    }
+    let base_mat = self.cte_needs_sqlite_materialized(stage, left_cids, sspan)
+    self.ctes.push({
+      name: base_cte_name,
+      body: Select(base_sel),
+      materialized: base_mat,
+    })
+    let next_src : Map[Int32, SourceColInfo] = Map([])
+    for idx in 0..<k {
+      match base_pcols[idx] {
+        Some(pcol) =>
+          next_src.set(left_cids[idx], {
+            phys_name: pcol.phys_name,
+            table_qualifier: q_base,
+            skip_when_wildcard_selected: false,
+            owner_tref_id: None,
+            lost_affinity: pcol.lost_affinity,
+            affinity_prov: pcol.affinity_prov,
+            collation_prov: pcol.collation_prov,
+          })
+        None =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "missing physical CTE column name for left set-op cid \{left_cids[idx]}",
+              sspan,
+            ),
+          )
+      }
+    }
+    cur_left = StageState::new_from_cte(
+      base_cte_name,
+      q_base,
+      next_src,
+      Map([]),
+      Map([]),
+      Map([]),
+      Map([]),
+      Map([]),
+      [],
+      inlined_setop_trefs=stage.inlined_setop_trefs,
+      unmat_sstring_source=classify_stage_cte_unmat_sstring(
+        stage, left_cids, base_mat, sspan,
+      ),
+    )
+  }
+  let lid_synth_cid = self.alloc_synth_cid()
+  let (l_num_sel, l_num_pcols, lid_phys_opt) = match
+    self.render_stage_select(
+      cur_left,
+      left_cids,
+      false,
+      true,
+      false,
+      false,
+      Some(("ROW_NUMBER() OVER ()", lid_synth_cid)),
+      sspan,
+    ) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  let lid_phys = match lid_phys_opt {
+    Some(p) => p
+    None =>
+      return Err(
+        SqlError::new(
+          InvalidIr,
+          "missing physical CTE column name for SQLite set-op row id",
+          sspan,
+        ),
+      )
+  }
+  let l_num_cte = match self.alloc_cte_name(sspan) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let q_l_num = match quote_ident(l_num_cte, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  self.ctes.push({
+    name: l_num_cte,
+    body: Select(l_num_sel),
+    materialized: true,
+  })
+  let l_phys_names : Array[String] = []
+  let l_q_names : Array[String] = []
+  let used_internal : Map[String, Bool] = Map([])
+  used_internal.set(ascii_to_lower(lid_phys), true)
+  for idx in 0..<k {
+    match l_num_pcols[idx] {
+      Some(pcol) => {
+        l_phys_names.push(pcol.phys_name)
+        used_internal.set(ascii_to_lower(pcol.phys_name), true)
+        let qn = match quote_ident(pcol.phys_name, sspan) {
+          Ok(q) => q
+          Err(e) => return Err(e)
+        }
+        l_q_names.push(qn)
+      }
+      None =>
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "missing physical CTE column name for numbered left set-op column \{idx}",
+            sspan,
+          ),
+        )
+    }
+  }
+  // Step 2: Pin branch-local `AS MATERIALIZED` on right if `mat_r.unmat_sstring != NoUnmatSString`
+  // (never mutating shared `mat_r` in cache).
+  let mut r_cte_name = mat_r.cte_name
+  let r_phys_names : Array[String] = []
+  let r_q_names : Array[String] = []
+  if mat_r.unmat_sstring != NoUnmatSString {
+    let r_used : Map[String, Bool] = Map([])
+    let r_proj_items : Array[SqlSelectItem] = []
+    for idx in 0..<k {
+      let src_phys = r_pcols[idx].phys_name
+      let q_src = match quote_ident(src_phys, sspan) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      let out_phys = if !r_used.contains(ascii_to_lower(src_phys)) {
+        r_used.set(ascii_to_lower(src_phys), true)
+        src_phys
+      } else {
+        self.alloc_internal_col_name(r_used, reserved)
+      }
+      let q_out = match quote_ident(out_phys, sspan) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      if out_phys == src_phys {
+        r_proj_items.push(Expr(q_src, None))
+      } else {
+        r_proj_items.push(Expr(q_src, Some(q_out)))
+      }
+      r_phys_names.push(out_phys)
+      r_q_names.push(q_out)
+      used_internal.set(ascii_to_lower(out_phys), true)
+    }
+    let q_mat_r = match quote_ident(mat_r.cte_name, sspan) {
+      Ok(q) => q
+      Err(e) => return Err(e)
+    }
+    let r_mat_cte = match self.alloc_cte_name(sspan) {
+      Ok(n) => n
+      Err(e) => return Err(e)
+    }
+    self.ctes.push({
+      name: r_mat_cte,
+      body: Select({
+        items: r_proj_items,
+        from: Some(q_mat_r),
+        joins: [],
+        wheres: [],
+        group_by: [],
+        havings: [],
+        order_by: [],
+        limit: None,
+      }),
+      materialized: true,
+    })
+    r_cte_name = r_mat_cte
+  } else {
+    for idx in 0..<k {
+      let p = r_pcols[idx].phys_name
+      r_phys_names.push(p)
+      used_internal.set(ascii_to_lower(p), true)
+      let qn = match quote_ident(p, sspan) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      r_q_names.push(qn)
+    }
+  }
+  let q_r_cte = match quote_ident(r_cte_name, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  let q_lid = match quote_ident(lid_phys, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  let side_phys = self.alloc_internal_col_name(used_internal, reserved)
+  let rcnt_phys = self.alloc_internal_col_name(used_internal, reserved)
+  let lrn_phys = self.alloc_internal_col_name(used_internal, reserved)
+  let q_side = match quote_ident(side_phys, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  let q_rcnt = match quote_ident(rcnt_phys, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  let q_lrn = match quote_ident(lrn_phys, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  // Step 3: Emit unified tagged stream CTE `table_tagged` (`+col` + optional 0-row collation header).
+  let left_arm_items : Array[SqlSelectItem] = []
+  let right_arm_items : Array[SqlSelectItem] = []
+  for idx in 0..<k {
+    left_arm_items.push(Expr("+(" + l_q_names[idx] + ")", Some(l_q_names[idx])))
+    right_arm_items.push(
+      Expr("+(" + r_q_names[idx] + ")", Some(l_q_names[idx])),
+    )
+  }
+  left_arm_items.push(Expr("0", Some(q_side)))
+  left_arm_items.push(Expr(q_lid, None))
+  right_arm_items.push(Expr("1", Some(q_side)))
+  right_arm_items.push(Expr("NULL", Some(q_lid)))
+  let left_arm : SqlSelect = {
+    items: left_arm_items,
+    from: Some(q_l_num),
+    joins: [],
+    wheres: [],
+    group_by: [],
+    havings: [],
+    order_by: [],
+    limit: None,
+  }
+  let right_arm : SqlSelect = {
+    items: right_arm_items,
+    from: Some(q_r_cte),
+    joins: [],
+    wheres: [],
+    group_by: [],
+    havings: [],
+    order_by: [],
+    limit: None,
+  }
+  let tagged_body : SqlBody = if any_header_from_right {
+    let mut need_left_hdr = false
+    for is_r in header_from_right {
+      if !is_r {
+        need_left_hdr = true
+        break
+      }
+    }
+    let hdr_from = if need_left_hdr {
+      q_l_num + ", " + q_r_cte
+    } else {
+      q_r_cte
+    }
+    let hdr_items : Array[SqlSelectItem] = []
+    for idx in 0..<k {
+      let col_expr = if header_from_right[idx] {
+        "+(" + q_r_cte + "." + r_q_names[idx] + ")"
+      } else {
+        "+(" + q_l_num + "." + l_q_names[idx] + ")"
+      }
+      hdr_items.push(Expr(col_expr, Some(l_q_names[idx])))
+    }
+    hdr_items.push(Expr("2", Some(q_side)))
+    hdr_items.push(Expr("NULL", Some(q_lid)))
+    let hdr_arm : SqlSelect = {
+      items: hdr_items,
+      from: Some(hdr_from),
+      joins: [],
+      wheres: ["0"],
+      group_by: [],
+      havings: [],
+      order_by: [],
+      limit: None,
+    }
+    Compound(hdr_arm, [(UnionAll, left_arm), (UnionAll, right_arm)], [], None)
+  } else {
+    Compound(left_arm, [(UnionAll, right_arm)], [], None)
+  }
+  let tagged_cte = match self.alloc_cte_name(sspan) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let q_tagged = match quote_ident(tagged_cte, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  self.ctes.push({ name: tagged_cte, body: tagged_body, materialized: false, })
+  // Step 4: Emit `table_counted` computing `SUM(_side) OVER (PARTITION BY keys)` and
+  //         `ROW_NUMBER() OVER (PARTITION BY keys, _side)`.
+  let part_sb = StringBuilder()
+  for idx in 0..<k {
+    if idx > 0 {
+      part_sb.write_string(", ")
+    }
+    part_sb.write_string(l_q_names[idx])
+  }
+  let part_keys = part_sb.to_string()
+  let counted_items : Array[SqlSelectItem] = [
+    Expr(q_lid, None),
+    Expr(q_side, None),
+    Expr(
+      "SUM(" + q_side + ") OVER (PARTITION BY " + part_keys + ")",
+      Some(q_rcnt),
+    ),
+    Expr(
+      "ROW_NUMBER() OVER (PARTITION BY " + part_keys + ", " + q_side + ")",
+      Some(q_lrn),
+    ),
+  ]
+  let counted_cte = match self.alloc_cte_name(sspan) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let q_counted = match quote_ident(counted_cte, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  self.ctes.push({
+    name: counted_cte,
+    body: Select({
+      items: counted_items,
+      from: Some(q_tagged),
+      joins: [],
+      wheres: [],
+      group_by: [],
+      havings: [],
+      order_by: [],
+      limit: None,
+    }),
+    materialized: false,
+  })
+  // Step 5: Join back to `table_l_num` on `_lid` recovering original left columns, affinities, and collations.
+  let cmp_op = match kind {
+    Remove => " > "
+    Intersect => " <= "
+    Append => " > "
+  }
+  let join_back_wheres : Array[String] = [
+    q_counted + "." + q_side + " = 0",
+    q_counted + "." + q_lrn + cmp_op + q_counted + "." + q_rcnt,
+  ]
+  let is_terminal_identity = if setop_idx + 1 == last_idx {
+    match transforms[last_idx] {
+      Select(final_cids) => final_cids == out_cids
+      _ => false
+    }
+  } else {
+    false
+  }
+  let emit_as_cte = !is_terminal_identity || is_cte
+  let out_items : Array[SqlSelectItem] = []
+  let out_pos_cols : Array[CtePosCol?] = []
+  let used_out_names : Map[String, Bool] = Map([])
+  for idx in 0..<k {
+    let out_meta = match self.require_column_meta(out_cids[idx], sspan) {
+      Ok(m) => m
+      Err(e) => return Err(e)
+    }
+    let (l_aff, l_coll, l_lost) = left_provs[idx]
+    let expr_sql = q_l_num + "." + l_q_names[idx]
+    if emit_as_cte {
+      let desired = match out_meta.name {
+        Some(n) if !n.is_empty() && !used_out_names.contains(ascii_to_lower(n)) => {
+          used_out_names.set(ascii_to_lower(n), true)
+          n
+        }
+        _ => self.alloc_internal_col_name(used_out_names, reserved)
+      }
+      let q_out = match quote_ident(desired, out_meta.span) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      if desired == l_phys_names[idx] {
+        out_items.push(Expr(expr_sql, None))
+      } else {
+        out_items.push(Expr(expr_sql, Some(q_out)))
+      }
+      out_pos_cols.push(
+        Some({
+          phys_name: desired,
+          projected_with_wildcard_same_name: false,
+          lost_affinity: l_lost,
+          affinity_prov: l_aff,
+          collation_prov: l_coll,
+        }),
+      )
+    } else {
+      match out_meta.name {
+        Some(n) if !n.is_empty() => {
+          let q_out = match quote_ident(n, out_meta.span) {
+            Ok(q) => q
+            Err(e) => return Err(e)
+          }
+          if n == l_phys_names[idx] {
+            out_items.push(Expr(expr_sql, None))
+          } else {
+            out_items.push(Expr(expr_sql, Some(q_out)))
+          }
+        }
+        _ => out_items.push(Expr(expr_sql, None))
+      }
+      out_pos_cols.push(None)
+    }
+  }
+  let join_back_sel : SqlSelect = {
+    items: out_items,
+    from: Some(q_l_num),
+    joins: [
+      {
+        side: Inner,
+        table_sql: q_counted,
+        on_sql: q_l_num + "." + q_lid + " = " + q_counted + "." + q_lid,
+      },
+    ],
+    wheres: join_back_wheres,
+    group_by: [],
+    havings: [],
+    order_by: [],
+    limit: None,
+  }
+  if is_terminal_identity {
+    return Ok(Done(Select(join_back_sel), out_pos_cols, false, NoUnmatSString))
+  }
+  let res_cte = match self.alloc_cte_name(sspan) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let q_res = match quote_ident(res_cte, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  self.ctes.push({
+    name: res_cte,
+    body: Select(join_back_sel),
+    materialized: false,
+  })
+  let next_src : Map[Int32, SourceColInfo] = Map([])
+  for idx in 0..<k {
+    match out_pos_cols[idx] {
+      Some(pcol) =>
+        next_src.set(out_cids[idx], {
+          phys_name: pcol.phys_name,
+          table_qualifier: q_res,
+          skip_when_wildcard_selected: false,
+          owner_tref_id: None,
+          lost_affinity: pcol.lost_affinity,
+          affinity_prov: pcol.affinity_prov,
+          collation_prov: pcol.collation_prov,
+        })
+      None => ()
+    }
+  }
+  Ok(
+    Continue(
+      StageState::new_from_cte(
+        res_cte,
+        q_res,
+        next_src,
+        Map([]),
+        Map([]),
+        Map([]),
+        Map([]),
+        Map([]),
+        [],
+        inlined_setop_trefs=stage.inlined_setop_trefs,
+      ),
+    ),
+  )
+}
+
+///|
+/// Check whether the trailing suffix `transforms[(setop_idx + 1)..=last_idx]` can attach
+/// directly to a top-level (or `is_cte` identity) `SqlBody::Compound` without an outer wrapper CTE.
+/// Returns `Some((order_items, limit_sql))` when direct emission is valid.
+fn Planner::try_fold_compound_suffix(
+  self : Planner,
+  stage : StageState,
+  out_cids : Array[Int32],
+  is_open_wildcard : Bool,
+  transforms : Array[@rq.Transform],
+  setop_idx : Int32,
+  last_idx : Int32,
+  is_cte : Bool,
+  sspan : @syntax.Span,
+) -> Result[(Array[SqlOrderItem], String?)?, SqlError] {
+  guard transforms[last_idx] is Select(final_cids) else { return Ok(None) }
+  if final_cids != out_cids {
+    return Ok(None)
+  }
+  if setop_idx + 1 == last_idx {
+    return Ok(Some(([], None)))
+  }
+  // CTE compound bodies cannot carry trailing `ORDER BY` without `LIMIT`, and
+  // any trailing `Sort`/`Take` inside a CTE is handled cleanly by wrapping.
+  if is_cte {
+    return Ok(None)
+  }
+  let mut active_sorts : Array[@rq.ColumnSort] = []
+  let mut active_take : LimitClause? = None
+  let mut saw_take = false
+  for j in (setop_idx + 1)..<last_idx {
+    match transforms[j] {
+      Sort(sorts) => {
+        if saw_take {
+          return Ok(None)
+        }
+        active_sorts = sorts
+      }
+      Take(take) => {
+        if !take.partition.is_empty() || saw_take {
+          return Ok(None)
+        }
+        let clause = match eval_take_clause(take, sspan) {
+          Ok(c) => c
+          Err(e) => return Err(e)
+        }
+        if !take.sort.is_empty() && active_sorts.is_empty() {
+          active_sorts = take.sort
+        }
+        match clause {
+          NoOp => ()
+          _ => {
+            active_take = Some(clause)
+            saw_take = true
+          }
+        }
+      }
+      _ => return Ok(None)
+    }
+  }
+  // Verify every `ORDER BY` key is directly resolvable as an unambiguous compound output column.
+  let order_items : Array[SqlOrderItem] = []
+  if !active_sorts.is_empty() {
+    if is_open_wildcard {
+      let out_wc = out_cids[0]
+      for cs in active_sorts {
+        match self.query.column_meta(cs.column) {
+          Some(meta) =>
+            match (meta.origin, meta.name) {
+              (SetOp(_, _, _) | TableColumn(_, _, _), Some(cname)) if !cname.is_empty() &&
+                self.cid_matches_setop_wildcard(stage, cs.column, out_wc) => {
+                let qn = match quote_ident(cname, meta.span) {
+                  Ok(q) => q
+                  Err(e) => return Err(e)
+                }
+                order_items.push({ sql: qn, direction: cs.direction, })
+              }
+              _ => return Ok(None)
+            }
+          None => return Ok(None)
+        }
+      }
+    } else {
+      // Closed compound query: map each `out_cid` to its output name and reject duplicate/anonymous sort keys.
+      let name_counts : Map[String, Int32] = Map([])
+      let cid_to_name : Map[Int32, String] = Map([])
+      for cid in out_cids {
+        match self.query.column_meta(cid) {
+          Some(meta) =>
+            match meta.name {
+              Some(n) if !n.is_empty() => {
+                let key = ascii_to_lower(n)
+                let prev = match name_counts.get(key) {
+                  Some(v) => v
+                  None => 0
+                }
+                name_counts.set(key, prev + 1)
+                cid_to_name.set(cid, n)
+              }
+              _ => ()
+            }
+          None => ()
+        }
+      }
+      for cs in active_sorts {
+        match cid_to_name.get(cs.column) {
+          Some(n) =>
+            match name_counts.get(ascii_to_lower(n)) {
+              Some(cnt) if cnt == 1 => {
+                let qn = match quote_ident(n, sspan) {
+                  Ok(q) => q
+                  Err(e) => return Err(e)
+                }
+                order_items.push({ sql: qn, direction: cs.direction, })
+              }
+              _ => return Ok(None)
+            }
+          None => return Ok(None)
+        }
+      }
+    }
+  }
+  let limit_sql : String? = match active_take {
+    Some(clause) => render_limit_clause(clause, self.dialect)
+    None => None
+  }
+  Ok(Some((order_items, limit_sql)))
+}
+
+///|
+/// Plan a compound set operation (`Append` on Generic/SQLite; `Remove`/`Intersect` on Generic).
+fn Planner::apply_compound_setop(
+  self : Planner,
+  stage : StageState,
+  kind : @rq.SetOpKind,
+  bottom_tref : @rq.TableRef,
+  bottom_decl : @rq.TableDecl,
+  out_cids : Array[Int32],
+  left_cids : Array[Int32],
+  right_cids : Array[Int32],
+  is_open_wildcard : Bool,
+  transforms : Array[@rq.Transform],
+  setop_idx : Int32,
+  last_idx : Int32,
+  is_cte : Bool,
+  sspan : @syntax.Span,
+) -> Result[SetOpOutcome, SqlError] {
+  let sql_op : SqlSetOp = match kind {
+    Append => UnionAll
+    Remove => ExceptAll
+    Intersect => IntersectAll
+  }
+  let folded = match
+    self.try_fold_compound_suffix(
+      stage, out_cids, is_open_wildcard, transforms, setop_idx, last_idx, is_cte,
+      sspan,
+    ) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+  let will_wrap_in_cte = folded is None || is_cte
+  if self.dialect == Sqlite && is_open_wildcard && will_wrap_in_cte {
+    return Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "SQLite cannot wrap an open-wildcard `append` in a CTE without risking compound column affinity coercion",
+        sspan,
+        hint="close both inputs with an explicit `select { ... }` before adding transforms after `append`",
+      ),
+    )
+  }
+  let k = out_cids.length()
+  let reserved = self.collect_reserved_internal_names()
+  // 1. Split shared windows / shared `SString` computes on closed left branch, then render LEFT branch.
+  let stage = if !is_open_wildcard {
+    match self.prepare_closed_left_setop_stage(stage, left_cids, sspan) {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
+  } else {
+    stage
+  }
+  let left_needs_cte = stage.has_take ||
+    (
+      !is_open_wildcard &&
+      self.stage_needs_global_agg_wrapper(stage, left_cids, sspan)
+    )
+  let left_provs : Array[(SqliteAffinityProv, SqliteCollationProv, Bool)] = []
+  if !is_open_wildcard {
+    for idx in 0..<k {
+      left_provs.push(self.stage_col_provenance(stage, left_cids[idx], sspan))
+    }
+  }
+  let mut left_unmat_ss : UnmatSStringKind = NoUnmatSString
+  let left_sel_raw : SqlSelect = if left_needs_cte {
+    let (l_cte_sel, l_pcols, _) = match
+      self.render_stage_select(
+        stage,
+        left_cids,
+        stage.has_take,
+        true,
+        false,
+        !is_open_wildcard,
+        None,
+        sspan,
+      ) {
+      Ok(t) => t
+      Err(e) => return Err(e)
+    }
+    let l_cte_name = match self.alloc_cte_name(sspan) {
+      Ok(n) => n
+      Err(e) => return Err(e)
+    }
+    let q_l_cte = match quote_ident(l_cte_name, sspan) {
+      Ok(q) => q
+      Err(e) => return Err(e)
+    }
+    let l_mat = self.cte_needs_sqlite_materialized(stage, left_cids, sspan)
+    self.ctes.push({
+      name: l_cte_name,
+      body: Select(l_cte_sel),
+      materialized: l_mat,
+    })
+    left_unmat_ss = classify_stage_cte_unmat_sstring(
+      stage, left_cids, l_mat, sspan,
+    )
+    let items : Array[SqlSelectItem] = []
+    if is_open_wildcard {
+      items.push(Wildcard)
+    } else {
+      for idx in 0..<k {
+        match l_pcols[idx] {
+          Some(pcol) => {
+            let q_p = match quote_ident(pcol.phys_name, sspan) {
+              Ok(q) => q
+              Err(e) => return Err(e)
+            }
+            items.push(Expr(q_p, None))
+          }
+          None =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "missing physical CTE column name for left set-op column \{idx}",
+                sspan,
+              ),
+            )
+        }
+      }
+    }
+    {
+      items,
+      from: Some(q_l_cte),
+      joins: [],
+      wheres: [],
+      group_by: [],
+      havings: [],
+      order_by: [],
+      limit: None,
+    }
+  } else {
+    let (sel, _, _) = match
+      self.render_stage_select(
+        stage,
+        left_cids,
+        false,
+        false,
+        false,
+        false,
+        None,
+        sspan,
+      ) {
+      Ok(t) => t
+      Err(e) => return Err(e)
+    }
+    left_unmat_ss = classify_stage_cte_unmat_sstring(
+      stage, left_cids, false, sspan,
+    )
+    sel
+  }
+  // 2. Render RIGHT branch (keeping zero-CTE direct `SELECT` for `ExternRef` and simple anonymous `Pipeline`s;
+  //    caching named `let`s and isolating `LIMIT`/`ORDER BY`/nested compounds/`Literal`/`SString` in CTEs).
+  let mut right_unmat_ss : UnmatSStringKind = NoUnmatSString
+  let right_provs : Array[(SqliteAffinityProv, SqliteCollationProv, Bool)] = []
+  let right_sel_raw : SqlSelect = match bottom_decl.relation.kind {
+    ExternRef(parts) => {
+      let q_path = match quote_table_path(parts, bottom_decl.relation.span) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      if is_open_wildcard {
+        {
+          items: [Wildcard],
+          from: Some(q_path),
+          joins: [],
+          wheres: [],
+          group_by: [],
+          havings: [],
+          order_by: [],
+          limit: None,
+        }
+      } else {
+        for rel_col in bottom_decl.relation.columns {
+          match rel_col {
+            Single(Some(cname)) if !cname.is_empty() => ()
+            _ =>
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "closed external table column must have a non-empty name",
+                  bottom_decl.relation.span,
+                ),
+              )
+          }
+        }
+        let path_key = extern_table_path_key(parts)
+        let cid_to_col : Map[Int32, String] = Map([])
+        for pair in bottom_tref.columns {
+          match pair {
+            (Single(Some(cname)), cid) if !cname.is_empty() =>
+              cid_to_col.set(cid, cname)
+            _ => ()
+          }
+        }
+        let r_items : Array[SqlSelectItem] = []
+        for idx in 0..<k {
+          let rcid = right_cids[idx]
+          let cname = match cid_to_col.get(rcid) {
+            Some(c) => c
+            None =>
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "closed right-hand external table column cid \{rcid} is missing a column name",
+                  sspan,
+                ),
+              )
+          }
+          let q_col = match quote_ident(cname, bottom_decl.relation.span) {
+            Ok(q) => q
+            Err(e) => return Err(e)
+          }
+          r_items.push(Expr(q_col, None))
+          right_provs.push(
+            (ExternCol(path_key, ascii_to_lower(cname)), HasCollation, false),
+          )
+        }
+        {
+          items: r_items,
+          from: Some(q_path),
+          joins: [],
+          wheres: [],
+          group_by: [],
+          havings: [],
+          order_by: [],
+          limit: None,
+        }
+      }
+    }
+    Pipeline(inner_trs) if bottom_decl.name is None &&
+      (
+        is_open_wildcard ||
+        right_cids_match_tref_identity(bottom_tref, right_cids)
+      ) => {
+      if self.active_table_decls.contains(bottom_decl.id) {
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "cyclic table declaration dependency detected for table id \{bottom_decl.id}",
+            sspan,
+          ),
+        )
+      }
+      self.active_table_decls.push(bottom_decl.id)
+      let plan_res = self.plan_pipeline(
+        inner_trs,
+        bottom_decl.relation.span,
+        true,
+        false,
+      )
+      let _ = self.active_table_decls.pop()
+      let (r_body, r_pcols, r_needs_mat, r_unmat_ss) = match plan_res {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      if !is_open_wildcard {
+        if r_pcols.length() < k {
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "right-hand set-op pipeline returned \{r_pcols.length()} column(s), expected \{k}",
+              sspan,
+            ),
+          )
+        }
+        for idx in 0..<k {
+          match r_pcols[idx] {
+            Some(pcol) =>
+              right_provs.push(
+                (pcol.affinity_prov, pcol.collation_prov, pcol.lost_affinity),
+              )
+            None => right_provs.push((Unknown, NoCollation, false))
+          }
+        }
+      }
+      match r_body {
+        Select(rsel) if rsel.limit is None &&
+          rsel.order_by.is_empty() &&
+          !r_needs_mat => {
+          right_unmat_ss = r_unmat_ss
+          rsel
+        }
+        _ => {
+          let r_cte_name = match self.alloc_cte_name(sspan) {
+            Ok(n) => n
+            Err(e) => return Err(e)
+          }
+          let q_r_cte = match quote_ident(r_cte_name, sspan) {
+            Ok(q) => q
+            Err(e) => return Err(e)
+          }
+          self.ctes.push({
+            name: r_cte_name,
+            body: r_body,
+            materialized: r_needs_mat,
+          })
+          right_unmat_ss = if r_needs_mat { NoUnmatSString } else { r_unmat_ss }
+          let items : Array[SqlSelectItem] = []
+          if is_open_wildcard {
+            items.push(Wildcard)
+          } else {
+            for idx in 0..<k {
+              match r_pcols[idx] {
+                Some(pcol) => {
+                  let q_p = match quote_ident(pcol.phys_name, sspan) {
+                    Ok(q) => q
+                    Err(e) => return Err(e)
+                  }
+                  items.push(Expr(q_p, None))
+                }
+                None =>
+                  return Err(
+                    SqlError::new(
+                      InvalidIr,
+                      "missing physical CTE column name for right set-op column \{idx}",
+                      sspan,
+                    ),
+                  )
+              }
+            }
+          }
+          {
+            items,
+            from: Some(q_r_cte),
+            joins: [],
+            wheres: [],
+            group_by: [],
+            havings: [],
+            order_by: [],
+            limit: None,
+          }
+        }
+      }
+    }
+    _ => {
+      let mat_r = match self.materialize_table_decl(bottom_decl, false, sspan) {
+        Ok(m) => m
+        Err(e) => return Err(e)
+      }
+      right_unmat_ss = mat_r.unmat_sstring
+      let q_r_cte = match quote_ident(mat_r.cte_name, sspan) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      let items : Array[SqlSelectItem] = []
+      if is_open_wildcard {
+        items.push(Wildcard)
+      } else {
+        let r_pcols = match
+          map_closed_right_cids_to_pos_cols(
+            bottom_tref, mat_r, right_cids, sspan,
+          ) {
+          Ok(cols) => cols
+          Err(e) => return Err(e)
+        }
+        for idx in 0..<k {
+          right_provs.push(
+            (
+              r_pcols[idx].affinity_prov,
+              r_pcols[idx].collation_prov,
+              r_pcols[idx].lost_affinity,
+            ),
+          )
+          let q_p = match quote_ident(r_pcols[idx].phys_name, sspan) {
+            Ok(q) => q
+            Err(e) => return Err(e)
+          }
+          items.push(Expr(q_p, None))
+        }
+      }
+      {
+        items,
+        from: Some(q_r_cte),
+        joins: [],
+        wheres: [],
+        group_by: [],
+        havings: [],
+        order_by: [],
+        limit: None,
+      }
+    }
+  }
+  // 3. Align output column names on LEFT arm (and apply SQLite per-column affinity guard when wrapping in a CTE).
+  let final_left_items : Array[SqlSelectItem] = []
+  let final_right_items : Array[SqlSelectItem] = []
+  let out_pos_cols : Array[CtePosCol?] = []
+  let used_cte_names : Map[String, Bool] = Map([])
+  if is_open_wildcard {
+    for it in left_sel_raw.items {
+      final_left_items.push(it)
+    }
+    for it in right_sel_raw.items {
+      final_right_items.push(it)
+    }
+    out_pos_cols.push(None)
+  } else {
+    if left_sel_raw.items.length() != k ||
+      right_sel_raw.items.length() != k ||
+      left_provs.length() != k ||
+      right_provs.length() != k {
+      return Err(
+        SqlError::new(
+          InvalidIr,
+          "set-op branch projection length mismatch (expected \{k} columns)",
+          sspan,
+        ),
+      )
+    }
+    for idx in 0..<k {
+      let out_meta = match self.require_column_meta(out_cids[idx], sspan) {
+        Ok(m) => m
+        Err(e) => return Err(e)
+      }
+      let (l_aff, l_coll, l_lost) = left_provs[idx]
+      let (r_aff, _, r_lost) = right_provs[idx]
+      let need_sqlite_plus = self.dialect == Sqlite &&
+        will_wrap_in_cte &&
+        (l_lost || r_lost || !sqlite_affinities_provably_same(l_aff, r_aff))
+      let out_aff : SqliteAffinityProv = if need_sqlite_plus {
+        Unknown
+      } else if sqlite_affinities_provably_same(l_aff, r_aff) {
+        l_aff
+      } else {
+        Unknown
+      }
+      let out_lost = l_lost || r_lost || need_sqlite_plus
+      if will_wrap_in_cte {
+        let phys_name = match out_meta.name {
+          Some(n) if !n.is_empty() &&
+            !used_cte_names.contains(ascii_to_lower(n)) => {
+            used_cte_names.set(ascii_to_lower(n), true)
+            n
+          }
+          _ => self.alloc_internal_col_name(used_cte_names, reserved)
+        }
+        let q_phys = match quote_ident(phys_name, out_meta.span) {
+          Ok(q) => q
+          Err(e) => return Err(e)
+        }
+        let l_item = if need_sqlite_plus {
+          wrap_select_item_unary_plus(left_sel_raw.items[idx], Some(q_phys))
+        } else {
+          match left_sel_raw.items[idx] {
+            Expr(expr_sql, _) =>
+              if expr_sql == q_phys {
+                Expr(expr_sql, None)
+              } else {
+                Expr(expr_sql, Some(q_phys))
+              }
+            other => other
+          }
+        }
+        let r_item = if need_sqlite_plus {
+          wrap_select_item_unary_plus(right_sel_raw.items[idx], None)
+        } else {
+          right_sel_raw.items[idx]
+        }
+        final_left_items.push(l_item)
+        final_right_items.push(r_item)
+        out_pos_cols.push(
+          Some({
+            phys_name,
+            projected_with_wildcard_same_name: false,
+            lost_affinity: out_lost,
+            affinity_prov: out_aff,
+            collation_prov: l_coll,
+          }),
+        )
+      } else {
+        // Direct top-level compound output: align left arm alias with `out_meta.name`
+        // (e.g. left `id + 1`, right `v = id + 2` -> `id + 1 AS v`, or hand-crafted RQ rename).
+        let l_item = match (left_sel_raw.items[idx], out_meta.name) {
+          (Expr(expr_sql, _), Some(n)) if !n.is_empty() => {
+            let q_n = match quote_ident(n, out_meta.span) {
+              Ok(q) => q
+              Err(e) => return Err(e)
+            }
+            if expr_sql == q_n {
+              Expr(expr_sql, None)
+            } else {
+              Expr(expr_sql, Some(q_n))
+            }
+          }
+          (item, _) => item
+        }
+        final_left_items.push(l_item)
+        final_right_items.push(right_sel_raw.items[idx])
+        out_pos_cols.push(None)
+      }
+    }
+  }
+  let left_sel : SqlSelect = { ..left_sel_raw, items: final_left_items, }
+  let right_sel : SqlSelect = { ..right_sel_raw, items: final_right_items, }
+  let compound_unmat_ss = merge_unmat_sstring(left_unmat_ss, right_unmat_ss)
+  match folded {
+    Some((order_items, limit_sql)) => {
+      let done_mat = is_cte &&
+        self.dialect == Sqlite &&
+        compound_unmat_ss != NoUnmatSString
+      return Ok(
+        Done(
+          Compound(left_sel, [(sql_op, right_sel)], order_items, limit_sql),
+          out_pos_cols,
+          done_mat,
+          if done_mat {
+            NoUnmatSString
+          } else {
+            compound_unmat_ss
+          },
+        ),
+      )
+    }
+    None => ()
+  }
+  // 4. Materialize compound result into a CTE and open a fresh `StageState` for downstream transforms.
+  let cte_name = match self.alloc_cte_name(sspan) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let q_cte = match quote_ident(cte_name, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  let compound_mat = self.dialect == Sqlite &&
+    compound_unmat_ss != NoUnmatSString
+  self.ctes.push({
+    name: cte_name,
+    body: Compound(left_sel, [(sql_op, right_sel)], [], None),
+    materialized: compound_mat,
+  })
+  let next_unmat_ss : UnmatSStringKind = if compound_mat {
+    NoUnmatSString
+  } else {
+    compound_unmat_ss
+  }
+  if is_open_wildcard {
+    let out_wc = out_cids[0]
+    let synth_tid = self.alloc_synth_tref_id()
+    let next_active_tref_quals : Map[Int32, String] = Map([])
+    next_active_tref_quals.set(synth_tid, q_cte)
+    let next_wcs : Map[Int32, Int32] = Map([])
+    next_wcs.set(out_wc, synth_tid)
+    let next_setop_wcs : Map[Int32, Int32] = Map([])
+    next_setop_wcs.set(out_wc, synth_tid)
+    let next_inlined_map : Map[Int32, Int32] = Map([])
+    for k_id, v_id in stage.inlined_tref_map {
+      next_inlined_map.set(k_id, v_id)
+    }
+    match stage.inlined_setop_trefs.get(out_wc) {
+      Some(outer_tids) =>
+        for otid in outer_tids {
+          next_inlined_map.set(otid, synth_tid)
+        }
+      None => ()
+    }
+    return Ok(
+      Continue(
+        StageState::new_from_cte(
+          cte_name,
+          q_cte,
+          Map([]),
+          next_active_tref_quals,
+          next_inlined_map,
+          stage.inlined_remapped_cids,
+          next_wcs,
+          Map([]),
+          [],
+          setop_wc_owners=next_setop_wcs,
+          inlined_setop_trefs=stage.inlined_setop_trefs,
+          unmat_sstring_source=next_unmat_ss,
+        ),
+      ),
+    )
+  }
+  let next_src : Map[Int32, SourceColInfo] = Map([])
+  for idx in 0..<k {
+    match out_pos_cols[idx] {
+      Some(pcol) =>
+        next_src.set(out_cids[idx], {
+          phys_name: pcol.phys_name,
+          table_qualifier: q_cte,
+          skip_when_wildcard_selected: false,
+          owner_tref_id: None,
+          lost_affinity: pcol.lost_affinity,
+          affinity_prov: pcol.affinity_prov,
+          collation_prov: pcol.collation_prov,
+        })
+      None => ()
+    }
+  }
+  Ok(
+    Continue(
+      StageState::new_from_cte(
+        cte_name,
+        q_cte,
+        next_src,
+        Map([]),
+        Map([]),
+        Map([]),
+        Map([]),
+        Map([]),
+        [],
+        inlined_setop_trefs=stage.inlined_setop_trefs,
+        unmat_sstring_source=next_unmat_ss,
+      ),
     ),
   )
 }
