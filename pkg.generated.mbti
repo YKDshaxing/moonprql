@@ -2,6 +2,7 @@
 package "YKDshaxing/moonprql"
 
 import {
+  "YKDshaxing/moonprql/lineage",
   "YKDshaxing/moonprql/rq",
   "YKDshaxing/moonprql/semantic",
   "YKDshaxing/moonprql/sql",
@@ -23,6 +24,14 @@ pub fn format_with_limits(String, @syntax.ParseLimits) -> Result[String, @syntax
 pub fn lex(String) -> Result[@syntax.LexResult, @syntax.SyntaxError]
 
 pub fn lex_with_limits(String, @syntax.ParseLimits) -> Result[@syntax.LexResult, @syntax.SyntaxError]
+
+pub fn lineage(String) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
+
+pub fn lineage_query(@rq.Query) -> @lineage.QueryLineage
+
+pub fn lineage_to_json(String) -> Result[String, @semantic.SemanticError]
+
+pub fn lineage_with_limits(String, @rq.CompileLimits) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
 
 pub fn parse(String) -> Result[@syntax.Program, @syntax.SyntaxError]
 
@@ -66,9 +75,19 @@ pub using @rq {type CompileLimits}
 
 pub using @sql {type CompileOptions}
 
+pub using @lineage {type DependencyRole}
+
 pub using @sql {type Dialect}
 
 pub using @syntax {type LexResult}
+
+pub using @lineage {type LineageEdge}
+
+pub using @lineage {type LineageNode}
+
+pub using @lineage {type LineageNodeKind}
+
+pub using @lineage {type OutputColumnLineage}
 
 pub using @syntax {type ParseLimits}
 
@@ -78,9 +97,17 @@ pub using @syntax {type Program}
 
 pub using @rq {type Query}
 
+pub using @lineage {type QueryLineage}
+
 pub using @semantic {type SemanticError}
 
 pub using @semantic {type SemanticErrorCode}
+
+pub using @lineage {type SourceKind}
+
+pub using @lineage {type SourceRef}
+
+pub using @lineage {type SourceTable}
 
 pub using @syntax {type Span}
 
@@ -91,5 +118,7 @@ pub using @sql {type SqlErrorCode}
 pub using @syntax {type SyntaxError}
 
 pub using @syntax {type SyntaxErrorCode}
+
+pub using @lineage {type TransformTag}
 
 // Traits

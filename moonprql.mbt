@@ -44,6 +44,36 @@ pub type SqlError = @sql.SqlError
 pub type SqlErrorCode = @sql.SqlErrorCode
 
 ///|
+pub type TransformTag = @lineage.TransformTag
+
+///|
+pub type SourceKind = @lineage.SourceKind
+
+///|
+pub type DependencyRole = @lineage.DependencyRole
+
+///|
+pub type LineageNodeKind = @lineage.LineageNodeKind
+
+///|
+pub type SourceRef = @lineage.SourceRef
+
+///|
+pub type SourceTable = @lineage.SourceTable
+
+///|
+pub type LineageNode = @lineage.LineageNode
+
+///|
+pub type LineageEdge = @lineage.LineageEdge
+
+///|
+pub type OutputColumnLineage = @lineage.OutputColumnLineage
+
+///|
+pub type QueryLineage = @lineage.QueryLineage
+
+///|
 /// Unified error type returned by end-to-end `compile` / `compile_with_options`.
 #derive(Eq, Debug)
 pub(all) enum CompileError {
@@ -247,5 +277,40 @@ pub fn compile_with_options(
   match @sql.compile_query(query, options~) {
     Ok(sql) => Ok(sql)
     Err(e) => Err(Sql(e))
+  }
+}
+
+///|
+/// Analyze output column lineage for a pre-resolved RQ IR `Query`.
+pub fn lineage_query(query : Query) -> QueryLineage {
+  @lineage.analyze(query)
+}
+
+///|
+/// Parse, resolve, and analyze output column lineage for PRQL 0.13 source text
+/// using default `CompileLimits`.
+pub fn lineage(source : String) -> Result[QueryLineage, SemanticError] {
+  lineage_with_limits(source, @rq.CompileLimits::default())
+}
+
+///|
+/// Parse, resolve, and analyze output column lineage for PRQL 0.13 source text
+/// with explicit `CompileLimits`.
+pub fn lineage_with_limits(
+  source : String,
+  limits : CompileLimits,
+) -> Result[QueryLineage, SemanticError] {
+  match @semantic.resolve_with_limits(source, limits) {
+    Ok(query) => Ok(@lineage.analyze(query))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Parse, resolve, and serialize output column lineage into deterministic JSON.
+pub fn lineage_to_json(source : String) -> Result[String, SemanticError] {
+  match lineage(source) {
+    Ok(lin) => Ok(lin.to_json())
+    Err(e) => Err(e)
   }
 }

@@ -3,4 +3,5 @@ import {
   "YKDshaxing/moonprql/rq",
   "YKDshaxing/moonprql/semantic",
   "YKDshaxing/moonprql/sql",
+  "YKDshaxing/moonprql/lineage",
 }

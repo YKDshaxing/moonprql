@@ -476,3 +476,54 @@ test "root facade Commit 8 compiles all 7 SQL dialects (postgres, mysql, duckdb,
   assert_true(bq_sql.contains("MOD(id, 4)"))
   assert_true(bq_sql.contains("QUALIFY"))
 }
+
+///|
+test "root facade exposes lineage, lineage_query, lineage_with_limits, and lineage_to_json" {
+  let src =
+    #|prql target:sql.postgres
+    #|from e = employees
+    #|join side:left d = departments (e.dept_id == d.id)
+    #|group d.name (
+    #|  aggregate { total_sal = sum e.salary, headcount = count this }
+    #|)
+  guard @moonprql.lineage(src) is Ok(lin) else {
+    fail("expected root lineage() to succeed")
+  }
+  assert_eq(lin.target, Some("sql.postgres"))
+  assert_false(lin.is_incomplete)
+  assert_eq(lin.columns.length(), 3)
+  guard lin.column_by_name("total_sal") is Some(tot) else {
+    fail("missing total_sal")
+  }
+  assert_eq(tot.sources.length(), 1)
+  assert_eq(tot.sources[0].qualified_name(), "employees.salary")
+  assert_eq(tot.transforms, [Aggregated, Joined])
+  guard lin.column_by_name("headcount") is Some(hc) else {
+    fail("missing headcount")
+  }
+  assert_eq(hc.sources.length(), 2)
+  assert_eq(hc.sources[0].role, RelationLevel)
+  assert_eq(hc.sources[1].role, RelationLevel)
+
+  // `lineage_query` matches `lineage` identically
+  guard @moonprql.resolve(src) is Ok(q) else { fail("resolve failed") }
+  assert_eq(@moonprql.lineage_query(q), lin)
+
+  // `lineage_to_json` matches `lin.to_json()` identically
+  guard @moonprql.lineage_to_json(src) is Ok(json) else {
+    fail("lineage_to_json failed")
+  }
+  assert_eq(json, lin.to_json())
+  assert_true(json.contains("\"kind\":\"query_lineage\""))
+  assert_true(json.contains("\"qualified_name\":\"employees.salary\""))
+
+  // `lineage_with_limits` propagates `CompileLimits` and `SemanticError`
+  let tiny_limits : @moonprql.CompileLimits = {
+    ..@moonprql.CompileLimits::default(),
+    max_expansion_steps: 1,
+  }
+  guard @moonprql.lineage_with_limits(src, tiny_limits) is Err(err) else {
+    fail("expected ExpansionStepsExceeded")
+  }
+  assert_eq(err.code.as_str(), "expansion_steps_exceeded")
+}

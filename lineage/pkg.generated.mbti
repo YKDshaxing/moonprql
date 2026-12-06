@@ -1,0 +1,136 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "YKDshaxing/moonprql/lineage"
+
+import {
+  "YKDshaxing/moonprql/rq",
+  "YKDshaxing/moonprql/syntax",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn analyze(@rq.Query) -> QueryLineage
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum DependencyRole {
+  Direct
+  WindowContext
+  RelationLevel
+  Predicate
+}
+pub fn DependencyRole::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LineageEdge {
+  from_node : Int32
+  to_node : Int32
+  role : DependencyRole
+  transforms : Array[TransformTag]
+  via_table_ref_id : Int32?
+  via_table_alias : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LineageNode {
+  id : Int32
+  kind : LineageNodeKind
+  output_index : Int32?
+  cid : Int32?
+  table_id : Int32?
+  table_ref_id : Int32?
+  source_kind : SourceKind?
+  table_path : Array[String]
+  table_alias : String?
+  name : String?
+  is_wildcard : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LineageNodeKind {
+  OutputColumn
+  Column
+  SourceColumn
+  RelationInput
+}
+pub fn LineageNodeKind::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct OutputColumnLineage {
+  index : Int32
+  node_id : Int32
+  cid : Int32?
+  name : String?
+  is_wildcard : Bool
+  sources : Array[SourceRef]
+  transforms : Array[TransformTag]
+  params : Array[String]
+  is_opaque : Bool
+  is_incomplete : Bool
+  span : @syntax.Span
+}
+pub fn OutputColumnLineage::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct QueryLineage {
+  target : String?
+  source_tables : Array[SourceTable]
+  columns : Array[OutputColumnLineage]
+  predicate_sources : Array[SourceRef]
+  predicate_params : Array[String]
+  has_opaque_predicate : Bool
+  is_incomplete : Bool
+  nodes : Array[LineageNode]
+  edges : Array[LineageEdge]
+}
+pub fn QueryLineage::column_at(Self, Int32) -> OutputColumnLineage?
+pub fn QueryLineage::column_by_name(Self, String) -> OutputColumnLineage?
+pub fn QueryLineage::columns_by_name(Self, String) -> Array[OutputColumnLineage]
+pub fn QueryLineage::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SourceKind {
+  ExternTable
+  InlineLiteral
+  SStringRelation
+}
+pub fn SourceKind::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SourceRef {
+  kind : SourceKind
+  table_id : Int32?
+  table_ref_id : Int32?
+  table_path : Array[String]
+  table_alias : String?
+  column : String?
+  is_wildcard : Bool
+  role : DependencyRole
+}
+pub fn SourceRef::qualified_name(Self) -> String
+pub fn SourceRef::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SourceTable {
+  kind : SourceKind
+  table_id : Int32?
+  path : Array[String]
+  name : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TransformTag {
+  Derived
+  Aggregated
+  Windowed
+  Joined
+  SetOp
+  Looped
+  SStringOpaque
+}
+pub fn TransformTag::as_str(Self) -> String
+
+// Type aliases
+
+// Traits

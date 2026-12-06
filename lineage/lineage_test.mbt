@@ -1,0 +1,733 @@
+///|
+fn resolve_and_analyze(source : String) -> @lineage.QueryLineage raise {
+  match @semantic.resolve(source) {
+    Ok(q) => @lineage.analyze(q)
+    Err(e) => fail("unexpected semantic error: \{e.message}")
+  }
+}
+
+///|
+fn source_names(refs : Array[@lineage.SourceRef]) -> Array[String] {
+  let out : Array[String] = []
+  for r in refs {
+    out.push("\{r.qualified_name()}:\{r.role.as_str()}")
+  }
+  out
+}
+
+///|
+fn tag_names(tags : Array[@lineage.TransformTag]) -> Array[String] {
+  let out : Array[String] = []
+  for t in tags {
+    out.push(t.as_str())
+  }
+  out
+}
+
+///|
+test "basic projection, pure rename vs derived, chained overwrite, and params" {
+  let src =
+    #|prql target:sql.postgres
+    #|from db.employees
+    #|derive { bonus = salary * $rate }
+    #|derive { bonus = bonus + 100 }
+    #|select { id, emp_name = name, bonus, total = salary + bonus }
+  let lin = resolve_and_analyze(src)
+  assert_eq(lin.target, Some("sql.postgres"))
+  assert_false(lin.is_incomplete)
+  assert_false(lin.has_opaque_predicate)
+  assert_eq(lin.source_tables.length(), 1)
+  assert_eq(lin.source_tables[0].kind, ExternTable)
+  assert_eq(lin.source_tables[0].path, ["db", "employees"])
+
+  // `id`: direct pass-through, no transforms
+  guard lin.column_by_name("id") is Some(col_id) else { fail("missing id") }
+  assert_eq(source_names(col_id.sources), ["db.employees.id:direct"])
+  assert_eq(tag_names(col_id.transforms), [])
+  assert_eq(col_id.params, [])
+
+  // `emp_name = name`: pure rename pass-through (no spurious `derived` or `renamed`)
+  guard lin.column_by_name("emp_name") is Some(col_name) else {
+    fail("missing emp_name")
+  }
+  assert_eq(source_names(col_name.sources), ["db.employees.name:direct"])
+  assert_eq(tag_names(col_name.transforms), [])
+
+  // `bonus`: chained overwrite deduplicates `derived` and tracks `$rate`
+  guard lin.column_by_name("bonus") is Some(col_bonus) else {
+    fail("missing bonus")
+  }
+  assert_eq(source_names(col_bonus.sources), ["db.employees.salary:direct"])
+  assert_eq(tag_names(col_bonus.transforms), ["derived"])
+  assert_eq(col_bonus.params, ["rate"])
+
+  // `total = salary + bonus`: deduplicates `salary` on the same `TableRef`
+  guard lin.column_by_name("total") is Some(col_total) else {
+    fail("missing total")
+  }
+  assert_eq(source_names(col_total.sources), ["db.employees.salary:direct"])
+  assert_eq(tag_names(col_total.transforms), ["derived"])
+  assert_eq(col_total.params, ["rate"])
+}
+
+///|
+test "lock-in 1: shared CTE self-join preserves distinct entering edges and aliases" {
+  let src =
+    #|let staff = (
+    #|  from employees
+    #|  select { id, name, mgr_id }
+    #|)
+    #|from a = staff
+    #|join b = staff (a.mgr_id == b.id)
+    #|select { emp = a.name, mgr = b.name, pair = f"{a.name}->{b.name}" }
+  let lin = resolve_and_analyze(src)
+  assert_false(lin.is_incomplete)
+
+  guard lin.column_by_name("emp") is Some(col_emp) else { fail("missing emp") }
+  guard lin.column_by_name("mgr") is Some(col_mgr) else { fail("missing mgr") }
+  guard lin.column_by_name("pair") is Some(col_pair) else {
+    fail("missing pair")
+  }
+  assert_eq(source_names(col_emp.sources), ["employees.name:direct"])
+  assert_eq(tag_names(col_emp.transforms), ["joined"])
+  assert_eq(source_names(col_mgr.sources), ["employees.name:direct"])
+  assert_eq(tag_names(col_mgr.transforms), ["joined"])
+  assert_eq(source_names(col_pair.sources), ["employees.name:direct"])
+  assert_eq(tag_names(col_pair.transforms), ["derived", "joined"])
+
+  // Verify the shared CTE column node for `staff.name` has TWO distinct incoming
+  // edges with different `via_table_ref_id` and `via_table_alias` (`a` vs `b`).
+  let mut saw_via_a : Int32? = None
+  let mut saw_via_b : Int32? = None
+  let mut shared_target_a : Int32? = None
+  let mut shared_target_b : Int32? = None
+  for edge in lin.edges {
+    match (edge.via_table_alias, edge.via_table_ref_id) {
+      (Some("a"), Some(tref_id)) => {
+        let target_node = lin.nodes[edge.to_node]
+        if target_node.kind == Column && target_node.name == Some("name") {
+          saw_via_a = Some(tref_id)
+          shared_target_a = Some(edge.to_node)
+        }
+      }
+      (Some("b"), Some(tref_id)) => {
+        let target_node = lin.nodes[edge.to_node]
+        if target_node.kind == Column && target_node.name == Some("name") {
+          saw_via_b = Some(tref_id)
+          shared_target_b = Some(edge.to_node)
+        }
+      }
+      _ => ()
+    }
+  }
+  guard (saw_via_a, saw_via_b) is (Some(tid_a), Some(tid_b)) else {
+    fail("expected distinct CTE entering edges for aliases `a` and `b`")
+  }
+  assert_true(tid_a != tid_b)
+  assert_eq(shared_target_a, shared_target_b)
+
+  // Predicate sources include `employees.mgr_id` and `employees.id`
+  assert_eq(source_names(lin.predicate_sources), [
+    "employees.mgr_id:predicate", "employees.id:predicate",
+  ])
+
+  // Direct external-table self-join keeps distinct `table_ref_id`s on leaf `SourceRef`s
+  let direct_self =
+    #|from e1 = employees
+    #|join e2 = employees (e1.mgr_id == e2.id)
+    #|select { pair = f"{e1.name}->{e2.name}" }
+  let lin2 = resolve_and_analyze(direct_self)
+  guard lin2.column_by_name("pair") is Some(p2) else { fail("missing pair") }
+  assert_eq(p2.sources.length(), 2)
+  assert_true(p2.sources[0].table_ref_id != p2.sources[1].table_ref_id)
+  assert_eq(p2.sources[0].table_alias, Some("e1"))
+  assert_eq(p2.sources[1].table_alias, Some("e2"))
+}
+
+///|
+test "lock-in 2: remove/intersect trace left values only and all match keys in predicates; append traces both" {
+  // 2a. Two-column `remove` followed by single-column `select { id }`
+  let rem_src =
+    #|from (from left_tbl | select { id, status })
+    #|remove (from right_tbl | select { id, status })
+    #|select { id }
+  let rem_lin = resolve_and_analyze(rem_src)
+  assert_false(rem_lin.is_incomplete)
+  guard rem_lin.column_by_name("id") is Some(rem_id) else { fail("missing id") }
+  assert_eq(source_names(rem_id.sources), ["left_tbl.id:direct"])
+  assert_eq(tag_names(rem_id.transforms), ["set_op"])
+  assert_eq(source_names(rem_lin.predicate_sources), [
+    "left_tbl.id:predicate", "right_tbl.id:predicate", "left_tbl.status:predicate",
+    "right_tbl.status:predicate",
+  ])
+
+  // 2b. Two-column `intersect` followed by single-column `select { id }`
+  let int_src =
+    #|from (from left_tbl | select { id, status })
+    #|intersect (from right_tbl | select { id, status })
+    #|select { id }
+  let int_lin = resolve_and_analyze(int_src)
+  guard int_lin.column_by_name("id") is Some(int_id) else { fail("missing id") }
+  assert_eq(source_names(int_id.sources), ["left_tbl.id:direct"])
+  assert_eq(tag_names(int_id.transforms), ["set_op"])
+  assert_eq(source_names(int_lin.predicate_sources), [
+    "left_tbl.id:predicate", "right_tbl.id:predicate", "left_tbl.status:predicate",
+    "right_tbl.status:predicate",
+  ])
+
+  // 2c. `append` traces both arms as Direct value sources
+  let app_src =
+    #|from (from left_tbl | select { id, status })
+    #|append (from right_tbl | select { id, status })
+    #|select { id }
+  let app_lin = resolve_and_analyze(app_src)
+  guard app_lin.column_by_name("id") is Some(app_id) else { fail("missing id") }
+  assert_eq(source_names(app_id.sources), [
+    "left_tbl.id:direct", "right_tbl.id:direct",
+  ])
+  assert_eq(tag_names(app_id.transforms), ["set_op"])
+  assert_eq(app_lin.predicate_sources, [])
+
+  // 2d. `(A join B) append C`: graph edges isolate `Joined` to A's branch only
+  let branch_src =
+    #|from a
+    #|join b (==id)
+    #|select { x = a.val }
+    #|append (from c | select { x = val })
+  let branch_lin = resolve_and_analyze(branch_src)
+  guard branch_lin.column_by_name("x") is Some(col_x) else { fail("missing x") }
+  assert_eq(source_names(col_x.sources), ["a.val:direct", "c.val:direct"])
+  assert_eq(tag_names(col_x.transforms), ["joined", "set_op"])
+  // Verify on the graph that the `SetOp` -> right (`c`) branch does NOT carry `Joined`,
+  // while the `SetOp` -> left (`a`) branch path DOES carry `Joined`.
+  let mut right_branch_has_joined = false
+  let mut left_branch_has_joined = false
+  for edge in branch_lin.edges {
+    let target = branch_lin.nodes[edge.to_node]
+    if target.kind == Column && target.name == Some("val") {
+      match target.table_id {
+        Some(tid) =>
+          match
+            branch_lin.source_tables
+            .iter()
+            .find_first(fn(t) { t.table_id == Some(tid) }) {
+            Some(st) if st.path == ["a"] =>
+              if edge.transforms.contains(Joined) {
+                left_branch_has_joined = true
+              }
+            Some(st) if st.path == ["c"] =>
+              if edge.transforms.contains(Joined) {
+                right_branch_has_joined = true
+              }
+            _ => ()
+          }
+        None => ()
+      }
+    }
+  }
+  assert_true(left_branch_has_joined)
+  assert_false(right_branch_has_joined)
+
+  // 2e. Closed left `append` open wildcard right: right stays `b.*` (never fabricated `b.id`)
+  let mixed_app =
+    #|from (from a | select { id, amt })
+    #|append b
+  let mixed_lin = resolve_and_analyze(mixed_app)
+  guard mixed_lin.column_by_name("id") is Some(mid) else { fail("missing id") }
+  assert_eq(source_names(mid.sources), ["a.id:direct", "b.*:direct"])
+  assert_false(mid.sources[0].is_wildcard)
+  assert_true(mid.sources[1].is_wildcard)
+}
+
+///|
+test "lock-in 3: recursive loop closed cross-column, open initial + closed step, LoopWildcard backfill, and CTE loop" {
+  // 3a. Closed cross-column recursion (`a = n + a`)
+  let closed_loop =
+    #|from [{n = 1, a = 10}]
+    #|loop (
+    #|  filter n < 5
+    #|  select { n = n + 1, a = n + a }
+    #|)
+  let l1 = resolve_and_analyze(closed_loop)
+  assert_false(l1.is_incomplete)
+  guard l1.column_by_name("n") is Some(col_n) else { fail("missing n") }
+  guard l1.column_by_name("a") is Some(col_a) else { fail("missing a") }
+  assert_eq(source_names(col_n.sources), ["<inline>.n:direct"])
+  assert_eq(tag_names(col_n.transforms), ["derived", "looped"])
+  assert_eq(source_names(col_a.sources), [
+    "<inline>.a:direct", "<inline>.n:direct",
+  ])
+  assert_eq(tag_names(col_a.transforms), ["derived", "looped"])
+  assert_eq(source_names(l1.predicate_sources), ["<inline>.n:predicate"])
+
+  // 3b. Open initial + closed cross-column step (`from nodes | loop (select { n = n + 1, a = n + a })`)
+  let open_loop =
+    #|from nodes
+    #|loop (
+    #|  filter n < 5
+    #|  select { n = n + 1, a = n + a }
+    #|)
+  let l2 = resolve_and_analyze(open_loop)
+  assert_false(l2.is_incomplete)
+  guard l2.column_by_name("a") is Some(col_a2) else { fail("missing a") }
+  // Initial positional wildcard arm stays `nodes.*`; step references recover `nodes.n` and `nodes.a`.
+  assert_eq(source_names(col_a2.sources), [
+    "nodes.*:direct", "nodes.n:direct", "nodes.a:direct",
+  ])
+  assert_eq(tag_names(col_a2.transforms), ["derived", "looped"])
+
+  // 3c. `LoopWildcard` backfill regression (`semantic_test.mbt:1086`)
+  let wf_loop =
+    #|from nodes
+    #|loop (filter id < 10)
+    #|derive { node_id = id }
+    #|join d = departments (this.dept_id == d.id)
+    #|select { node_id, d.name }
+  let l3 = resolve_and_analyze(wf_loop)
+  assert_false(l3.is_incomplete)
+  guard l3.column_by_name("node_id") is Some(nid) else {
+    fail("missing node_id")
+  }
+  guard l3.column_by_name("name") is Some(dname) else { fail("missing name") }
+  assert_eq(source_names(nid.sources), ["nodes.id:direct"])
+  assert_eq(tag_names(nid.transforms), ["joined", "looped"])
+  assert_eq(source_names(dname.sources), ["departments.name:direct"])
+  assert_eq(tag_names(dname.transforms), ["joined"])
+  assert_eq(source_names(l3.predicate_sources), [
+    "nodes.dept_id:predicate", "departments.id:predicate", "nodes.id:predicate",
+  ])
+
+  // 3d. Loop wrapped in a CTE with outer wildcard materialization
+  let cte_loop =
+    #|let tree = (
+    #|  from nodes
+    #|  loop (filter id < 10)
+    #|)
+    #|from tree
+    #|select { id }
+  let l4 = resolve_and_analyze(cte_loop)
+  assert_false(l4.is_incomplete)
+  guard l4.column_by_name("id") is Some(tid) else { fail("missing id") }
+  assert_eq(source_names(tid.sources), ["nodes.id:direct"])
+  assert_eq(tag_names(tid.transforms), ["looped"])
+}
+
+///|
+test "lock-in 4: constants before vs after join and right-side subquery constant across LEFT JOIN" {
+  // 4a. Constant created AFTER join -> `Derived` ONLY (not `Joined`)
+  let after_join =
+    #|from a
+    #|join b (==id)
+    #|select { one = 1 }
+  let l1 = resolve_and_analyze(after_join)
+  guard l1.column_by_name("one") is Some(c1) else { fail("missing one") }
+  assert_eq(c1.sources, [])
+  assert_eq(tag_names(c1.transforms), ["derived"])
+  assert_eq(source_names(l1.predicate_sources), [
+    "a.id:predicate", "b.id:predicate",
+  ])
+
+  // 4b. Constant created BEFORE join -> crosses join -> `[Derived, Joined]`
+  let before_join =
+    #|from a
+    #|derive { one = 1 }
+    #|join side:right b (==id)
+    #|select { one }
+  let l2 = resolve_and_analyze(before_join)
+  guard l2.column_by_name("one") is Some(c2) else { fail("missing one") }
+  assert_eq(c2.sources, [])
+  assert_eq(tag_names(c2.transforms), ["derived", "joined"])
+
+  // 4c. Constant created in RIGHT subquery of LEFT JOIN (can become NULL) -> `[Derived, Joined]`
+  let right_const =
+    #|let r = (from b | select { id, one = 1 })
+    #|from a
+    #|join side:left r (==id)
+    #|select { r.one }
+  let l3 = resolve_and_analyze(right_const)
+  guard l3.column_by_name("one") is Some(c3) else { fail("missing one") }
+  assert_eq(c3.sources, [])
+  assert_eq(tag_names(c3.transforms), ["derived", "joined"])
+}
+
+///|
+test "duplicate names, anonymous columns, multi-layer CTE wildcard drilling, and column_by_name uniqueness" {
+  // Duplicate output names (`e.name`, `d.name`) through CTE preserve positional alignment
+  let dup_src =
+    #|let j = (
+    #|  from e = employees
+    #|  join d = departments (e.dept_id == d.id)
+    #|  select { e.name, d.name }
+    #|)
+    #|from j
+  let lin = resolve_and_analyze(dup_src)
+  assert_false(lin.is_incomplete)
+  assert_eq(lin.columns.length(), 2)
+  assert_eq(lin.column_by_name("name"), None)
+  assert_eq(lin.columns_by_name("name").length(), 2)
+  guard lin.column_at(0) is Some(c0) else { fail("missing col 0") }
+  guard lin.column_at(1) is Some(c1) else { fail("missing col 1") }
+  assert_eq(source_names(c0.sources), ["employees.name:direct"])
+  assert_eq(tag_names(c0.transforms), ["joined"])
+  assert_eq(source_names(c1.sources), ["departments.name:direct"])
+  assert_eq(tag_names(c1.transforms), ["joined"])
+
+  // Anonymous columns (`Single(None)`) preserved positionally through CTE
+  let anon_src =
+    #|let t = (
+    #|  from employees
+    #|  select { salary + 1, bonus + 2 }
+    #|)
+    #|from t
+  let alin = resolve_and_analyze(anon_src)
+  assert_false(alin.is_incomplete)
+  assert_eq(alin.columns.length(), 2)
+  assert_eq(alin.columns[0].name, None)
+  assert_eq(alin.columns[1].name, None)
+  assert_eq(source_names(alin.columns[0].sources), ["employees.salary:direct"])
+  assert_eq(source_names(alin.columns[1].sources), ["employees.bonus:direct"])
+
+  // Multi-layer CTE wildcard drilling recovers exact leaf column name
+  let drill_src =
+    #|let a = (from db.employees | filter active)
+    #|let b = (from a | derive { bonus = salary * 0.1 })
+    #|from b
+    #|select { id, bonus }
+  let dlin = resolve_and_analyze(drill_src)
+  assert_false(dlin.is_incomplete)
+  guard dlin.column_by_name("id") is Some(did) else { fail("missing id") }
+  guard dlin.column_by_name("bonus") is Some(dbonus) else {
+    fail("missing bonus")
+  }
+  assert_eq(source_names(did.sources), ["db.employees.id:direct"])
+  assert_eq(tag_names(did.transforms), [])
+  assert_eq(source_names(dbonus.sources), ["db.employees.salary:direct"])
+  assert_eq(tag_names(dbonus.transforms), ["derived"])
+  assert_eq(source_names(dlin.predicate_sources), [
+    "db.employees.active:predicate",
+  ])
+}
+
+///|
+test "aggregates, count this vs count col, windows, and rowset prefix isolation" {
+  // Aggregates + group keys + `count this` vs `count salary`
+  let agg_src =
+    #|from employees
+    #|group dept (
+    #|  aggregate { total = sum salary, cnt = count this, cnt_sal = count salary }
+    #|)
+  let lin = resolve_and_analyze(agg_src)
+  assert_false(lin.is_incomplete)
+  guard lin.column_by_name("dept") is Some(c_dept) else { fail("missing dept") }
+  guard lin.column_by_name("total") is Some(c_tot) else {
+    fail("missing total")
+  }
+  guard lin.column_by_name("cnt") is Some(c_cnt) else { fail("missing cnt") }
+  guard lin.column_by_name("cnt_sal") is Some(c_cs) else {
+    fail("missing cnt_sal")
+  }
+  assert_eq(source_names(c_dept.sources), ["employees.dept:direct"])
+  assert_eq(tag_names(c_dept.transforms), [])
+  assert_eq(source_names(c_tot.sources), ["employees.salary:direct"])
+  assert_eq(tag_names(c_tot.transforms), ["aggregated"])
+  assert_eq(source_names(c_cnt.sources), ["employees.*:relation_level"])
+  assert_eq(tag_names(c_cnt.transforms), ["aggregated"])
+  assert_eq(source_names(c_cs.sources), ["employees.salary:direct"])
+  assert_eq(tag_names(c_cs.transforms), ["aggregated"])
+  assert_eq(source_names(lin.predicate_sources), ["employees.dept:predicate"])
+
+  // `from a | append b | aggregate { n = count this }` captures BOTH branches
+  let app_cnt =
+    #|from a
+    #|append b
+    #|aggregate { n = count this }
+  let aclin = resolve_and_analyze(app_cnt)
+  guard aclin.column_by_name("n") is Some(c_n) else { fail("missing n") }
+  assert_eq(source_names(c_n.sources), [
+    "a.*:relation_level", "b.*:relation_level",
+  ])
+  assert_eq(tag_names(c_n.transforms), ["aggregated", "set_op"])
+
+  // Earlier `row_number this` BEFORE a later `join b` only depends on `a.*`, NOT future `b.*`
+  let pre_win =
+    #|from a
+    #|derive { rn = row_number this }
+    #|join b (==id)
+    #|select { rn }
+  let pwlin = resolve_and_analyze(pre_win)
+  guard pwlin.column_by_name("rn") is Some(c_rn) else { fail("missing rn") }
+  assert_eq(source_names(c_rn.sources), ["a.*:relation_level"])
+  assert_eq(tag_names(c_rn.transforms), ["windowed", "joined"])
+
+  // Window with partition + sort + compound hoisted window expression (`salary - lag 1 salary`)
+  let win_src =
+    #|from employees
+    #|group dept (
+    #|  sort {-salary}
+    #|  window rows:-2..0 (
+    #|    derive {
+    #|      rn = row_number this,
+    #|      delta = salary - (lag 1 salary),
+    #|      rolling = sum salary,
+    #|    }
+    #|  )
+    #|)
+    #|select { name, rn, delta, rolling }
+  let wlin = resolve_and_analyze(win_src)
+  assert_false(wlin.is_incomplete)
+  guard wlin.column_by_name("rn") is Some(w_rn) else { fail("missing rn") }
+  guard wlin.column_by_name("delta") is Some(w_delta) else {
+    fail("missing delta")
+  }
+  guard wlin.column_by_name("rolling") is Some(w_roll) else {
+    fail("missing rolling")
+  }
+  assert_eq(source_names(w_rn.sources), [
+    "employees.*:relation_level", "employees.dept:window_context", "employees.salary:window_context",
+  ])
+  assert_eq(tag_names(w_rn.transforms), ["windowed"])
+  // `delta` references `salary` as both Direct and WindowContext: summary promotes to Direct,
+  // while graph preserves both Direct and WindowContext edges!
+  assert_eq(source_names(w_delta.sources), [
+    "employees.salary:direct", "employees.dept:window_context",
+  ])
+  assert_eq(tag_names(w_delta.transforms), ["derived", "windowed"])
+  let mut saw_direct_sal_edge = false
+  let mut saw_win_sal_edge = false
+  for edge in wlin.edges {
+    let target = wlin.nodes[edge.to_node]
+    if target.kind == Column && target.name == Some("salary") {
+      if edge.role == Direct {
+        saw_direct_sal_edge = true
+      }
+      if edge.role == WindowContext {
+        saw_win_sal_edge = true
+      }
+    }
+  }
+  assert_true(saw_direct_sal_edge)
+  assert_true(saw_win_sal_edge)
+  assert_eq(source_names(w_roll.sources), [
+    "employees.salary:direct", "employees.dept:window_context",
+  ])
+  assert_eq(tag_names(w_roll.transforms), ["windowed"])
+}
+
+///|
+test "inline literal cell isolation, scalar/relation s-strings, and opaque predicates" {
+  // Inline table: only selected column `x`'s cells contribute params/opacity (not `y`'s `s"NOW()"`)
+  let lit_src =
+    #|from [{x = $p, y = 1}, {x = $q, y = s"NOW()"}]
+    #|select { x }
+  let llin = resolve_and_analyze(lit_src)
+  assert_false(llin.is_incomplete)
+  guard llin.column_by_name("x") is Some(cx) else { fail("missing x") }
+  assert_eq(source_names(cx.sources), ["<inline>.x:direct"])
+  assert_eq(cx.params, ["p", "q"])
+  assert_false(cx.is_opaque)
+  assert_eq(tag_names(cx.transforms), [])
+
+  // Selecting `y` picks up the cell's `s"NOW()"` opacity without leaking `x`'s params
+  let lit_y =
+    #|from [{x = $p, y = 1}, {x = $q, y = s"NOW()"}]
+    #|select { y }
+  let lylin = resolve_and_analyze(lit_y)
+  guard lylin.column_by_name("y") is Some(cy) else { fail("missing y") }
+  assert_eq(source_names(cy.sources), ["<inline>.y:direct"])
+  assert_eq(cy.params, [])
+  assert_true(cy.is_opaque)
+  assert_eq(tag_names(cy.transforms), ["s_string_opaque"])
+
+  // Scalar s-string preserves interpolated columns + marks opaque; `filter s"..."` sets `has_opaque_predicate`
+  let s_src =
+    #|from employees
+    #|filter s"active = 1 AND region = {$reg}"
+    #|derive { raw = s"COALESCE({salary}, {bonus}, 0)" }
+    #|select { raw }
+  let slin = resolve_and_analyze(s_src)
+  guard slin.column_by_name("raw") is Some(craw) else { fail("missing raw") }
+  assert_eq(source_names(craw.sources), [
+    "employees.salary:direct", "employees.bonus:direct",
+  ])
+  assert_true(craw.is_opaque)
+  assert_eq(tag_names(craw.transforms), ["derived", "s_string_opaque"])
+  assert_true(slin.has_opaque_predicate)
+  assert_eq(slin.predicate_params, ["reg"])
+
+  // Relation s-string with interpolated `$k`
+  let rel_s =
+    #|from s"SELECT id, amt FROM raw_orders WHERE tenant = {$k}"
+    #|select { id }
+  let rslin = resolve_and_analyze(rel_s)
+  guard rslin.column_by_name("id") is Some(cid) else { fail("missing id") }
+  assert_eq(source_names(cid.sources), ["<s_string>.id:direct"])
+  assert_eq(cid.params, ["k"])
+  assert_true(cid.is_opaque)
+  assert_eq(tag_names(cid.transforms), ["s_string_opaque"])
+}
+
+///|
+test "deterministic full JSON golden snapshot across all targets (non-ASCII, escapes, nulls, duplicates)" {
+  let src = "prql target:sql.sqlite\nfrom e = `员工表`\njoin d = `部门表` (e.dept_id == d.id)\nfilter e.note == \"a\\nb\\tc\\\"\\\\\\u{0001}\"\nselect { e.`姓名`, d.`姓名`, e.salary + $bonus }"
+  let lin = resolve_and_analyze(src)
+  let actual = lin.to_json()
+  let expected = "{\"kind\":\"query_lineage\",\"target\":\"sql.sqlite\",\"source_tables\":[{\"kind\":\"extern_table\",\"table_id\":0,\"path\":[\"员工表\"],\"name\":\"员工表\"},{\"kind\":\"extern_table\",\"table_id\":1,\"path\":[\"部门表\"],\"name\":\"部门表\"}],\"columns\":[{\"index\":0,\"node_id\":0,\"cid\":5,\"name\":\"姓名\",\"is_wildcard\":false,\"sources\":[{\"kind\":\"extern_table\",\"table_id\":0,\"table_ref_id\":0,\"table_path\":[\"员工表\"],\"table_alias\":\"e\",\"column\":\"姓名\",\"is_wildcard\":false,\"role\":\"direct\",\"qualified_name\":\"员工表.姓名\"}],\"transforms\":[\"joined\"],\"params\":[],\"is_opaque\":false,\"is_incomplete\":false,\"span\":{\"start\":133,\"end\":143}},{\"index\":1,\"node_id\":2,\"cid\":6,\"name\":\"姓名\",\"is_wildcard\":false,\"sources\":[{\"kind\":\"extern_table\",\"table_id\":1,\"table_ref_id\":1,\"table_path\":[\"部门表\"],\"table_alias\":\"d\",\"column\":\"姓名\",\"is_wildcard\":false,\"role\":\"direct\",\"qualified_name\":\"部门表.姓名\"}],\"transforms\":[\"joined\"],\"params\":[],\"is_opaque\":false,\"is_incomplete\":false,\"span\":{\"start\":145,\"end\":155}},{\"index\":2,\"node_id\":4,\"cid\":8,\"name\":null,\"is_wildcard\":false,\"sources\":[{\"kind\":\"extern_table\",\"table_id\":0,\"table_ref_id\":0,\"table_path\":[\"员工表\"],\"table_alias\":\"e\",\"column\":\"salary\",\"is_wildcard\":false,\"role\":\"direct\",\"qualified_name\":\"员工表.salary\"}],\"transforms\":[\"derived\",\"joined\"],\"params\":[\"bonus\"],\"is_opaque\":false,\"is_incomplete\":false,\"span\":{\"start\":157,\"end\":174}}],\"predicate_sources\":[{\"kind\":\"extern_table\",\"table_id\":0,\"table_ref_id\":0,\"table_path\":[\"员工表\"],\"table_alias\":\"e\",\"column\":\"dept_id\",\"is_wildcard\":false,\"role\":\"predicate\",\"qualified_name\":\"员工表.dept_id\"},{\"kind\":\"extern_table\",\"table_id\":1,\"table_ref_id\":1,\"table_path\":[\"部门表\"],\"table_alias\":\"d\",\"column\":\"id\",\"is_wildcard\":false,\"role\":\"predicate\",\"qualified_name\":\"部门表.id\"},{\"kind\":\"extern_table\",\"table_id\":0,\"table_ref_id\":0,\"table_path\":[\"员工表\"],\"table_alias\":\"e\",\"column\":\"note\",\"is_wildcard\":false,\"role\":\"predicate\",\"qualified_name\":\"员工表.note\"}],\"predicate_params\":[],\"has_opaque_predicate\":false,\"is_incomplete\":false,\"nodes\":[{\"id\":0,\"kind\":\"output_column\",\"output_index\":0,\"cid\":5,\"table_id\":null,\"table_ref_id\":null,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":\"姓名\",\"is_wildcard\":false},{\"id\":1,\"kind\":\"column\",\"output_index\":null,\"cid\":5,\"table_id\":0,\"table_ref_id\":0,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":\"姓名\",\"is_wildcard\":false},{\"id\":2,\"kind\":\"output_column\",\"output_index\":1,\"cid\":6,\"table_id\":null,\"table_ref_id\":null,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":\"姓名\",\"is_wildcard\":false},{\"id\":3,\"kind\":\"column\",\"output_index\":null,\"cid\":6,\"table_id\":1,\"table_ref_id\":1,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":\"姓名\",\"is_wildcard\":false},{\"id\":4,\"kind\":\"output_column\",\"output_index\":2,\"cid\":8,\"table_id\":null,\"table_ref_id\":null,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":null,\"is_wildcard\":false},{\"id\":5,\"kind\":\"column\",\"output_index\":null,\"cid\":8,\"table_id\":null,\"table_ref_id\":null,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":null,\"is_wildcard\":false},{\"id\":6,\"kind\":\"column\",\"output_index\":null,\"cid\":7,\"table_id\":0,\"table_ref_id\":0,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":\"salary\",\"is_wildcard\":false},{\"id\":7,\"kind\":\"source_column\",\"output_index\":null,\"cid\":null,\"table_id\":0,\"table_ref_id\":0,\"source_kind\":\"extern_table\",\"table_path\":[\"员工表\"],\"table_alias\":\"e\",\"name\":\"salary\",\"is_wildcard\":false},{\"id\":8,\"kind\":\"source_column\",\"output_index\":null,\"cid\":null,\"table_id\":1,\"table_ref_id\":1,\"source_kind\":\"extern_table\",\"table_path\":[\"部门表\"],\"table_alias\":\"d\",\"name\":\"姓名\",\"is_wildcard\":false},{\"id\":9,\"kind\":\"source_column\",\"output_index\":null,\"cid\":null,\"table_id\":0,\"table_ref_id\":0,\"source_kind\":\"extern_table\",\"table_path\":[\"员工表\"],\"table_alias\":\"e\",\"name\":\"姓名\",\"is_wildcard\":false},{\"id\":10,\"kind\":\"column\",\"output_index\":null,\"cid\":2,\"table_id\":0,\"table_ref_id\":0,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":\"dept_id\",\"is_wildcard\":false},{\"id\":11,\"kind\":\"column\",\"output_index\":null,\"cid\":3,\"table_id\":1,\"table_ref_id\":1,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":\"id\",\"is_wildcard\":false},{\"id\":12,\"kind\":\"column\",\"output_index\":null,\"cid\":4,\"table_id\":0,\"table_ref_id\":0,\"source_kind\":null,\"table_path\":[],\"table_alias\":null,\"name\":\"note\",\"is_wildcard\":false},{\"id\":13,\"kind\":\"source_column\",\"output_index\":null,\"cid\":null,\"table_id\":0,\"table_ref_id\":0,\"source_kind\":\"extern_table\",\"table_path\":[\"员工表\"],\"table_alias\":\"e\",\"name\":\"note\",\"is_wildcard\":false},{\"id\":14,\"kind\":\"source_column\",\"output_index\":null,\"cid\":null,\"table_id\":1,\"table_ref_id\":1,\"source_kind\":\"extern_table\",\"table_path\":[\"部门表\"],\"table_alias\":\"d\",\"name\":\"id\",\"is_wildcard\":false},{\"id\":15,\"kind\":\"source_column\",\"output_index\":null,\"cid\":null,\"table_id\":0,\"table_ref_id\":0,\"source_kind\":\"extern_table\",\"table_path\":[\"员工表\"],\"table_alias\":\"e\",\"name\":\"dept_id\",\"is_wildcard\":false}],\"edges\":[{\"from_node\":0,\"to_node\":1,\"role\":\"direct\",\"transforms\":[\"joined\"],\"via_table_ref_id\":null,\"via_table_alias\":null},{\"from_node\":2,\"to_node\":3,\"role\":\"direct\",\"transforms\":[\"joined\"],\"via_table_ref_id\":null,\"via_table_alias\":null},{\"from_node\":4,\"to_node\":5,\"role\":\"direct\",\"transforms\":[],\"via_table_ref_id\":null,\"via_table_alias\":null},{\"from_node\":5,\"to_node\":6,\"role\":\"direct\",\"transforms\":[\"derived\",\"joined\"],\"via_table_ref_id\":null,\"via_table_alias\":null},{\"from_node\":6,\"to_node\":7,\"role\":\"direct\",\"transforms\":[],\"via_table_ref_id\":0,\"via_table_alias\":\"e\"},{\"from_node\":3,\"to_node\":8,\"role\":\"direct\",\"transforms\":[],\"via_table_ref_id\":1,\"via_table_alias\":\"d\"},{\"from_node\":1,\"to_node\":9,\"role\":\"direct\",\"transforms\":[],\"via_table_ref_id\":0,\"via_table_alias\":\"e\"},{\"from_node\":12,\"to_node\":13,\"role\":\"direct\",\"transforms\":[],\"via_table_ref_id\":0,\"via_table_alias\":\"e\"},{\"from_node\":11,\"to_node\":14,\"role\":\"direct\",\"transforms\":[],\"via_table_ref_id\":1,\"via_table_alias\":\"d\"},{\"from_node\":10,\"to_node\":15,\"role\":\"direct\",\"transforms\":[],\"via_table_ref_id\":0,\"via_table_alias\":\"e\"}]}"
+  assert_eq(actual, expected)
+
+  // Verify control-character and quote/backslash escaping in JSON strings directly
+  let ctrl_src =
+    #|from `t"a\b`
+    #|select { `c\n\t` }
+  let clin = resolve_and_analyze(ctrl_src)
+  let cjson = clin.to_json()
+  assert_true(cjson.contains("\\\""))
+  assert_true(cjson.contains("\\\\"))
+}
+
+///|
+test "audit regression: Loop step relation-level calls, SetOpWildcard+Join epochs, and open Loop+derive" {
+  // 1b-1. `row_number this` inside `loop` step `filter` captures `employees.*:predicate`
+  let loop_rn_filter =
+    #|from employees
+    #|loop (
+    #|  filter (row_number this) < 5
+    #|  select { id = id + 1 }
+    #|)
+  let l_rf = resolve_and_analyze(loop_rn_filter)
+  assert_false(l_rf.is_incomplete)
+  assert_eq(source_names(l_rf.predicate_sources), ["employees.*:predicate"])
+
+  // 1b-2. `join` + `row_number this` inside `loop` step captures BOTH `<inline>.*` and `b.*`
+  let loop_join_rn =
+    #|from [{n = 1}]
+    #|loop (
+    #|  filter n < 5
+    #|  join b (==n)
+    #|  derive { rn = row_number this }
+    #|  select { n = rn }
+    #|)
+  let l_jr = resolve_and_analyze(loop_join_rn)
+  assert_false(l_jr.is_incomplete)
+  guard l_jr.column_by_name("n") is Some(col_n) else { fail("missing n") }
+  assert_eq(source_names(col_n.sources), [
+    "<inline>.n:direct", "<inline>.*:relation_level", "b.*:relation_level",
+  ])
+  assert_eq(tag_names(col_n.transforms), ["windowed", "joined", "looped"])
+
+  // 2a. Open-wildcard `(A join B) append C`: `val` carries `Joined` on `a` branch only
+  let open_j_app =
+    #|from a
+    #|join (from b | select { id }) (==id)
+    #|append c
+    #|select { val }
+  let l_oja = resolve_and_analyze(open_j_app)
+  assert_false(l_oja.is_incomplete)
+  guard l_oja.column_by_name("val") is Some(v_oja) else { fail("missing val") }
+  assert_eq(source_names(v_oja.sources), ["a.val:direct", "c.val:direct"])
+  assert_eq(tag_names(v_oja.transforms), ["joined", "set_op"])
+  let mut a_has_joined = false
+  let mut c_has_joined = false
+  for edge in l_oja.edges {
+    let target = l_oja.nodes[edge.to_node]
+    if target.kind == Column && target.name == Some("val") {
+      match target.table_id {
+        Some(tid) =>
+          match
+            l_oja.source_tables
+            .iter()
+            .find_first(fn(t) { t.table_id == Some(tid) }) {
+            Some(st) if st.path == ["a"] =>
+              if edge.transforms.contains(Joined) {
+                a_has_joined = true
+              }
+            Some(st) if st.path == ["c"] =>
+              if edge.transforms.contains(Joined) {
+                c_has_joined = true
+              }
+            _ => ()
+          }
+        None => ()
+      }
+    }
+  }
+  assert_true(a_has_joined)
+  assert_false(c_has_joined)
+
+  // 2b. Open-wildcard `(A append B) join C`: `val` carries `Joined` + `SetOp`
+  let open_app_j =
+    #|from a
+    #|append b
+    #|join (from c | select { id }) (==id)
+    #|select { val }
+  let l_oaj = resolve_and_analyze(open_app_j)
+  assert_false(l_oaj.is_incomplete)
+  guard l_oaj.column_by_name("val") is Some(v_oaj) else { fail("missing val") }
+  assert_eq(source_names(v_oaj.sources), ["a.val:direct", "b.val:direct"])
+  assert_eq(tag_names(v_oaj.transforms), ["joined", "set_op"])
+
+  // 2c. Open-wildcard `(A remove B) join C` + post-join `derive`: `v2` carries `Derived`, `Joined`, `SetOp`
+  let open_rem_j =
+    #|from a
+    #|remove b
+    #|join (from c | select { id }) (==id)
+    #|derive { v2 = val + 1 }
+    #|select { v2 }
+  let l_orj = resolve_and_analyze(open_rem_j)
+  assert_false(l_orj.is_incomplete)
+  guard l_orj.column_by_name("v2") is Some(v_orj) else { fail("missing v2") }
+  assert_eq(source_names(v_orj.sources), ["a.val:direct"])
+  assert_eq(tag_names(v_orj.transforms), ["derived", "joined", "set_op"])
+
+  // 3a. CTE-wrapped open `Loop` with `derive { score = id + 1 }` inside `step`
+  let cte_open_loop_derive =
+    #|let tree = (
+    #|  from nodes
+    #|  loop (
+    #|    filter id < 5
+    #|    derive { score = id + 1 }
+    #|  )
+    #|)
+    #|from tree
+    #|select { score }
+  let l_cold = resolve_and_analyze(cte_open_loop_derive)
+  assert_false(l_cold.is_incomplete)
+  guard l_cold.column_by_name("score") is Some(c_sc1) else {
+    fail("missing score")
+  }
+  assert_eq(source_names(c_sc1.sources), [
+    "nodes.score:direct", "nodes.id:direct",
+  ])
+  assert_eq(tag_names(c_sc1.transforms), ["derived", "looped"])
+
+  // 3b. Open initial with shadowed `derive { score = 0 }` updated inside `loop`
+  let open_init_derive_loop =
+    #|from nodes
+    #|derive { score = 0 }
+    #|loop (
+    #|  filter id < 5
+    #|  derive { score = score + id }
+    #|)
+    #|select { score }
+  let l_oidl = resolve_and_analyze(open_init_derive_loop)
+  assert_false(l_oidl.is_incomplete)
+  guard l_oidl.column_by_name("score") is Some(c_sc2) else {
+    fail("missing score")
+  }
+  assert_eq(source_names(c_sc2.sources), ["nodes.id:direct"])
+  assert_eq(tag_names(c_sc2.transforms), ["derived", "looped"])
+
+  // 4. Legitimate sourceless constant loop (`select { k = 1 } | loop (...)`) is NOT falsely marked incomplete
+  let const_loop =
+    #|from a
+    #|select { k = 1 }
+    #|loop (
+    #|  filter k < 5
+    #|  select { k = k + 1 }
+    #|)
+    #|select { k }
+  let l_cl = resolve_and_analyze(const_loop)
+  assert_false(l_cl.is_incomplete)
+  guard l_cl.column_by_name("k") is Some(c_k) else { fail("missing k") }
+  assert_eq(c_k.sources, [])
+  assert_eq(tag_names(c_k.transforms), ["derived", "looped"])
+}
