@@ -1,0 +1,125 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "YKDshaxing/moonprql/cli"
+
+import {
+  "YKDshaxing/moonprql/sql",
+  "YKDshaxing/moonprql/syntax",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const EXIT_ERROR : Int32 = 1
+
+pub const EXIT_OK : Int32 = 0
+
+pub const EXIT_USAGE : Int32 = 2
+
+pub fn default_max_source_bytes() -> Int32
+
+pub fn detect_error_format(Array[String?]) -> ErrorFormat
+
+pub fn format_diagnostic_json(String?, String, String, @syntax.Span?, String?) -> String
+
+pub fn parse_args(Array[String]) -> Result[ParsedArgs, ArgError]
+
+pub fn run(Array[String], CliIo) -> Int32
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct ArgError {
+  message : String
+  hint : String?
+  error_format : ErrorFormat
+}
+
+pub(all) struct CliIo {
+  read_stdin : (Int32) -> Result[String, IoError]
+  read_file : (String, Int32) -> Result[FileSnapshot, IoError]
+  write_file : (String, String, String?) -> Result[Unit, IoError]
+  write_stdout : (String) -> Result[Unit, IoError]
+  write_stderr : (String) -> Result[Unit, IoError]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Command {
+  Compile(CompileCommand)
+  Parse(InspectCommand)
+  Resolve(InspectCommand)
+  Lineage(InspectCommand)
+  Fmt(FmtCommand)
+  Targets(Bool)
+  Version
+  Help(String?)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CompileCommand {
+  target : @sql.Dialect?
+  compact : Bool
+  no_signature : Bool
+  output : String?
+  input : InputSource
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ErrorFormat {
+  Text
+  Json
+}
+pub fn ErrorFormat::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FileSnapshot {
+  content : String
+  version : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FmtCommand {
+  mode : FmtMode
+  inputs : Array[InputSource]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum FmtMode {
+  Stdout
+  Check
+  Write
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum InputSource {
+  Stdin
+  File(String)
+}
+pub fn InputSource::display_path(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct InspectCommand {
+  json : Bool
+  input : InputSource
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum IoError {
+  NotFound(String)
+  PermissionDenied(String)
+  TooLarge(Int32)
+  InvalidUtf8(String)
+  Conflict(String)
+  IoFailure(String)
+}
+pub fn IoError::code_str(Self) -> String
+pub fn IoError::message(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ParsedArgs {
+  command : Command
+  error_format : ErrorFormat
+}
+
+// Type aliases
+
+// Traits

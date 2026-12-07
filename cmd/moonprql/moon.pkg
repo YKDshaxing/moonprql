@@ -1,0 +1,13 @@
+import {
+  "YKDshaxing/moonprql/cli",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+}
+
+supported_targets = "-all+native"
+
+pkgtype(kind: "executable")
+
+options(
+  "native-stub": [ "io_bridge.c" ],
+)

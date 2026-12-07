@@ -1,0 +1,7 @@
+import {
+  "YKDshaxing/moonprql",
+  "YKDshaxing/moonprql/lineage",
+  "YKDshaxing/moonprql/rq",
+  "YKDshaxing/moonprql/sql",
+  "YKDshaxing/moonprql/syntax",
+}
