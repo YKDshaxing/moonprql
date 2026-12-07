@@ -1,0 +1,24 @@
+# E-commerce channel conversion funnel & net revenue summary
+from orders
+derive {net = quantity * unit_price - (discount ?? 0.0)}
+group {channel} (
+  aggregate {
+    total_orders = count this,
+    paid_orders = sum (
+      case [
+        status == "paid" => 1,
+        true => 0,
+      ]
+    ),
+    paid_net = sum (
+      case [
+        status == "paid" => net,
+        true => 0.0,
+      ]
+    ),
+  }
+)
+derive {
+  pay_rate = (paid_orders | as float) / (total_orders | as float),
+}
+sort {-paid_net, channel}

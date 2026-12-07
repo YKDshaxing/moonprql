@@ -1,0 +1,6 @@
+import {
+  "YKDshaxing/moonprql",
+  "YKDshaxing/moonprql/sql",
+}
+
+pkgtype(kind: "executable")

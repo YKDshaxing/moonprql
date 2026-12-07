@@ -1,0 +1,341 @@
+{
+  "suite": "sqlite_dual_execution",
+  "description": "PRQL window functions, set operations (append, remove, intersect), recursive loop CTEs, and multi-stage analytical pipelines executed on SQLite 3 against official prqlc 0.13.14.",
+  "cases": [
+    {
+      "id": "win_001_row_number_global",
+      "ordered": true,
+      "prql": "from employees\nsort { -salary, id }\nwindow (\n  derive { rn = row_number this }\n)\nsort { rn }\nselect { id, name, salary, rn }\n"
+    },
+    {
+      "id": "win_002_row_number_and_running_count",
+      "ordered": true,
+      "prql": "from employees\nsort { -salary, id }\nwindow rows:..0 (\n  derive {\n    rn = row_number this,\n    seen = count this,\n  }\n)\nsort { rn }\nselect { id, salary, rn, seen }\n"
+    },
+    {
+      "id": "win_003_partitioned_row_number",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  window (\n    derive { dept_rn = row_number this }\n  )\n)\nsort { dept, dept_rn }\nselect { id, dept, salary, dept_rn }\n"
+    },
+    {
+      "id": "win_004_partitioned_lag_lead_multi",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  sort { salary, id }\n  window (\n    derive { prev_sal = lag 1 salary, next_sal = lead 1 salary }\n  )\n)\nsort { dept, salary, id }\nselect { id, dept, salary, prev_sal, next_sal }\n"
+    },
+    {
+      "id": "win_005_lag_1_events",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  sort { day_num, id }\n  window (\n    derive { prev_amt = lag 1 amount }\n  )\n)\nsort { user_id, day_num, id }\nselect { id, user_id, day_num, amount, prev_amt }\n"
+    },
+    {
+      "id": "win_006_lead_1_events",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  sort { day_num, id }\n  window (\n    derive { next_type = lead 1 event_type }\n  )\n)\nsort { user_id, day_num, id }\nselect { id, user_id, event_type, next_type }\n"
+    },
+    {
+      "id": "win_007_lag_2_and_lead_2",
+      "ordered": true,
+      "prql": "from employees\nsort { id }\nwindow (\n  derive {\n    prev2 = lag 2 salary,\n    next2 = lead 2 salary,\n  }\n)\nsort { id }\nselect { id, salary, prev2, next2 }\n"
+    },
+    {
+      "id": "win_008_running_sum_expanding",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  sort { day_num, id }\n  window expanding:true (\n    derive { cum_amt = sum (amount ?? 0.0) }\n  )\n)\nsort { user_id, day_num, id }\nselect { id, user_id, day_num, cum_amt }\n"
+    },
+    {
+      "id": "win_009_running_sum_rows_unbounded_to_current",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\nsort { id }\nwindow rows:..0 (\n  derive { cum_qty = sum quantity }\n)\nsort { id }\nselect { id, quantity, cum_qty }\n"
+    },
+    {
+      "id": "win_010_rolling_2_sum",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  sort { day_num, id }\n  window rolling:2 (\n    derive { roll2 = sum (amount ?? 0.0) }\n  )\n)\nsort { user_id, day_num, id }\nselect { id, user_id, day_num, roll2 }\n"
+    },
+    {
+      "id": "win_011_centered_rows_minus1_to_1",
+      "ordered": true,
+      "prql": "from employees\nsort { id }\nwindow rows:-1..1 (\n  derive {\n    win_sum = sum salary,\n    win_cnt = count this,\n  }\n)\nsort { id }\nselect { id, salary, win_sum, win_cnt }\n"
+    },
+    {
+      "id": "win_012_partition_full_sum_no_sort",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  window (\n    derive { dept_total = sum salary, dept_avg = average salary }\n  )\n)\nsort { id }\nselect { id, dept, salary, dept_total, dept_avg }\n"
+    },
+    {
+      "id": "win_013_partition_min_max",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  window (\n    derive {\n      dept_min = min salary,\n      dept_max = max salary,\n    }\n  )\n)\nsort { id }\nselect { id, dept, salary, dept_min, dept_max }\n"
+    },
+    {
+      "id": "win_014_first_and_last_in_partition",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  sort { day_num, id }\n  window (\n    derive {\n      first_ev = first event_type,\n      last_ev = last event_type,\n    }\n  )\n)\nsort { user_id, day_num, id }\nselect { id, user_id, first_ev, last_ev }\n"
+    },
+    {
+      "id": "win_015_window_then_filter_cte_split",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  window (\n    derive { rn = row_number this }\n  )\n)\nfilter rn == 1\nsort { dept }\nselect { id, name, dept, salary, rn }\n"
+    },
+    {
+      "id": "win_016_window_then_derive_diff_from_avg",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  window (\n    derive { dept_avg = average salary }\n  )\n)\nderive { diff_from_avg = salary - dept_avg }\nsort { id }\nselect { id, dept, salary, diff_from_avg }\n"
+    },
+    {
+      "id": "win_017_window_then_derive_pct_of_dept",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  window (\n    derive { dept_sal = sum salary }\n  )\n)\nderive { pct = (salary | as float) / (dept_sal | as float) }\nsort { id }\nselect { id, dept, pct }\n"
+    },
+    {
+      "id": "win_018_window_lag_delta_filter",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  sort { day_num, id }\n  window (\n    derive { prev_day = lag 1 day_num }\n  )\n)\nfilter prev_day != null\nderive { day_gap = day_num - prev_day }\nsort { id }\nselect { id, user_id, day_gap }\n"
+    },
+    {
+      "id": "win_019_two_sequential_windows_cte",
+      "ordered": true,
+      "prql": "from events\nfilter amount != null\ngroup { user_id } (\n  sort { day_num, id }\n  window expanding:true (\n    derive { cum_amt = sum amount }\n  )\n)\ngroup { user_id } (\n  sort { day_num, id }\n  window (\n    derive { prev_cum = lag 1 cum_amt }\n  )\n)\nsort { id }\nselect { id, user_id, cum_amt, prev_cum }\n"
+    },
+    {
+      "id": "win_020_window_after_group_aggregate",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\ngroup { channel } (\n  aggregate { rev = sum (quantity * unit_price) }\n)\nsort { -rev, channel }\nwindow expanding:true (\n  derive { cum_rev = sum rev }\n)\nsort { -rev, channel }\nselect { channel, rev, cum_rev }\n"
+    },
+    {
+      "id": "win_021_window_after_join",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:inner d=departments (e.dept_id == d.id)\ngroup { d.name } (\n  sort { -e.salary, e.id }\n  window (\n    derive { r = row_number this }\n  )\n)\nsort { d.name, r }\nselect { dept_name = d.name, emp_name = e.name, salary = e.salary, r }\n"
+    },
+    {
+      "id": "win_022_window_running_avg",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\nsort { id }\nwindow expanding:true (\n  derive { running_avg_price = average unit_price }\n)\nsort { id }\nselect { id, unit_price, running_avg_price }\n"
+    },
+    {
+      "id": "win_023_window_running_min_max",
+      "ordered": true,
+      "prql": "from orders\nsort { id }\nwindow rows:..0 (\n  derive {\n    min_so_far = min unit_price,\n    max_so_far = max unit_price,\n  }\n)\nsort { id }\nselect { id, unit_price, min_so_far, max_so_far }\n"
+    },
+    {
+      "id": "win_024_window_rolling_3_avg",
+      "ordered": true,
+      "prql": "from employees\nsort { id }\nwindow rolling:3 (\n  derive { ma3 = average salary }\n)\nsort { id }\nselect { id, salary, ma3 }\n"
+    },
+    {
+      "id": "win_025_window_filter_and_take",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  window (\n    derive { rn = row_number this }\n  )\n)\nfilter rn <= 2\nsort { -salary, id }\ntake 4\nselect { id, name, dept, salary, rn }\n"
+    },
+    {
+      "id": "set_026_append_two_filtered_subsets",
+      "ordered": false,
+      "prql": "let high_sal = (\n  from employees\n  filter salary >= 110000\n  select { id, name }\n)\n\nlet inactive = (\n  from employees\n  filter active == 0\n  select { id, name }\n)\n\nfrom high_sal\nappend inactive\n"
+    },
+    {
+      "id": "set_027_append_preserves_duplicates",
+      "ordered": true,
+      "prql": "let a = (\n  from departments\n  filter id <= 20\n  select { id, name }\n)\n\nlet b = (\n  from departments\n  filter id >= 20 && id <= 30\n  select { id, name }\n)\n\nfrom a\nappend b\nsort { id }\n"
+    },
+    {
+      "id": "set_028_append_three_branches",
+      "ordered": true,
+      "prql": "from [{ id = 1, src = \"a\" }]\nappend [{ id = 2, src = \"b\" }]\nappend [{ id = 3, src = \"c\" }]\nsort { id }\n"
+    },
+    {
+      "id": "set_029_append_then_aggregate",
+      "ordered": true,
+      "prql": "let web = (\n  from orders\n  filter channel == \"web\" && status == \"paid\"\n  select { emp_id, amt = quantity * unit_price }\n)\n\nlet app = (\n  from orders\n  filter channel == \"app\" && status == \"paid\"\n  select { emp_id, amt = quantity * unit_price }\n)\n\nfrom web\nappend app\ngroup { emp_id } (\n  aggregate { total_amt = sum amt, cnt = count this }\n)\nsort { emp_id }\n"
+    },
+    {
+      "id": "set_030_append_then_filter_sort_take",
+      "ordered": true,
+      "prql": "let e1 = (\n  from employees\n  filter dept == \"eng\"\n  select { id, name, salary }\n)\n\nlet e2 = (\n  from employees\n  filter dept == \"data\"\n  select { id, name, salary }\n)\n\nfrom e1\nappend e2\nfilter salary >= 100000\nsort { -salary, id }\ntake 3\n"
+    },
+    {
+      "id": "set_031_remove_basic_except",
+      "ordered": true,
+      "prql": "let all_depts = (\n  from departments\n  select { id, name }\n)\n\nlet small_depts = (\n  from departments\n  filter budget < 350000.0\n  select { id, name }\n)\n\nfrom all_depts\nremove small_depts\nsort { id }\n"
+    },
+    {
+      "id": "set_032_remove_active_employees_left",
+      "ordered": true,
+      "prql": "let all_emps = (\n  from employees\n  select { id, name }\n)\n\nlet inactive_emps = (\n  from employees\n  filter active == 0\n  select { id, name }\n)\n\nfrom all_emps\nremove inactive_emps\nsort { id }\n"
+    },
+    {
+      "id": "set_033_remove_inline_literals",
+      "ordered": true,
+      "prql": "from [\n  { k = 1 },\n  { k = 2 },\n  { k = 3 },\n  { k = 4 },\n]\nremove [\n  { k = 2 },\n  { k = 4 },\n]\nsort { k }\n"
+    },
+    {
+      "id": "set_034_remove_disjoint_unchanged",
+      "ordered": true,
+      "prql": "from departments\nselect { id }\nremove [{ id = 999 }]\nsort { id }\n"
+    },
+    {
+      "id": "set_035_remove_all_empty",
+      "ordered": true,
+      "prql": "from departments\nselect { id }\nremove (\n  from departments\n  select { id }\n)\nsort { id }\n"
+    },
+    {
+      "id": "set_036_intersect_basic",
+      "ordered": true,
+      "prql": "let active_ids = (\n  from employees\n  filter active == 1\n  select { id }\n)\n\nlet high_ids = (\n  from employees\n  filter salary >= 100000\n  select { id }\n)\n\nfrom active_ids\nintersect high_ids\nsort { id }\n"
+    },
+    {
+      "id": "set_037_intersect_employees_with_orders",
+      "ordered": true,
+      "prql": "let emp_ids = (\n  from employees\n  select { emp_id = id }\n)\n\nlet paid_emp_ids = (\n  from orders\n  filter status == \"paid\"\n  group { emp_id } (\n    aggregate { _n = count this }\n  )\n  select { emp_id }\n)\n\nfrom emp_ids\nintersect paid_emp_ids\nsort { emp_id }\n"
+    },
+    {
+      "id": "set_038_intersect_inline_literals",
+      "ordered": true,
+      "prql": "from [\n  { v = \"a\" },\n  { v = \"b\" },\n  { v = \"c\" },\n]\nintersect [\n  { v = \"b\" },\n  { v = \"c\" },\n  { v = \"d\" },\n]\nsort { v }\n"
+    },
+    {
+      "id": "set_039_intersect_empty_disjoint",
+      "ordered": true,
+      "prql": "from [{ v = 1 }, { v = 2 }]\nintersect [{ v = 3 }, { v = 4 }]\nsort { v }\n"
+    },
+    {
+      "id": "set_040_append_then_remove",
+      "ordered": true,
+      "prql": "from [{ k = 1 }, { k = 2 }]\nappend [{ k = 3 }, { k = 4 }]\nremove [{ k = 2 }, { k = 3 }]\nsort { k }\n"
+    },
+    {
+      "id": "set_041_remove_then_aggregate",
+      "ordered": true,
+      "prql": "let paid_emps = (\n  from orders\n  filter status == \"paid\"\n  select { id = emp_id }\n)\n\nfrom employees\nselect { id }\nremove paid_emps\naggregate { unpaid_emp_count = count this }\n"
+    },
+    {
+      "id": "set_042_intersect_then_join",
+      "ordered": true,
+      "prql": "let active_ids = (\n  from employees\n  filter active == 1\n  select { id }\n)\n\nlet ordered_ids = (\n  from orders\n  filter status == \"paid\"\n  group { emp_id } (\n    aggregate { _n = count this }\n  )\n  select { id = emp_id }\n)\n\nlet active_sellers = (\n  from active_ids\n  intersect ordered_ids\n)\n\nfrom s=active_sellers\njoin side:inner e=employees (s.id == e.id)\nsort { e.id }\nselect { id = e.id, name = e.name, dept = e.dept }\n"
+    },
+    {
+      "id": "loop_043_counter_1_to_5",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from [{ n = 1 }]\nloop (\n  filter n < 5\n  select { n = n + 1 }\n)\nsort { n }\n"
+    },
+    {
+      "id": "loop_044_counter_step_2",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from [{ n = 0 }]\nloop (\n  filter n < 10\n  select { n = n + 2 }\n)\nsort { n }\n"
+    },
+    {
+      "id": "loop_045_triangular_numbers",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from [{ step = 1, total = 1 }]\nloop (\n  filter step < 6\n  select { step = step + 1, total = total + step + 1 }\n)\nsort { step }\n"
+    },
+    {
+      "id": "loop_046_powers_of_two",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from [{ k = 0, val = 1 }]\nloop (\n  filter k < 5\n  select { k = k + 1, val = val * 2 }\n)\nsort { k }\n"
+    },
+    {
+      "id": "loop_047_loop_then_filter_and_sum",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from [{ n = 1 }]\nloop (\n  filter n < 10\n  select { n = n + 1 }\n)\nfilter n % 2 == 0\naggregate { even_cnt = count this, even_sum = sum n }\n"
+    },
+    {
+      "id": "loop_048_loop_then_derive_sort_take",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from [{ n = 1 }]\nloop (\n  filter n < 8\n  select { n = n + 1 }\n)\nderive { sq = n * n }\nsort { -sq }\ntake 4\nselect { n, sq }\n"
+    },
+    {
+      "id": "loop_049_org_hierarchy_from_root",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from employees\nfilter manager_id == null\nselect { id, name, depth = 0 }\nloop (\n  join e=employees (this.id == e.manager_id)\n  select { id = e.id, name = e.name, depth = this.depth + 1 }\n)\nsort { depth, id }\n"
+    },
+    {
+      "id": "loop_050_org_hierarchy_depth_counts",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from employees\nfilter manager_id == null\nselect { id, depth = 0 }\nloop (\n  join e=employees (this.id == e.manager_id)\n  select { id = e.id, depth = this.depth + 1 }\n)\ngroup { depth } (\n  aggregate { members = count this }\n)\nsort { depth }\n"
+    },
+    {
+      "id": "loop_051_org_subtree_under_charlie",
+      "ordered": true,
+      "recursive": true,
+      "prql": "from employees\nfilter id == 3\nselect { id, name, depth = 0 }\nloop (\n  join e=employees (this.id == e.manager_id)\n  select { id = e.id, name = e.name, depth = this.depth + 1 }\n)\nsort { depth, id }\n"
+    },
+    {
+      "id": "loop_052_loop_joined_to_departments",
+      "ordered": true,
+      "recursive": true,
+      "prql": "let seq = (\n  from [{ d_id = 10 }]\n  loop (\n    filter d_id < 40\n    select { d_id = d_id + 10 }\n  )\n)\n\nfrom s=seq\njoin side:left d=departments (s.d_id == d.id)\nsort { s.d_id }\nselect { dept_id = s.d_id, dept_name = d.name }\n"
+    },
+    {
+      "id": "pipe_053_ecommerce_channel_funnel",
+      "ordered": true,
+      "prql": "from orders\nderive { net = quantity * unit_price - (discount ?? 0.0) }\ngroup { channel } (\n  aggregate {\n    total_orders = count this,\n    paid_orders = sum (case [status == \"paid\" => 1, true => 0]),\n    paid_net = sum (case [status == \"paid\" => net, true => 0.0]),\n  }\n)\nderive { pay_rate = (paid_orders | as float) / (total_orders | as float) }\nsort { -paid_net, channel }\n"
+    },
+    {
+      "id": "pipe_054_user_event_conversion_summary",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  aggregate {\n    views = sum (case [event_type == \"view\" => 1, true => 0]),\n    buys = sum (case [event_type == \"buy\" => 1, true => 0]),\n    refunds = sum (case [event_type == \"refund\" => 1, true => 0]),\n    net_spend = sum (amount ?? 0.0),\n  }\n)\njoin side:inner e=employees (this.user_id == e.id)\nsort { user_id }\nselect { user_id, emp_name = e.name, views, buys, refunds, net_spend }\n"
+    },
+    {
+      "id": "pipe_055_dept_salary_gap_top_vs_avg",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  window (\n    derive { dept_avg = average salary, dept_max = max salary }\n  )\n)\nderive {\n  above_avg = salary > dept_avg,\n  gap_to_max = dept_max - salary,\n}\nfilter above_avg == true\nsort { -gap_to_max, id }\nselect { id, name, dept, salary, gap_to_max }\n"
+    },
+    {
+      "id": "pipe_056_cumulative_revenue_share_by_seller",
+      "ordered": true,
+      "prql": "let seller_rev = (\n  from o=orders\n  filter o.status == \"paid\"\n  join side:inner e=employees (o.emp_id == e.id)\n  group { e.id, e.name } (\n    aggregate { rev = sum (o.quantity * o.unit_price - (o.discount ?? 0.0)) }\n  )\n)\n\nfrom seller_rev\nsort { -rev, id }\nwindow expanding:true (\n  derive { cum_rev = sum rev }\n)\nsort { -rev, id }\nselect { id, name, rev, cum_rev }\n"
+    },
+    {
+      "id": "pipe_057_active_vs_inactive_payroll_ratio",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate {\n    active_sal = sum (case [active == 1 => salary, true => 0]),\n    total_sal = sum salary,\n  }\n)\nderive { active_share = (active_sal | as float) / (total_sal | as float) }\nsort { dept }\n"
+    },
+    {
+      "id": "pipe_058_order_dedup_plus_enrichment",
+      "ordered": true,
+      "prql": "let dedup_orders = (\n  from orders\n  filter status == \"paid\"\n  select { id, emp_id, channel, order_date }\n  group { emp_id, channel, order_date } (\n    sort { id }\n    take 1\n  )\n)\n\nfrom o=dedup_orders\njoin side:left e=employees (o.emp_id == e.id)\nsort { o.id }\nselect { order_id = o.id, emp_name = e.name ?? \"External\", channel = o.channel }\n"
+    },
+    {
+      "id": "pipe_059_multi_cte_reconciliation",
+      "ordered": true,
+      "prql": "let expected_emps = (\n  from employees\n  filter active == 1\n  select { id }\n)\n\nlet actual_paid_emps = (\n  from orders\n  filter status == \"paid\"\n  select { id = emp_id }\n)\n\nlet missing = (\n  from expected_emps\n  remove actual_paid_emps\n)\n\nfrom m=missing\njoin side:inner e=employees (m.id == e.id)\nsort { e.id }\nselect { id = e.id, name = e.name, dept = e.dept }\n"
+    },
+    {
+      "id": "pipe_060_top_seller_per_region",
+      "ordered": true,
+      "prql": "from o=orders\nfilter o.status == \"paid\"\njoin side:inner e=employees (o.emp_id == e.id)\njoin side:inner d=departments (e.dept_id == d.id)\ngroup { d.region, e.id, e.name } (\n  aggregate { rev = sum (o.quantity * o.unit_price) }\n)\ngroup { region } (\n  sort { -rev, id }\n  take 1\n)\nsort { region }\nselect { region, emp_id = id, emp_name = name, rev }\n"
+    },
+    {
+      "id": "pipe_061_window_rank_with_custom_function",
+      "ordered": true,
+      "prql": "let rank_by_pay = tbl -> (\n  tbl\n  group { dept } (\n    sort { -salary, id }\n    window (\n      derive { dept_rank = row_number this }\n    )\n  )\n)\n\nfrom employees\nfilter active == 1\nrank_by_pay\nfilter dept_rank <= 2\nsort { dept, dept_rank }\nselect { id, name, dept, salary, dept_rank }\n"
+    },
+    {
+      "id": "pipe_062_event_session_spend_delta",
+      "ordered": true,
+      "prql": "from events\nfilter event_type == \"buy\" && amount != null\ngroup { user_id } (\n  sort { day_num, id }\n  window (\n    derive { prev_buy = lag 1 amount }\n  )\n)\nderive { delta = amount - (prev_buy ?? 0.0) }\nsort { id }\nselect { id, user_id, amount, delta }\n"
+    },
+    {
+      "id": "pipe_063_formatted_label_report",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:left d=departments (e.dept_id == d.id)\nderive {\n  dept_clean = d.name ?? \"None\",\n  summary = f\"{e.name} ({dept_clean})\",\n}\nsort { e.id }\nselect { id = e.id, summary }\n"
+    },
+    {
+      "id": "pipe_064_nested_agg_filter_window",
+      "ordered": true,
+      "prql": "from orders\ngroup { emp_id } (\n  aggregate {\n    total_qty = sum quantity,\n    paid_cnt = sum (case [status == \"paid\" => 1, true => 0]),\n  }\n)\nfilter paid_cnt >= 1\nsort { -total_qty, emp_id }\nwindow (\n  derive { seller_rank = row_number this }\n)\nsort { seller_rank }\nselect { emp_id, total_qty, paid_cnt, seller_rank }\n"
+    },
+    {
+      "id": "pipe_065_dept_budget_utilization_tiers",
+      "ordered": true,
+      "prql": "let dept_cost = (\n  from employees\n  group { dept_id } (\n    aggregate { payroll = sum (salary + (bonus ?? 0)) }\n  )\n)\n\nfrom d=departments\njoin side:left c=dept_cost (d.id == c.dept_id)\nderive {\n  payroll = c.payroll ?? 0,\n  util = (payroll | as float) / d.budget,\n  status = case [\n    util >= 0.5 => \"high\",\n    util > 0.0 => \"normal\",\n    true => \"idle\",\n  ],\n}\nsort { d.id }\nselect { dept_id = d.id, dept_name = d.name, payroll, status }\n"
+    }
+  ]
+}

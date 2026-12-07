@@ -6,19 +6,24 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     name: check & test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install MoonBit toolchain
         uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
 
       - name: Show MoonBit version
         run: moon version --all
@@ -48,3 +53,112 @@ jobs:
 
       - name: Test native target
         run: moon test --frozen --deny-warn --target native
+
+  oracle-diff:
+    name: dual-oracle (prqlc 0.13.14 + SQLite 3)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
+
+      - name: Show MoonBit version
+        run: moon version --all
+
+      - name: Download & verify official prqlc 0.13.14
+        run: |
+          set -euo pipefail
+          URL="https://github.com/PRQL/prql/releases/download/0.13.14/prqlc-0.13.14-x86_64-unknown-linux-musl.tar.gz"
+          EXPECTED_SHA="3eef70514df6e13cf157225bb549c651ed32de05e5379b43d5d1c4c02248d53b"
+          mkdir -p /tmp/prqlc-bin
+          curl -fsSL "$URL" -o /tmp/prqlc.tar.gz
+          echo "$EXPECTED_SHA  /tmp/prqlc.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/prqlc.tar.gz -C /tmp/prqlc-bin
+          chmod +x /tmp/prqlc-bin/prqlc
+          /tmp/prqlc-bin/prqlc --version
+
+      - name: Build release CLI
+        run: python3 scripts/build_cli.py
+
+      - name: Run 210+ dual-oracle SQLite 3 differential suite
+        run: python3 scripts/oracle_diff.py --prqlc /tmp/prqlc-bin/prqlc
+
+  web-studio:
+    name: web-studio (JS ESM + Node worker/graph)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
+
+      - name: Show MoonBit version
+        run: moon version --all
+
+      - name: Verify Node.js version
+        run: node -v
+
+      - name: Build and test Web Studio
+        run: python3 scripts/test_web_studio.py
+
+  package-cli:
+    name: package-cli (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-2025
+            python: python
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            python: python3
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            python: python3
+          - platform: macos-arm64
+            os: macos-15
+            python: python3
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
+
+      - name: Show MoonBit version
+        run: moon version --all
+
+      - name: Build, package, and verify reproducible CLI archive
+        run: ${{ matrix.python }} scripts/package_cli.py --platform ${{ matrix.platform }} --verify
+
+      - name: Upload platform CLI release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moonprql-cli-${{ matrix.platform }}
+          path: _build/dist/${{ matrix.platform }}/*
+          if-no-files-found: error
+
+  release-audit:
+    name: clean-source package & consumer audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
+
+      - name: Show MoonBit version
+        run: moon version --all
+
+      - name: Run full release audit
+        run: python3 scripts/release_audit.py

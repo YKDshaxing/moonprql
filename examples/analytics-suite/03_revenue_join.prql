@@ -1,0 +1,27 @@
+# Multi-table revenue attribution & department budget utilization
+let dept_orders = (
+  from o=orders
+  filter o.status == "paid"
+  join side:inner e=employees (o.emp_id == e.id)
+  group {e.dept_id} (
+    aggregate {
+      order_cnt = count this,
+      net_rev = sum (o.quantity * o.unit_price - (o.discount ?? 0.0)),
+    }
+  )
+)
+
+from d=departments
+join side:left r=dept_orders (d.id == r.dept_id)
+derive {
+  order_cnt = r.order_cnt ?? 0,
+  net_rev = r.net_rev ?? 0.0,
+}
+sort {-net_rev, d.id}
+select {
+  dept_id = d.id,
+  dept_name = d.name,
+  region = d.region,
+  order_cnt,
+  net_rev,
+}

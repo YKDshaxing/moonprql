@@ -1,0 +1,103 @@
+{
+  "suite": "negative_and_guardrails",
+  "description": "Shared compile-time negative tests (both MoonPRQL and prqlc 0.13.14 reject cleanly with rc=1) plus MoonPRQL strict diagnostics, CompileLimits defensive guardrails, and SQLite hostile-identifier safety execution.",
+  "cases": [
+    {
+      "id": "neg_001_shared_unterminated_string",
+      "kind": "shared_negative",
+      "prql": "from employees\nfilter name == \"Alice\n"
+    },
+    {
+      "id": "neg_002_shared_unclosed_paren",
+      "kind": "shared_negative",
+      "prql": "from employees\nfilter (salary > 100\n"
+    },
+    {
+      "id": "neg_003_shared_unterminated_backtick",
+      "kind": "shared_negative",
+      "prql": "from `employees\nselect { id }\n"
+    },
+    {
+      "id": "neg_004_shared_empty_pipeline",
+      "kind": "shared_negative",
+      "prql": "let x = 1\n"
+    },
+    {
+      "id": "neg_005_shared_inline_literal_missing_column",
+      "kind": "shared_negative",
+      "prql": "from [{ id = 1 }]\nselect { absent }\n"
+    },
+    {
+      "id": "neg_006_shared_unknown_transform",
+      "kind": "shared_negative",
+      "prql": "from employees\nnonexistent_transform { id }\n"
+    },
+    {
+      "id": "neg_007_shared_join_missing_condition",
+      "kind": "shared_negative",
+      "prql": "from employees\njoin departments\n"
+    },
+    {
+      "id": "neg_008_shared_invalid_case_syntax",
+      "kind": "shared_negative",
+      "prql": "from employees\nderive { x = case [salary > 1] }\n"
+    },
+    {
+      "id": "neg_009_shared_builtin_wrong_arity",
+      "kind": "shared_negative",
+      "prql": "from employees\nderive { x = std.text.replace name \"a\" }\n"
+    },
+    {
+      "id": "neg_010_shared_take_non_integer",
+      "kind": "shared_negative",
+      "prql": "from employees\ntake \"abc\"\n"
+    },
+    {
+      "id": "guard_011_moonprql_strict_duplicate_column",
+      "kind": "moonprql_guardrail",
+      "prql": "from employees\nselect { z = id, z = id }\n",
+      "expected_code": "duplicate_column"
+    },
+    {
+      "id": "guard_012_moonprql_cli_input_too_large",
+      "kind": "moonprql_guardrail",
+      "generate": "oversized_1mib_plus_1",
+      "expected_code": "input_too_large"
+    },
+    {
+      "id": "guard_013_moonprql_direct_recursion_detected",
+      "kind": "moonprql_guardrail",
+      "prql": "let f = x -> f x\nfrom employees\nderive { y = (id | f) }\n",
+      "expected_code": "recursion_detected"
+    },
+    {
+      "id": "guard_014_moonprql_mutual_recursion_detected",
+      "kind": "moonprql_guardrail",
+      "prql": "let a = x -> b x\nlet b = x -> a x\nfrom employees\nderive { y = (id | a) }\n",
+      "expected_code": "recursion_detected"
+    },
+    {
+      "id": "guard_015_moonprql_expansion_steps_exceeded",
+      "kind": "moonprql_guardrail",
+      "prql": "let f1 = x -> x + x\nlet f2 = x -> (f1 x) + (f1 x)\nlet f3 = x -> (f2 x) + (f2 x)\nlet f4 = x -> (f3 x) + (f3 x)\nlet f5 = x -> (f4 x) + (f4 x)\nlet f6 = x -> (f5 x) + (f5 x)\nlet f7 = x -> (f6 x) + (f6 x)\nlet f8 = x -> (f7 x) + (f7 x)\nlet f9 = x -> (f8 x) + (f8 x)\nlet f10 = x -> (f9 x) + (f9 x)\nlet f11 = x -> (f10 x) + (f10 x)\nlet f12 = x -> (f11 x) + (f11 x)\nfrom employees\nderive { y = (id | f12) }\n",
+      "expected_code": "expansion_steps_exceeded"
+    },
+    {
+      "id": "guard_016_moonprql_parse_depth_exceeded",
+      "kind": "moonprql_guardrail",
+      "subcommand": "parse",
+      "prql": "from employees\nfilter (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((id == 1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\n",
+      "expected_code": "parse_depth_exceeded"
+    },
+    {
+      "id": "guard_017_moonprql_invalid_cast_type_injection_blocked",
+      "kind": "moonprql_guardrail",
+      "prql": "from employees\nselect { x = (id | as `INT); DROP TABLE users;--`) }\n",
+      "expected_code": "invalid_identifier"
+    },
+    {
+      "id": "guard_018_moonprql_identifier_sqlite_safety",
+      "kind": "identifier_sqlite_safety"
+    }
+  ]
+}

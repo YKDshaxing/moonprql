@@ -1,0 +1,381 @@
+{
+  "suite": "sqlite_dual_execution",
+  "description": "Core PRQL pipeline transforms (from, select, filter, derive, sort, take, literals, operators, case, coalesce, let, functions, f-strings, s-strings, text & math builtins) executed on SQLite 3 against official prqlc 0.13.14.",
+  "cases": [
+    {
+      "id": "core_001_from_all_ordered",
+      "ordered": true,
+      "prql": "from departments\nsort { id }\n"
+    },
+    {
+      "id": "core_002_select_subset",
+      "ordered": false,
+      "prql": "from employees\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_003_select_reorder_alias",
+      "ordered": true,
+      "prql": "from employees\nsort { id }\nselect { emp_name = name, annual_pay = salary, emp_id = id }\n"
+    },
+    {
+      "id": "core_004_select_single_column",
+      "ordered": true,
+      "prql": "from departments\nsort { id }\nselect { name }\n"
+    },
+    {
+      "id": "core_005_inline_table_literal",
+      "ordered": true,
+      "prql": "from [\n  { id = 1, label = \"alpha\", score = 10.5 },\n  { id = 2, label = \"beta\", score = 20.0 },\n  { id = 3, label = \"中文\", score = -5.25 },\n]\nsort { id }\n"
+    },
+    {
+      "id": "core_006_inline_table_with_nulls",
+      "ordered": true,
+      "prql": "from [\n  { id = 1, note = null, flag = true },\n  { id = 2, note = \"ok\", flag = false },\n]\nfilter flag == true || note != null\nsort { id }\nselect { id, note }\n"
+    },
+    {
+      "id": "core_007_filter_gt",
+      "ordered": true,
+      "prql": "from employees\nfilter salary > 100000\nsort { id }\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_008_filter_gte_lte",
+      "ordered": true,
+      "prql": "from employees\nfilter salary >= 95000 && salary <= 110000\nsort { id }\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_009_filter_neq_string",
+      "ordered": true,
+      "prql": "from employees\nfilter dept != \"eng\"\nsort { id }\nselect { id, dept }\n"
+    },
+    {
+      "id": "core_010_filter_utf8_cjk_eq",
+      "ordered": true,
+      "prql": "from employees\nfilter name == \"张伟\"\nsort { id }\nselect { id, name, dept }\n"
+    },
+    {
+      "id": "core_011_filter_or_precedence",
+      "ordered": true,
+      "prql": "from employees\nfilter dept == \"data\" || (dept == \"eng\" && active == 1)\nsort { id }\nselect { id, name, dept, active }\n"
+    },
+    {
+      "id": "core_012_filter_not_predicate",
+      "ordered": true,
+      "prql": "from employees\nfilter !(dept == \"eng\" || active == 0)\nsort { id }\nselect { id, name }\n"
+    },
+    {
+      "id": "core_013_filter_is_null",
+      "ordered": true,
+      "prql": "from employees\nfilter bonus == null\nsort { id }\nselect { id, name }\n"
+    },
+    {
+      "id": "core_014_filter_is_not_null",
+      "ordered": true,
+      "prql": "from employees\nfilter rating != null && bonus != null\nsort { id }\nselect { id, name, bonus, rating }\n"
+    },
+    {
+      "id": "core_015_filter_in_closed_range",
+      "ordered": true,
+      "prql": "from employees\nfilter (id | in 2..5)\nsort { id }\nselect { id, name }\n"
+    },
+    {
+      "id": "core_016_filter_in_upper_open_range",
+      "ordered": true,
+      "prql": "from employees\nfilter (id | in ..3)\nsort { id }\nselect { id, name }\n"
+    },
+    {
+      "id": "core_017_filter_in_lower_open_range",
+      "ordered": true,
+      "prql": "from employees\nfilter (id | in 6..)\nsort { id }\nselect { id, name }\n"
+    },
+    {
+      "id": "core_018_filter_multiple_chained",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\nfilter channel == \"web\"\nfilter quantity >= 2\nsort { id }\nselect { id, emp_id, quantity, unit_price }\n"
+    },
+    {
+      "id": "core_019_filter_empty_result",
+      "ordered": true,
+      "prql": "from employees\nfilter salary > 999999\nsort { id }\nselect { id, name }\n"
+    },
+    {
+      "id": "core_020_derive_basic_arithmetic",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\nderive {\n  gross = quantity * unit_price,\n  net = quantity * unit_price - (discount ?? 0.0),\n}\nsort { id }\nselect { id, gross, net }\n"
+    },
+    {
+      "id": "core_021_derive_modulo_and_unary_neg",
+      "ordered": true,
+      "prql": "from employees\nderive {\n  id_mod = id % 3,\n  neg_sal = -salary,\n}\nsort { id }\nselect { id, id_mod, neg_sal }\n"
+    },
+    {
+      "id": "core_022_derive_overwrite_column",
+      "ordered": true,
+      "prql": "from employees\nderive { salary = salary + 5000 }\nsort { id }\nselect { id, salary }\n"
+    },
+    {
+      "id": "core_023_derive_chained_dependency",
+      "ordered": true,
+      "prql": "from employees\nderive { total_comp = salary + (bonus ?? 0) }\nderive { monthly_comp = total_comp / 12.0 }\nsort { id }\nselect { id, total_comp, monthly_comp }\n"
+    },
+    {
+      "id": "core_024_derive_then_filter_cte_split",
+      "ordered": true,
+      "prql": "from employees\nderive { total_comp = salary + (bonus ?? 0) }\nfilter total_comp >= 110000\nsort { id }\nselect { id, name, total_comp }\n"
+    },
+    {
+      "id": "core_025_derive_filter_derive_filter",
+      "ordered": true,
+      "prql": "from orders\nderive { gross = quantity * unit_price }\nfilter gross >= 100.0\nderive { net = gross - (discount ?? 0.0) }\nfilter net > 105.0\nsort { id }\nselect { id, gross, net }\n"
+    },
+    {
+      "id": "core_026_coalesce_operator_chain",
+      "ordered": true,
+      "prql": "from employees\nderive { eff_bonus = bonus ?? 0, eff_rating = rating ?? 3.0 }\nsort { id }\nselect { id, eff_bonus, eff_rating }\n"
+    },
+    {
+      "id": "core_027_std_coalesce_three_args",
+      "ordered": true,
+      "prql": "from events\nderive { label = std.coalesce tag \"untagged\" }\nsort { id }\nselect { id, label }\n"
+    },
+    {
+      "id": "core_028_case_with_default",
+      "ordered": true,
+      "prql": "from employees\nderive {\n  band = case [\n    salary >= 115000 => \"senior\",\n    salary >= 95000 => \"mid\",\n    true => \"junior\",\n  ],\n}\nsort { id }\nselect { id, name, band }\n"
+    },
+    {
+      "id": "core_029_case_without_default_null",
+      "ordered": true,
+      "prql": "from employees\nderive {\n  elite = case [\n    salary >= 110000 && active == 1 => \"top\",\n  ],\n}\nsort { id }\nselect { id, elite }\n"
+    },
+    {
+      "id": "core_030_case_numeric_nested",
+      "ordered": true,
+      "prql": "from orders\nderive {\n  signed_amt = case [\n    status == \"paid\" => quantity * unit_price,\n    status == \"refunded\" => -(quantity * unit_price),\n    true => 0.0,\n  ],\n}\nsort { id }\nselect { id, status, signed_amt }\n"
+    },
+    {
+      "id": "core_031_sort_asc_desc_tiebreak",
+      "ordered": true,
+      "prql": "from employees\nsort { -salary, id }\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_032_sort_explicit_plus",
+      "ordered": true,
+      "prql": "from employees\nsort { +dept, -salary, +id }\nselect { id, dept, salary }\n"
+    },
+    {
+      "id": "core_033_sort_after_derive",
+      "ordered": true,
+      "prql": "from employees\nderive { score = salary + (bonus ?? 0) }\nsort { -score, id }\nselect { id, score }\n"
+    },
+    {
+      "id": "core_034_take_top_3",
+      "ordered": true,
+      "prql": "from employees\nsort { -salary, id }\ntake 3\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_035_take_single_row",
+      "ordered": true,
+      "prql": "from employees\nsort { salary, id }\ntake 1\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_036_take_range_offset_limit",
+      "ordered": true,
+      "prql": "from employees\nsort { id }\ntake 3..6\nselect { id, name }\n"
+    },
+    {
+      "id": "core_037_take_range_from_start",
+      "ordered": true,
+      "prql": "from employees\nsort { id }\ntake ..4\nselect { id, name }\n"
+    },
+    {
+      "id": "core_038_take_then_filter_cte",
+      "ordered": true,
+      "prql": "from employees\nsort { -salary, id }\ntake 5\nfilter active == 1\nsort { id }\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_039_take_then_take_cte",
+      "ordered": true,
+      "prql": "from employees\nsort { -salary, id }\ntake 5\nsort { id }\ntake 2\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_040_take_then_derive_sort",
+      "ordered": true,
+      "prql": "from orders\nsort { -id }\ntake 4\nderive { line_total = quantity * unit_price }\nsort { line_total, id }\nselect { id, line_total }\n"
+    },
+    {
+      "id": "core_041_fstring_concat",
+      "ordered": true,
+      "prql": "from employees\nderive { badge = f\"{dept}:{name}\" }\nsort { id }\nselect { id, badge }\n"
+    },
+    {
+      "id": "core_042_fstring_with_literal_quotes",
+      "ordered": true,
+      "prql": "from departments\nfilter region != null\nderive { title = f\"[{region}] {name}\" }\nsort { id }\nselect { id, title }\n"
+    },
+    {
+      "id": "core_043_sstring_scalar_expr",
+      "ordered": true,
+      "prql": "from employees\nderive { bonus_safe = s\"COALESCE({bonus}, -1)\" }\nsort { id }\nselect { id, bonus_safe }\n"
+    },
+    {
+      "id": "core_044_sstring_relation_source",
+      "ordered": true,
+      "prql": "from s\"SELECT id, name FROM departments WHERE id <= 20\"\nsort { id }\nselect { id, name }\n"
+    },
+    {
+      "id": "core_045_cast_int_and_text",
+      "ordered": true,
+      "prql": "from employees\nfilter rating != null\nderive {\n  rating_int = (rating | as int),\n  id_text = (id | as text),\n}\nsort { id }\nselect { id, rating_int, id_text }\n"
+    },
+    {
+      "id": "core_046_cast_float_division",
+      "ordered": true,
+      "prql": "from employees\nderive { ratio = (salary | as float) / 1000.0 }\nsort { id }\nselect { id, ratio }\n"
+    },
+    {
+      "id": "core_047_text_lower_upper",
+      "ordered": true,
+      "prql": "from employees\nderive {\n  lo = (name | std.text.lower),\n  hi = (dept | std.text.upper),\n}\nsort { id }\nselect { id, lo, hi }\n"
+    },
+    {
+      "id": "core_048_text_trim_ltrim_rtrim",
+      "ordered": true,
+      "prql": "from [\n  { id = 1, raw = \"  hello  \" },\n  { id = 2, raw = \" world\" },\n  { id = 3, raw = \"moon  \" },\n]\nderive {\n  trimmed = (raw | std.text.trim),\n  left_trimmed = (raw | std.text.ltrim),\n  right_trimmed = (raw | std.text.rtrim),\n}\nsort { id }\nselect { id, trimmed, left_trimmed, right_trimmed }\n"
+    },
+    {
+      "id": "core_049_text_length",
+      "ordered": true,
+      "prql": "from employees\nderive { name_len = (name | std.text.length) }\nsort { id }\nselect { id, name_len }\n"
+    },
+    {
+      "id": "core_050_text_extract_substr",
+      "ordered": true,
+      "prql": "from employees\nderive { hire_year = (hire_date | std.text.extract 1 4) }\nsort { id }\nselect { id, hire_year }\n"
+    },
+    {
+      "id": "core_051_text_replace",
+      "ordered": true,
+      "prql": "from employees\nderive { ym = (hire_date | std.text.replace \"-\" \"/\") }\nsort { id }\nselect { id, ym }\n"
+    },
+    {
+      "id": "core_052_text_starts_ends_contains",
+      "ordered": true,
+      "prql": "from employees\nfilter (hire_date | std.text.starts_with \"202\")\nfilter (name | std.text.contains \"e\") || (dept | std.text.ends_with \"s\")\nsort { id }\nselect { id, name, dept }\n"
+    },
+    {
+      "id": "core_053_math_abs_round",
+      "ordered": true,
+      "prql": "from events\nfilter amount != null\nderive {\n  abs_amt = (amount | std.math.abs),\n  rnd_amt = (amount | std.math.round 0),\n}\nsort { id }\nselect { id, abs_amt, rnd_amt }\n"
+    },
+    {
+      "id": "core_054_math_abs_round_negative",
+      "ordered": true,
+      "prql": "from [\n  { id = 1, x = 2.345 },\n  { id = 2, x = -2.345 },\n  { id = 3, x = -0.5 },\n]\nderive {\n  a = (x | std.math.abs),\n  r1 = (x | std.math.round 1),\n  r0 = (x | std.math.round 0),\n}\nsort { id }\nselect { id, a, r1, r0 }\n"
+    },
+    {
+      "id": "core_055_math_round_two_digits",
+      "ordered": true,
+      "prql": "from orders\nderive { per_unit = ((quantity * unit_price - (discount ?? 0.0)) / quantity | std.math.round 2) }\nsort { id }\nselect { id, per_unit }\n"
+    },
+    {
+      "id": "core_056_nested_case_and_coalesce",
+      "ordered": true,
+      "prql": "from events\nderive {\n  signed_tier = case [\n    amount == null => \"missing\",\n    amount < 0.0 => \"negative\",\n    amount == 0.0 => \"zero\",\n    true => \"positive\",\n  ],\n  safe_tag = tag ?? \"none\",\n}\nsort { id }\nselect { id, signed_tier, safe_tag }\n"
+    },
+    {
+      "id": "core_057_let_multi_arg_function_defaults",
+      "ordered": true,
+      "prql": "let clamp_low = floor:90000 bonus_add:0 x -> case [x < floor => floor + bonus_add, true => x + bonus_add]\n\nfrom employees\nderive {\n  adj1 = (salary | clamp_low),\n  adj2 = (salary | clamp_low floor:100000 bonus_add:500),\n}\nsort { id }\nselect { id, adj1, adj2 }\n"
+    },
+    {
+      "id": "core_058_let_scalar_constant",
+      "ordered": true,
+      "prql": "let min_pay = 100000\n\nfrom employees\nfilter salary >= min_pay\nsort { id }\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_059_let_table_cte",
+      "ordered": true,
+      "prql": "let active_staff = (\n  from employees\n  filter active == 1\n  select { id, name, dept, salary }\n)\n\nfrom active_staff\nfilter salary >= 95000\nsort { id }\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_060_let_chained_ctes",
+      "ordered": true,
+      "prql": "let paid_orders = (\n  from orders\n  filter status == \"paid\"\n  derive { net = quantity * unit_price - (discount ?? 0.0) }\n)\n\nlet large_orders = (\n  from paid_orders\n  filter net >= 120.0\n)\n\nfrom large_orders\nsort { id }\nselect { id, emp_id, net }\n"
+    },
+    {
+      "id": "core_061_let_scalar_function",
+      "ordered": true,
+      "prql": "let add_tax = rate:0.1 amount -> amount * (1.0 + rate)\n\nfrom orders\nfilter status == \"paid\"\nderive {\n  with_default = (quantity * unit_price | add_tax),\n  with_custom = (quantity * unit_price | add_tax rate:0.2),\n}\nsort { id }\nselect { id, with_default, with_custom }\n"
+    },
+    {
+      "id": "core_062_let_pipeline_function",
+      "ordered": true,
+      "prql": "let top_earners = limit:3 tbl -> (\n  tbl\n  filter active == 1\n  sort { -salary, id }\n  take limit\n)\n\nfrom employees\ntop_earners limit:4\nselect { id, name, salary }\n"
+    },
+    {
+      "id": "core_063_let_nested_functions",
+      "ordered": true,
+      "prql": "let double = x -> x * 2\nlet quad_plus = offset:1 x -> (double (double x)) + offset\n\nfrom departments\nderive { scaled = (id | quad_plus offset:5) }\nsort { id }\nselect { id, scaled }\n"
+    },
+    {
+      "id": "core_064_inline_pipe_operator_chain",
+      "ordered": true,
+      "prql": "from employees | filter active == 1 | sort { id } | select { id, name }\n"
+    },
+    {
+      "id": "core_065_comments_preserved_semantic",
+      "ordered": true,
+      "prql": "# Top comment\nfrom employees\n# Only engineering\nfilter dept == \"eng\"\nsort { id } # deterministic order\nselect { id, name }\n"
+    },
+    {
+      "id": "core_066_numeric_underscores_and_sci",
+      "ordered": true,
+      "prql": "from employees\nfilter salary >= 100_000\nderive { scaled = salary / 1e3 }\nsort { id }\nselect { id, scaled }\n"
+    },
+    {
+      "id": "core_067_raw_string_and_multiline_string",
+      "ordered": true,
+      "prql": "from [\n  { id = 1, a = r\"a\\b\", b = \"\"\"hello\"\"\" },\n  { id = 2, a = \"plain\", b = \"world\" },\n]\nsort { id }\nselect { id, a, b }\n"
+    },
+    {
+      "id": "core_068_boolean_expressions_select",
+      "ordered": true,
+      "prql": "from employees\nderive {\n  is_high = salary >= 100000,\n  has_bonus = bonus != null,\n}\nsort { id }\nselect { id, is_high, has_bonus }\n"
+    },
+    {
+      "id": "core_069_date_string_comparison",
+      "ordered": true,
+      "prql": "from employees\nfilter hire_date >= \"2021-01-01\" && hire_date < \"2024-01-01\"\nsort { hire_date, id }\nselect { id, name, hire_date }\n"
+    },
+    {
+      "id": "core_070_negative_events_filter",
+      "ordered": true,
+      "prql": "from events\nfilter amount < 0.0\nsort { id }\nselect { id, user_id, event_type, amount }\n"
+    },
+    {
+      "id": "core_071_select_computed_without_derive",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\nsort { id }\nselect { id, total = quantity * unit_price }\n"
+    },
+    {
+      "id": "core_072_derive_multiple_overwrites",
+      "ordered": true,
+      "prql": "from employees\nderive { salary = salary + 1000 }\nderive { salary = salary * 2 }\nsort { id }\nselect { id, salary }\n"
+    },
+    {
+      "id": "core_073_filter_after_select_alias",
+      "ordered": true,
+      "prql": "from employees\nselect { emp_id = id, annual = salary }\nfilter annual >= 100000\nsort { emp_id }\n"
+    },
+    {
+      "id": "core_074_explicit_std_transform_prefix",
+      "ordered": true,
+      "prql": "std.from employees\nstd.filter active == 1\nstd.sort { id }\nstd.select { id, name }\n"
+    },
+    {
+      "id": "core_075_duplicate_rows_preserved",
+      "ordered": false,
+      "prql": "from orders\nfilter id == 101 || id == 102\nselect { emp_id, channel, status, quantity, unit_price }\n"
+    }
+  ]
+}

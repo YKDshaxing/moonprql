@@ -1,0 +1,356 @@
+{
+  "suite": "sqlite_dual_execution",
+  "description": "PRQL aggregate, group, per-group top-N, and join (inner, left, right, full, self-join, multi-way, CTE joins) executed on SQLite 3 against official prqlc 0.13.14.",
+  "cases": [
+    {
+      "id": "agg_001_global_count_this",
+      "ordered": true,
+      "prql": "from employees\naggregate { total_rows = count this }\n"
+    },
+    {
+      "id": "agg_002_global_sum_avg_min_max",
+      "ordered": true,
+      "prql": "from employees\naggregate {\n  cnt = count this,\n  total_sal = sum salary,\n  avg_sal = average salary,\n  min_sal = min salary,\n  max_sal = max salary,\n}\n"
+    },
+    {
+      "id": "agg_003_global_agg_with_nulls",
+      "ordered": true,
+      "prql": "from employees\naggregate {\n  sum_bonus = sum bonus,\n  avg_rating = average rating,\n  min_bonus = min bonus,\n  max_bonus = max bonus,\n}\n"
+    },
+    {
+      "id": "agg_004_global_agg_after_filter",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\naggregate {\n  order_cnt = count this,\n  total_qty = sum quantity,\n  gross_rev = sum (quantity * unit_price),\n}\n"
+    },
+    {
+      "id": "agg_005_global_agg_empty_table",
+      "ordered": true,
+      "prql": "from employees\nfilter salary > 999999\naggregate {\n  cnt = count this,\n  total_sal = (sum salary) ?? 0,\n}\n"
+    },
+    {
+      "id": "agg_006_global_agg_then_derive",
+      "ordered": true,
+      "prql": "from employees\naggregate {\n  cnt = count this,\n  total_sal = sum salary,\n}\nderive { per_head = total_sal / cnt }\nselect { cnt, total_sal, per_head }\n"
+    },
+    {
+      "id": "agg_007_group_single_key_count_sum",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate {\n    headcount = count this,\n    total_sal = sum salary,\n  }\n)\nsort { dept }\n"
+    },
+    {
+      "id": "agg_008_group_single_key_avg_min_max",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate {\n    avg_sal = average salary,\n    min_sal = min salary,\n    max_sal = max salary,\n  }\n)\nsort { dept }\n"
+    },
+    {
+      "id": "agg_009_group_two_keys",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept, active } (\n  aggregate {\n    cnt = count this,\n    total_sal = sum salary,\n  }\n)\nsort { dept, active }\n"
+    },
+    {
+      "id": "agg_010_group_orders_channel_status",
+      "ordered": true,
+      "prql": "from orders\ngroup { channel, status } (\n  aggregate {\n    n = count this,\n    qty = sum quantity,\n  }\n)\nsort { channel, status }\n"
+    },
+    {
+      "id": "agg_011_group_with_null_key",
+      "ordered": true,
+      "prql": "from events\ngroup { tag } (\n  aggregate {\n    n = count this,\n    total_amt = sum (amount ?? 0.0),\n  }\n)\nsort { tag }\n"
+    },
+    {
+      "id": "agg_012_group_on_derived_key",
+      "ordered": true,
+      "prql": "from employees\nderive { hire_year = (hire_date | std.text.extract 1 4) }\ngroup { hire_year } (\n  aggregate {\n    hires = count this,\n    avg_sal = average salary,\n  }\n)\nsort { hire_year }\n"
+    },
+    {
+      "id": "agg_013_group_on_case_bucket",
+      "ordered": true,
+      "prql": "from employees\nderive {\n  tier = case [\n    salary >= 110000 => \"high\",\n    salary >= 95000 => \"mid\",\n    true => \"low\",\n  ],\n}\ngroup { tier } (\n  aggregate { cnt = count this, total_sal = sum salary }\n)\nsort { tier }\n"
+    },
+    {
+      "id": "agg_014_filter_before_group",
+      "ordered": true,
+      "prql": "from employees\nfilter active == 1\ngroup { dept } (\n  aggregate {\n    active_cnt = count this,\n    avg_sal = average salary,\n  }\n)\nsort { dept }\n"
+    },
+    {
+      "id": "agg_015_filter_after_group_having",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate {\n    cnt = count this,\n    total_sal = sum salary,\n  }\n)\nfilter cnt >= 2\nsort { dept }\n"
+    },
+    {
+      "id": "agg_016_filter_before_and_after_group",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\ngroup { channel } (\n  aggregate {\n    n = count this,\n    rev = sum (quantity * unit_price),\n  }\n)\nfilter rev >= 200.0\nsort { channel }\n"
+    },
+    {
+      "id": "agg_017_group_sort_take_top2",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate { total_sal = sum salary }\n)\nsort { -total_sal, dept }\ntake 2\n"
+    },
+    {
+      "id": "agg_018_group_then_derive_then_filter",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\ngroup { emp_id } (\n  aggregate {\n    orders_n = count this,\n    rev = sum (quantity * unit_price - (discount ?? 0.0)),\n  }\n)\nderive { aov = rev / orders_n }\nfilter aov >= 100.0\nsort { emp_id }\n"
+    },
+    {
+      "id": "agg_019_two_stage_group_cte",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\ngroup { emp_id, channel } (\n  aggregate { rev = sum (quantity * unit_price) }\n)\ngroup { channel } (\n  aggregate {\n    sellers = count this,\n    channel_rev = sum rev,\n  }\n)\nsort { channel }\n"
+    },
+    {
+      "id": "agg_020_group_then_global_aggregate",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate { dept_sal = sum salary }\n)\naggregate {\n  dept_cnt = count this,\n  max_dept_sal = max dept_sal,\n  min_dept_sal = min dept_sal,\n}\n"
+    },
+    {
+      "id": "agg_021_group_conditional_sum_case",
+      "ordered": true,
+      "prql": "from orders\ngroup { channel } (\n  aggregate {\n    paid_qty = sum (case [status == \"paid\" => quantity, true => 0]),\n    other_qty = sum (case [status != \"paid\" => quantity, true => 0]),\n  }\n)\nsort { channel }\n"
+    },
+    {
+      "id": "agg_022_group_events_net_amount",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  aggregate {\n    ev_cnt = count this,\n    net_amt = sum (amount ?? 0.0),\n    min_day = min day_num,\n    max_day = max day_num,\n  }\n)\nsort { user_id }\n"
+    },
+    {
+      "id": "agg_023_group_take_1_per_dept",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  take 1\n)\nsort { dept, id }\nselect { id, name, dept, salary }\n"
+    },
+    {
+      "id": "agg_024_group_take_2_per_dept",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  take 2\n)\nsort { dept, -salary, id }\nselect { id, name, dept, salary }\n"
+    },
+    {
+      "id": "agg_025_group_take_1_min_event_per_user",
+      "ordered": true,
+      "prql": "from events\nfilter event_type == \"buy\"\ngroup { user_id } (\n  sort { day_num, id }\n  take 1\n)\nsort { user_id }\nselect { user_id, id, day_num, amount }\n"
+    },
+    {
+      "id": "agg_026_group_take_1_then_filter",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  take 1\n)\nfilter salary >= 100000\nsort { id }\nselect { id, dept, salary }\n"
+    },
+    {
+      "id": "agg_027_group_take_range_2_to_3",
+      "ordered": true,
+      "prql": "from events\ngroup { user_id } (\n  sort { day_num, id }\n  take 2..3\n)\nsort { user_id, day_num, id }\nselect { id, user_id, day_num }\n"
+    },
+    {
+      "id": "agg_028_group_aggregate_with_coalesce",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate {\n    total_comp = sum (salary + (bonus ?? 0)),\n    avg_comp = average (salary + (bonus ?? 0)),\n  }\n)\nsort { dept }\n"
+    },
+    {
+      "id": "agg_029_group_after_take",
+      "ordered": true,
+      "prql": "let first_six = (\n  from employees\n  sort { id }\n  take 6\n  select { dept, salary }\n)\n\nfrom first_six\ngroup { dept } (\n  aggregate { n = count this, total_sal = sum salary }\n)\nsort { dept }\n"
+    },
+    {
+      "id": "agg_030_group_select_rename_after",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate { n = count this }\n)\nsort { dept }\nselect { department = dept, members = n }\n"
+    },
+    {
+      "id": "join_031_inner_join_explicit_cond",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:inner d=departments (e.dept_id == d.id)\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, dept_name = d.name }\n"
+    },
+    {
+      "id": "join_032_inner_join_default_side",
+      "ordered": true,
+      "prql": "from e=employees\njoin d=departments (e.dept_id == d.id)\nsort { e.id }\nselect { emp_id = e.id, dept_name = d.name, region = d.region }\n"
+    },
+    {
+      "id": "join_033_left_join_unmatched_null",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:left d=departments (e.dept_id == d.id)\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, dept_name = d.name }\n"
+    },
+    {
+      "id": "join_034_right_join_unmatched_dept",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:right d=departments (e.dept_id == d.id)\nsort { d.id, e.id }\nselect { dept_id = d.id, dept_name = d.name, emp_id = e.id, emp_name = e.name }\n"
+    },
+    {
+      "id": "join_035_full_join_both_unmatched",
+      "ordered": false,
+      "prql": "from e=employees\njoin side:full d=departments (e.dept_id == d.id)\nselect { emp_id = e.id, dept_id = d.id, emp_name = e.name, dept_name = d.name }\n"
+    },
+    {
+      "id": "join_036_left_join_coalesce_unmatched",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:left d=departments (e.dept_id == d.id)\nderive { dept_label = d.name ?? \"Unassigned\" }\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, dept_label }\n"
+    },
+    {
+      "id": "join_037_left_join_anti_null_filter",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:left d=departments (e.dept_id == d.id)\nfilter d.id == null\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, raw_dept_id = e.dept_id }\n"
+    },
+    {
+      "id": "join_038_join_shorthand_using_id",
+      "ordered": true,
+      "prql": "let emp_summary = (\n  from employees\n  select { emp_id = id, emp_name = name }\n)\n\nfrom o=orders\njoin side:left emp_summary (==emp_id)\nsort { o.id }\nselect { order_id = o.id, emp_name = emp_summary.emp_name, status = o.status }\n"
+    },
+    {
+      "id": "join_039_self_join_manager",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:left m=employees (e.manager_id == m.id)\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, mgr_name = m.name }\n"
+    },
+    {
+      "id": "join_040_self_join_salary_above_manager",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:inner m=employees (e.manager_id == m.id)\nfilter e.salary >= m.salary\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, mgr_name = m.name }\n"
+    },
+    {
+      "id": "join_041_three_way_join_orders_emp_dept",
+      "ordered": true,
+      "prql": "from o=orders\nfilter o.status == \"paid\"\njoin side:inner e=employees (o.emp_id == e.id)\njoin side:left d=departments (e.dept_id == d.id)\nsort { o.id }\nselect {\n  order_id = o.id,\n  emp_name = e.name,\n  dept_name = d.name,\n  rev = o.quantity * o.unit_price,\n}\n"
+    },
+    {
+      "id": "join_042_join_with_cte_left_and_right",
+      "ordered": true,
+      "prql": "let paid = (\n  from orders\n  filter status == \"paid\"\n  group { emp_id } (\n    aggregate { paid_rev = sum (quantity * unit_price) }\n  )\n)\n\nlet active_emps = (\n  from employees\n  filter active == 1\n)\n\nfrom e=active_emps\njoin side:left p=paid (e.id == p.emp_id)\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, paid_rev = p.paid_rev ?? 0.0 }\n"
+    },
+    {
+      "id": "join_043_join_compound_predicate",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:inner o=orders (e.id == o.emp_id && o.status == \"paid\")\nsort { o.id }\nselect { order_id = o.id, emp_name = e.name, qty = o.quantity }\n"
+    },
+    {
+      "id": "join_044_left_join_compound_predicate",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:left o=orders (e.id == o.emp_id && o.channel == \"web\")\nsort { e.id, o.id }\nselect { emp_id = e.id, order_id = o.id }\n"
+    },
+    {
+      "id": "join_045_join_then_group_aggregate",
+      "ordered": true,
+      "prql": "from o=orders\nfilter o.status == \"paid\"\njoin side:inner e=employees (o.emp_id == e.id)\ngroup { e.dept } (\n  aggregate {\n    order_cnt = count this,\n    rev = sum (o.quantity * o.unit_price),\n  }\n)\nsort { dept }\n"
+    },
+    {
+      "id": "join_046_left_join_dept_headcount",
+      "ordered": true,
+      "prql": "from d=departments\njoin side:left e=employees (d.id == e.dept_id)\ngroup { d.id, d.name } (\n  aggregate {\n    emp_sum = sum (case [e.id != null => 1, true => 0]),\n    total_sal = sum (e.salary ?? 0),\n  }\n)\nsort { id }\n"
+    },
+    {
+      "id": "join_047_join_then_derive_budget_share",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:inner d=departments (e.dept_id == d.id)\nderive { share = (e.salary | as float) / d.budget }\nsort { e.id }\nselect { emp_id = e.id, dept_name = d.name, share }\n"
+    },
+    {
+      "id": "join_048_join_with_inline_literal_lookup",
+      "ordered": true,
+      "prql": "let channel_bonus = (\n  from [\n    { ch = \"web\", mult = 1.05 },\n    { ch = \"app\", mult = 1.10 },\n    { ch = \"retail\", mult = 1.00 },\n  ]\n)\n\nfrom o=orders\nfilter o.status == \"paid\"\njoin side:left c=channel_bonus (o.channel == c.ch)\nderive { adj = o.quantity * o.unit_price * c.mult }\nsort { o.id }\nselect { order_id = o.id, channel = o.channel, adj }\n"
+    },
+    {
+      "id": "join_049_join_non_equi_comparison",
+      "ordered": true,
+      "prql": "let bands = (\n  from [\n    { band = \"B1\", lo = 0, hi = 95000 },\n    { band = \"B2\", lo = 95001, hi = 110000 },\n    { band = \"B3\", lo = 110001, hi = 200000 },\n  ]\n)\n\nfrom e=employees\njoin side:inner b=bands (e.salary >= b.lo && e.salary <= b.hi)\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, band = b.band }\n"
+    },
+    {
+      "id": "join_050_join_after_take",
+      "ordered": true,
+      "prql": "from e=employees\nsort { -salary, id }\ntake 4\njoin side:left d=departments (e.dept_id == d.id)\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, dept_name = d.name }\n"
+    },
+    {
+      "id": "join_051_join_right_side_filtered_cte",
+      "ordered": true,
+      "prql": "let big_depts = (\n  from departments\n  filter budget >= 400000.0\n)\n\nfrom e=employees\njoin side:inner d=big_depts (e.dept_id == d.id)\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, dept_name = d.name }\n"
+    },
+    {
+      "id": "join_052_join_two_aggregated_ctes",
+      "ordered": true,
+      "prql": "let dept_payroll = (\n  from employees\n  group { dept_id } (\n    aggregate { payroll = sum salary }\n  )\n)\n\nlet dept_orders = (\n  from o=orders\n  filter o.status == \"paid\"\n  join e=employees (o.emp_id == e.id)\n  group { e.dept_id } (\n    aggregate { revenue = sum (o.quantity * o.unit_price) }\n  )\n)\n\nfrom d=departments\njoin side:left p=dept_payroll (d.id == p.dept_id)\njoin side:left r=dept_orders (d.id == r.dept_id)\nsort { d.id }\nselect {\n  dept_id = d.id,\n  dept_name = d.name,\n  payroll = p.payroll ?? 0,\n  revenue = r.revenue ?? 0.0,\n}\n"
+    },
+    {
+      "id": "join_053_join_orders_events_by_user",
+      "ordered": true,
+      "prql": "let user_buys = (\n  from events\n  filter event_type == \"buy\"\n  group { user_id } (\n    aggregate { buy_sum = sum (amount ?? 0.0) }\n  )\n)\n\nfrom e=employees\njoin side:inner b=user_buys (e.id == b.user_id)\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, buy_sum = b.buy_sum }\n"
+    },
+    {
+      "id": "join_054_join_then_sort_take",
+      "ordered": true,
+      "prql": "from o=orders\njoin side:inner e=employees (o.emp_id == e.id)\nderive { rev = o.quantity * o.unit_price }\nsort { -rev, o.id }\ntake 5\nselect { order_id = o.id, emp_name = e.name, rev }\n"
+    },
+    {
+      "id": "join_055_join_cjk_department_region",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:inner d=departments (e.dept_id == d.id)\nfilter d.region == \"上海\"\nsort { e.id }\nselect { emp_id = e.id, emp_name = e.name, dept_name = d.name, region = d.region }\n"
+    },
+    {
+      "id": "join_056_full_join_coalesce_keys",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:full d=departments (e.dept_id == d.id)\nderive { key_dept = e.dept_id ?? d.id }\nsort { key_dept, e.id }\nselect { key_dept, emp_id = e.id, dept_name = d.name }\n"
+    },
+    {
+      "id": "join_057_right_join_filter_only_empty_depts",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:right d=departments (e.dept_id == d.id)\nfilter e.id == null\nsort { d.id }\nselect { dept_id = d.id, dept_name = d.name }\n"
+    },
+    {
+      "id": "join_058_join_this_that_unaliased",
+      "ordered": true,
+      "prql": "from employees\njoin side:left departments (this.dept_id == that.id)\nsort { employees.id }\nselect { emp_id = employees.id, dept_name = departments.name }\n"
+    },
+    {
+      "id": "join_059_join_multiple_same_table_aliased",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:left m=employees (e.manager_id == m.id)\njoin side:left gm=employees (m.manager_id == gm.id)\nsort { e.id }\nselect { emp_id = e.id, emp = e.name, mgr = m.name, grand_mgr = gm.name }\n"
+    },
+    {
+      "id": "join_060_join_after_derive_key",
+      "ordered": true,
+      "prql": "from e=employees\nderive { target_dept = case [e.dept_id == 99 => 10, true => e.dept_id] }\njoin side:inner d=departments (this.target_dept == d.id)\nsort { e.id }\nselect { emp_id = e.id, mapped_dept = d.name }\n"
+    },
+    {
+      "id": "agg_061_group_any_every_style_sum",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate {\n    all_active = min active,\n    any_active = max active,\n    cnt = count this,\n  }\n)\nsort { dept }\n"
+    },
+    {
+      "id": "agg_062_group_orders_by_date",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\ngroup { order_date } (\n  aggregate {\n    orders_cnt = count this,\n    net_rev = sum (quantity * unit_price - (discount ?? 0.0)),\n  }\n)\nsort { order_date }\n"
+    },
+    {
+      "id": "agg_063_group_events_by_type",
+      "ordered": true,
+      "prql": "from events\ngroup { event_type } (\n  aggregate {\n    n = count this,\n    non_null_amt_sum = sum amount,\n    avg_amt = average amount,\n  }\n)\nsort { event_type }\n"
+    },
+    {
+      "id": "agg_064_group_take_1_per_channel",
+      "ordered": true,
+      "prql": "from orders\nfilter status == \"paid\"\nderive { rev = quantity * unit_price }\ngroup { channel } (\n  sort { -rev, id }\n  take 1\n)\nsort { channel }\nselect { channel, id, rev }\n"
+    },
+    {
+      "id": "agg_065_group_having_complex_expr",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate {\n    cnt = count this,\n    avg_sal = average salary,\n    max_sal = max salary,\n  }\n)\nfilter avg_sal >= 95000 && max_sal <= 120000\nsort { dept }\n"
+    },
+    {
+      "id": "join_066_inner_join_orders_unmatched_excluded",
+      "ordered": true,
+      "prql": "from o=orders\njoin side:inner e=employees (o.emp_id == e.id)\nsort { o.id }\nselect { order_id = o.id, emp_id = e.id, status = o.status }\n"
+    },
+    {
+      "id": "join_067_left_join_orders_orphan_kept",
+      "ordered": true,
+      "prql": "from o=orders\njoin side:left e=employees (o.emp_id == e.id)\nfilter e.id == null\nsort { o.id }\nselect { order_id = o.id, orphan_emp_id = o.emp_id }\n"
+    },
+    {
+      "id": "join_068_join_and_group_top1_per_dept",
+      "ordered": true,
+      "prql": "from e=employees\njoin side:inner d=departments (e.dept_id == d.id)\ngroup { d.id } (\n  sort { -e.salary, e.id }\n  take 1\n)\nsort { d.id }\nselect { dept_id = d.id, dept_name = d.name, top_emp = e.name, salary = e.salary }\n"
+    },
+    {
+      "id": "agg_069_group_distinct_via_take1",
+      "ordered": true,
+      "prql": "from orders\ngroup { emp_id, channel, status } (\n  sort { id }\n  take 1\n)\nsort { id }\nselect { id, emp_id, channel, status }\n"
+    },
+    {
+      "id": "join_070_join_with_let_function",
+      "ordered": true,
+      "prql": "let enrich_dept = tbl -> (\n  tbl\n  select { emp_id = id, emp_name = name, dept_id, salary }\n  join side:left d=departments (this.dept_id == d.id)\n  select { emp_id, emp_name, dept_name = d.name ?? \"Other\", salary }\n)\n\nfrom employees\nfilter active == 1\nenrich_dept\nsort { emp_id }\n"
+    }
+  ]
+}

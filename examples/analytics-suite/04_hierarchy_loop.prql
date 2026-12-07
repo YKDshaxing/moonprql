@@ -1,0 +1,13 @@
+# Recursive reporting hierarchy traversal via PRQL loop
+from employees
+filter manager_id == null
+select {id, name, depth = 0}
+loop (
+  join e=employees (this.id == e.manager_id)
+  select {
+    id = e.id,
+    name = e.name,
+    depth = this.depth + 1,
+  }
+)
+sort {depth, id}

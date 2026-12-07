@@ -1,0 +1,26 @@
+# Active employees without paid orders (set reconciliation via remove)
+let active_emps = (
+  from employees
+  filter active == 1
+  select {id}
+)
+
+let paid_sellers = (
+  from orders
+  filter status == "paid"
+  select {id = emp_id}
+)
+
+let no_paid_orders = (
+  from active_emps
+  remove paid_sellers
+)
+
+from m=no_paid_orders
+join side:inner e=employees (m.id == e.id)
+sort {e.id}
+select {
+  id = e.id,
+  name = e.name,
+  dept = e.dept,
+}

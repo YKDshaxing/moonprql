@@ -1,0 +1,20 @@
+# User activity & cumulative spend retention trajectory
+from events
+group {user_id} (
+  sort {day_num, id}
+  window expanding:true (
+    derive {
+      cum_spend = sum (amount ?? 0.0),
+      step_no = row_number this,
+    }
+  )
+)
+filter event_type == "buy"
+sort {user_id, day_num, id}
+select {
+  user_id,
+  day_num,
+  step_no,
+  amount,
+  cum_spend,
+}
