@@ -42,20 +42,20 @@ def check_build_and_freshness() -> None:
 
 
 def check_static_assets() -> None:
-    for js_file in ["app.js", "i18n.js", "graph_utils.js", "worker.js", "worker_core.js"]:
+    for js_file in ["app.js", "i18n.js", "share_utils.js", "graph_utils.js", "worker.js", "worker_core.js"]:
         run_checked(["node", "--check", str(STUDIO_DIR / js_file)])
 
     url_re = re.compile(r"https?://[^\s'\"<>)]+", re.IGNORECASE)
     forbidden_dom_re = re.compile(r"\b(innerHTML|outerHTML|insertAdjacentHTML|eval\s*\(|new\s+Function)\b")
 
-    for name in ["index.html", "styles.css", "app.js", "i18n.js", "graph_utils.js", "worker.js", "worker_core.js"]:
+    for name in ["index.html", "styles.css", "app.js", "i18n.js", "share_utils.js", "graph_utils.js", "worker.js", "worker_core.js"]:
         text = (STUDIO_DIR / name).read_text(encoding="utf-8")
         urls = [u for u in url_re.findall(text) if u != "http://www.w3.org/2000/svg"]
         assert not urls, f"Unexpected external URL(s) in {name}: {urls}"
         bad_dom = forbidden_dom_re.findall(text)
         assert not bad_dom, f"Forbidden DOM/eval API(s) in {name}: {bad_dom}"
 
-    for name in ["index.html", "i18n.js", "app.js"]:
+    for name in ["index.html", "i18n.js", "share_utils.js", "app.js"]:
         text = (STUDIO_DIR / name).read_text(encoding="utf-8")
         assert "\u2014" not in text, f"Unexpected em-dash in {name}"
         assert " \u2013 " not in text, f"Unexpected spaced en-dash in {name}"
@@ -72,18 +72,20 @@ def run_node_esm_and_worker_suite() -> dict[str, str]:
     worker_js_url = (STUDIO_DIR / "worker.js").resolve().as_uri()
     graph_utils_url = (STUDIO_DIR / "graph_utils.js").resolve().as_uri()
     i18n_url = (STUDIO_DIR / "i18n.js").resolve().as_uri()
+    share_utils_url = (STUDIO_DIR / "share_utils.js").resolve().as_uri()
 
     node_script = r"""
 import assert from "node:assert/strict";
 import { Worker } from "node:worker_threads";
 
-const [bundleUrl, workerCoreUrl, workerJsUrl, graphUtilsUrl, i18nUrl] = process.argv.slice(1);
+const [bundleUrl, workerCoreUrl, workerJsUrl, graphUtilsUrl, i18nUrl, shareUtilsUrl] = process.argv.slice(1);
 const mod = await import(bundleUrl);
 const { createWorkerHandler } = await import(workerCoreUrl);
 const { extractRqGraph, buildLineageSubgraph } = await import(graphUtilsUrl);
 const i18n = await import(i18nUrl);
+const share = await import(shareUtilsUrl);
 
-// 0. Bilingual i18n parity contract
+// 0. Bilingual i18n parity & share URL hash round-trip contract
 const zhKeys = Object.keys(i18n.MESSAGES.zh).sort();
 const enKeys = Object.keys(i18n.MESSAGES.en).sort();
 assert.deepEqual(zhKeys, enKeys, "zh and en message keys must match exactly");
@@ -99,6 +101,30 @@ for (const kind of ["source_column", "relation_input", "column", "output_column"
   assert.notEqual(i18n.localizeNodeKind("zh", kind), kind, `missing zh translation for LineageNodeKind ${kind}`);
   assert.equal(i18n.localizeNodeKind("en", kind), kind);
 }
+
+const enc = share.encodeShareState({
+  source: '# 中文注释 🚀\nfrom orders | filter status != "cancelled"',
+  target: "sql.duckdb",
+  compact: true,
+  signatureComment: true,
+  tab: "lineage",
+  lang: "zh",
+});
+assert.equal(enc.ok, true);
+assert.ok(enc.hash.startsWith("#s="));
+const dec = share.decodeShareHash(enc.hash);
+assert.deepEqual(dec, {
+  source: '# 中文注释 🚀\nfrom orders | filter status != "cancelled"',
+  target: "sql.duckdb",
+  compact: true,
+  signatureComment: true,
+  tab: "lineage",
+  lang: "zh",
+});
+assert.equal(share.decodeShareHash("#s=!!!not_base64!!!"), null);
+assert.equal(share.decodeShareHash("#other=123"), null);
+assert.equal(share.encodeShareState({ source: "x".repeat(share.MAX_SHARE_SOURCE_CHARS + 1) }).ok, false);
+assert.equal(share.sanitizeFilenameSegment("dept_label / 1", "col"), "dept_label_1");
 
 // 1. studio_info contract
 const info = JSON.parse(mod.studio_info());
@@ -441,7 +467,7 @@ await worker.terminate();
 console.log(JSON.stringify({ sqliteSqls, latencyReport }));
 """
 
-    res = run_checked(["node", "--input-type=module", "-e", node_script, bundle_url, worker_core_url, worker_js_url, graph_utils_url, i18n_url])
+    res = run_checked(["node", "--input-type=module", "-e", node_script, bundle_url, worker_core_url, worker_js_url, graph_utils_url, i18n_url, share_utils_url])
     payload = json.loads(res.stdout.strip().splitlines()[-1])
     print(f"[3/5] Node ESM direct API, deep-expr safety, UTF-16 spans & Worker threads: PASS (latencies ms: {payload['latencyReport']})")
     return payload["sqliteSqls"]

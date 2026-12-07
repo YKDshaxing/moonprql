@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/YKDshaxing/moonprql/actions/workflows/ci.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/actions/workflows/ci.yml)
 [![Release](https://github.com/YKDshaxing/moonprql/actions/workflows/release.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0)
+[![Web Studio](https://github.com/YKDshaxing/moonprql/actions/workflows/pages.yml/badge.svg)](https://ykdshaxing.github.io/moonprql/)
+· [**Live Web Studio (Try Online)**](https://ykdshaxing.github.io/moonprql/?lang=en)
 · [**mooncakes.io (`YKDshaxing/moonprql@0.1.0`)**](https://mooncakes.io/docs/YKDshaxing/moonprql)
 · [**GitHub Release `v0.1.0`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0)
 · [**Apache-2.0**](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE)
@@ -23,13 +25,13 @@ Zero external dependencies. Runs identically across **`wasm-gc`**, **`js`**, and
 - **Static Column Lineage Analyzer (`lineage`)**: traces output columns, joins, aggregations, window partition/sort contexts, set operations, recursive loops, `$param` bindings, and opaque `s"..."` fragments into deterministic JSON graphs.
 - **Defensive Guardrails (`ParseLimits` & `CompileLimits`)**: protects against oversized inputs, deep nesting, recursive macro loops (`recursion_detected`), exponential macro expansion (`expansion_steps_exceeded`), excessive CTE materialization, SQL identifier injection, and dialect-unsafe escaping.
 - **Dual-Execution Differential Oracle**: **210 SQLite 3 dual-execution queries** (comparing MoonPRQL vs official `prqlc 0.13.14` row-by-row on real SQLite 3), plus **39** 7-dialect compile checks, **10** shared negative tests, and **8** defensive guardrail checks.
-- **Native CLI & Offline Web Studio**: zero-dependency native `moonprql` executable (`compile`, `parse`, `resolve`, `lineage`, `fmt`, `targets`) and zero-CDN interactive browser studio in [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio).
+- **Native CLI & Live Bilingual Web Studio**: zero-dependency native `moonprql` executable (`compile`, `parse`, `resolve`, `lineage`, `fmt`, `targets`) and live zero-backend **中文 / EN** browser studio at [**ykdshaxing.github.io/moonprql**](https://ykdshaxing.github.io/moonprql/?lang=en) (source in [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio)) with shareable `#s=` URLs, keyboard shortcuts, and `.sql`/`.json`/`.svg` exports.
 
 ---
 
 ## Installation (MoonBit Library)
 
-> Note: `YKDshaxing/moonprql` targets `moonc >= 1.0.0-rc1` (verified with `moonc v1.0.0-rc1+3c0520448`).
+> Note: `YKDshaxing/moonprql` targets `moonc >= 1.0.0-rc1` (verified on `moonc v1.0.0-rc1` & `v1.0.0-rc2`).
 
 Install the published package directly from [mooncakes.io](https://mooncakes.io/docs/YKDshaxing/moonprql):
 
@@ -126,7 +128,7 @@ See [`docs/cli.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/cli.md
 | [`examples/basic-compile`](https://github.com/YKDshaxing/moonprql/tree/main/examples/basic-compile) | Three-target (`wasm-gc` / `js` / `native`) multi-dialect compile, format, and CTE plan inspection | `cd examples/basic-compile && moon run --frozen --deny-warn --target wasm-gc .` |
 | [`examples/lineage-audit`](https://github.com/YKDshaxing/moonprql/tree/main/examples/lineage-audit) | Three-target column lineage & parameter dependency audit | `cd examples/lineage-audit && moon run --frozen --deny-warn --target wasm-gc .` |
 | [`examples/analytics-suite`](https://github.com/YKDshaxing/moonprql/tree/main/examples/analytics-suite) | Five analytical PRQL queries (funnel, cohort, joins, recursive `loop`, set reconciliation) | `moonprql compile -t sql.sqlite examples/analytics-suite/01_ecommerce_funnel.prql` |
-| [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio) | Offline zero-CDN interactive PRQL Studio compiled via `cmd/studio` JS ESM (deployable to GitHub Pages via [`pages.yml`](https://github.com/YKDshaxing/moonprql/blob/main/.github/workflows/pages.yml)) | `python scripts/build_web_studio.py && python -m http.server 8000 -d examples/web-studio` |
+| [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio) | Live bilingual (`中文 / EN`) zero-backend PRQL Studio compiled via `cmd/studio` JS ESM, deployed at [**ykdshaxing.github.io/moonprql**](https://ykdshaxing.github.io/moonprql/?lang=en) via [`pages.yml`](https://github.com/YKDshaxing/moonprql/blob/main/.github/workflows/pages.yml) (with `#s=` share links & `.sql`/`.json`/`.svg` export) | Open online or run `python scripts/build_web_studio.py && python -m http.server 8000 -d examples/web-studio` |
 
 ---
 

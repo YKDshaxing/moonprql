@@ -4,9 +4,15 @@ import {
   localizeNodeKind,
   localizePreset,
   localizeRole,
+  normalizeLang,
   saveLang,
   t,
 } from "./i18n.js";
+import {
+  decodeShareHash,
+  encodeShareState,
+  sanitizeFilenameSegment,
+} from "./share_utils.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const WATCHDOG_TIMEOUT_MS = 8000;
@@ -88,6 +94,7 @@ const dom = {
   compactToggle: document.getElementById("compact-toggle"),
   signatureToggle: document.getElementById("signature-toggle"),
   formatBtn: document.getElementById("format-btn"),
+  shareBtn: document.getElementById("share-btn"),
   runBtn: document.getElementById("run-btn"),
   importFileInput: document.getElementById("import-file-input"),
   statusPill: document.getElementById("status-pill"),
@@ -122,6 +129,7 @@ const dom = {
   recursiveBadge: document.getElementById("recursive-badge"),
   compareDialectsBtn: document.getElementById("compare-dialects-btn"),
   copySqlBtn: document.getElementById("copy-sql-btn"),
+  exportSqlBtn: document.getElementById("export-sql-btn"),
   sqlOutput: document.getElementById("sql-output"),
   compareDrawer: document.getElementById("compare-drawer"),
   closeCompareBtn: document.getElementById("close-compare-btn"),
@@ -142,6 +150,8 @@ const dom = {
   lineagePredicates: document.getElementById("lineage-predicates"),
   lineageSelectedTitle: document.getElementById("lineage-selected-title"),
   lineageSelectedTags: document.getElementById("lineage-selected-tags"),
+  exportLineageSvgBtn: document.getElementById("export-lineage-svg-btn"),
+  exportLineageJsonBtn: document.getElementById("export-lineage-json-btn"),
   lineageJsonToggle: document.getElementById("lineage-json-toggle"),
   lineageSvgHost: document.getElementById("lineage-svg-host"),
   lineageDetailTable: document.getElementById("lineage-detail-table"),
@@ -158,6 +168,8 @@ const dom = {
 
 const state = {
   lang: detectInitialLang(),
+  activeTab: "compiler",
+  loadedFromShare: false,
   worker: null,
   workerGen: 0,
   workerReady: false,
@@ -168,6 +180,7 @@ const state = {
   importSeq: 0,
   debounceTimer: null,
   copyResetTimer: null,
+  shareResetTimer: null,
   pending: new Map(),
   latestReqByKind: {
     analyze: 0,
@@ -375,12 +388,23 @@ function applyLanguage(newLang) {
       el.setAttribute("placeholder", msg(key));
     }
   }
+  for (const el of document.querySelectorAll("[data-i18n-title]")) {
+    const key = el.getAttribute("data-i18n-title");
+    if (key) {
+      el.setAttribute("title", msg(key));
+    }
+  }
 
   if (state.copyResetTimer !== null) {
     clearTimeout(state.copyResetTimer);
     state.copyResetTimer = null;
   }
   dom.copySqlBtn.textContent = msg("sql.copyBtn");
+  if (state.shareResetTimer !== null) {
+    clearTimeout(state.shareResetTimer);
+    state.shareResetTimer = null;
+  }
+  dom.shareBtn.textContent = msg("toolbar.share");
   updateCompareToggleLabel();
 
   updateEditorChrome();
@@ -546,12 +570,48 @@ function renderHighlightedSql(
   preEl.appendChild(frag);
 }
 
+function isCurrentAnalyzeFresh() {
+  const opts = getCurrentOptions();
+  return (
+    state.lastAnalyze !== null &&
+    state.lastAnalyzeDocVersion === state.docVersion &&
+    state.lastAnalyzeOptionsHash === opts.optionsHash
+  );
+}
+
+function downloadTextFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function showTransientShareLabel(key) {
+  if (state.shareResetTimer !== null) {
+    clearTimeout(state.shareResetTimer);
+  }
+  dom.shareBtn.textContent = msg(key);
+  state.shareResetTimer = setTimeout(() => {
+    state.shareResetTimer = null;
+    dom.shareBtn.textContent = msg("toolbar.share");
+  }, 1800);
+}
+
 function invalidateStaleOutputActions() {
   state.lastError = null;
   state.lastErrorSpan = null;
   state.lastErrorDocVersion = -1;
   dom.diagJumpBtn.classList.add("hidden");
   dom.copySqlBtn.disabled = true;
+  dom.exportSqlBtn.disabled = true;
+  dom.exportLineageSvgBtn.disabled = true;
+  dom.exportLineageJsonBtn.disabled = true;
 }
 
 function renderDiagnostic(err, docVersion) {
@@ -988,6 +1048,7 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
 
   if (!lineage || !selectedCol) {
     dom.lineageSelectedTitle.textContent = msg("lineage.noneSelected");
+    dom.exportLineageSvgBtn.disabled = true;
     host.appendChild(makeEl("div", "empty-state", msg("lineage.emptyPrompt")));
     return;
   }
@@ -1262,6 +1323,7 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
   }
 
   host.appendChild(svg);
+  dom.exportLineageSvgBtn.disabled = !isCurrentAnalyzeFresh();
 
   const table = makeEl("table", "data-table");
   const thead = document.createElement("thead");
@@ -1409,6 +1471,8 @@ function renderAnalyzeResult(payload, durationMs, docVersion, optionsHash, prese
   const opts = getCurrentOptions();
   const isFresh = docVersion === state.docVersion && optionsHash === opts.optionsHash;
   dom.copySqlBtn.disabled = !fullSql || !isFresh;
+  dom.exportSqlBtn.disabled = !fullSql || !isFresh;
+  dom.exportLineageJsonBtn.disabled = !(payload.lineage && isFresh);
 
   if (!preserveStatus) {
     if (payload.ok) {
@@ -1761,6 +1825,7 @@ function handleWorkerMessage(msgData, gen) {
       state.presets = msgData.payload.presets;
       renderPresetLibrary();
       if (
+        !state.loadedFromShare &&
         state.presets.length > 0 &&
         dom.editor.value.length === 0 &&
         state.pendingOnReady.size === 0
@@ -1768,6 +1833,10 @@ function handleWorkerMessage(msgData, gen) {
         loadPresetById(state.presets[0].id);
         return;
       }
+    }
+    if (state.loadedFromShare && state.pendingOnReady.size === 0 && state.lastAnalyze === null) {
+      requestAnalyze();
+      return;
     }
     const queued = Array.from(state.pendingOnReady.values());
     state.pendingOnReady.clear();
@@ -1942,6 +2011,7 @@ function loadPresetById(presetId) {
 }
 
 function activateTab(tabId) {
+  state.activeTab = tabId;
   for (const btn of dom.tabBtns) {
     const active = btn.dataset.tab === tabId;
     btn.classList.toggle("active", active);
@@ -1950,6 +2020,95 @@ function activateTab(tabId) {
   for (const [key, panel] of Object.entries(dom.tabPanels)) {
     panel.classList.toggle("active", key === tabId);
   }
+}
+
+function applySharedState(shared, triggerAnalyze = true, allowLangSwitch = true) {
+  if (!shared) {
+    return false;
+  }
+  state.loadedFromShare = true;
+  if (allowLangSwitch && shared.lang && shared.lang !== state.lang) {
+    applyLanguage(shared.lang);
+  }
+  dom.dialectSelect.value = shared.target || "";
+  dom.compactToggle.checked = Boolean(shared.compact);
+  dom.signatureToggle.checked = Boolean(shared.signatureComment);
+  dom.editor.value = shared.source;
+  state.docVersion += 1;
+  state.selectedLineageNodeId = null;
+  invalidateStaleOutputActions();
+  updateEditorChrome();
+  activateTab(shared.tab || "compiler");
+  if (triggerAnalyze) {
+    requestAnalyze();
+  }
+  return true;
+}
+
+function getFreshFullSql() {
+  if (!isCurrentAnalyzeFresh()) {
+    return "";
+  }
+  return state.lastAnalyze.sql_plan && state.lastAnalyze.sql_plan.full_sql
+    ? state.lastAnalyze.sql_plan.full_sql
+    : state.lastAnalyze.sql || "";
+}
+
+function exportCurrentSql() {
+  const fullSql = getFreshFullSql();
+  if (!fullSql) {
+    return;
+  }
+  const dialectRaw =
+    (state.lastAnalyze && state.lastAnalyze.dialect) || dom.dialectSelect.value || "generic";
+  const dialectSlug = sanitizeFilenameSegment(dialectRaw.replace(/^sql\./, ""), "generic");
+  downloadTextFile(`moonprql_${dialectSlug}.sql`, `${fullSql}\n`, "text/sql;charset=utf-8");
+}
+
+function exportLineageJson() {
+  if (!isCurrentAnalyzeFresh() || !state.lastAnalyze.lineage) {
+    return;
+  }
+  const jsonText = `${JSON.stringify(state.lastAnalyze.lineage, null, 2)}\n`;
+  downloadTextFile("moonprql_lineage.json", jsonText, "application/json;charset=utf-8");
+}
+
+function exportLineageSvg() {
+  if (!isCurrentAnalyzeFresh() || !state.lastAnalyze.lineage) {
+    return;
+  }
+  const svgEl = dom.lineageSvgHost.querySelector("svg");
+  if (!svgEl) {
+    return;
+  }
+  const clone = svgEl.cloneNode(true);
+  clone.setAttribute("xmlns", SVG_NS);
+  const bgRect = makeSvgEl("rect", {
+    x: "0",
+    y: "0",
+    width: "100%",
+    height: "100%",
+    fill: "#ffffff",
+  });
+  const defsEl = clone.querySelector("defs");
+  if (defsEl && defsEl.nextSibling) {
+    clone.insertBefore(bgRect, defsEl.nextSibling);
+  } else {
+    clone.insertBefore(bgRect, clone.firstChild);
+  }
+  const serialized = new XMLSerializer().serializeToString(clone);
+  const selectedCol = Array.isArray(state.lastAnalyze.lineage.columns)
+    ? state.lastAnalyze.lineage.columns.find((c) => c.node_id === state.selectedLineageNodeId)
+    : null;
+  const colSlug = sanitizeFilenameSegment(
+    selectedCol && !selectedCol.is_wildcard ? selectedCol.name : "column",
+    "column"
+  );
+  downloadTextFile(
+    `moonprql_lineage_${colSlug}.svg`,
+    `<?xml version="1.0" encoding="UTF-8"?>\n${serialized}\n`,
+    "image/svg+xml;charset=utf-8"
+  );
 }
 
 function wireSegmentedMode(groupEl, primaryViews, jsonView) {
@@ -2069,19 +2228,7 @@ dom.closeCompareBtn.addEventListener("click", () => {
 });
 
 dom.copySqlBtn.addEventListener("click", async () => {
-  const opts = getCurrentOptions();
-  if (
-    state.lastAnalyzeDocVersion !== state.docVersion ||
-    state.lastAnalyzeOptionsHash !== opts.optionsHash
-  ) {
-    return;
-  }
-  const fullSql =
-    state.lastAnalyze && state.lastAnalyze.sql_plan && state.lastAnalyze.sql_plan.full_sql
-      ? state.lastAnalyze.sql_plan.full_sql
-      : state.lastAnalyze && state.lastAnalyze.sql
-        ? state.lastAnalyze.sql
-        : "";
+  const fullSql = getFreshFullSql();
   if (!fullSql) {
     return;
   }
@@ -2102,6 +2249,79 @@ dom.copySqlBtn.addEventListener("click", async () => {
   }
 });
 
+dom.exportSqlBtn.addEventListener("click", exportCurrentSql);
+dom.exportLineageSvgBtn.addEventListener("click", exportLineageSvg);
+dom.exportLineageJsonBtn.addEventListener("click", exportLineageJson);
+
+dom.shareBtn.addEventListener("click", async () => {
+  const opts = getCurrentOptions();
+  const encoded = encodeShareState({
+    source: dom.editor.value,
+    target: opts.target,
+    compact: opts.compact,
+    signatureComment: opts.signatureComment,
+    tab: state.activeTab,
+    lang: state.lang,
+  });
+  if (!encoded.ok) {
+    showTransientShareLabel("toolbar.shareTooLarge");
+    return;
+  }
+  let shareUrl = encoded.hash;
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("lang");
+    url.hash = encoded.hash;
+    shareUrl = url.toString();
+    if (window.history && typeof window.history.replaceState === "function") {
+      window.history.replaceState(null, "", shareUrl);
+    }
+  } catch {
+    // Ignore history API restrictions
+  }
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(shareUrl);
+      showTransientShareLabel("toolbar.shareCopied");
+      return;
+    }
+  } catch {
+    // Fall back to address-bar update confirmation
+  }
+  showTransientShareLabel("toolbar.shareUpdated");
+});
+
+document.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    if (state.debounceTimer !== null) {
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = null;
+    }
+    if (!dom.runBtn.disabled) {
+      requestAnalyze();
+    }
+    return;
+  }
+  if (
+    event.altKey &&
+    event.shiftKey &&
+    (event.code === "KeyF" || event.key === "F" || event.key === "f")
+  ) {
+    event.preventDefault();
+    if (!dom.formatBtn.disabled) {
+      requestFormat();
+    }
+  }
+});
+
+window.addEventListener("hashchange", () => {
+  const shared = decodeShareHash(window.location.hash);
+  if (shared) {
+    applySharedState(shared, true, true);
+  }
+});
+
 dom.runBenchBtn.addEventListener("click", requestBenchmark);
 
 for (const btn of dom.tabBtns) {
@@ -2117,5 +2337,19 @@ wireSegmentedMode(
   dom.lineageJsonView
 );
 
+const initialShared = decodeShareHash(window.location.hash);
+const explicitQueryLang = (() => {
+  try {
+    return normalizeLang(new URLSearchParams(window.location.search).get("lang"));
+  } catch {
+    return null;
+  }
+})();
+if (initialShared && initialShared.lang && !explicitQueryLang) {
+  state.lang = initialShared.lang;
+}
 applyLanguage(state.lang);
+if (initialShared) {
+  applySharedState(initialShared, false, false);
+}
 spawnWorker();

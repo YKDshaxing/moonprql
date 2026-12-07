@@ -109,6 +109,8 @@
           class="btn btn-primary"
           type="button"
           data-i18n="toolbar.run"
+          data-i18n-title="toolbar.runTitle"
+          title="立即编译当前查询（Ctrl/Cmd + Enter）"
         >
           编译运行
         </button>
@@ -155,6 +157,8 @@
             class="action-link"
             type="button"
             data-i18n="toolbar.format"
+            data-i18n-title="toolbar.formatTitle"
+            title="规范格式化 PRQL（Alt + Shift + F）"
           >
             格式化
           </button>
@@ -162,6 +166,14 @@
             <span data-i18n="toolbar.import">导入 .prql</span>
             <input id="import-file-input" type="file" accept=".prql,.txt,text/plain" />
           </label>
+          <button
+            id="share-btn"
+            class="action-link"
+            type="button"
+            data-i18n="toolbar.share"
+          >
+            分享链接
+          </button>
         </div>
       </div>
 
@@ -299,6 +311,15 @@ python -m http.server -d examples/web-studio 8080</pre>
                 data-i18n="sql.copyBtn"
               >
                 复制完整 SQL
+              </button>
+              <button
+                id="export-sql-btn"
+                class="action-link"
+                type="button"
+                disabled
+                data-i18n="sql.exportBtn"
+              >
+                导出 .sql
               </button>
             </div>
           </div>
@@ -469,33 +490,53 @@ python -m http.server -d examples/web-studio 8080</pre>
                   </h2>
                   <div id="lineage-selected-tags" class="meta-text"></div>
                 </div>
-                <div
-                  id="lineage-json-toggle"
-                  class="segmented-control segmented-compact"
-                  role="radiogroup"
-                  aria-label="切换视图模式"
-                  data-i18n-aria="mode.aria"
-                >
+                <div class="pane-head-right">
                   <button
-                    class="seg-option active"
+                    id="export-lineage-svg-btn"
+                    class="action-link"
                     type="button"
-                    role="radio"
-                    aria-checked="true"
-                    data-mode="visual"
-                    data-i18n="mode.visual"
+                    disabled
+                    data-i18n="lineage.exportSvg"
                   >
-                    可视化
+                    导出 SVG
                   </button>
                   <button
-                    class="seg-option"
+                    id="export-lineage-json-btn"
+                    class="action-link"
                     type="button"
-                    role="radio"
-                    aria-checked="false"
-                    data-mode="json"
-                    data-i18n="mode.json"
+                    disabled
+                    data-i18n="lineage.exportJson"
                   >
-                    原始 JSON
+                    导出 JSON
                   </button>
+                  <div
+                    id="lineage-json-toggle"
+                    class="segmented-control segmented-compact"
+                    role="radiogroup"
+                    aria-label="切换视图模式"
+                    data-i18n-aria="mode.aria"
+                  >
+                    <button
+                      class="seg-option active"
+                      type="button"
+                      role="radio"
+                      aria-checked="true"
+                      data-mode="visual"
+                      data-i18n="mode.visual"
+                    >
+                      可视化
+                    </button>
+                    <button
+                      class="seg-option"
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      data-mode="json"
+                      data-i18n="mode.json"
+                    >
+                      原始 JSON
+                    </button>
+                  </div>
                 </div>
               </div>
               <div id="lineage-svg-host" class="svg-host lineage-svg-host"></div>
