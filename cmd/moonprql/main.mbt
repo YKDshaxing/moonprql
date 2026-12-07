@@ -182,8 +182,7 @@ fn native_read_stdin(max_bytes : Int32) -> Result[String, @cli.IoError] {
     return Err(status_to_io_error(status, max_bytes))
   }
   try @utf8.decode(raw[:]) catch {
-    @utf8.Malformed(_) =>
-      Err(@cli.IoError::InvalidUtf8("standard input is not valid UTF-8"))
+    _ => Err(@cli.IoError::InvalidUtf8("standard input is not valid UTF-8"))
   } noraise {
     text => Ok(text)
   }
@@ -212,8 +211,7 @@ fn native_read_file(
     None
   }
   try @utf8.decode(raw[:]) catch {
-    @utf8.Malformed(_) =>
-      Err(@cli.IoError::InvalidUtf8("file is not valid UTF-8"))
+    _ => Err(@cli.IoError::InvalidUtf8("file is not valid UTF-8"))
   } noraise {
     text => Ok({ content: text, version, })
   }
@@ -314,7 +312,7 @@ fn main {
       @env.exit(code)
     }
     try @utf8.decode(raw[:]) catch {
-      @utf8.Malformed(_) => {
+      _ => {
         let code = report_invalid_cli_arg(
           "command-line argument #\{i} is not valid UTF-8",
           detect_error_format_raw(raw_argv),
