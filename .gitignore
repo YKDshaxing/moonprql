@@ -3,3 +3,4 @@ PLAN_*.md
 .agents/
 _build/
 .mooncakes/
+/examples/web-studio/dist/

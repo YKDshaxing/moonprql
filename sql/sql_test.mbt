@@ -9161,3 +9161,138 @@ test "Commit 8: 7-dialect set operations (native EXCEPT/INTERSECT ALL vs ClickHo
     assert_true(app_sql.contains("UNION ALL"))
   }
 }
+
+///|
+test "inspect_query_plan: CTE stages, recursion, ClickHouse CTE-only outer join, compact/signature, byte limits" {
+  // 1. Multi-CTE anchor split matches compile_query identically in pretty and compact modes
+  let multi_src =
+    #|from employees
+    #|take 10
+    #|filter salary > 100
+    #|select { name, salary }
+  guard @semantic.resolve(multi_src) is Ok(multi_q) else {
+    fail("resolve failed")
+  }
+  for pretty in [true, false] {
+    for sig in [true, false] {
+      let opts : @sql.CompileOptions = {
+        ..@sql.CompileOptions::for_dialect(Sqlite),
+        format: pretty,
+        signature_comment: sig,
+      }
+      guard @sql.compile_query(multi_q, options=opts) is Ok(compiled) else {
+        fail("compile_query failed")
+      }
+      guard @sql.inspect_query_plan(multi_q, options=opts) is Ok(plan) else {
+        fail("inspect_query_plan failed")
+      }
+      assert_eq(plan.dialect, Sqlite)
+      assert_false(plan.is_recursive)
+      assert_eq(plan.ctes.length(), 1)
+      assert_eq(plan.ctes[0].name, "table_0")
+      assert_true(plan.ctes[0].sql.contains("LIMIT 10"))
+      assert_true(plan.main_sql.contains("table_0"))
+      assert_eq(plan.full_sql, compiled)
+      let json = plan.to_json()
+      assert_true(json.contains("\"dialect\":\"sql.sqlite\""))
+      assert_true(json.contains("\"name\":\"table_0\""))
+      assert_true(json.contains("\"is_recursive\":false"))
+    }
+  }
+
+  // 2. Recursive loop sets is_recursive = true
+  let loop_src =
+    #|from [{n = 1}]
+    #|loop (
+    #|  filter n < 5
+    #|  select { n = n + 1 }
+    #|)
+  guard @semantic.resolve(loop_src) is Ok(loop_q) else {
+    fail("loop resolve failed")
+  }
+  guard @sql.compile_query(loop_q) is Ok(loop_sql) else {
+    fail("loop compile failed")
+  }
+  guard @sql.inspect_query_plan(loop_q) is Ok(loop_plan) else {
+    fail("loop inspect failed")
+  }
+  assert_true(loop_plan.is_recursive)
+  assert_true(loop_plan.ctes.length() >= 1)
+  assert_eq(loop_plan.full_sql, loop_sql)
+
+  // 3. ClickHouse outer join ONLY inside a CTE still emits SETTINGS join_use_nulls = 1 in full_sql
+  let ch_cte_outer =
+    #|from e = employees
+    #|join side:left d = departments (e.dept_id == d.id)
+    #|select { e.name, dept = d.name, e.salary }
+    #|take 5
+    #|filter salary > 100
+  guard @semantic.resolve(ch_cte_outer) is Ok(ch_q) else {
+    fail("ch resolve failed")
+  }
+  let ch_opts = @sql.CompileOptions::for_dialect(Clickhouse)
+  guard @sql.compile_query(ch_q, options=ch_opts) is Ok(ch_compiled) else {
+    fail("ch compile failed")
+  }
+  guard @sql.inspect_query_plan(ch_q, options=ch_opts) is Ok(ch_plan) else {
+    fail("ch inspect failed")
+  }
+  assert_eq(ch_plan.dialect, Clickhouse)
+  assert_true(ch_plan.ctes.length() >= 1)
+  assert_true(ch_plan.full_sql.contains("SETTINGS join_use_nulls = 1"))
+  assert_false(ch_plan.main_sql.contains("SETTINGS join_use_nulls = 1"))
+  assert_eq(ch_plan.full_sql, ch_compiled)
+
+  // 4. Exact max_output_bytes boundary (including signature): exact passes, -1 fails with identical code & span
+  let sig_opts : @sql.CompileOptions = {
+    ..@sql.CompileOptions::for_dialect(Generic),
+    format: false,
+    signature_comment: true,
+  }
+  let utf8_src = "from employees | select { a = \"员工报表\" }"
+  guard @semantic.resolve(utf8_src) is Ok(utf8_q) else {
+    fail("utf8 resolve failed")
+  }
+  guard @sql.compile_query(utf8_q, options=sig_opts) is Ok(utf8_sql) else {
+    fail("utf8 compile failed")
+  }
+  // Compute exact UTF-8 byte length of utf8_sql
+  let mut exact_bytes : Int32 = 0
+  for ch in utf8_sql {
+    let cp = ch.to_int()
+    if cp <= 0x7F {
+      exact_bytes += 1
+    } else if cp <= 0x7FF {
+      exact_bytes += 2
+    } else if cp <= 0xFFFF {
+      exact_bytes += 3
+    } else {
+      exact_bytes += 4
+    }
+  }
+  let exact_opts : @sql.CompileOptions = {
+    ..sig_opts,
+    limits: { ..@rq.CompileLimits::default(), max_output_bytes: exact_bytes, },
+  }
+  guard @sql.inspect_query_plan(utf8_q, options=exact_opts) is Ok(exact_plan) else {
+    fail("expected exact max_output_bytes to pass")
+  }
+  assert_eq(exact_plan.full_sql, utf8_sql)
+
+  let minus_one_opts : @sql.CompileOptions = {
+    ..sig_opts,
+    limits: {
+      ..@rq.CompileLimits::default(),
+      max_output_bytes: exact_bytes - 1,
+    },
+  }
+  guard @sql.compile_query(utf8_q, options=minus_one_opts) is Err(comp_err) else {
+    fail("expected compile_query OutputTooLarge")
+  }
+  guard @sql.inspect_query_plan(utf8_q, options=minus_one_opts) is Err(insp_err) else {
+    fail("expected inspect_query_plan OutputTooLarge")
+  }
+  assert_eq(comp_err.code, OutputTooLarge)
+  assert_eq(insp_err.code, comp_err.code)
+  assert_eq(insp_err.span, comp_err.span)
+}

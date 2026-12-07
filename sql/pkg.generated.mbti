@@ -12,6 +12,8 @@ pub fn compile_query(@rq.Query, options? : CompileOptions) -> Result[String, Sql
 
 pub fn implemented_dialects() -> Array[String]
 
+pub fn inspect_query_plan(@rq.Query, options? : CompileOptions) -> Result[SqlPlanSummary, SqlError]
+
 // Errors
 
 // Types and methods
@@ -24,6 +26,14 @@ pub(all) struct CompileOptions {
 }
 pub fn CompileOptions::default() -> Self
 pub fn CompileOptions::for_dialect(Dialect) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CteStageSummary {
+  name : String
+  materialized : Bool
+  sql : String
+}
+pub fn CteStageSummary::to_json(Self) -> String
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Dialect {
@@ -62,6 +72,16 @@ pub(all) enum SqlErrorCode {
   InvalidIdentifier
 }
 pub fn SqlErrorCode::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SqlPlanSummary {
+  dialect : Dialect
+  is_recursive : Bool
+  ctes : Array[CteStageSummary]
+  main_sql : String
+  full_sql : String
+}
+pub fn SqlPlanSummary::to_json(Self) -> String
 
 // Type aliases
 

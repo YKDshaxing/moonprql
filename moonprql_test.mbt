@@ -527,3 +527,43 @@ test "root facade exposes lineage, lineage_query, lineage_with_limits, and linea
   }
   assert_eq(err.code.as_str(), "expansion_steps_exceeded")
 }
+
+///|
+test "root facade exposes inspect_sql_plan and inspect_query_plan" {
+  let src =
+    #|prql target:sql.postgres
+    #|from employees
+    #|take 10
+    #|filter salary > 100
+    #|select { name, salary }
+  let opts = @moonprql.CompileOptions::default()
+  guard @moonprql.compile_with_options(src, opts) is Ok(sql) else {
+    fail("compile_with_options failed")
+  }
+  guard @moonprql.inspect_sql_plan(src, options=opts) is Ok(plan) else {
+    fail("inspect_sql_plan failed")
+  }
+  assert_eq(plan.dialect, Postgres)
+  assert_eq(plan.ctes.length(), 1)
+  assert_eq(plan.full_sql, sql)
+  guard @moonprql.resolve(src) is Ok(q) else { fail("resolve failed") }
+  guard @moonprql.inspect_query_plan(q, options=opts) is Ok(plan2) else {
+    fail("inspect_query_plan failed")
+  }
+  assert_eq(plan2, plan)
+
+  // Tight CTE limit fails identically on inspect_sql_plan and compile_with_options
+  let tight_cte : @moonprql.CompileOptions = {
+    ..opts,
+    limits: { ..@moonprql.CompileLimits::default(), max_cte_count: 0, },
+  }
+  guard @moonprql.compile_with_options(src, tight_cte) is Err(c_err) else {
+    fail("expected compile CteLimitExceeded")
+  }
+  guard @moonprql.inspect_sql_plan(src, options=tight_cte) is Err(i_err) else {
+    fail("expected inspect CteLimitExceeded")
+  }
+  assert_eq(c_err.code_str(), "cte_limit_exceeded")
+  assert_eq(i_err.code_str(), c_err.code_str())
+  assert_eq(i_err.span(), c_err.span())
+}

@@ -44,6 +44,12 @@ pub type SqlError = @sql.SqlError
 pub type SqlErrorCode = @sql.SqlErrorCode
 
 ///|
+pub type CteStageSummary = @sql.CteStageSummary
+
+///|
+pub type SqlPlanSummary = @sql.SqlPlanSummary
+
+///|
 pub type TransformTag = @lineage.TransformTag
 
 ///|
@@ -255,6 +261,31 @@ pub fn compile_query(
   options~ : CompileOptions = @sql.CompileOptions::default(),
 ) -> Result[String, SqlError] {
   @sql.compile_query(query, options~)
+}
+
+///|
+/// Compile a pre-resolved RQ IR `Query` and inspect its Anchor-split CTE plan summary.
+pub fn inspect_query_plan(
+  query : Query,
+  options~ : CompileOptions = @sql.CompileOptions::default(),
+) -> Result[SqlPlanSummary, SqlError] {
+  @sql.inspect_query_plan(query, options~)
+}
+
+///|
+/// Compile PRQL 0.13 source text end-to-end and inspect its Anchor-split CTE plan summary.
+pub fn inspect_sql_plan(
+  source : String,
+  options~ : CompileOptions = @sql.CompileOptions::default(),
+) -> Result[SqlPlanSummary, CompileError] {
+  let query = match @semantic.resolve_with_limits(source, options.limits) {
+    Ok(q) => q
+    Err(e) => return Err(Semantic(e))
+  }
+  match @sql.inspect_query_plan(query, options~) {
+    Ok(summary) => Ok(summary)
+    Err(e) => Err(Sql(e))
+  }
 }
 
 ///|

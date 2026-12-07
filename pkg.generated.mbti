@@ -21,6 +21,10 @@ pub fn format(String) -> Result[String, @syntax.SyntaxError]
 
 pub fn format_with_limits(String, @syntax.ParseLimits) -> Result[String, @syntax.SyntaxError]
 
+pub fn inspect_query_plan(@rq.Query, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, @sql.SqlError]
+
+pub fn inspect_sql_plan(String, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, CompileError]
+
 pub fn lex(String) -> Result[@syntax.LexResult, @syntax.SyntaxError]
 
 pub fn lex_with_limits(String, @syntax.ParseLimits) -> Result[@syntax.LexResult, @syntax.SyntaxError]
@@ -75,6 +79,8 @@ pub using @rq {type CompileLimits}
 
 pub using @sql {type CompileOptions}
 
+pub using @sql {type CteStageSummary}
+
 pub using @lineage {type DependencyRole}
 
 pub using @sql {type Dialect}
@@ -114,6 +120,8 @@ pub using @syntax {type Span}
 pub using @sql {type SqlError}
 
 pub using @sql {type SqlErrorCode}
+
+pub using @sql {type SqlPlanSummary}
 
 pub using @syntax {type SyntaxError}
 

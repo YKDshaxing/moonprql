@@ -1,0 +1,16 @@
+import {
+  "YKDshaxing/moonprql",
+  "YKDshaxing/moonprql/lineage",
+  "YKDshaxing/moonprql/rq",
+  "YKDshaxing/moonprql/semantic",
+  "YKDshaxing/moonprql/sql",
+  "YKDshaxing/moonprql/syntax",
+}
+
+supported_targets = "-all+js"
+
+pkgtype(kind: "foreign_library")
+
+options(
+  link: { "js": { "format": "esm" } },
+)

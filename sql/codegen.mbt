@@ -20,11 +20,13 @@ fn resolve_dialect(
 }
 
 ///|
-/// Compile a database-independent `@rq.Query` into SQL text for the configured dialect.
-pub fn compile_query(
+/// Shared SQL compilation core returning `(dialect, plan, final_sql)` with full
+/// signature and `max_output_bytes` enforcement. Avoids rendering per-CTE display
+/// fragments on the hot `compile_query` path.
+fn compile_query_internal(
   query : @rq.Query,
-  options~ : CompileOptions = CompileOptions::default(),
-) -> Result[String, SqlError] {
+  options : CompileOptions,
+) -> Result[(Dialect, SqlPlan, String), SqlError] {
   let dialect = match resolve_dialect(query, options) {
     Ok(d) => d
     Err(e) => return Err(e)
@@ -55,7 +57,19 @@ pub fn compile_query(
       ),
     )
   }
-  Ok(final_sql)
+  Ok((dialect, plan, final_sql))
+}
+
+///|
+/// Compile a database-independent `@rq.Query` into SQL text for the configured dialect.
+pub fn compile_query(
+  query : @rq.Query,
+  options~ : CompileOptions = CompileOptions::default(),
+) -> Result[String, SqlError] {
+  match compile_query_internal(query, options) {
+    Ok((_, _, final_sql)) => Ok(final_sql)
+    Err(e) => Err(e)
+  }
 }
 
 ///|

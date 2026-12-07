@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MoonPRQL Web Studio — Zero-Backend PRQL → SQL Compiler</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <div>
+          <h1 class="brand-title">MoonPRQL Web Studio</h1>
+          <p class="brand-sub">Pure MoonBit PRQL 0.13 → 7 SQL Dialects · Offline Web Worker</p>
+        </div>
+        <span id="version-badge" class="badge badge-muted">v0.1.0</span>
+      </div>
+
+      <div class="toolbar">
+        <label class="field-inline">
+          <span>Preset</span>
+          <select id="preset-select" aria-label="Select query preset"></select>
+        </label>
+
+        <label class="field-inline">
+          <span>Dialect</span>
+          <select id="dialect-select" aria-label="Select SQL dialect">
+            <option value="">Auto (header / generic)</option>
+            <option value="sql.generic">sql.generic</option>
+            <option value="sql.sqlite">sql.sqlite</option>
+            <option value="sql.postgres">sql.postgres</option>
+            <option value="sql.mysql">sql.mysql</option>
+            <option value="sql.duckdb">sql.duckdb</option>
+            <option value="sql.clickhouse">sql.clickhouse</option>
+            <option value="sql.bigquery">sql.bigquery</option>
+          </select>
+        </label>
+
+        <label class="toggle-inline">
+          <input id="compact-toggle" type="checkbox" />
+          <span>Compact</span>
+        </label>
+
+        <label class="toggle-inline">
+          <input id="signature-toggle" type="checkbox" />
+          <span>Signature</span>
+        </label>
+
+        <button id="format-btn" class="btn btn-secondary" type="button" disabled>Format PRQL</button>
+        <button id="run-btn" class="btn btn-primary" type="button" disabled>Run</button>
+
+        <label class="btn btn-secondary file-btn" title="Import local .prql file (strips at most one leading UTF-8 BOM)">
+          Import
+          <input id="import-file-input" type="file" accept=".prql,.txt" hidden />
+        </label>
+
+        <span id="status-pill" class="badge badge-warn">Initializing…</span>
+        <span id="latency-pill" class="badge badge-muted">-- ms</span>
+      </div>
+    </header>
+
+    <div id="setup-banner" class="banner banner-info" role="status">
+      <div class="banner-body">
+        <strong id="setup-banner-title">Loading MoonPRQL offline Web Worker…</strong>
+        <p id="setup-banner-desc">
+          If you opened this page directly via <code>file://</code> or have not built the JS ES module yet, run:
+        </p>
+        <pre class="banner-cmd">python scripts/build_web_studio.py
+python -m http.server -d examples/web-studio 8080</pre>
+      </div>
+    </div>
+
+    <div id="timeout-banner" class="banner banner-error hidden" role="alert">
+      <div class="banner-body">
+        <strong>Worker request timed out and was terminated.</strong>
+        <span id="timeout-banner-msg">Edit the query, tighten CompileLimits, or click Run to start a fresh Worker.</span>
+      </div>
+      <button id="restart-worker-btn" class="btn btn-secondary" type="button">Restart Worker</button>
+    </div>
+
+    <main class="workspace">
+      <section class="editor-pane" aria-label="PRQL Source Editor">
+        <div class="pane-header">
+          <div class="pane-title-group">
+            <h2>PRQL Source</h2>
+            <span id="editor-meta" class="meta-text">0 lines · 0 B</span>
+          </div>
+          <div class="pane-actions">
+            <button id="clear-btn" class="btn btn-ghost" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div class="editor-shell">
+          <pre id="line-numbers" class="line-numbers" aria-hidden="true">1</pre>
+          <textarea
+            id="prql-editor"
+            class="code-editor"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            aria-label="PRQL source code"
+          ></textarea>
+        </div>
+
+        <div id="diag-panel" class="diag-panel hidden" role="alert">
+          <div class="diag-header">
+            <span id="diag-code" class="badge badge-error">error</span>
+            <span id="diag-loc" class="meta-text"></span>
+            <button id="diag-jump-btn" class="btn btn-ghost hidden" type="button">Jump to Span</button>
+          </div>
+          <p id="diag-message" class="diag-message"></p>
+          <p id="diag-hint" class="diag-hint hidden"></p>
+          <pre id="diag-rendered" class="diag-rendered hidden"></pre>
+        </div>
+      </section>
+
+      <section class="output-pane" aria-label="Compiler Output Views">
+        <nav class="tab-bar" role="tablist" aria-label="Studio Views">
+          <button class="tab-btn active" role="tab" aria-selected="true" data-tab="compiler" type="button">
+            Live Compiler
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="xray" type="button">
+            Pipeline X-Ray
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="lineage" type="button">
+            Column Lineage Graph
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="lab" type="button">
+            Adversarial &amp; Benchmark Lab
+          </button>
+        </nav>
+
+        <!-- View 1: Live Compiler -->
+        <div id="tab-compiler" class="tab-panel active" role="tabpanel">
+          <div class="subbar">
+            <div class="subbar-left">
+              <span id="resolved-dialect-badge" class="badge badge-accent">sql.generic</span>
+              <span id="cte-count-badge" class="badge badge-muted">0 CTEs</span>
+              <span id="recursive-badge" class="badge badge-info hidden">WITH RECURSIVE</span>
+            </div>
+            <div class="subbar-right">
+              <button id="compare-dialects-btn" class="btn btn-secondary" type="button" disabled>
+                Compare All 7 Dialects
+              </button>
+              <button id="copy-sql-btn" class="btn btn-secondary" type="button" disabled>
+                Copy Full SQL
+              </button>
+            </div>
+          </div>
+
+          <div id="sql-output-container" class="code-view">
+            <pre id="sql-output" class="sql-pre"></pre>
+          </div>
+
+          <section id="compare-drawer" class="compare-drawer hidden" aria-label="All 7 SQL Dialects Comparison">
+            <div class="pane-header">
+              <h3>All 7 SQL Dialects Comparison</h3>
+              <button id="close-compare-btn" class="btn btn-ghost" type="button">Close</button>
+            </div>
+            <div id="compare-grid" class="compare-grid"></div>
+          </section>
+        </div>
+
+        <!-- View 2: Pipeline X-Ray -->
+        <div id="tab-xray" class="tab-panel" role="tabpanel">
+          <div class="xray-grid">
+            <article class="xray-card">
+              <div class="xray-card-header">
+                <h3>1. PL AST</h3>
+                <div class="xray-controls">
+                  <span id="pl-status-badge" class="badge badge-muted">waiting</span>
+                  <button id="pl-json-toggle" class="btn btn-ghost" type="button">Raw JSON</button>
+                </div>
+              </div>
+              <div id="pl-tree-view" class="tree-view"></div>
+              <pre id="pl-json-view" class="json-pre hidden"></pre>
+            </article>
+
+            <article class="xray-card">
+              <div class="xray-card-header">
+                <h3>2. RQ Relational Graph</h3>
+                <div class="xray-controls">
+                  <span id="rq-status-badge" class="badge badge-muted">waiting</span>
+                  <button id="rq-json-toggle" class="btn btn-ghost" type="button">Raw JSON</button>
+                </div>
+              </div>
+              <div id="rq-graph-view" class="rq-view"></div>
+              <pre id="rq-json-view" class="json-pre hidden"></pre>
+            </article>
+
+            <article class="xray-card xray-card-wide">
+              <div class="xray-card-header">
+                <h3>3. CTE Anchor Split Plan</h3>
+                <div class="xray-controls">
+                  <span id="plan-status-badge" class="badge badge-muted">waiting</span>
+                  <button id="plan-json-toggle" class="btn btn-ghost" type="button">Raw JSON</button>
+                </div>
+              </div>
+              <div id="plan-cards-view" class="plan-view"></div>
+              <pre id="plan-json-view" class="json-pre hidden"></pre>
+            </article>
+          </div>
+        </div>
+
+        <!-- View 3: Column Lineage Graph -->
+        <div id="tab-lineage" class="tab-panel" role="tabpanel">
+          <div class="lineage-layout">
+            <aside class="lineage-sidebar">
+              <h3>Output Columns</h3>
+              <div id="lineage-col-list" class="col-list"></div>
+
+              <div class="lineage-meta-box">
+                <h4>Query Predicates &amp; Params</h4>
+                <div id="lineage-predicates" class="meta-list"></div>
+              </div>
+            </aside>
+
+            <div class="lineage-main">
+              <div class="subbar">
+                <div class="subbar-left">
+                  <strong id="lineage-selected-title">Select an output column</strong>
+                  <span id="lineage-selected-tags" class="tag-row"></span>
+                </div>
+                <button id="lineage-json-toggle" class="btn btn-ghost" type="button">Raw JSON</button>
+              </div>
+              <div id="lineage-svg-host" class="svg-host"></div>
+              <div id="lineage-detail-table" class="detail-table"></div>
+              <pre id="lineage-json-view" class="json-pre hidden"></pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- View 4: Adversarial & Benchmark Lab -->
+        <div id="tab-lab" class="tab-panel" role="tabpanel">
+          <section class="lab-section">
+            <div class="pane-header">
+              <h3>CompileLimits Guardrails</h3>
+              <button id="reset-limits-btn" class="btn btn-ghost" type="button">Reset Defaults</button>
+            </div>
+            <div class="limits-grid">
+              <label class="limit-field">
+                <span>max_source_bytes (0 = default)</span>
+                <input id="limit-source-bytes" type="number" min="0" max="2097152" step="1024" value="0" />
+              </label>
+              <label class="limit-field">
+                <span>max_expansion_steps (0 = default)</span>
+                <input id="limit-expansion-steps" type="number" min="0" max="100000" step="100" value="0" />
+              </label>
+              <label class="limit-field">
+                <span>max_cte_count (0 = default)</span>
+                <input id="limit-cte-count" type="number" min="0" max="256" step="1" value="0" />
+              </label>
+            </div>
+          </section>
+
+          <section class="lab-section">
+            <div class="pane-header">
+              <h3>6 Adversarial &amp; Analytics Presets</h3>
+              <button id="run-bench-btn" class="btn btn-primary" type="button" disabled>
+                Run All 6 Presets Benchmark
+              </button>
+            </div>
+            <div id="preset-cards" class="preset-cards"></div>
+          </section>
+
+          <section class="lab-section">
+            <div class="pane-header">
+              <h3>Worker Benchmark Results</h3>
+              <span id="bench-summary" class="meta-text">Click "Run All 6 Presets Benchmark" to measure</span>
+            </div>
+            <div id="bench-results" class="bench-results"></div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
