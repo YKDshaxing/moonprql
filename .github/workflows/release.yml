@@ -1,0 +1,269 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    name: verify tag & version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches moon.mod, moonprql.mbt, and SIGNATURE_COMMENT
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from build_cli import verify_version_sync
+
+          version = verify_version_sync(Path.cwd())
+          expected_tag = f"v{version}"
+          actual_tag = os.environ["TAG_NAME"]
+          if actual_tag != expected_tag:
+              raise SystemExit(
+                  f"Tag mismatch: git tag {actual_tag!r} != expected {expected_tag!r} from moon.mod"
+              )
+          print(f"Verified tag {actual_tag} matches MoonPRQL {version}")
+          PY
+
+  package-cli:
+    name: package-cli (${{ matrix.platform }})
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-2025
+            python: python
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            python: python3
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            python: python3
+          - platform: macos-arm64
+            os: macos-15
+            python: python3
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
+
+      - name: Show MoonBit version
+        run: moon version --all
+
+      - name: Build, package, and verify reproducible CLI archive
+        run: ${{ matrix.python }} scripts/package_cli.py --platform ${{ matrix.platform }} --verify
+
+      - name: Upload platform CLI release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cli-${{ matrix.platform }}
+          path: _build/dist/${{ matrix.platform }}/*
+          if-no-files-found: error
+
+  publish-release:
+    name: verify 4-platform archives & publish GitHub Release
+    needs: package-cli
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all 4 platform CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-cli-*
+          path: /tmp/release-artifacts
+
+      - name: Verify inner archives, SHA256SUMS, build-info.json, and PE/ELF/Mach-O headers
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          import sys
+          import tarfile
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          sys.dont_write_bytecode = True
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from build_cli import inspect_binary_platform, native_binary_filename, verify_version_sync
+          from package_cli import SUPPORTED_PLATFORMS, safe_extract_tar, safe_extract_zip
+
+          version = verify_version_sync(Path.cwd())
+          tag = os.environ["TAG_NAME"]
+          expected_sha = os.environ["EXPECTED_SHA"]
+          run_id = os.environ["RUN_ID"]
+          if tag != f"v{version}":
+              raise SystemExit(f"Tag mismatch: {tag!r} != v{version!r}")
+
+          artifacts_root = Path("/tmp/release-artifacts")
+          upload_dir = Path("/tmp/release-upload")
+          if upload_dir.exists():
+              shutil.rmtree(upload_dir)
+          upload_dir.mkdir(parents=True, exist_ok=True)
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          combined_sums: list[tuple[str, str]] = []
+          toolchains: dict[str, tuple[str, str]] = {}
+
+          for plat in sorted(SUPPORTED_PLATFORMS):
+              plat_dir = artifacts_root / f"release-cli-{plat}"
+              if not plat_dir.is_dir():
+                  raise SystemExit(f"Missing downloaded artifact directory: {plat_dir}")
+
+              is_win = plat.startswith("windows-")
+              ext = "zip" if is_win else "tar.gz"
+              archive_name = f"moonprql-v{version}-{plat}.{ext}"
+              archive_path = plat_dir / archive_name
+              sums_path = plat_dir / "SHA256SUMS"
+              info_path = plat_dir / "build-info.json"
+
+              for req in (archive_path, sums_path, info_path):
+                  if not req.is_file():
+                      raise SystemExit(f"[{plat}] Missing expected file: {req}")
+
+              inner_sha = sha256_file(archive_path)
+              sums_raw = sums_path.read_bytes()
+              if b"\r\n" in sums_raw:
+                  raise SystemExit(f"[{plat}] SHA256SUMS contains CRLF")
+              sum_lines = [ln for ln in sums_raw.decode("utf-8").splitlines() if ln.strip()]
+              expected_line = f"{inner_sha}  {archive_name}"
+              if sum_lines != [expected_line]:
+                  raise SystemExit(f"[{plat}] SHA256SUMS mismatch: {sum_lines!r} != {[expected_line]!r}")
+
+              info = json.loads(info_path.read_text(encoding="utf-8"))
+              expected_fields = {
+                  "package": "YKDshaxing/moonprql",
+                  "version": version,
+                  "platform": plat,
+                  "binary_platform": plat,
+                  "archive": archive_name,
+                  "archive_sha256": inner_sha,
+                  "git_commit": expected_sha,
+                  "git_dirty": False,
+              }
+              for k, v in expected_fields.items():
+                  if info.get(k) != v:
+                      raise SystemExit(f"[{plat}] build-info.json mismatch on {k!r}: {info.get(k)!r} != {v!r}")
+              for k in ("moon_version", "moonc_version"):
+                  val = info.get(k)
+                  if not isinstance(val, str) or not val.strip() or val.strip() == "unknown":
+                      raise SystemExit(f"[{plat}] build-info.json missing real {k!r}: {val!r}")
+              toolchains[plat] = (info["moon_version"], info["moonc_version"])
+
+              bin_name = native_binary_filename(is_windows=is_win)
+              prefix = f"moonprql-v{version}-{plat}"
+              expected_members = sorted(f"{prefix}/{f}" for f in (bin_name, "LICENSE", "README.md", "CHANGELOG.md"))
+              with tempfile.TemporaryDirectory(prefix=f"verify_{plat}_") as td:
+                  td_p = Path(td)
+                  if is_win:
+                      with zipfile.ZipFile(archive_path, "r") as zf:
+                          members = safe_extract_zip(zf, td_p)
+                  else:
+                      with tarfile.open(archive_path, "r:gz") as tf:
+                          members = safe_extract_tar(tf, td_p, require_normalized_headers=True)
+                  if members != expected_members:
+                      raise SystemExit(f"[{plat}] Inner archive inventory mismatch: {members} != {expected_members}")
+                  extracted_bin = td_p / prefix / bin_name
+                  bin_sha = sha256_file(extracted_bin)
+                  if bin_sha != info.get("binary_sha256"):
+                      raise SystemExit(f"[{plat}] Binary SHA-256 mismatch: {bin_sha} != {info.get('binary_sha256')}")
+                  hdr_plat = inspect_binary_platform(extracted_bin)
+                  if hdr_plat != plat:
+                      raise SystemExit(f"[{plat}] Binary header mismatch: {hdr_plat!r} != {plat!r}")
+
+              shutil.copy2(archive_path, upload_dir / archive_name)
+              combined_sums.append((archive_name, inner_sha))
+              print(f"[VERIFIED] {plat}: {archive_name} sha256={inner_sha} header={plat}")
+
+          combined_sums.sort(key=lambda item: item[0])
+          sums_content = "".join(f"{sha}  {fname}\n" for fname, sha in combined_sums)
+          (upload_dir / "SHA256SUMS").write_bytes(sums_content.encode("utf-8"))
+
+          moon_ver, moonc_ver = toolchains["linux-x86_64"]
+          notes_lines = [
+              f"# MoonPRQL `{tag}`",
+              "",
+              "Pure MoonBit (`moonc >= 1.0.0-rc1`) compiler, static column lineage analyzer, canonical formatter, four-platform native CLI, and offline zero-CDN Web Studio for **PRQL 0.13.x** (*Pipelined Relational Query Language*).",
+              "",
+              "## Highlights",
+              "- **Three-Stage Compiler Pipeline (`PRQL -> PL -> RQ -> SQL`)**: `syntax` (lexer, parser, UTF-8 byte spans, idempotent comment-preserving `format`), `semantic` + `rq` (scoping, `let`/function expansion, `std.*`, `CompileLimits`), and `sql` (Anchor-split CTE planner, `inspect_sql_plan`, and 7 SQL dialects: `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`).",
+              "- **Static Column Lineage (`lineage`)**: Traces output columns, source tables, dependency roles, transform tags, `$param` refs, and opaque `s-string` fragments into deterministic JSON graphs.",
+              "- **Zero-Dependency Native CLI (`moonprql`)**: Prebuilt binaries for Windows (`x86_64`), Linux (`x86_64`, `arm64`), and macOS (`arm64`), with `compile`, `parse`, `resolve`, `lineage`, atomic `fmt --write`, `targets`, and `--error-format json`.",
+              "- **Offline Zero-CDN Web Studio (`examples/web-studio`)**: MoonBit JS ESM engine (`cmd/studio`) running in a browser Module Web Worker.",
+              "- **Verified Quality**: 3-target (`wasm-gc` / `js` / `native`) byte-deterministic output, 210+ official `prqlc 0.13.14` × real SQLite 3 dual-execution differential oracle tests, and clean-source Mooncakes package verification.",
+              "",
+              "## Installation",
+              "",
+              "### MoonBit Library (`mooncakes.io`)",
+              "```bash",
+              "moon add YKDshaxing/moonprql",
+              "```",
+              "",
+              "### Prebuilt Native CLI Archives",
+              "| Platform | Asset |",
+              "|---|---|",
+              f"| Windows (`x86_64`) | `moonprql-{tag}-windows-x86_64.zip` |",
+              f"| Linux (`x86_64`) | `moonprql-{tag}-linux-x86_64.tar.gz` |",
+              f"| Linux (`arm64`) | `moonprql-{tag}-linux-arm64.tar.gz` |",
+              f"| macOS (`arm64`) | `moonprql-{tag}-macos-arm64.tar.gz` |",
+              "",
+              "## Verified Inner Archive `SHA256SUMS`",
+              "```text",
+              sums_content.strip(),
+              "```",
+              "",
+              "## Build Provenance",
+              f"- Commit: `{expected_sha}`",
+              f"- Release Workflow Run: https://github.com/YKDshaxing/moonprql/actions/runs/{run_id}",
+              f"- Toolchain (`linux-x86_64`): `{moon_ver}` / `{moonc_ver}`",
+              "- License: Apache-2.0",
+              "",
+          ]
+          Path("/tmp/release-notes.md").write_bytes("\n".join(notes_lines).encode("utf-8"))
+          print("=== COMBINED INNER SHA256SUMS ===")
+          print(sums_content, end="")
+          PY
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG_NAME" \
+            /tmp/release-upload/moonprql-v* \
+            /tmp/release-upload/SHA256SUMS \
+            --title "MoonPRQL $TAG_NAME" \
+            --notes-file /tmp/release-notes.md \
+            --latest \
+            --verify-tag
