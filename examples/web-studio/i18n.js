@@ -1,0 +1,540 @@
+const STORAGE_KEY = "moonprql_studio_lang";
+
+export const SUPPORTED_LANGS = ["zh", "en"];
+
+export const MESSAGES = {
+  zh: {
+    "page.title": "MoonPRQL 网页工作台 · 离线 PRQL 到 SQL 编译器",
+    "brand.subtitle": "PRQL 编译器工作台",
+    "nav.aria": "工作台视图",
+    "nav.langAria": "界面语言",
+    "tab.compiler": "实时编译",
+    "tab.xray": "编译透视",
+    "tab.lineage": "列级血缘",
+    "tab.lab": "预设与压测",
+
+    "toolbar.aria": "编译选项",
+    "toolbar.preset": "示例",
+    "toolbar.dialect": "目标方言",
+    "toolbar.dialectAuto": "自动（跟随查询声明）",
+    "toolbar.compact": "紧凑 SQL",
+    "toolbar.signature": "签名注释",
+    "toolbar.format": "格式化",
+    "toolbar.import": "导入 .prql",
+    "toolbar.run": "编译运行",
+
+    "status.initializing": "正在初始化",
+    "status.ready": "就绪",
+    "status.compiled": "编译成功",
+    "status.compiling": "正在编译…",
+    "status.formatting": "正在格式化…",
+    "status.errorStage": "编译错误（{stage}）",
+    "status.formatError": "格式化失败",
+    "status.timedOut": "运行超时",
+    "status.workerError": "Worker 异常",
+    "status.bundleMissing": "缺少构建产物",
+    "status.initFailed": "初始化失败",
+
+    "banner.setupTitle": "尚未找到 MoonPRQL Studio 运行包",
+    "banner.setupDesc": "请先在本地生成浏览器 ES 模块，再通过 HTTP 服务打开工作台：",
+    "banner.workerStartTitle": "无法启动模块 Web Worker",
+    "banner.workerStartDesc": "{message}。请通过 HTTP 服务（而非 file://）打开 examples/web-studio：",
+    "banner.workerLoadTitle": "Web Worker 加载失败",
+    "banner.workerLoadDesc": "{message}。请确认已构建 Studio 运行包并通过 HTTP 服务访问：",
+    "banner.bundleMissingTitle": "未找到 MoonPRQL Studio ES 模块",
+    "banner.bundleMissingDesc": "请先构建 JS ES 模块运行包：",
+    "banner.timeoutTitle": "编译任务已超时中止",
+    "banner.timeoutMsg": "Worker 请求（{kind}）超过 {ms} ms 已被强制终止。请编辑查询或点击“编译运行 / 重启 Worker”恢复（不会自动无限重试）。",
+    "banner.restartWorker": "重启 Worker",
+
+    "editor.heading": "PRQL 0.13 源码",
+    "editor.meta": "{lines} 行 · {bytes} 字节 · v{version}",
+    "editor.metaSingle": "1 行 · {bytes} 字节 · v{version}",
+    "editor.clear": "清空",
+    "editor.aria": "PRQL 源码编辑器",
+    "editor.placeholder": "输入 PRQL 0.13 查询语句，例如：from orders | filter status != \"cancelled\"",
+
+    "diag.hintPrefix": "提示：",
+    "diag.jump": "定位到源码",
+    "diag.loc": "第 {line} 行 第 {col} 列（UTF-16 [{uStart}, {uEnd})，字节 [{bStart}, {bEnd})）",
+    "diag.noSpan": "无源码定位范围",
+    "diag.unknownError": "未知编译错误",
+
+    "sql.heading": "生成 SQL",
+    "sql.cteCount": "{count} 个 CTE",
+    "sql.cteCountSingle": "1 个 CTE",
+    "sql.recursive": "WITH RECURSIVE",
+    "sql.compareBtn": "7 方言对照",
+    "sql.compareBtnActive": "收起方言对照",
+    "sql.copyBtn": "复制完整 SQL",
+    "sql.copied": "已复制",
+    "sql.empty": "-- 当前输入暂无 SQL 输出 --",
+    "sql.truncatedNotice": "\n\n-- [预览已截断：仅显示前 {preview} / {total} 字符，语法高亮已暂停以保持流畅。请点击“复制完整 SQL”获取完整语句。]",
+    "sql.plainNotice": "\n\n-- [纯文本预览（共 {total} 字符）：超过 {limit} 字符时自动暂停语法高亮以保持流畅。]",
+
+    "compare.heading": "7 种 SQL 方言并排对照",
+    "compare.close": "关闭",
+    "compare.failed": "无法跨方言编译当前查询。",
+    "compare.compileError": "编译失败",
+    "compare.cteMeta": "{count} 个 CTE",
+    "compare.cteMetaSingle": "1 个 CTE",
+    "compare.cteRecMeta": "{count} 个 CTE · 递归",
+    "compare.cteRecMetaSingle": "1 个 CTE · 递归",
+
+    "mode.visual": "可视化",
+    "mode.json": "原始 JSON",
+    "mode.aria": "切换视图模式",
+
+    "xray.plHeading": "PL 抽象语法树",
+    "xray.rqHeading": "RQ 关系代数图",
+    "xray.planHeading": "CTE 锚点拆分计划",
+    "xray.stageOk": "已完成",
+    "xray.stageFailed": "失败",
+    "xray.stageSkipped": "已跳过",
+    "xray.plEmpty": "当前输入无法生成 PL AST。",
+    "xray.treeCapped": "树形视图上限为 {max} 个节点以保障浏览流畅；切换到“原始 JSON”可查看完整 AST。",
+    "xray.rqEmpty": "当前输入无法生成 RQ 关系图。",
+    "xray.rqAria": "RQ 关系代数图",
+    "xray.rqSummary": "表节点 {tables} · 列节点 {columns} · 依赖边 {edges}",
+    "xray.planEmpty": "当前输入无法生成 SQL 锚点计划。",
+    "xray.planMeta": "方言：{dialect} · CTE 阶段：{ctes} · 递归：{recursive}",
+    "xray.planRecursiveYes": "是（WITH RECURSIVE）",
+    "xray.planRecursiveNo": "否",
+    "xray.planNote": "下方分段展示单个 CTE 片段；完整可执行语句请在“实时编译”中复制。",
+    "xray.cteTitle": "CTE #{index}：{name}",
+    "xray.cteRecursive": "递归",
+    "xray.cteMaterialized": "物化",
+    "xray.cteFragment": "CTE 片段",
+    "xray.mainBodyTitle": "最终查询主体（main_sql）",
+    "xray.mainBodyTag": "主查询",
+
+    "lineage.outputsHeading": "输出列清单",
+    "lineage.predicatesHeading": "查询级谓词来源与参数",
+    "lineage.noneSelected": "未选中输出列",
+    "lineage.emptyPrompt": "编译查询后，在左侧选择任意输出列以追踪其完整上游血缘。",
+    "lineage.emptyList": "暂无血缘数据。",
+    "lineage.nonePredicates": "无",
+    "lineage.paramsPrefix": "参数：",
+    "lineage.colSub": "{count} 个源列 · {transforms} · 节点 #{nodeId}",
+    "lineage.selectedTitle": "#{index} {name}（节点 #{nodeId}）",
+    "lineage.transformsPrefix": "变换：",
+    "lineage.opaque": "包含不透明表达式",
+    "lineage.incomplete": "血缘不完整",
+    "lineage.svgAria": "列 {name} 的上游血缘图",
+    "lineage.thUpstream": "上游节点",
+    "lineage.thDownstream": "下游节点",
+    "lineage.thRole": "依赖角色",
+    "lineage.thTransforms": "变换标记",
+    "lineage.thVia": "经由表引用 / 别名",
+    "lineage.constantRow": "常量或字面量输出列（无上游表列依赖边）。",
+    "lineage.anon": "（匿名）",
+    "lineage.expr": "（表达式）",
+
+    "lab.limitsHeading": "编译安全护栏（CompileLimits）",
+    "lab.resetLimits": "恢复默认",
+    "lab.limitSourceBytes": "最大源码字节数（0 = 默认 256 KiB）",
+    "lab.limitExpansionSteps": "最大宏展开步数（0 = 默认 4096）",
+    "lab.limitCteCount": "最大 CTE 数量（0 = 默认 64）",
+    "lab.runBench": "运行全部 6 项压测",
+    "lab.benchIdle": "在隔离的浏览器 Web Worker 中运行全部 6 个标准预设，校验编译与安全拦截行为。",
+    "lab.benchRunning": "正在 Web Worker 中运行全部 6 项预设…",
+    "lab.benchSummary": "{passed}/{total} 项符合预期行为 · 总耗时 {ms} ms",
+    "lab.presetsHeading": "典型场景与安全测试预设",
+    "lab.guardrailLabel": "安全护栏拦截 · {dialect}",
+    "lab.loadPreset": "载入编辑器",
+    "lab.thPreset": "预设名称",
+    "lab.thDialect": "方言",
+    "lab.thExpected": "预期行为",
+    "lab.thOutcome": "实际结果",
+    "lab.thCtes": "CTE 数",
+    "lab.thLatency": "耗时",
+    "lab.expBlock": "拦截（{code}）",
+    "lab.expOk": "正常编译",
+    "lab.outCompiled": "编译成功",
+    "lab.outBlocked": "已拦截（{code}）",
+    "lab.cteRec": "{count}（递归）",
+
+    "json.truncated": "\n\n/* ... 已截断 {omitted} 字符以保障浏览器渲染性能 ... */",
+  },
+  en: {
+    "page.title": "MoonPRQL Web Studio · Offline PRQL to SQL Compiler",
+    "brand.subtitle": "PRQL Compiler Studio",
+    "nav.aria": "Studio Views",
+    "nav.langAria": "Interface language",
+    "tab.compiler": "Live Compiler",
+    "tab.xray": "Pipeline X-Ray",
+    "tab.lineage": "Column Lineage",
+    "tab.lab": "Benchmark Lab",
+
+    "toolbar.aria": "Compiler options",
+    "toolbar.preset": "Preset",
+    "toolbar.dialect": "Dialect",
+    "toolbar.dialectAuto": "Auto (query target)",
+    "toolbar.compact": "Compact SQL",
+    "toolbar.signature": "Signature",
+    "toolbar.format": "Format",
+    "toolbar.import": "Import .prql",
+    "toolbar.run": "Run",
+
+    "status.initializing": "Initializing",
+    "status.ready": "Ready",
+    "status.compiled": "Compiled",
+    "status.compiling": "Compiling…",
+    "status.formatting": "Formatting…",
+    "status.errorStage": "Error ({stage})",
+    "status.formatError": "Format error",
+    "status.timedOut": "Timed out",
+    "status.workerError": "Worker error",
+    "status.bundleMissing": "Bundle missing",
+    "status.initFailed": "Init failed",
+
+    "banner.setupTitle": "MoonPRQL Studio bundle not found",
+    "banner.setupDesc": "Build the local ES module bundle first, then serve the studio over HTTP:",
+    "banner.workerStartTitle": "Unable to start Module Web Worker",
+    "banner.workerStartDesc": "{message}. Serve examples/web-studio over HTTP (not file://):",
+    "banner.workerLoadTitle": "Web Worker failed to load",
+    "banner.workerLoadDesc": "{message}. Ensure the studio bundle is built and served over HTTP:",
+    "banner.bundleMissingTitle": "MoonPRQL Studio ES module not found",
+    "banner.bundleMissingDesc": "Build the JS ES module first:",
+    "banner.timeoutTitle": "Worker watchdog terminated request",
+    "banner.timeoutMsg": "Worker request ({kind}) exceeded {ms} ms and was terminated. Edit the query or click Run / Restart Worker to recover (no automatic retry loop).",
+    "banner.restartWorker": "Restart Worker",
+
+    "editor.heading": "PRQL 0.13 Source",
+    "editor.meta": "{lines} lines · {bytes} B · v{version}",
+    "editor.metaSingle": "1 line · {bytes} B · v{version}",
+    "editor.clear": "Clear",
+    "editor.aria": "PRQL source editor",
+    "editor.placeholder": "Write PRQL 0.13 here, e.g.: from orders | filter status != \"cancelled\"",
+
+    "diag.hintPrefix": "Hint: ",
+    "diag.jump": "Jump to span",
+    "diag.loc": "line {line}:{col} (utf16 [{uStart}, {uEnd}), bytes [{bStart}, {bEnd}))",
+    "diag.noSpan": "no source span",
+    "diag.unknownError": "Unknown compiler error",
+
+    "sql.heading": "Compiled SQL",
+    "sql.cteCount": "{count} CTEs",
+    "sql.cteCountSingle": "1 CTE",
+    "sql.recursive": "WITH RECURSIVE",
+    "sql.compareBtn": "Compare 7 Dialects",
+    "sql.compareBtnActive": "Hide Dialect Matrix",
+    "sql.copyBtn": "Copy Full SQL",
+    "sql.copied": "Copied",
+    "sql.empty": "-- No SQL output for current input --",
+    "sql.truncatedNotice": "\n\n-- [Preview truncated at {preview} of {total} chars; syntax highlighting paused for responsiveness. Use \"Copy Full SQL\" for the complete statement.]",
+    "sql.plainNotice": "\n\n-- [Plain-text preview ({total} chars); syntax highlighting paused above {limit} chars for responsiveness.]",
+
+    "compare.heading": "7-Dialect Comparison",
+    "compare.close": "Close",
+    "compare.failed": "Failed to compile across dialects.",
+    "compare.compileError": "Compilation failed",
+    "compare.cteMeta": "{count} CTEs",
+    "compare.cteMetaSingle": "1 CTE",
+    "compare.cteRecMeta": "{count} CTEs · REC",
+    "compare.cteRecMetaSingle": "1 CTE · REC",
+
+    "mode.visual": "Visual",
+    "mode.json": "Raw JSON",
+    "mode.aria": "Switch inspection mode",
+
+    "xray.plHeading": "PL Abstract Syntax Tree",
+    "xray.rqHeading": "RQ Relational Graph",
+    "xray.planHeading": "CTE Anchor Split Plan",
+    "xray.stageOk": "OK",
+    "xray.stageFailed": "Failed",
+    "xray.stageSkipped": "Skipped",
+    "xray.plEmpty": "PL AST not available for current input.",
+    "xray.treeCapped": "Tree view capped at {max} DOM nodes for responsiveness; switch to Raw JSON for the full AST.",
+    "xray.rqEmpty": "RQ IR not available for current input.",
+    "xray.rqAria": "RQ Relational Graph",
+    "xray.rqSummary": "Tables {tables} · Columns {columns} · Edges {edges}",
+    "xray.planEmpty": "SQL Anchor Plan not available for current input.",
+    "xray.planMeta": "Dialect: {dialect} · CTE stages: {ctes} · Recursive: {recursive}",
+    "xray.planRecursiveYes": "yes (WITH RECURSIVE)",
+    "xray.planRecursiveNo": "no",
+    "xray.planNote": "Cards below show individual fragments; use \"Copy Full SQL\" in Live Compiler for the complete executable query.",
+    "xray.cteTitle": "CTE #{index}: {name}",
+    "xray.cteRecursive": "RECURSIVE",
+    "xray.cteMaterialized": "MATERIALIZED",
+    "xray.cteFragment": "CTE fragment",
+    "xray.mainBodyTitle": "Final Query Body (main_sql)",
+    "xray.mainBodyTag": "main body",
+
+    "lineage.outputsHeading": "Output Columns",
+    "lineage.predicatesHeading": "Query Predicate Sources & Params",
+    "lineage.noneSelected": "No output column selected",
+    "lineage.emptyPrompt": "Compile a query and select an output column to trace its upstream graph.",
+    "lineage.emptyList": "No lineage available.",
+    "lineage.nonePredicates": "None",
+    "lineage.paramsPrefix": "Params: ",
+    "lineage.colSub": "{count} src · {transforms} · node #{nodeId}",
+    "lineage.selectedTitle": "#{index} {name} (node #{nodeId})",
+    "lineage.transformsPrefix": "Transforms: ",
+    "lineage.opaque": "opaque",
+    "lineage.incomplete": "incomplete",
+    "lineage.svgAria": "Column lineage graph for {name}",
+    "lineage.thUpstream": "Upstream Node",
+    "lineage.thDownstream": "Downstream Node",
+    "lineage.thRole": "Role",
+    "lineage.thTransforms": "Transforms",
+    "lineage.thVia": "Via Table Ref / Alias",
+    "lineage.constantRow": "Constant or literal output column (no upstream column edges).",
+    "lineage.anon": "(anonymous)",
+    "lineage.expr": "(expr)",
+
+    "lab.limitsHeading": "Compiler Guardrails (CompileLimits)",
+    "lab.resetLimits": "Reset Defaults",
+    "lab.limitSourceBytes": "Max Source Bytes (0 = default 256 KiB)",
+    "lab.limitExpansionSteps": "Max Expansion Steps (0 = default 4096)",
+    "lab.limitCteCount": "Max CTE Count (0 = default 64)",
+    "lab.runBench": "Run All 6 Presets",
+    "lab.benchIdle": "Execute all 6 canonical presets inside the isolated Web Worker to verify compilation and guardrail blocks.",
+    "lab.benchRunning": "Running all 6 presets in Web Worker…",
+    "lab.benchSummary": "{passed}/{total} matched expected behavior · total {ms} ms",
+    "lab.presetsHeading": "Canonical & Adversarial Presets",
+    "lab.guardrailLabel": "Guardrail block · {dialect}",
+    "lab.loadPreset": "Load in Editor",
+    "lab.thPreset": "Preset",
+    "lab.thDialect": "Dialect",
+    "lab.thExpected": "Expected",
+    "lab.thOutcome": "Outcome",
+    "lab.thCtes": "CTEs",
+    "lab.thLatency": "Latency",
+    "lab.expBlock": "block ({code})",
+    "lab.expOk": "compile ok",
+    "lab.outCompiled": "Compiled",
+    "lab.outBlocked": "Blocked ({code})",
+    "lab.cteRec": "{count} (REC)",
+
+    "json.truncated": "\n\n/* ... truncated {omitted} chars for browser display budget ... */",
+  },
+};
+
+export const PRESET_COPY = {
+  ecommerce_funnel: {
+    zh: {
+      title: "电商漏斗分析（多级 CTE 锚点）",
+      description:
+        "多阶段过滤、派生计算、分组聚合与聚合后筛选，展示自动 CTE 锚点拆分与列级血缘追踪。",
+    },
+    en: {
+      title: "E-Commerce Funnel (Multi-CTE Anchor)",
+      description:
+        "Multi-stage filter, derive, group/aggregate, and post-aggregate filter demonstrating automatic CTE anchor splitting and column lineage.",
+    },
+  },
+  retention_window: {
+    zh: {
+      title: "留存窗口分析（QUALIFY 与 CTE）",
+      description:
+        "分区滚动求和窗口（rows:-2..0）搭配 lag/rank 与窗口后筛选：DuckDB 与 BigQuery 输出 QUALIFY，SQLite 与 Postgres 自动拆分锚点 CTE。",
+    },
+    en: {
+      title: "Retention Window (QUALIFY vs CTE)",
+      description:
+        "Partitioned rolling sum frame (rows:-2..0) with lag/rank and post-window filter: emits QUALIFY on DuckDB/BigQuery and an Anchor CTE on SQLite/Postgres.",
+    },
+  },
+  multi_table_join: {
+    zh: {
+      title: "多表关联与自连接血缘",
+      description:
+        "员工表关联部门表并自连接主管表（emp 与 mgr），演示别名消歧血缘边与 f-string 多源列追踪。",
+    },
+    en: {
+      title: "Multi-Table & Self-Join Lineage",
+      description:
+        "Joins employees with departments and self-joins employees as managers (emp vs mgr), illustrating alias-disambiguated edge lineage and f-string multi-source columns.",
+    },
+  },
+  recursive_loop: {
+    zh: {
+      title: "递归序列循环（WITH RECURSIVE）",
+      description:
+        "使用 PRQL loop 展开递归序列，演示 WITH RECURSIVE 计划、RQ 循环回边与递归血缘标记。",
+    },
+    en: {
+      title: "Recursive Loop (WITH RECURSIVE)",
+      description:
+        "Recursive sequence expansion using PRQL loop, demonstrating WITH RECURSIVE CTE planning, RQ loop back-edges, and looped lineage tags.",
+    },
+  },
+  identifier_escaping: {
+    zh: {
+      title: "对抗标识符注入转义",
+      description:
+        "包含双引号、单引号、分号、SQL 注释与保留字的对抗性表名与列名，在 7 种 SQL 方言下均安全转义。",
+    },
+    en: {
+      title: "Identifier Injection Escaping",
+      description:
+        "Adversarial table and column identifiers containing quotes, semicolons, SQL comments, and reserved keywords safely quoted across all 7 SQL dialects.",
+    },
+  },
+  macro_bomb_defense: {
+    zh: {
+      title: "指数级宏炸弹防护",
+      description:
+        "嵌套指数级宏展开（2^13 次调用），由 CompileLimits::max_expansion_steps 确定性拦截，不会卡死 Web Worker。",
+    },
+    en: {
+      title: "Exponential Macro Bomb Defense",
+      description:
+        "Nested exponential macro expansion (2^13 calls) deterministically intercepted by CompileLimits::max_expansion_steps without hanging the Web Worker.",
+    },
+  },
+};
+
+const ROLE_LABELS = {
+  zh: {
+    direct: "直接依赖",
+    expression: "表达式",
+    aggregate: "聚合",
+    window: "窗口函数",
+    window_context: "窗口上下文",
+    relation_level: "关系级依赖",
+    filter: "过滤谓词",
+    predicate: "谓词条件",
+    join_condition: "连接条件",
+    sort: "排序键",
+    group: "分组键",
+    loop: "递归循环",
+    set_op: "集合运算",
+  },
+  en: {
+    direct: "direct",
+    expression: "expression",
+    aggregate: "aggregate",
+    window: "window",
+    window_context: "window_context",
+    relation_level: "relation_level",
+    filter: "filter",
+    predicate: "predicate",
+    join_condition: "join_condition",
+    sort: "sort",
+    group: "group",
+    loop: "loop",
+    set_op: "set_op",
+  },
+};
+
+const NODE_KIND_LABELS = {
+  zh: {
+    source_column: "源表列",
+    relation_input: "关系输入",
+    output_column: "输出列",
+    column: "中间列",
+    derived: "派生列",
+    computed: "计算列",
+  },
+  en: {
+    source_column: "source_column",
+    relation_input: "relation_input",
+    output_column: "output_column",
+    column: "column",
+    derived: "derived",
+    computed: "computed",
+  },
+};
+
+export function normalizeLang(raw) {
+  if (!raw || typeof raw !== "string") {
+    return null;
+  }
+  const lower = raw.trim().toLowerCase();
+  if (lower === "zh" || lower.startsWith("zh-")) {
+    return "zh";
+  }
+  if (lower === "en" || lower.startsWith("en-")) {
+    return "en";
+  }
+  return null;
+}
+
+export function detectInitialLang() {
+  try {
+    if (typeof window !== "undefined" && window.location && window.location.search) {
+      const qs = new URLSearchParams(window.location.search);
+      const fromUrl = normalizeLang(qs.get("lang"));
+      if (fromUrl) {
+        return fromUrl;
+      }
+    }
+  } catch {
+    // Ignore restricted URL environments
+  }
+  try {
+    if (typeof localStorage !== "undefined") {
+      const saved = normalizeLang(localStorage.getItem(STORAGE_KEY));
+      if (saved) {
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore storage privacy restrictions
+  }
+  try {
+    if (typeof navigator !== "undefined") {
+      const navLang = normalizeLang(
+        navigator.language || (Array.isArray(navigator.languages) ? navigator.languages[0] : "")
+      );
+      if (navLang) {
+        return navLang;
+      }
+    }
+  } catch {
+    // Ignore restricted navigator
+  }
+  return "zh";
+}
+
+export function saveLang(lang) {
+  const norm = normalizeLang(lang) || "zh";
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(STORAGE_KEY, norm);
+    }
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+  return norm;
+}
+
+export function t(lang, key, params) {
+  const table = MESSAGES[lang] || MESSAGES.zh;
+  let template = Object.prototype.hasOwnProperty.call(table, key)
+    ? table[key]
+    : Object.prototype.hasOwnProperty.call(MESSAGES.en, key)
+      ? MESSAGES.en[key]
+      : key;
+  if (!params) {
+    return template;
+  }
+  return template.replace(/\{(\w+)\}/g, (_, k) =>
+    params[k] !== undefined && params[k] !== null ? String(params[k]) : ""
+  );
+}
+
+export function localizePreset(lang, preset) {
+  if (!preset) {
+    return { title: "", description: "" };
+  }
+  const entry = PRESET_COPY[preset.id];
+  const loc = entry && (entry[lang] || entry.en);
+  return {
+    title: loc ? loc.title : preset.title,
+    description: loc ? loc.description : preset.description,
+  };
+}
+
+export function localizeRole(lang, role) {
+  const key = role || "direct";
+  const map = ROLE_LABELS[lang] || ROLE_LABELS.en;
+  return map[key] || key;
+}
+
+export function localizeNodeKind(lang, kind) {
+  const map = NODE_KIND_LABELS[lang] || NODE_KIND_LABELS.en;
+  return map[kind] || kind || "";
+}

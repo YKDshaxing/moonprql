@@ -42,18 +42,23 @@ def check_build_and_freshness() -> None:
 
 
 def check_static_assets() -> None:
-    for js_file in ["app.js", "graph_utils.js", "worker.js", "worker_core.js"]:
+    for js_file in ["app.js", "i18n.js", "graph_utils.js", "worker.js", "worker_core.js"]:
         run_checked(["node", "--check", str(STUDIO_DIR / js_file)])
 
     url_re = re.compile(r"https?://[^\s'\"<>)]+", re.IGNORECASE)
     forbidden_dom_re = re.compile(r"\b(innerHTML|outerHTML|insertAdjacentHTML|eval\s*\(|new\s+Function)\b")
 
-    for name in ["index.html", "styles.css", "app.js", "graph_utils.js", "worker.js", "worker_core.js"]:
+    for name in ["index.html", "styles.css", "app.js", "i18n.js", "graph_utils.js", "worker.js", "worker_core.js"]:
         text = (STUDIO_DIR / name).read_text(encoding="utf-8")
         urls = [u for u in url_re.findall(text) if u != "http://www.w3.org/2000/svg"]
         assert not urls, f"Unexpected external URL(s) in {name}: {urls}"
         bad_dom = forbidden_dom_re.findall(text)
         assert not bad_dom, f"Forbidden DOM/eval API(s) in {name}: {bad_dom}"
+
+    for name in ["index.html", "i18n.js", "app.js"]:
+        text = (STUDIO_DIR / name).read_text(encoding="utf-8")
+        assert "\u2014" not in text, f"Unexpected em-dash in {name}"
+        assert " \u2013 " not in text, f"Unexpected spaced en-dash in {name}"
 
     html = (STUDIO_DIR / "index.html").read_text(encoding="utf-8")
     assert "scripts/build_web_studio.py" in html, "index.html missing initial build hint"
@@ -66,15 +71,34 @@ def run_node_esm_and_worker_suite() -> dict[str, str]:
     worker_core_url = (STUDIO_DIR / "worker_core.js").resolve().as_uri()
     worker_js_url = (STUDIO_DIR / "worker.js").resolve().as_uri()
     graph_utils_url = (STUDIO_DIR / "graph_utils.js").resolve().as_uri()
+    i18n_url = (STUDIO_DIR / "i18n.js").resolve().as_uri()
 
     node_script = r"""
 import assert from "node:assert/strict";
 import { Worker } from "node:worker_threads";
 
-const [bundleUrl, workerCoreUrl, workerJsUrl, graphUtilsUrl] = process.argv.slice(1);
+const [bundleUrl, workerCoreUrl, workerJsUrl, graphUtilsUrl, i18nUrl] = process.argv.slice(1);
 const mod = await import(bundleUrl);
 const { createWorkerHandler } = await import(workerCoreUrl);
 const { extractRqGraph, buildLineageSubgraph } = await import(graphUtilsUrl);
+const i18n = await import(i18nUrl);
+
+// 0. Bilingual i18n parity contract
+const zhKeys = Object.keys(i18n.MESSAGES.zh).sort();
+const enKeys = Object.keys(i18n.MESSAGES.en).sort();
+assert.deepEqual(zhKeys, enKeys, "zh and en message keys must match exactly");
+assert.equal(i18n.t("zh", "tab.compiler"), "实时编译");
+assert.equal(i18n.t("en", "tab.compiler"), "Live Compiler");
+assert.equal(i18n.normalizeLang("zh-CN"), "zh");
+assert.equal(i18n.normalizeLang("en-US"), "en");
+for (const role of ["direct", "window_context", "relation_level", "predicate"]) {
+  assert.notEqual(i18n.localizeRole("zh", role), role, `missing zh translation for DependencyRole ${role}`);
+  assert.equal(i18n.localizeRole("en", role), role);
+}
+for (const kind of ["source_column", "relation_input", "column", "output_column"]) {
+  assert.notEqual(i18n.localizeNodeKind("zh", kind), kind, `missing zh translation for LineageNodeKind ${kind}`);
+  assert.equal(i18n.localizeNodeKind("en", kind), kind);
+}
 
 // 1. studio_info contract
 const info = JSON.parse(mod.studio_info());
@@ -100,6 +124,11 @@ for (const id of [
   "macro_bomb_defense",
 ]) {
   assert.ok(presetById[id], `missing preset ${id}`);
+  assert.ok(i18n.PRESET_COPY[id] && i18n.PRESET_COPY[id].zh && i18n.PRESET_COPY[id].en, `missing bilingual copy for preset ${id}`);
+  const zhPreset = i18n.localizePreset("zh", presetById[id]);
+  const enPreset = i18n.localizePreset("en", presetById[id]);
+  assert.ok(zhPreset.title && zhPreset.description, `empty zh preset copy for ${id}`);
+  assert.ok(enPreset.title && enPreset.description, `empty en preset copy for ${id}`);
 }
 
 const sqliteSqls = {};
@@ -412,7 +441,7 @@ await worker.terminate();
 console.log(JSON.stringify({ sqliteSqls, latencyReport }));
 """
 
-    res = run_checked(["node", "--input-type=module", "-e", node_script, bundle_url, worker_core_url, worker_js_url, graph_utils_url])
+    res = run_checked(["node", "--input-type=module", "-e", node_script, bundle_url, worker_core_url, worker_js_url, graph_utils_url, i18n_url])
     payload = json.loads(res.stdout.strip().splitlines()[-1])
     print(f"[3/5] Node ESM direct API, deep-expr safety, UTF-16 spans & Worker threads: PASS (latencies ms: {payload['latencyReport']})")
     return payload["sqliteSqls"]

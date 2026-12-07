@@ -1,4 +1,12 @@
 import { buildLineageSubgraph, extractRqGraph } from "./graph_utils.js";
+import {
+  detectInitialLang,
+  localizeNodeKind,
+  localizePreset,
+  localizeRole,
+  saveLang,
+  t,
+} from "./i18n.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const WATCHDOG_TIMEOUT_MS = 8000;
@@ -74,6 +82,7 @@ const SQL_KEYWORDS = new Set([
 
 const dom = {
   versionBadge: document.getElementById("version-badge"),
+  langSwitcher: document.getElementById("lang-switcher"),
   presetSelect: document.getElementById("preset-select"),
   dialectSelect: document.getElementById("dialect-select"),
   compactToggle: document.getElementById("compact-toggle"),
@@ -109,6 +118,7 @@ const dom = {
   },
   resolvedDialectBadge: document.getElementById("resolved-dialect-badge"),
   cteCountBadge: document.getElementById("cte-count-badge"),
+  recursiveSep: document.getElementById("recursive-sep"),
   recursiveBadge: document.getElementById("recursive-badge"),
   compareDialectsBtn: document.getElementById("compare-dialects-btn"),
   copySqlBtn: document.getElementById("copy-sql-btn"),
@@ -147,6 +157,7 @@ const dom = {
 };
 
 const state = {
+  lang: detectInitialLang(),
   worker: null,
   workerGen: 0,
   workerReady: false,
@@ -156,6 +167,7 @@ const state = {
   docVersion: 0,
   importSeq: 0,
   debounceTimer: null,
+  copyResetTimer: null,
   pending: new Map(),
   latestReqByKind: {
     analyze: 0,
@@ -164,14 +176,26 @@ const state = {
     benchmark: 0,
   },
   presets: [],
+  lastStatus: { key: "status.initializing", params: null, tone: "muted" },
+  lastBanner: null,
   lastAnalyze: null,
+  lastAnalyzeDurationMs: 0,
   lastAnalyzeDocVersion: -1,
   lastAnalyzeOptionsHash: "",
+  lastCompare: null,
+  lastBenchmark: null,
+  lastBenchmarkTotalMs: 0,
+  benchRunning: false,
+  lastError: null,
   lastErrorSpan: null,
   lastErrorDocVersion: -1,
   selectedLineageNodeId: null,
   compareOpen: false,
 };
+
+function msg(key, params) {
+  return t(state.lang, key, params);
+}
 
 function clearChildren(el) {
   while (el.firstChild) {
@@ -238,9 +262,23 @@ function getCurrentOptions() {
   };
 }
 
-function setStatus(text, tone) {
-  dom.statusPill.textContent = text;
-  dom.statusPill.className = `badge badge-${tone}`;
+function setStatus(key, tone, params = null) {
+  state.lastStatus = { key, params, tone };
+  dom.statusPill.textContent = msg(key, params);
+  dom.statusPill.dataset.tone = tone;
+}
+
+function setStageStatus(el, stateKind) {
+  if (stateKind === "ok") {
+    el.textContent = msg("xray.stageOk");
+    el.dataset.tone = "ok";
+  } else if (stateKind === "failed") {
+    el.textContent = msg("xray.stageFailed");
+    el.dataset.tone = "error";
+  } else {
+    el.textContent = msg("xray.stageSkipped");
+    el.dataset.tone = "muted";
+  }
 }
 
 function setControlsEnabled(enabled) {
@@ -250,16 +288,139 @@ function setControlsEnabled(enabled) {
   dom.runBenchBtn.disabled = !enabled;
 }
 
+function renderBannerState() {
+  if (!state.lastBanner) {
+    dom.setupBanner.classList.add("hidden");
+    dom.timeoutBanner.classList.add("hidden");
+    return;
+  }
+  if (state.lastBanner.kind === "timeout") {
+    dom.setupBanner.classList.add("hidden");
+    dom.timeoutBanner.classList.remove("hidden");
+    dom.timeoutBannerMsg.textContent = msg("banner.timeoutMsg", {
+      kind: state.lastBanner.reqKind,
+      ms: WATCHDOG_TIMEOUT_MS,
+    });
+    return;
+  }
+  dom.timeoutBanner.classList.add("hidden");
+  dom.setupBanner.classList.remove("hidden");
+  if (state.lastBanner.kind === "worker_start") {
+    dom.setupBannerTitle.textContent = msg("banner.workerStartTitle");
+    dom.setupBannerDesc.textContent = msg("banner.workerStartDesc", {
+      message: state.lastBanner.detail,
+    });
+  } else if (state.lastBanner.kind === "worker_load") {
+    dom.setupBannerTitle.textContent = msg("banner.workerLoadTitle");
+    dom.setupBannerDesc.textContent = msg("banner.workerLoadDesc", {
+      message: state.lastBanner.detail,
+    });
+  } else if (state.lastBanner.kind === "bundle_missing") {
+    dom.setupBannerTitle.textContent = msg("banner.bundleMissingTitle");
+    dom.setupBannerDesc.textContent =
+      state.lastBanner.detail || msg("banner.bundleMissingDesc");
+  }
+}
+
+function updateCompareToggleLabel() {
+  dom.compareDialectsBtn.textContent = msg(
+    state.compareOpen ? "sql.compareBtnActive" : "sql.compareBtn"
+  );
+  dom.compareDialectsBtn.setAttribute("aria-expanded", state.compareOpen ? "true" : "false");
+}
+
 function updateEditorChrome() {
   const text = dom.editor.value;
   const lineCount = text.length === 0 ? 1 : text.split("\n").length;
   const bytes = new TextEncoder().encode(text).length;
-  dom.editorMeta.textContent = `${lineCount} line${lineCount === 1 ? "" : "s"} · ${bytes} B · v${state.docVersion}`;
+  const metaKey = lineCount === 1 ? "editor.metaSingle" : "editor.meta";
+  dom.editorMeta.textContent = msg(metaKey, {
+    lines: lineCount,
+    bytes,
+    version: state.docVersion,
+  });
   const nums = [];
   for (let i = 1; i <= lineCount; i += 1) {
     nums.push(String(i));
   }
   dom.lineNumbers.textContent = nums.join("\n");
+}
+
+function applyLanguage(newLang) {
+  state.lang = saveLang(newLang);
+  document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+  document.title = msg("page.title");
+
+  for (const btn of dom.langSwitcher.querySelectorAll(".seg-option")) {
+    const active = btn.dataset.lang === state.lang;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+  }
+
+  for (const el of document.querySelectorAll("[data-i18n]")) {
+    const key = el.getAttribute("data-i18n");
+    if (key) {
+      el.textContent = msg(key);
+    }
+  }
+  for (const el of document.querySelectorAll("[data-i18n-aria]")) {
+    const key = el.getAttribute("data-i18n-aria");
+    if (key) {
+      el.setAttribute("aria-label", msg(key));
+    }
+  }
+  for (const el of document.querySelectorAll("[data-i18n-placeholder]")) {
+    const key = el.getAttribute("data-i18n-placeholder");
+    if (key) {
+      el.setAttribute("placeholder", msg(key));
+    }
+  }
+
+  if (state.copyResetTimer !== null) {
+    clearTimeout(state.copyResetTimer);
+    state.copyResetTimer = null;
+  }
+  dom.copySqlBtn.textContent = msg("sql.copyBtn");
+  updateCompareToggleLabel();
+
+  updateEditorChrome();
+  setStatus(state.lastStatus.key, state.lastStatus.tone, state.lastStatus.params);
+  renderBannerState();
+
+  if (state.presets.length > 0) {
+    renderPresetLibrary(dom.presetSelect.value);
+  }
+  if (state.lastAnalyze) {
+    renderAnalyzeResult(
+      state.lastAnalyze,
+      state.lastAnalyzeDurationMs,
+      state.lastAnalyzeDocVersion,
+      state.lastAnalyzeOptionsHash,
+      true
+    );
+  } else {
+    dom.cteCountBadge.textContent = msg("sql.cteCount", { count: 0 });
+    renderHighlightedSql(dom.sqlOutput, "");
+    renderAstTree(dom.plTreeView, null);
+    renderRqGraph(dom.rqGraphView, null);
+    renderSqlPlanCards(dom.planCardsView, null);
+    renderLineageView(null);
+    setStageStatus(dom.plStatusBadge, "skipped");
+    setStageStatus(dom.rqStatusBadge, "skipped");
+    setStageStatus(dom.planStatusBadge, "skipped");
+  }
+  if (state.lastError) {
+    renderDiagnostic(state.lastError, state.lastErrorDocVersion);
+  }
+  if (state.lastCompare) {
+    renderCompareResults(state.lastCompare);
+  }
+  if (state.lastBenchmark) {
+    renderBenchmarkResults(state.lastBenchmark, state.lastBenchmarkTotalMs, state.benchRunning);
+  }
+  if (state.benchRunning) {
+    dom.benchSummary.textContent = msg("lab.benchRunning");
+  }
 }
 
 function formatJsonBudgeted(value) {
@@ -271,7 +432,7 @@ function formatJsonBudgeted(value) {
     return full;
   }
   const omitted = full.length - MAX_JSON_PREVIEW_CHARS;
-  return `${full.slice(0, MAX_JSON_PREVIEW_CHARS)}\n\n/* ... truncated ${omitted} chars for browser display budget ... */`;
+  return `${full.slice(0, MAX_JSON_PREVIEW_CHARS)}${msg("json.truncated", { omitted })}`;
 }
 
 function renderHighlightedSql(
@@ -282,15 +443,15 @@ function renderHighlightedSql(
 ) {
   clearChildren(preEl);
   if (!sqlText) {
-    preEl.appendChild(makeEl("span", "empty-state", "-- No SQL output for current input --"));
+    preEl.appendChild(makeEl("span", "empty-state", msg("sql.empty")));
     return;
   }
   if (sqlText.length > maxHighlightChars) {
     const truncated = sqlText.length > maxPreviewChars;
     const body = truncated ? sqlText.slice(0, maxPreviewChars) : sqlText;
     const notice = truncated
-      ? `\n\n-- [Preview truncated at ${maxPreviewChars} of ${sqlText.length} chars; syntax highlighting paused to keep UI responsive. Use "Copy Full SQL" for the complete statement.]`
-      : `\n\n-- [Plain-text preview (${sqlText.length} chars); syntax highlighting paused above ${maxHighlightChars} chars to keep UI responsive.]`;
+      ? msg("sql.truncatedNotice", { preview: maxPreviewChars, total: sqlText.length })
+      : msg("sql.plainNotice", { total: sqlText.length, limit: maxHighlightChars });
     preEl.appendChild(document.createTextNode(body + notice));
     return;
   }
@@ -386,6 +547,7 @@ function renderHighlightedSql(
 }
 
 function invalidateStaleOutputActions() {
+  state.lastError = null;
   state.lastErrorSpan = null;
   state.lastErrorDocVersion = -1;
   dom.diagJumpBtn.classList.add("hidden");
@@ -393,6 +555,7 @@ function invalidateStaleOutputActions() {
 }
 
 function renderDiagnostic(err, docVersion) {
+  state.lastError = err || null;
   if (!err) {
     dom.diagPanel.classList.add("hidden");
     state.lastErrorSpan = null;
@@ -401,10 +564,10 @@ function renderDiagnostic(err, docVersion) {
   }
   dom.diagPanel.classList.remove("hidden");
   dom.diagCode.textContent = `${err.stage || "error"}[${err.code || "error"}]`;
-  dom.diagMessage.textContent = err.message || "Unknown compiler error";
+  dom.diagMessage.textContent = err.message || msg("diag.unknownError");
 
   if (err.hint) {
-    dom.diagHint.textContent = `Hint: ${err.hint}`;
+    dom.diagHint.textContent = `${msg("diag.hintPrefix")}${err.hint}`;
     dom.diagHint.classList.remove("hidden");
   } else {
     dom.diagHint.classList.add("hidden");
@@ -420,12 +583,19 @@ function renderDiagnostic(err, docVersion) {
   if (err.span && typeof err.span.utf16_start === "number" && docVersion === state.docVersion) {
     state.lastErrorSpan = err.span;
     state.lastErrorDocVersion = docVersion;
-    dom.diagLoc.textContent = `line ${err.span.start_line}:${err.span.start_col} (utf16 [${err.span.utf16_start}, ${err.span.utf16_end}), bytes [${err.span.byte_start}, ${err.span.byte_end}))`;
+    dom.diagLoc.textContent = msg("diag.loc", {
+      line: err.span.start_line,
+      col: err.span.start_col,
+      uStart: err.span.utf16_start,
+      uEnd: err.span.utf16_end,
+      bStart: err.span.byte_start,
+      bEnd: err.span.byte_end,
+    });
     dom.diagJumpBtn.classList.remove("hidden");
   } else {
     state.lastErrorSpan = null;
     state.lastErrorDocVersion = -1;
-    dom.diagLoc.textContent = "no source span";
+    dom.diagLoc.textContent = msg("diag.noSpan");
     dom.diagJumpBtn.classList.add("hidden");
   }
 }
@@ -437,7 +607,10 @@ function jumpToLastErrorSpan() {
   }
   const len = dom.editor.value.length;
   const start = Math.max(0, Math.min(len, sp.utf16_start));
-  const end = Math.max(start, Math.min(len, sp.utf16_end > start ? sp.utf16_end : Math.min(len, start + 1)));
+  const end = Math.max(
+    start,
+    Math.min(len, sp.utf16_end > start ? sp.utf16_end : Math.min(len, start + 1))
+  );
   dom.editor.focus();
   dom.editor.setSelectionRange(start, end);
 }
@@ -447,7 +620,7 @@ function jumpToLastErrorSpan() {
 function renderAstTree(container, plAst) {
   clearChildren(container);
   if (!plAst) {
-    container.appendChild(makeEl("div", "empty-state", "PL AST not available for current input."));
+    container.appendChild(makeEl("div", "empty-state", msg("xray.plEmpty")));
     return;
   }
   const budget = { count: 0, truncated: false };
@@ -491,33 +664,28 @@ function renderAstTree(container, plAst) {
   }
   if (budget.truncated) {
     container.appendChild(
-      makeEl(
-        "div",
-        "empty-state",
-        `Tree view capped at ${MAX_TREE_NODES} DOM nodes for browser responsiveness; switch to Raw JSON for the full AST.`
-      )
+      makeEl("div", "empty-state", msg("xray.treeCapped", { max: MAX_TREE_NODES }))
     );
   }
 }
 
-// ---------- View 2B: RQ Relational Graph (TableRef.source -> TableDecl.id + Loop Back-Edges) ----------
+// ---------- View 2B: RQ Relational Graph (Architectural Blueprint SVG) ----------
 
 function renderRqGraph(container, rqIr) {
   clearChildren(container);
   if (!rqIr) {
-    container.appendChild(makeEl("div", "empty-state", "RQ IR not available for current input."));
+    container.appendChild(makeEl("div", "empty-state", msg("xray.rqEmpty")));
     return;
   }
 
   const { nodes, edges } = extractRqGraph(rqIr);
-  const nodeWidth = 176;
-  const nodeHeight = 52;
-  const colGap = 76;
+  const nodeWidth = 192;
+  const nodeHeight = 56;
+  const colGap = 112;
   const rowGap = 24;
   const padX = 20;
   const padY = 28;
 
-  // Assign topological layers ignoring self/back edges
   const layers = new Map();
   for (const n of nodes) {
     layers.set(n.key, 0);
@@ -566,15 +734,18 @@ function renderRqGraph(container, rqIr) {
     });
   }
 
-  const svgWidth = Math.max(420, padX * 2 + (maxLayer + 1) * nodeWidth + maxLayer * colGap);
-  const svgHeight = Math.max(150, padY * 2 + maxRows * nodeHeight + Math.max(0, maxRows - 1) * rowGap + 24);
+  const svgWidth = Math.max(440, padX * 2 + (maxLayer + 1) * nodeWidth + maxLayer * colGap);
+  const svgHeight = Math.max(
+    156,
+    padY * 2 + maxRows * nodeHeight + Math.max(0, maxRows - 1) * rowGap + 24
+  );
 
   const svg = makeSvgEl("svg", {
     width: svgWidth,
     height: svgHeight,
     viewBox: `0 0 ${svgWidth} ${svgHeight}`,
     role: "img",
-    "aria-label": "RQ Relational Graph",
+    "aria-label": msg("xray.rqAria"),
   });
 
   const defs = makeSvgEl("defs");
@@ -587,7 +758,7 @@ function renderRqGraph(container, rqIr) {
     markerHeight: "6",
     orient: "auto-start-reverse",
   });
-  marker.appendChild(makeSvgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#69b0ff" }));
+  marker.appendChild(makeSvgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#0b5d69" }));
   defs.appendChild(marker);
 
   const loopMarker = makeSvgEl("marker", {
@@ -599,11 +770,10 @@ function renderRqGraph(container, rqIr) {
     markerHeight: "6",
     orient: "auto-start-reverse",
   });
-  loopMarker.appendChild(makeSvgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#bfb5ff" }));
+  loopMarker.appendChild(makeSvgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#5b34b0" }));
   defs.appendChild(loopMarker);
   svg.appendChild(defs);
 
-  // Draw edges
   for (const e of edges) {
     const p1 = pos.get(e.from);
     const p2 = pos.get(e.to);
@@ -618,7 +788,7 @@ function renderRqGraph(container, rqIr) {
         makeSvgEl("path", {
           d,
           fill: "none",
-          stroke: "#bfb5ff",
+          stroke: "#5b34b0",
           "stroke-width": "1.6",
           "stroke-dasharray": "4 3",
           "marker-end": "url(#rq-loop-arrow)",
@@ -628,8 +798,8 @@ function renderRqGraph(container, rqIr) {
         x: cx,
         y: topY - 18,
         "text-anchor": "middle",
-        fill: "#bfb5ff",
-        "font-size": "10",
+        fill: "#5b34b0",
+        "font-size": "11.5",
         "font-family": "monospace",
       });
       lbl.textContent = e.label;
@@ -647,7 +817,7 @@ function renderRqGraph(container, rqIr) {
       makeSvgEl("path", {
         d,
         fill: "none",
-        stroke: e.isLoopBack ? "#bfb5ff" : "#5898e8",
+        stroke: e.isLoopBack ? "#5b34b0" : "#0b5d69",
         "stroke-width": "1.6",
         "stroke-dasharray": e.isLoopBack ? "4 3" : "none",
         "marker-end": e.isLoopBack ? "url(#rq-loop-arrow)" : "url(#rq-arrow)",
@@ -655,21 +825,20 @@ function renderRqGraph(container, rqIr) {
     );
     const lbl = makeSvgEl("text", {
       x: midX,
-      y: (y1 + y2) / 2 - 5,
+      y: (y1 + y2) / 2 - 6,
       "text-anchor": "middle",
-      fill: "#9db7d8",
-      "font-size": "10",
+      fill: "#334155",
+      "font-size": "11.5",
       "font-family": "monospace",
     });
     lbl.textContent = e.label;
     svg.appendChild(lbl);
   }
 
-  // Draw nodes
   for (const n of nodes) {
     const p = pos.get(n.key);
-    const fill = n.isMain ? "#1c2d45" : n.kind === "loop" ? "#261f3d" : "#152329";
-    const stroke = n.isMain ? "#4fa3ff" : n.kind === "loop" ? "#8b7bff" : "#38c172";
+    const fill = n.isMain ? "#e8f3f5" : n.kind === "loop" ? "#f3effb" : "#eaf6ef";
+    const stroke = n.isMain ? "#0b5d69" : n.kind === "loop" ? "#5b34b0" : "#126b42";
     const g = makeSvgEl("g");
     g.appendChild(
       makeSvgEl("rect", {
@@ -677,42 +846,46 @@ function renderRqGraph(container, rqIr) {
         y: p.y,
         width: nodeWidth,
         height: nodeHeight,
-        rx: "7",
+        rx: "6",
         fill,
         stroke,
-        "stroke-width": "1.4",
+        "stroke-width": "1.5",
       })
     );
     const t1 = makeSvgEl("text", {
-      x: p.x + 10,
-      y: p.y + 20,
-      fill: "#e6edf5",
-      "font-size": "12",
+      x: p.x + 12,
+      y: p.y + 23,
+      fill: "#111822",
+      "font-size": "13",
       "font-weight": "700",
       "font-family": "monospace",
     });
-    t1.textContent = n.preferCte ? `${n.title} [CTE]` : n.title;
+    const titleText = n.preferCte ? `${n.title} [CTE]` : n.title;
+    t1.textContent = titleText.length > 22 ? `${titleText.slice(0, 21)}…` : titleText;
     g.appendChild(t1);
 
     const t2 = makeSvgEl("text", {
-      x: p.x + 10,
-      y: p.y + 38,
-      fill: "#93a4bc",
-      "font-size": "10",
+      x: p.x + 12,
+      y: p.y + 42,
+      fill: "#495869",
+      "font-size": "11.5",
       "font-family": "monospace",
     });
-    t2.textContent = n.subtitle.length > 26 ? `${n.subtitle.slice(0, 25)}…` : n.subtitle;
+    t2.textContent = n.subtitle.length > 24 ? `${n.subtitle.slice(0, 23)}…` : n.subtitle;
     g.appendChild(t2);
     svg.appendChild(g);
   }
 
   container.appendChild(svg);
 
-  // Summary line below SVG
   const summary = makeEl(
     "div",
-    "meta-text",
-    `Tables: ${(rqIr.tables || []).length} · Columns: ${(rqIr.columns || []).length} · Edges: ${edges.length}`
+    "meta-text svg-summary",
+    msg("xray.rqSummary", {
+      tables: (rqIr.tables || []).length,
+      columns: (rqIr.columns || []).length,
+      edges: edges.length,
+    })
   );
   container.appendChild(summary);
 }
@@ -722,52 +895,59 @@ function renderRqGraph(container, rqIr) {
 function renderSqlPlanCards(container, sqlPlan) {
   clearChildren(container);
   if (!sqlPlan) {
-    container.appendChild(makeEl("div", "empty-state", "SQL Anchor Plan not available for current input."));
+    container.appendChild(makeEl("div", "empty-state", msg("xray.planEmpty")));
     return;
   }
 
-  const list = makeEl("div", "plan-stage-list");
   const ctes = Array.isArray(sqlPlan.ctes) ? sqlPlan.ctes : [];
-
-  const headerMeta = makeEl(
-    "div",
-    "meta-text",
-    `Dialect: ${sqlPlan.dialect} · CTE Stages: ${ctes.length} · Recursive: ${sqlPlan.is_recursive ? "yes (WITH RECURSIVE)" : "no"} · Note: cards below show individual display fragments; use Live Compiler "Copy Full SQL" for the complete executable statement.`
+  const metaBar = makeEl("div", "plan-meta-bar");
+  metaBar.appendChild(
+    makeEl(
+      "div",
+      "meta-text",
+      msg("xray.planMeta", {
+        dialect: sqlPlan.dialect,
+        ctes: ctes.length,
+        recursive: sqlPlan.is_recursive
+          ? msg("xray.planRecursiveYes")
+          : msg("xray.planRecursiveNo"),
+      })
+    )
   );
-  list.appendChild(headerMeta);
+  metaBar.appendChild(makeEl("p", null, msg("xray.planNote")));
+  container.appendChild(metaBar);
 
   ctes.forEach((cte, idx) => {
-    const card = makeEl("div", "plan-stage-card");
+    const block = makeEl("section", "plan-stage");
     const head = makeEl("div", "plan-stage-head");
-    head.appendChild(makeEl("strong", null, `CTE #${idx + 1}: ${cte.name}`));
-    const badges = makeEl("span", "tag-row");
+    head.appendChild(makeEl("strong", null, msg("xray.cteTitle", { index: idx + 1, name: cte.name })));
+
+    const tags = [];
     if (sqlPlan.is_recursive) {
-      badges.appendChild(makeEl("span", "badge badge-info", "RECURSIVE"));
+      tags.push(msg("xray.cteRecursive"));
     }
     if (cte.materialized) {
-      badges.appendChild(makeEl("span", "badge badge-warn", "MATERIALIZED"));
+      tags.push(msg("xray.cteMaterialized"));
     }
-    badges.appendChild(makeEl("span", "badge badge-muted", "CTE fragment"));
-    head.appendChild(badges);
-    card.appendChild(head);
+    tags.push(msg("xray.cteFragment"));
+    head.appendChild(makeEl("span", "meta-text", tags.join(" · ")));
+    block.appendChild(head);
 
     const pre = makeEl("pre");
     renderHighlightedSql(pre, cte.sql);
-    card.appendChild(pre);
-    list.appendChild(card);
+    block.appendChild(pre);
+    container.appendChild(block);
   });
 
-  const mainCard = makeEl("div", "plan-stage-card");
+  const mainBlock = makeEl("section", "plan-stage");
   const mainHead = makeEl("div", "plan-stage-head");
-  mainHead.appendChild(makeEl("strong", null, "Final Query Body (main_sql fragment)"));
-  mainHead.appendChild(makeEl("span", "badge badge-accent", "main body"));
-  mainCard.appendChild(mainHead);
+  mainHead.appendChild(makeEl("strong", null, msg("xray.mainBodyTitle")));
+  mainHead.appendChild(makeEl("span", "meta-accent", msg("xray.mainBodyTag")));
+  mainBlock.appendChild(mainHead);
   const mainPre = makeEl("pre");
   renderHighlightedSql(mainPre, sqlPlan.main_sql);
-  mainCard.appendChild(mainPre);
-  list.appendChild(mainCard);
-
-  container.appendChild(list);
+  mainBlock.appendChild(mainPre);
+  container.appendChild(mainBlock);
 }
 
 // ---------- View 3: Column Lineage Graph (Strict node_id + edges traversal) ----------
@@ -781,7 +961,7 @@ function formatLineageNodeLabel(node) {
       Array.isArray(node.table_path) && node.table_path.length > 0
         ? node.table_path.join(".")
         : node.source_kind || "source";
-    const colStr = node.is_wildcard ? "*" : node.name || "(anon)";
+    const colStr = node.is_wildcard ? "*" : node.name || msg("lineage.anon");
     const aliasStr = node.table_alias ? ` [${node.table_alias}]` : "";
     return `${tableStr}.${colStr}${aliasStr}`;
   }
@@ -795,37 +975,44 @@ function formatLineageNodeLabel(node) {
   }
   if (node.kind === "output_column") {
     const idx = typeof node.output_index === "number" ? `#${node.output_index} ` : "";
-    return `${idx}${node.is_wildcard ? "*" : node.name || "(anon)"}`;
+    return `${idx}${node.is_wildcard ? "*" : node.name || msg("lineage.anon")}`;
   }
   const cidStr = typeof node.cid === "number" ? ` (c${node.cid})` : "";
-  return `${node.is_wildcard ? "*" : node.name || "(expr)"}${cidStr}`;
+  return `${node.is_wildcard ? "*" : node.name || msg("lineage.expr")}${cidStr}`;
 }
 
 function renderLineageSvg(host, detailHost, lineage, selectedCol) {
   clearChildren(host);
   clearChildren(detailHost);
-  clearChildren(dom.lineageSelectedTags);
+  dom.lineageSelectedTags.textContent = "";
 
   if (!lineage || !selectedCol) {
-    dom.lineageSelectedTitle.textContent = "No output column selected";
-    host.appendChild(makeEl("div", "empty-state", "Compile a query and select an output column to trace its graph."));
+    dom.lineageSelectedTitle.textContent = msg("lineage.noneSelected");
+    host.appendChild(makeEl("div", "empty-state", msg("lineage.emptyPrompt")));
     return;
   }
 
-  dom.lineageSelectedTitle.textContent = `#${selectedCol.index} ${selectedCol.is_wildcard ? "*" : selectedCol.name || "(anonymous)"} (node #${selectedCol.node_id})`;
-  for (const tag of selectedCol.transforms || []) {
-    dom.lineageSelectedTags.appendChild(makeEl("span", "badge badge-info", tag));
+  const colName = selectedCol.is_wildcard ? "*" : selectedCol.name || msg("lineage.anon");
+  dom.lineageSelectedTitle.textContent = msg("lineage.selectedTitle", {
+    index: selectedCol.index,
+    name: colName,
+    nodeId: selectedCol.node_id,
+  });
+
+  const metaParts = [];
+  if (Array.isArray(selectedCol.transforms) && selectedCol.transforms.length > 0) {
+    metaParts.push(`${msg("lineage.transformsPrefix")}${selectedCol.transforms.join(", ")}`);
   }
   if (selectedCol.is_opaque) {
-    dom.lineageSelectedTags.appendChild(makeEl("span", "badge badge-warn", "opaque"));
+    metaParts.push(msg("lineage.opaque"));
   }
   if (selectedCol.is_incomplete) {
-    dom.lineageSelectedTags.appendChild(makeEl("span", "badge badge-error", "incomplete"));
+    metaParts.push(msg("lineage.incomplete"));
   }
+  dom.lineageSelectedTags.textContent = metaParts.join(" · ");
 
   const { nodeById, subNodes, subEdges } = buildLineageSubgraph(lineage, selectedCol.node_id);
 
-  // Reverse edge direction for data-flow rendering: upstream (`to_node`) -> downstream (`from_node`)
   const depthMap = new Map();
   for (const n of subNodes) {
     depthMap.set(n.id, 0);
@@ -853,7 +1040,6 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
       maxCol = d;
     }
   }
-  // Pin selected output node to rightmost column
   depthMap.set(selectedCol.node_id, maxCol);
 
   const columns = new Map();
@@ -865,12 +1051,12 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     columns.get(c).push(n);
   }
 
-  const nodeW = 200;
-  const nodeH = 48;
-  const gapX = 86;
-  const gapY = 22;
+  const nodeW = 216;
+  const nodeH = 54;
+  const gapX = 112;
+  const gapY = 24;
   const padX = 20;
-  const padY = 24;
+  const padY = 26;
 
   const pos = new Map();
   let maxRows = 1;
@@ -888,14 +1074,14 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
   }
 
   const svgW = Math.max(460, padX * 2 + (maxCol + 1) * nodeW + maxCol * gapX);
-  const svgH = Math.max(160, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY + 20);
+  const svgH = Math.max(168, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY + 20);
 
   const svg = makeSvgEl("svg", {
     width: svgW,
     height: svgH,
     viewBox: `0 0 ${svgW} ${svgH}`,
     role: "img",
-    "aria-label": `Column lineage graph for ${selectedCol.name || selectedCol.index}`,
+    "aria-label": msg("lineage.svgAria", { name: colName }),
   });
 
   const defs = makeSvgEl("defs");
@@ -908,11 +1094,34 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     markerHeight: "6",
     orient: "auto-start-reverse",
   });
-  marker.appendChild(makeSvgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#4fa3ff" }));
+  marker.appendChild(makeSvgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#0b5d69" }));
   defs.appendChild(marker);
+
+  const warnMarker = makeSvgEl("marker", {
+    id: "lin-warn-arrow",
+    viewBox: "0 0 10 10",
+    refX: "8",
+    refY: "5",
+    markerWidth: "6",
+    markerHeight: "6",
+    orient: "auto-start-reverse",
+  });
+  warnMarker.appendChild(makeSvgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#9a5200" }));
+  defs.appendChild(warnMarker);
+
+  const loopMarker = makeSvgEl("marker", {
+    id: "lin-loop-arrow",
+    viewBox: "0 0 10 10",
+    refX: "8",
+    refY: "5",
+    markerWidth: "6",
+    markerHeight: "6",
+    orient: "auto-start-reverse",
+  });
+  loopMarker.appendChild(makeSvgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "#5b34b0" }));
+  defs.appendChild(loopMarker);
   svg.appendChild(defs);
 
-  // Draw reversed data-flow arrows: upstream (e.to_node) -> downstream (e.from_node)
   for (const e of subEdges) {
     const srcPos = pos.get(e.to_node);
     const dstPos = pos.get(e.from_node);
@@ -928,7 +1137,7 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
       parts.push(e.transforms.join("+"));
     }
     if (e.role && e.role !== "direct") {
-      parts.push(e.role);
+      parts.push(localizeRole(state.lang, e.role));
     }
     const edgeLabel = parts.join(" · ");
 
@@ -939,10 +1148,10 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
         makeSvgEl("path", {
           d: `M ${cx - 20} ${topY} C ${cx - 28} ${topY - 24}, ${cx + 28} ${topY - 24}, ${cx + 20} ${topY}`,
           fill: "none",
-          stroke: "#bfb5ff",
+          stroke: "#5b34b0",
           "stroke-width": "1.6",
           "stroke-dasharray": "4 3",
-          "marker-end": "url(#lin-arrow)",
+          "marker-end": "url(#lin-loop-arrow)",
         })
       );
       continue;
@@ -954,6 +1163,7 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     const y2 = dstPos.y + nodeH / 2;
     const midX = (x1 + x2) / 2;
     const isBackEdge = srcPos.x >= dstPos.x;
+    const isWindowCtx = e.role === "window_context";
     const pathD = isBackEdge
       ? `M ${srcPos.x + nodeW / 2} ${srcPos.y} C ${srcPos.x + nodeW / 2} ${srcPos.y - 32}, ${dstPos.x + nodeW / 2} ${dstPos.y - 32}, ${dstPos.x + nodeW / 2} ${dstPos.y}`
       : `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
@@ -962,20 +1172,38 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
       makeSvgEl("path", {
         d: pathD,
         fill: "none",
-        stroke: isBackEdge ? "#bfb5ff" : e.role === "window_context" ? "#f0b429" : "#4fa3ff",
-        "stroke-width": "1.8",
+        stroke: isBackEdge ? "#5b34b0" : isWindowCtx ? "#9a5200" : "#0b5d69",
+        "stroke-width": "1.7",
         "stroke-dasharray": isBackEdge ? "4 3" : "none",
-        "marker-end": "url(#lin-arrow)",
+        "marker-end": isBackEdge
+          ? "url(#lin-loop-arrow)"
+          : isWindowCtx
+            ? "url(#lin-warn-arrow)"
+            : "url(#lin-arrow)",
       })
     );
 
     if (edgeLabel) {
+      const isDiagonal = !isBackEdge && Math.abs(y1 - y2) > 4;
+      const lblX = isBackEdge
+        ? (srcPos.x + dstPos.x + nodeW) / 2
+        : isDiagonal
+          ? x1 + (x2 - x1) * 0.28
+          : midX;
+      const lblY = isBackEdge
+        ? Math.min(srcPos.y, dstPos.y) - 22
+        : isDiagonal
+          ? y1 + (y2 - y1) * 0.16 - 8
+          : (y1 + y2) / 2 - 7;
       const lbl = makeSvgEl("text", {
-        x: isBackEdge ? (srcPos.x + dstPos.x + nodeW) / 2 : midX,
-        y: isBackEdge ? Math.min(srcPos.y, dstPos.y) - 22 : (y1 + y2) / 2 - 6,
+        x: lblX,
+        y: lblY,
         "text-anchor": "middle",
-        fill: "#b8d4f4",
-        "font-size": "10",
+        fill: "#334155",
+        stroke: "#ffffff",
+        "stroke-width": "3.5",
+        "paint-order": "stroke",
+        "font-size": "11.5",
         "font-family": "monospace",
       });
       lbl.textContent = edgeLabel;
@@ -985,14 +1213,14 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
 
   for (const n of subNodes) {
     const p = pos.get(n.id);
-    let fill = "#182230";
-    let stroke = "#4b617d";
+    let fill = "#f8fafc";
+    let stroke = "#7b8fa6";
     if (n.kind === "source_column" || n.kind === "relation_input") {
-      fill = "#13291f";
-      stroke = "#38c172";
+      fill = "#eaf6ef";
+      stroke = "#126b42";
     } else if (n.kind === "output_column") {
-      fill = "#192d4a";
-      stroke = "#4fa3ff";
+      fill = "#e8f3f5";
+      stroke = "#0b5d69";
     }
 
     const g = makeSvgEl("g");
@@ -1002,7 +1230,7 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
         y: p.y,
         width: nodeW,
         height: nodeH,
-        rx: "7",
+        rx: "6",
         fill,
         stroke,
         "stroke-width": n.id === selectedCol.node_id ? "2.2" : "1.4",
@@ -1010,36 +1238,41 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     );
 
     const kindTxt = makeSvgEl("text", {
-      x: p.x + 10,
-      y: p.y + 16,
-      fill: "#93a4bc",
-      "font-size": "10",
-      "font-family": "monospace",
+      x: p.x + 12,
+      y: p.y + 19,
+      fill: "#495869",
+      "font-size": "11.5",
+      "font-family": "sans-serif",
     });
-    kindTxt.textContent = `${n.kind} · #${n.id}`;
+    kindTxt.textContent = `${localizeNodeKind(state.lang, n.kind)} · #${n.id}`;
     g.appendChild(kindTxt);
 
     const lblTxt = makeSvgEl("text", {
-      x: p.x + 10,
-      y: p.y + 34,
-      fill: "#e6edf5",
-      "font-size": "11",
+      x: p.x + 12,
+      y: p.y + 39,
+      fill: "#111822",
+      "font-size": "12.5",
       "font-weight": "700",
       "font-family": "monospace",
     });
     const fullLabel = formatLineageNodeLabel(n);
-    lblTxt.textContent = fullLabel.length > 26 ? `${fullLabel.slice(0, 25)}…` : fullLabel;
+    lblTxt.textContent = fullLabel.length > 24 ? `${fullLabel.slice(0, 23)}…` : fullLabel;
     g.appendChild(lblTxt);
     svg.appendChild(g);
   }
 
   host.appendChild(svg);
 
-  // Structured edge & source detail table
   const table = makeEl("table", "data-table");
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
-  for (const h of ["Upstream Node", "Downstream Node", "Role", "Transforms", "Via Table Ref / Alias"]) {
+  for (const h of [
+    msg("lineage.thUpstream"),
+    msg("lineage.thDownstream"),
+    msg("lineage.thRole"),
+    msg("lineage.thTransforms"),
+    msg("lineage.thVia"),
+  ]) {
     hr.appendChild(makeEl("th", null, h));
   }
   thead.appendChild(hr);
@@ -1048,22 +1281,30 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
   const tbody = document.createElement("tbody");
   if (subEdges.length === 0) {
     const tr = document.createElement("tr");
-    const td = makeEl("td", "empty-state", "Constant / literal output column (no upstream column edges).");
+    const td = makeEl("td", "empty-state", msg("lineage.constantRow"));
     td.colSpan = 5;
     tr.appendChild(td);
     tbody.appendChild(tr);
   } else {
     for (const e of subEdges) {
       const tr = document.createElement("tr");
-      tr.appendChild(makeEl("td", null, `#${e.to_node} ${formatLineageNodeLabel(nodeById.get(e.to_node))}`));
-      tr.appendChild(makeEl("td", null, `#${e.from_node} ${formatLineageNodeLabel(nodeById.get(e.from_node))}`));
-      tr.appendChild(makeEl("td", null, e.role || "direct"));
-      tr.appendChild(makeEl("td", null, (e.transforms || []).join(", ") || "-"));
+      tr.appendChild(
+        makeEl("td", "mono-cell", `#${e.to_node} ${formatLineageNodeLabel(nodeById.get(e.to_node))}`)
+      );
+      tr.appendChild(
+        makeEl(
+          "td",
+          "mono-cell",
+          `#${e.from_node} ${formatLineageNodeLabel(nodeById.get(e.from_node))}`
+        )
+      );
+      tr.appendChild(makeEl("td", null, localizeRole(state.lang, e.role)));
+      tr.appendChild(makeEl("td", "mono-cell", (e.transforms || []).join(", ") || "-"));
       const via =
         e.via_table_ref_id !== null && e.via_table_ref_id !== undefined
           ? `ref#${e.via_table_ref_id}${e.via_table_alias ? ` (${e.via_table_alias})` : ""}`
           : "-";
-      tr.appendChild(makeEl("td", null, via));
+      tr.appendChild(makeEl("td", "mono-cell", via));
       tbody.appendChild(tr);
     }
   }
@@ -1078,7 +1319,8 @@ function renderLineageView(lineage) {
 
   if (!lineage || !Array.isArray(lineage.columns) || lineage.columns.length === 0) {
     state.selectedLineageNodeId = null;
-    dom.lineageColList.appendChild(makeEl("div", "empty-state", "No lineage available."));
+    dom.lineageColList.appendChild(makeEl("div", "empty-state", msg("lineage.emptyList")));
+    dom.lineagePredicates.appendChild(makeEl("div", null, msg("lineage.nonePredicates")));
     renderLineageSvg(dom.lineageSvgHost, dom.lineageDetailTable, null, null);
     return;
   }
@@ -1093,11 +1335,20 @@ function renderLineageView(lineage) {
     const btn = makeEl("button", `col-item${col.node_id === selected.node_id ? " active" : ""}`);
     btn.type = "button";
     btn.dataset.nodeId = String(col.node_id);
-    const title = `#${col.index} ${col.is_wildcard ? "*" : col.name || "(anonymous)"}`;
+    const title = `#${col.index} ${col.is_wildcard ? "*" : col.name || msg("lineage.anon")}`;
     btn.appendChild(makeEl("strong", null, title));
     const srcCount = Array.isArray(col.sources) ? col.sources.length : 0;
-    const trText = Array.isArray(col.transforms) && col.transforms.length > 0 ? col.transforms.join(", ") : "direct";
-    btn.appendChild(makeEl("span", "col-item-sub", `${srcCount} src · ${trText} · node#${col.node_id}`));
+    const trText =
+      Array.isArray(col.transforms) && col.transforms.length > 0
+        ? col.transforms.join(", ")
+        : localizeRole(state.lang, "direct");
+    btn.appendChild(
+      makeEl(
+        "span",
+        "col-item-sub",
+        msg("lineage.colSub", { count: srcCount, transforms: trText, nodeId: col.node_id })
+      )
+    );
     btn.addEventListener("click", () => {
       state.selectedLineageNodeId = col.node_id;
       renderLineageView(lineage);
@@ -1105,20 +1356,25 @@ function renderLineageView(lineage) {
     dom.lineageColList.appendChild(btn);
   }
 
-  // Query-level predicate sources & params
   const preds = Array.isArray(lineage.predicate_sources) ? lineage.predicate_sources : [];
   const params = Array.isArray(lineage.predicate_params) ? lineage.predicate_params : [];
   if (preds.length === 0 && params.length === 0) {
-    dom.lineagePredicates.appendChild(makeEl("div", null, "None"));
+    dom.lineagePredicates.appendChild(makeEl("div", null, msg("lineage.nonePredicates")));
   } else {
     for (const s of preds) {
       const alias = s.table_alias ? ` [${s.table_alias}]` : "";
       dom.lineagePredicates.appendChild(
-        makeEl("div", null, `• ${s.qualified_name || s.column || "*"}${alias} (${s.role})`)
+        makeEl(
+          "div",
+          null,
+          `• ${s.qualified_name || s.column || "*"}${alias} (${localizeRole(state.lang, s.role)})`
+        )
       );
     }
     if (params.length > 0) {
-      dom.lineagePredicates.appendChild(makeEl("div", null, `Params: ${params.join(", ")}`));
+      dom.lineagePredicates.appendChild(
+        makeEl("div", null, `${msg("lineage.paramsPrefix")}${params.join(", ")}`)
+      );
     }
   }
 
@@ -1127,77 +1383,98 @@ function renderLineageView(lineage) {
 
 // ---------- View 1 & View 4 Renderers ----------
 
-function renderAnalyzeResult(payload, durationMs, docVersion, optionsHash) {
+function renderAnalyzeResult(payload, durationMs, docVersion, optionsHash, preserveStatus = false) {
   state.lastAnalyze = payload;
+  state.lastAnalyzeDurationMs = durationMs;
   state.lastAnalyzeDocVersion = docVersion;
   state.lastAnalyzeOptionsHash = optionsHash;
   dom.latencyPill.textContent = `${durationMs.toFixed(1)} ms`;
 
-  // Live Compiler view
   const resolvedDialect = payload.dialect || dom.dialectSelect.value || "sql.generic";
   dom.resolvedDialectBadge.textContent = resolvedDialect;
 
   const cteCount =
     payload.sql_plan && Array.isArray(payload.sql_plan.ctes) ? payload.sql_plan.ctes.length : 0;
-  dom.cteCountBadge.textContent = `${cteCount} CTE${cteCount === 1 ? "" : "s"}`;
+  dom.cteCountBadge.textContent = msg(cteCount === 1 ? "sql.cteCountSingle" : "sql.cteCount", {
+    count: cteCount,
+  });
 
-  if (payload.sql_plan && payload.sql_plan.is_recursive) {
-    dom.recursiveBadge.classList.remove("hidden");
-  } else {
-    dom.recursiveBadge.classList.add("hidden");
-  }
+  const isRecursive = Boolean(payload.sql_plan && payload.sql_plan.is_recursive);
+  dom.recursiveSep.classList.toggle("hidden", !isRecursive);
+  dom.recursiveBadge.classList.toggle("hidden", !isRecursive);
 
   const fullSql = payload.sql_plan && payload.sql_plan.full_sql ? payload.sql_plan.full_sql : payload.sql;
   renderHighlightedSql(dom.sqlOutput, fullSql, MAX_SQL_HIGHLIGHT_CHARS, MAX_SQL_PREVIEW_CHARS);
-  dom.copySqlBtn.disabled = !fullSql;
 
-  if (payload.ok) {
-    setStatus("Compiled", "ok");
-    renderDiagnostic(null, docVersion);
-  } else {
-    setStatus(`Error (${payload.stage || "failed"})`, "error");
-    renderDiagnostic(payload.error, docVersion);
+  const opts = getCurrentOptions();
+  const isFresh = docVersion === state.docVersion && optionsHash === opts.optionsHash;
+  dom.copySqlBtn.disabled = !fullSql || !isFresh;
+
+  if (!preserveStatus) {
+    if (payload.ok) {
+      setStatus("status.compiled", "ok");
+      renderDiagnostic(null, docVersion);
+    } else {
+      setStatus("status.errorStage", "error", { stage: payload.stage || "failed" });
+      renderDiagnostic(payload.error, docVersion);
+    }
   }
 
-  // X-Ray View (progressive stage visibility even on partial errors)
-  dom.plStatusBadge.textContent = payload.pl_ast ? "ok" : "failed";
-  dom.plStatusBadge.className = `badge badge-${payload.pl_ast ? "ok" : "error"}`;
+  setStageStatus(dom.plStatusBadge, payload.pl_ast ? "ok" : "failed");
   renderAstTree(dom.plTreeView, payload.pl_ast);
   dom.plJsonView.textContent = formatJsonBudgeted(payload.pl_ast);
 
-  dom.rqStatusBadge.textContent = payload.rq_ir ? "ok" : payload.pl_ast ? "failed" : "skipped";
-  dom.rqStatusBadge.className = `badge badge-${payload.rq_ir ? "ok" : payload.pl_ast ? "error" : "muted"}`;
+  setStageStatus(
+    dom.rqStatusBadge,
+    payload.rq_ir ? "ok" : payload.pl_ast ? "failed" : "skipped"
+  );
   renderRqGraph(dom.rqGraphView, payload.rq_ir);
   dom.rqJsonView.textContent = formatJsonBudgeted(payload.rq_ir);
 
-  dom.planStatusBadge.textContent = payload.sql_plan ? "ok" : payload.rq_ir ? "failed" : "skipped";
-  dom.planStatusBadge.className = `badge badge-${payload.sql_plan ? "ok" : payload.rq_ir ? "error" : "muted"}`;
+  setStageStatus(
+    dom.planStatusBadge,
+    payload.sql_plan ? "ok" : payload.rq_ir ? "failed" : "skipped"
+  );
   renderSqlPlanCards(dom.planCardsView, payload.sql_plan);
   dom.planJsonView.textContent = formatJsonBudgeted(payload.sql_plan);
 
-  // Lineage View
   renderLineageView(payload.lineage);
 }
 
 function renderCompareResults(payload) {
+  state.lastCompare = payload;
   clearChildren(dom.compareGrid);
   if (!payload || !payload.ok) {
-    const errMsg = payload && payload.error ? payload.error.message : "Failed to compile across dialects.";
+    const errMsg = payload && payload.error ? payload.error.message : msg("compare.failed");
     dom.compareGrid.appendChild(makeEl("div", "empty-state", errMsg));
     return;
   }
 
   for (const item of payload.results || []) {
-    const card = makeEl("div", "compare-card");
-    const head = makeEl("div", "compare-card-head");
+    const block = makeEl("article", "compare-item");
+    const head = makeEl("div", "compare-item-head");
     head.appendChild(makeEl("strong", null, item.dialect));
     if (item.ok) {
-      const info = `${item.cte_count} CTE${item.cte_count === 1 ? "" : "s"}${item.is_recursive ? " · REC" : ""}`;
-      head.appendChild(makeEl("span", "badge badge-ok", info));
+      const key = item.is_recursive
+        ? item.cte_count === 1
+          ? "compare.cteRecMetaSingle"
+          : "compare.cteRecMeta"
+        : item.cte_count === 1
+          ? "compare.cteMetaSingle"
+          : "compare.cteMeta";
+      const meta = makeEl("span", "stage-status", msg(key, { count: item.cte_count }));
+      meta.dataset.tone = "ok";
+      head.appendChild(meta);
     } else {
-      head.appendChild(makeEl("span", "badge badge-error", item.error ? item.error.code : "error"));
+      const errSpan = makeEl(
+        "span",
+        "stage-status",
+        item.error ? item.error.code : "error"
+      );
+      errSpan.dataset.tone = "error";
+      head.appendChild(errSpan);
     }
-    card.appendChild(head);
+    block.appendChild(head);
 
     const pre = makeEl("pre");
     if (item.ok) {
@@ -1208,57 +1485,84 @@ function renderCompareResults(payload) {
         MAX_COMPARE_PREVIEW_CHARS
       );
     } else {
-      pre.textContent = item.error ? item.error.message : "Compilation failed";
+      pre.textContent = item.error ? item.error.message : msg("compare.compileError");
     }
-    card.appendChild(pre);
-    dom.compareGrid.appendChild(card);
+    block.appendChild(pre);
+    dom.compareGrid.appendChild(block);
   }
 }
 
-function renderPresetLibrary() {
+function renderPresetLibrary(selectedPresetId = null) {
   clearChildren(dom.presetSelect);
   clearChildren(dom.presetCards);
 
   for (const preset of state.presets) {
-    const opt = makeEl("option", null, preset.title);
+    const loc = localizePreset(state.lang, preset);
+
+    const opt = makeEl("option", null, loc.title);
     opt.value = preset.id;
     dom.presetSelect.appendChild(opt);
 
-    const card = makeEl("article", "preset-card");
-    const head = makeEl("div", "preset-card-head");
-    head.appendChild(makeEl("h4", null, preset.title));
-    head.appendChild(
+    const item = makeEl("article", "preset-item");
+    item.appendChild(makeEl("h3", "preset-item-title", loc.title));
+
+    const metaText = preset.expect_blocked
+      ? msg("lab.guardrailLabel", { dialect: preset.default_dialect })
+      : preset.default_dialect;
+    item.appendChild(
       makeEl(
-        "span",
-        `badge badge-${preset.expect_blocked ? "warn" : "ok"}`,
-        preset.expect_blocked ? "Guardrail Block" : preset.default_dialect
+        "div",
+        `preset-item-meta${preset.expect_blocked ? " meta-warn" : ""}`,
+        metaText
       )
     );
-    card.appendChild(head);
-    card.appendChild(makeEl("p", null, preset.description));
+    item.appendChild(makeEl("p", "preset-item-desc", loc.description));
 
-    const loadBtn = makeEl("button", "btn btn-secondary", "Load in Editor");
+    const foot = makeEl("div", "preset-item-foot");
+    const loadBtn = makeEl("button", "action-link action-accent", msg("lab.loadPreset"));
     loadBtn.type = "button";
     loadBtn.dataset.presetId = preset.id;
     loadBtn.addEventListener("click", () => {
       loadPresetById(preset.id);
       activateTab("compiler");
     });
-    card.appendChild(loadBtn);
-    dom.presetCards.appendChild(card);
+    foot.appendChild(loadBtn);
+    item.appendChild(foot);
+    dom.presetCards.appendChild(item);
+  }
+
+  if (selectedPresetId && state.presets.some((p) => p.id === selectedPresetId)) {
+    dom.presetSelect.value = selectedPresetId;
   }
 }
 
-function renderBenchmarkResults(payload, totalMs) {
+function renderBenchmarkResults(payload, totalMs, preserveRunning = false) {
+  state.lastBenchmark = payload;
+  state.lastBenchmarkTotalMs = totalMs;
+  if (!preserveRunning) {
+    state.benchRunning = false;
+  }
+
   clearChildren(dom.benchResults);
   const rows = payload && Array.isArray(payload.results) ? payload.results : [];
   const passCount = rows.filter((r) => r.passedExpectation).length;
-  dom.benchSummary.textContent = `${passCount}/${rows.length} matched expected behavior · total ${totalMs.toFixed(1)} ms`;
+  dom.benchSummary.textContent = msg("lab.benchSummary", {
+    passed: passCount,
+    total: rows.length,
+    ms: totalMs.toFixed(1),
+  });
 
   const table = makeEl("table", "data-table");
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
-  for (const h of ["Preset", "Dialect", "Expected", "Outcome", "CTEs", "Latency"]) {
+  for (const h of [
+    msg("lab.thPreset"),
+    msg("lab.thDialect"),
+    msg("lab.thExpected"),
+    msg("lab.thOutcome"),
+    msg("lab.thCtes"),
+    msg("lab.thLatency"),
+  ]) {
     hr.appendChild(makeEl("th", null, h));
   }
   thead.appendChild(hr);
@@ -1266,26 +1570,41 @@ function renderBenchmarkResults(payload, totalMs) {
 
   const tbody = document.createElement("tbody");
   for (const row of rows) {
+    const presetObj = state.presets.find((p) => p.id === row.id);
+    const title = presetObj ? localizePreset(state.lang, presetObj).title : row.title;
+
     const tr = document.createElement("tr");
-    tr.appendChild(makeEl("td", null, row.title));
-    tr.appendChild(makeEl("td", null, row.dialect));
+    tr.appendChild(makeEl("td", null, title));
+    tr.appendChild(makeEl("td", "mono-cell nowrap-cell", row.dialect));
     tr.appendChild(
       makeEl(
         "td",
         null,
-        row.expectBlocked ? `block (${row.expectedErrorCode || "error"})` : "compile ok"
+        row.expectBlocked
+          ? msg("lab.expBlock", { code: row.expectedErrorCode || "error" })
+          : msg("lab.expOk")
       )
     );
     const outTd = document.createElement("td");
     const outText = row.ok
-      ? "Compiled"
-      : `Blocked (${row.errorCode || "error"})`;
+      ? msg("lab.outCompiled")
+      : msg("lab.outBlocked", { code: row.errorCode || "error" });
     outTd.appendChild(
-      makeEl("span", `badge badge-${row.passedExpectation ? "ok" : "error"}`, outText)
+      makeEl(
+        "span",
+        `table-status table-status-${row.passedExpectation ? "ok" : "error"}`,
+        outText
+      )
     );
     tr.appendChild(outTd);
-    tr.appendChild(makeEl("td", null, row.isRecursive ? `${row.cteCount} (REC)` : String(row.cteCount)));
-    tr.appendChild(makeEl("td", null, `${row.durationMs.toFixed(2)} ms`));
+    tr.appendChild(
+      makeEl(
+        "td",
+        "mono-cell nowrap-cell",
+        row.isRecursive ? msg("lab.cteRec", { count: row.cteCount }) : String(row.cteCount)
+      )
+    );
+    tr.appendChild(makeEl("td", "mono-cell nowrap-cell", `${row.durationMs.toFixed(2)} ms`));
     tbody.appendChild(tr);
   }
   table.appendChild(tbody);
@@ -1317,9 +1636,9 @@ function handleWorkerTimeout(timedOutEntry) {
   }
   state.workerTimedOut = true;
   terminateWorker();
-  setStatus("Timed out", "error");
-  dom.timeoutBannerMsg.textContent = `Worker request (${timedOutEntry.kind}) exceeded ${WATCHDOG_TIMEOUT_MS} ms and was terminated. Edit the query or click Run / Restart Worker to recover (no automatic retry loop).`;
-  dom.timeoutBanner.classList.remove("hidden");
+  setStatus("status.timedOut", "error");
+  state.lastBanner = { kind: "timeout", reqKind: timedOutEntry.kind };
+  renderBannerState();
   setControlsEnabled(true);
 }
 
@@ -1329,7 +1648,8 @@ function spawnWorker(initialActionKey, initialFn) {
     state.pendingOnReady.set(initialActionKey || "default", initialFn);
   }
   state.workerTimedOut = false;
-  dom.timeoutBanner.classList.add("hidden");
+  state.lastBanner = null;
+  renderBannerState();
   state.workerGen += 1;
   const gen = state.workerGen;
 
@@ -1338,10 +1658,12 @@ function spawnWorker(initialActionKey, initialFn) {
     worker = new Worker("./worker.js", { type: "module" });
   } catch (err) {
     state.pendingOnReady.clear();
-    setStatus("Worker error", "error");
-    dom.setupBanner.classList.remove("hidden");
-    dom.setupBannerTitle.textContent = "Unable to start Module Web Worker";
-    dom.setupBannerDesc.textContent = `${err && err.message ? err.message : String(err)}. Serve examples/web-studio over HTTP (not file://):`;
+    setStatus("status.workerError", "error");
+    state.lastBanner = {
+      kind: "worker_start",
+      detail: err && err.message ? err.message : String(err),
+    };
+    renderBannerState();
     return;
   }
 
@@ -1357,10 +1679,12 @@ function spawnWorker(initialActionKey, initialFn) {
       return;
     }
     terminateWorker();
-    setStatus("Worker error", "error");
-    dom.setupBanner.classList.remove("hidden");
-    dom.setupBannerTitle.textContent = "Web Worker failed to load";
-    dom.setupBannerDesc.textContent = `${event.message || "Module worker load error"}. Ensure the studio bundle is built and served over HTTP:`;
+    setStatus("status.workerError", "error");
+    state.lastBanner = {
+      kind: "worker_load",
+      detail: event.message || "Module worker load error",
+    };
+    renderBannerState();
   });
 
   sendWorkerRequest({ kind: "init" }, gen);
@@ -1396,45 +1720,51 @@ function sendWorkerRequest(message, explicitGen) {
   return reqId;
 }
 
-function handleWorkerMessage(msg, gen) {
-  if (!msg || typeof msg !== "object") {
+function handleWorkerMessage(msgData, gen) {
+  if (!msgData || typeof msgData !== "object") {
     return;
   }
-  const pending = state.pending.get(msg.reqId);
+  const pending = state.pending.get(msgData.reqId);
   if (pending) {
     clearTimeout(pending.timer);
-    state.pending.delete(msg.reqId);
+    state.pending.delete(msgData.reqId);
   }
   if (gen !== state.workerGen) {
     return;
   }
 
-  if (msg.initError) {
+  if (msgData.initError) {
     terminateWorker();
-    setStatus("Bundle missing", "error");
-    dom.setupBanner.classList.remove("hidden");
-    dom.setupBannerTitle.textContent = "MoonPRQL Studio ES module not found";
-    dom.setupBannerDesc.textContent =
-      msg.error && msg.error.message ? msg.error.message : "Build the JS ES module first:";
+    setStatus("status.bundleMissing", "error");
+    state.lastBanner = {
+      kind: "bundle_missing",
+      detail: msgData.error && msgData.error.message ? msgData.error.message : "",
+    };
+    renderBannerState();
     setControlsEnabled(false);
     return;
   }
 
-  if (msg.kind === "init") {
-    if (!msg.ok || !msg.payload) {
+  if (msgData.kind === "init") {
+    if (!msgData.ok || !msgData.payload) {
       terminateWorker();
-      setStatus("Init failed", "error");
+      setStatus("status.initFailed", "error");
       return;
     }
     state.workerReady = true;
-    dom.setupBanner.classList.add("hidden");
-    dom.versionBadge.textContent = `v${msg.payload.version || "0.1.0"}`;
+    state.lastBanner = null;
+    renderBannerState();
+    dom.versionBadge.textContent = `v${msgData.payload.version || "0.1.0"}`;
     setControlsEnabled(true);
-    setStatus("Ready", "ok");
-    if (state.presets.length === 0 && Array.isArray(msg.payload.presets)) {
-      state.presets = msg.payload.presets;
+    setStatus("status.ready", "ok");
+    if (state.presets.length === 0 && Array.isArray(msgData.payload.presets)) {
+      state.presets = msgData.payload.presets;
       renderPresetLibrary();
-      if (state.presets.length > 0 && dom.editor.value.length === 0 && state.pendingOnReady.size === 0) {
+      if (
+        state.presets.length > 0 &&
+        dom.editor.value.length === 0 &&
+        state.pendingOnReady.size === 0
+      ) {
         loadPresetById(state.presets[0].id);
         return;
       }
@@ -1449,15 +1779,14 @@ function handleWorkerMessage(msg, gen) {
 
   const currentOpts = getCurrentOptions();
 
-  if (msg.kind === "format") {
-    // Discard stale format replies if the user edited the document after requesting Format
+  if (msgData.kind === "format") {
     if (
-      msg.reqId !== state.latestReqByKind.format ||
-      msg.docVersion !== state.docVersion
+      msgData.reqId !== state.latestReqByKind.format ||
+      msgData.docVersion !== state.docVersion
     ) {
       return;
     }
-    const payload = msg.payload;
+    const payload = msgData.payload;
     if (payload && payload.ok && typeof payload.formatted === "string") {
       if (payload.formatted !== dom.editor.value) {
         dom.editor.value = payload.formatted;
@@ -1467,43 +1796,48 @@ function handleWorkerMessage(msg, gen) {
       }
       requestAnalyze();
     } else if (payload && payload.error) {
-      setStatus("Format error", "error");
-      renderDiagnostic(payload.error, msg.docVersion);
+      setStatus("status.formatError", "error");
+      renderDiagnostic(payload.error, msgData.docVersion);
     }
     return;
   }
 
-  if (msg.kind === "analyze") {
+  if (msgData.kind === "analyze") {
     if (
-      msg.reqId !== state.latestReqByKind.analyze ||
-      msg.docVersion !== state.docVersion ||
-      msg.optionsHash !== currentOpts.optionsHash
+      msgData.reqId !== state.latestReqByKind.analyze ||
+      msgData.docVersion !== state.docVersion ||
+      msgData.optionsHash !== currentOpts.optionsHash
     ) {
       return;
     }
-    if (msg.payload) {
-      renderAnalyzeResult(msg.payload, msg.durationMs || 0, msg.docVersion, msg.optionsHash);
+    if (msgData.payload) {
+      renderAnalyzeResult(
+        msgData.payload,
+        msgData.durationMs || 0,
+        msgData.docVersion,
+        msgData.optionsHash
+      );
     }
     return;
   }
 
-  if (msg.kind === "compile_all") {
+  if (msgData.kind === "compile_all") {
     if (
-      msg.reqId !== state.latestReqByKind.compile_all ||
-      msg.docVersion !== state.docVersion ||
-      msg.optionsHash !== currentOpts.optionsHash
+      msgData.reqId !== state.latestReqByKind.compile_all ||
+      msgData.docVersion !== state.docVersion ||
+      msgData.optionsHash !== currentOpts.optionsHash
     ) {
       return;
     }
-    renderCompareResults(msg.payload);
+    renderCompareResults(msgData.payload);
     return;
   }
 
-  if (msg.kind === "benchmark") {
-    if (msg.reqId !== state.latestReqByKind.benchmark) {
+  if (msgData.kind === "benchmark") {
+    if (msgData.reqId !== state.latestReqByKind.benchmark) {
       return;
     }
-    renderBenchmarkResults(msg.payload, msg.durationMs || 0);
+    renderBenchmarkResults(msgData.payload, msgData.durationMs || 0);
   }
 }
 
@@ -1520,7 +1854,7 @@ function ensureWorkerAndRun(actionKey, fn) {
 }
 
 function requestAnalyze() {
-  setStatus("Compiling…", "warn");
+  setStatus("status.compiling", "warn");
   ensureWorkerAndRun("analyze", () => {
     const opts = getCurrentOptions();
     sendWorkerRequest({
@@ -1555,7 +1889,7 @@ function requestCompareAll() {
 }
 
 function requestFormat() {
-  setStatus("Formatting…", "warn");
+  setStatus("status.formatting", "warn");
   ensureWorkerAndRun("format", () => {
     const opts = getCurrentOptions();
     sendWorkerRequest({
@@ -1567,7 +1901,8 @@ function requestFormat() {
 }
 
 function requestBenchmark() {
-  dom.benchSummary.textContent = "Running all 6 presets in Web Worker…";
+  state.benchRunning = true;
+  dom.benchSummary.textContent = msg("lab.benchRunning");
   ensureWorkerAndRun("benchmark", () => {
     const opts = getCurrentOptions();
     sendWorkerRequest({
@@ -1617,16 +1952,34 @@ function activateTab(tabId) {
   }
 }
 
-function wireJsonToggle(btn, primaryView, jsonView) {
-  btn.addEventListener("click", () => {
-    const showingJson = !jsonView.classList.contains("hidden");
-    jsonView.classList.toggle("hidden", showingJson);
-    primaryView.classList.toggle("hidden", !showingJson);
-    btn.textContent = showingJson ? "Raw JSON" : "Visual View";
-  });
+function wireSegmentedMode(groupEl, primaryViews, jsonView) {
+  const buttons = Array.from(groupEl.querySelectorAll(".seg-option"));
+  const setMode = (mode) => {
+    const showJson = mode === "json";
+    jsonView.classList.toggle("hidden", !showJson);
+    for (const view of primaryViews) {
+      view.classList.toggle("hidden", showJson);
+    }
+    for (const btn of buttons) {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    }
+  };
+  for (const btn of buttons) {
+    btn.addEventListener("click", () => setMode(btn.dataset.mode));
+  }
 }
 
 // ---------- Event Wiring ----------
+
+for (const btn of dom.langSwitcher.querySelectorAll(".seg-option")) {
+  btn.addEventListener("click", () => {
+    if (btn.dataset.lang && btn.dataset.lang !== state.lang) {
+      applyLanguage(btn.dataset.lang);
+    }
+  });
+}
 
 dom.editor.addEventListener("input", () => {
   state.docVersion += 1;
@@ -1689,12 +2042,9 @@ dom.importFileInput.addEventListener("change", async () => {
   const myImportSeq = ++state.importSeq;
   const startDocVersion = state.docVersion;
   const raw = await file.text();
-  // Discard late file import if the user edited the editor or started another import meanwhile.
   if (myImportSeq !== state.importSeq || state.docVersion !== startDocVersion) {
     return;
   }
-  // Strip at most one leading UTF-8 BOM at editor import time so textarea.value
-  // and Worker spans stay 100% aligned.
   dom.editor.value = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   state.docVersion += 1;
   state.selectedLineageNodeId = null;
@@ -1706,6 +2056,7 @@ dom.importFileInput.addEventListener("change", async () => {
 dom.compareDialectsBtn.addEventListener("click", () => {
   state.compareOpen = !state.compareOpen;
   dom.compareDrawer.classList.toggle("hidden", !state.compareOpen);
+  updateCompareToggleLabel();
   if (state.compareOpen) {
     requestCompareAll();
   }
@@ -1714,6 +2065,7 @@ dom.compareDialectsBtn.addEventListener("click", () => {
 dom.closeCompareBtn.addEventListener("click", () => {
   state.compareOpen = false;
   dom.compareDrawer.classList.add("hidden");
+  updateCompareToggleLabel();
 });
 
 dom.copySqlBtn.addEventListener("click", async () => {
@@ -1736,10 +2088,13 @@ dom.copySqlBtn.addEventListener("click", async () => {
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       await navigator.clipboard.writeText(fullSql);
-      const prev = dom.copySqlBtn.textContent;
-      dom.copySqlBtn.textContent = "Copied!";
-      setTimeout(() => {
-        dom.copySqlBtn.textContent = prev;
+      if (state.copyResetTimer !== null) {
+        clearTimeout(state.copyResetTimer);
+      }
+      dom.copySqlBtn.textContent = msg("sql.copied");
+      state.copyResetTimer = setTimeout(() => {
+        state.copyResetTimer = null;
+        dom.copySqlBtn.textContent = msg("sql.copyBtn");
       }, 1200);
     }
   } catch {
@@ -1753,16 +2108,14 @@ for (const btn of dom.tabBtns) {
   btn.addEventListener("click", () => activateTab(btn.dataset.tab));
 }
 
-wireJsonToggle(dom.plJsonToggle, dom.plTreeView, dom.plJsonView);
-wireJsonToggle(dom.rqJsonToggle, dom.rqGraphView, dom.rqJsonView);
-wireJsonToggle(dom.planJsonToggle, dom.planCardsView, dom.planJsonView);
-dom.lineageJsonToggle.addEventListener("click", () => {
-  const showingJson = !dom.lineageJsonView.classList.contains("hidden");
-  dom.lineageJsonView.classList.toggle("hidden", showingJson);
-  dom.lineageSvgHost.classList.toggle("hidden", !showingJson);
-  dom.lineageDetailTable.classList.toggle("hidden", !showingJson);
-  dom.lineageJsonToggle.textContent = showingJson ? "Raw JSON" : "Visual View";
-});
+wireSegmentedMode(dom.plJsonToggle, [dom.plTreeView], dom.plJsonView);
+wireSegmentedMode(dom.rqJsonToggle, [dom.rqGraphView], dom.rqJsonView);
+wireSegmentedMode(dom.planJsonToggle, [dom.planCardsView], dom.planJsonView);
+wireSegmentedMode(
+  dom.lineageJsonToggle,
+  [dom.lineageSvgHost, dom.lineageDetailTable],
+  dom.lineageJsonView
+);
 
-updateEditorChrome();
+applyLanguage(state.lang);
 spawnWorker();

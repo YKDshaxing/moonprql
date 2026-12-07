@@ -1,32 +1,131 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="zh-CN">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>MoonPRQL Web Studio — Zero-Backend PRQL → SQL Compiler</title>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MoonPRQL 网页工作台 · 离线 PRQL 到 SQL 编译器</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">M</span>
-        <div>
-          <h1 class="brand-title">MoonPRQL Web Studio</h1>
-          <p class="brand-sub">Pure MoonBit PRQL 0.13 → 7 SQL Dialects · Offline Web Worker</p>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+            <path
+              d="M15.8 4.4A8.2 8.2 0 1 0 19.6 15.8A6.6 6.6 0 0 1 15.8 4.4Z"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M12.5 9.2H19.5M16.8 6.8L19.5 9.2L16.8 11.6"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1 class="brand-title">MoonPRQL</h1>
+          <span class="brand-sub" data-i18n="brand.subtitle">PRQL 编译器工作台</span>
+          <span class="meta-sep brand-sep" aria-hidden="true">·</span>
+          <span id="version-badge" class="brand-version">v0.1.0</span>
         </div>
-        <span id="version-badge" class="badge badge-muted">v0.1.0</span>
       </div>
 
-      <div class="toolbar">
-        <label class="field-inline">
-          <span>Preset</span>
-          <select id="preset-select" aria-label="Select query preset"></select>
+      <nav class="view-tabs" role="tablist" aria-label="工作台视图" data-i18n-aria="nav.aria">
+        <button
+          class="tab-btn active"
+          role="tab"
+          aria-selected="true"
+          data-tab="compiler"
+          type="button"
+          data-i18n="tab.compiler"
+        >
+          实时编译
+        </button>
+        <button
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="xray"
+          type="button"
+          data-i18n="tab.xray"
+        >
+          编译透视
+        </button>
+        <button
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="lineage"
+          type="button"
+          data-i18n="tab.lineage"
+        >
+          列级血缘
+        </button>
+        <button
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="lab"
+          type="button"
+          data-i18n="tab.lab"
+        >
+          预设与压测
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div
+          id="lang-switcher"
+          class="segmented-control"
+          role="radiogroup"
+          aria-label="界面语言"
+          data-i18n-aria="nav.langAria"
+        >
+          <button
+            class="seg-option active"
+            type="button"
+            role="radio"
+            aria-checked="true"
+            data-lang="zh"
+          >
+            中文
+          </button>
+          <button
+            class="seg-option"
+            type="button"
+            role="radio"
+            aria-checked="false"
+            data-lang="en"
+          >
+            EN
+          </button>
+        </div>
+        <button
+          id="run-btn"
+          class="btn btn-primary"
+          type="button"
+          data-i18n="toolbar.run"
+        >
+          编译运行
+        </button>
+      </div>
+    </header>
+
+    <section class="command-bar" aria-label="编译选项" data-i18n-aria="toolbar.aria">
+      <div class="command-controls">
+        <label class="control-group">
+          <span class="control-label" data-i18n="toolbar.preset">示例</span>
+          <select id="preset-select" class="select-input"></select>
         </label>
 
-        <label class="field-inline">
-          <span>Dialect</span>
-          <select id="dialect-select" aria-label="Select SQL dialect">
-            <option value="">Auto (header / generic)</option>
+        <label class="control-group">
+          <span class="control-label" data-i18n="toolbar.dialect">目标方言</span>
+          <select id="dialect-select" class="select-input">
+            <option value="" data-i18n="toolbar.dialectAuto">自动（跟随查询声明）</option>
             <option value="sql.generic">sql.generic</option>
             <option value="sql.sqlite">sql.sqlite</option>
             <option value="sql.postgres">sql.postgres</option>
@@ -37,57 +136,93 @@
           </select>
         </label>
 
-        <label class="toggle-inline">
-          <input id="compact-toggle" type="checkbox" />
-          <span>Compact</span>
-        </label>
+        <div class="switch-group">
+          <label class="switch-control">
+            <input id="compact-toggle" type="checkbox" />
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-label" data-i18n="toolbar.compact">紧凑 SQL</span>
+          </label>
+          <label class="switch-control">
+            <input id="signature-toggle" type="checkbox" />
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-label" data-i18n="toolbar.signature">签名注释</span>
+          </label>
+        </div>
 
-        <label class="toggle-inline">
-          <input id="signature-toggle" type="checkbox" />
-          <span>Signature</span>
-        </label>
-
-        <button id="format-btn" class="btn btn-secondary" type="button" disabled>Format PRQL</button>
-        <button id="run-btn" class="btn btn-primary" type="button" disabled>Run</button>
-
-        <label class="btn btn-secondary file-btn" title="Import local .prql file (strips at most one leading UTF-8 BOM)">
-          Import
-          <input id="import-file-input" type="file" accept=".prql,.txt" hidden />
-        </label>
-
-        <span id="status-pill" class="badge badge-warn">Initializing…</span>
-        <span id="latency-pill" class="badge badge-muted">-- ms</span>
+        <div class="inline-actions">
+          <button
+            id="format-btn"
+            class="action-link"
+            type="button"
+            data-i18n="toolbar.format"
+          >
+            格式化
+          </button>
+          <label class="action-link file-label">
+            <span data-i18n="toolbar.import">导入 .prql</span>
+            <input id="import-file-input" type="file" accept=".prql,.txt,text/plain" />
+          </label>
+        </div>
       </div>
-    </header>
 
-    <div id="setup-banner" class="banner banner-info" role="status">
+      <div class="status-readout" role="status" aria-live="polite">
+        <span
+          id="status-pill"
+          class="status-text"
+          data-tone="muted"
+          data-i18n="status.initializing"
+        >
+          正在初始化
+        </span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span id="latency-pill" class="latency-text">0.0 ms</span>
+      </div>
+    </section>
+
+    <section id="setup-banner" class="banner banner-warn hidden" role="alert">
       <div class="banner-body">
-        <strong id="setup-banner-title">Loading MoonPRQL offline Web Worker…</strong>
-        <p id="setup-banner-desc">
-          If you opened this page directly via <code>file://</code> or have not built the JS ES module yet, run:
+        <strong id="setup-banner-title" data-i18n="banner.setupTitle">
+          尚未找到 MoonPRQL Studio 运行包
+        </strong>
+        <p id="setup-banner-desc" data-i18n="banner.setupDesc">
+          请先在本地生成浏览器 ES 模块，再通过 HTTP 服务打开工作台：
         </p>
         <pre class="banner-cmd">python scripts/build_web_studio.py
 python -m http.server -d examples/web-studio 8080</pre>
       </div>
-    </div>
+    </section>
 
-    <div id="timeout-banner" class="banner banner-error hidden" role="alert">
+    <section id="timeout-banner" class="banner banner-error hidden" role="alert">
       <div class="banner-body">
-        <strong>Worker request timed out and was terminated.</strong>
-        <span id="timeout-banner-msg">Edit the query, tighten CompileLimits, or click Run to start a fresh Worker.</span>
+        <strong data-i18n="banner.timeoutTitle">编译任务已超时中止</strong>
+        <p id="timeout-banner-msg"></p>
       </div>
-      <button id="restart-worker-btn" class="btn btn-secondary" type="button">Restart Worker</button>
-    </div>
+      <button
+        id="restart-worker-btn"
+        class="action-link action-danger"
+        type="button"
+        data-i18n="banner.restartWorker"
+      >
+        重启 Worker
+      </button>
+    </section>
 
     <main class="workspace">
-      <section class="editor-pane" aria-label="PRQL Source Editor">
-        <div class="pane-header">
-          <div class="pane-title-group">
-            <h2>PRQL Source</h2>
-            <span id="editor-meta" class="meta-text">0 lines · 0 B</span>
+      <section class="editor-pane">
+        <div class="pane-head">
+          <div class="pane-head-left">
+            <h2 class="pane-title" data-i18n="editor.heading">PRQL 0.13 源码</h2>
+            <span id="editor-meta" class="meta-text">1 行 · 0 字节 · v0</span>
           </div>
-          <div class="pane-actions">
-            <button id="clear-btn" class="btn btn-ghost" type="button">Clear</button>
+          <div class="pane-head-right">
+            <button
+              id="clear-btn"
+              class="action-link"
+              type="button"
+              data-i18n="editor.clear"
+            >
+              清空
+            </button>
           </div>
         </div>
 
@@ -97,181 +232,348 @@ python -m http.server -d examples/web-studio 8080</pre>
             id="prql-editor"
             class="code-editor"
             spellcheck="false"
-            autocomplete="off"
             autocapitalize="off"
-            aria-label="PRQL source code"
+            autocomplete="off"
+            autocorrect="off"
+            aria-label="PRQL 源码编辑器"
+            data-i18n-aria="editor.aria"
+            data-i18n-placeholder="editor.placeholder"
+            placeholder="输入 PRQL 0.13 查询语句，例如：from orders | filter status != &quot;cancelled&quot;"
           ></textarea>
         </div>
 
-        <div id="diag-panel" class="diag-panel hidden" role="alert">
+        <section id="diag-panel" class="diag-panel hidden" aria-live="polite">
           <div class="diag-header">
-            <span id="diag-code" class="badge badge-error">error</span>
-            <span id="diag-loc" class="meta-text"></span>
-            <button id="diag-jump-btn" class="btn btn-ghost hidden" type="button">Jump to Span</button>
+            <div class="diag-header-left">
+              <strong id="diag-code" class="diag-code">error</strong>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span id="diag-loc" class="meta-text"></span>
+            </div>
+            <button
+              id="diag-jump-btn"
+              class="action-link action-accent hidden"
+              type="button"
+              data-i18n="diag.jump"
+            >
+              定位到源码
+            </button>
           </div>
           <p id="diag-message" class="diag-message"></p>
           <p id="diag-hint" class="diag-hint hidden"></p>
           <pre id="diag-rendered" class="diag-rendered hidden"></pre>
-        </div>
+        </section>
       </section>
 
-      <section class="output-pane" aria-label="Compiler Output Views">
-        <nav class="tab-bar" role="tablist" aria-label="Studio Views">
-          <button class="tab-btn active" role="tab" aria-selected="true" data-tab="compiler" type="button">
-            Live Compiler
-          </button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-tab="xray" type="button">
-            Pipeline X-Ray
-          </button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-tab="lineage" type="button">
-            Column Lineage Graph
-          </button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-tab="lab" type="button">
-            Adversarial &amp; Benchmark Lab
-          </button>
-        </nav>
-
-        <!-- View 1: Live Compiler -->
-        <div id="tab-compiler" class="tab-panel active" role="tabpanel">
-          <div class="subbar">
-            <div class="subbar-left">
-              <span id="resolved-dialect-badge" class="badge badge-accent">sql.generic</span>
-              <span id="cte-count-badge" class="badge badge-muted">0 CTEs</span>
-              <span id="recursive-badge" class="badge badge-info hidden">WITH RECURSIVE</span>
+      <section class="output-pane">
+        <section id="tab-compiler" class="tab-panel active" role="tabpanel">
+          <div class="pane-head">
+            <div class="pane-head-left">
+              <h2 class="pane-title" data-i18n="sql.heading">生成 SQL</h2>
+              <span id="resolved-dialect-badge" class="meta-mono">sql.generic</span>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span id="cte-count-badge" class="meta-text">0 个 CTE</span>
+              <span id="recursive-sep" class="meta-sep hidden" aria-hidden="true">·</span>
+              <span
+                id="recursive-badge"
+                class="meta-accent hidden"
+                data-i18n="sql.recursive"
+              >
+                WITH RECURSIVE
+              </span>
             </div>
-            <div class="subbar-right">
-              <button id="compare-dialects-btn" class="btn btn-secondary" type="button" disabled>
-                Compare All 7 Dialects
+            <div class="pane-head-right">
+              <button
+                id="compare-dialects-btn"
+                class="action-link"
+                type="button"
+                aria-expanded="false"
+                data-i18n="sql.compareBtn"
+              >
+                7 方言对照
               </button>
-              <button id="copy-sql-btn" class="btn btn-secondary" type="button" disabled>
-                Copy Full SQL
+              <button
+                id="copy-sql-btn"
+                class="action-link action-accent"
+                type="button"
+                disabled
+                data-i18n="sql.copyBtn"
+              >
+                复制完整 SQL
               </button>
             </div>
           </div>
 
-          <div id="sql-output-container" class="code-view">
-            <pre id="sql-output" class="sql-pre"></pre>
-          </div>
+          <pre id="sql-output" class="code-output" tabindex="0"></pre>
 
-          <section id="compare-drawer" class="compare-drawer hidden" aria-label="All 7 SQL Dialects Comparison">
-            <div class="pane-header">
-              <h3>All 7 SQL Dialects Comparison</h3>
-              <button id="close-compare-btn" class="btn btn-ghost" type="button">Close</button>
+          <section id="compare-drawer" class="compare-drawer hidden">
+            <div class="section-bar">
+              <h3 class="section-title" data-i18n="compare.heading">7 种 SQL 方言并排对照</h3>
+              <button
+                id="close-compare-btn"
+                class="action-link"
+                type="button"
+                data-i18n="compare.close"
+              >
+                关闭
+              </button>
             </div>
             <div id="compare-grid" class="compare-grid"></div>
           </section>
-        </div>
+        </section>
 
-        <!-- View 2: Pipeline X-Ray -->
-        <div id="tab-xray" class="tab-panel" role="tabpanel">
+        <section id="tab-xray" class="tab-panel" role="tabpanel">
           <div class="xray-grid">
-            <article class="xray-card">
-              <div class="xray-card-header">
-                <h3>1. PL AST</h3>
-                <div class="xray-controls">
-                  <span id="pl-status-badge" class="badge badge-muted">waiting</span>
-                  <button id="pl-json-toggle" class="btn btn-ghost" type="button">Raw JSON</button>
+            <article class="stage-section">
+              <div class="pane-head">
+                <div class="pane-head-left">
+                  <h2 class="pane-title" data-i18n="xray.plHeading">PL 抽象语法树</h2>
+                  <span id="pl-status-badge" class="stage-status" data-tone="muted">已跳过</span>
+                </div>
+                <div
+                  id="pl-json-toggle"
+                  class="segmented-control segmented-compact"
+                  role="radiogroup"
+                  aria-label="切换视图模式"
+                  data-i18n-aria="mode.aria"
+                >
+                  <button
+                    class="seg-option active"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-mode="visual"
+                    data-i18n="mode.visual"
+                  >
+                    可视化
+                  </button>
+                  <button
+                    class="seg-option"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-mode="json"
+                    data-i18n="mode.json"
+                  >
+                    原始 JSON
+                  </button>
                 </div>
               </div>
-              <div id="pl-tree-view" class="tree-view"></div>
-              <pre id="pl-json-view" class="json-pre hidden"></pre>
+              <div id="pl-tree-view" class="stage-body tree-host"></div>
+              <pre id="pl-json-view" class="stage-body json-pre hidden"></pre>
             </article>
 
-            <article class="xray-card">
-              <div class="xray-card-header">
-                <h3>2. RQ Relational Graph</h3>
-                <div class="xray-controls">
-                  <span id="rq-status-badge" class="badge badge-muted">waiting</span>
-                  <button id="rq-json-toggle" class="btn btn-ghost" type="button">Raw JSON</button>
+            <article class="stage-section">
+              <div class="pane-head">
+                <div class="pane-head-left">
+                  <h2 class="pane-title" data-i18n="xray.rqHeading">RQ 关系代数图</h2>
+                  <span id="rq-status-badge" class="stage-status" data-tone="muted">已跳过</span>
+                </div>
+                <div
+                  id="rq-json-toggle"
+                  class="segmented-control segmented-compact"
+                  role="radiogroup"
+                  aria-label="切换视图模式"
+                  data-i18n-aria="mode.aria"
+                >
+                  <button
+                    class="seg-option active"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-mode="visual"
+                    data-i18n="mode.visual"
+                  >
+                    可视化
+                  </button>
+                  <button
+                    class="seg-option"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-mode="json"
+                    data-i18n="mode.json"
+                  >
+                    原始 JSON
+                  </button>
                 </div>
               </div>
-              <div id="rq-graph-view" class="rq-view"></div>
-              <pre id="rq-json-view" class="json-pre hidden"></pre>
+              <div id="rq-graph-view" class="stage-body svg-host"></div>
+              <pre id="rq-json-view" class="stage-body json-pre hidden"></pre>
             </article>
 
-            <article class="xray-card xray-card-wide">
-              <div class="xray-card-header">
-                <h3>3. CTE Anchor Split Plan</h3>
-                <div class="xray-controls">
-                  <span id="plan-status-badge" class="badge badge-muted">waiting</span>
-                  <button id="plan-json-toggle" class="btn btn-ghost" type="button">Raw JSON</button>
+            <article class="stage-section">
+              <div class="pane-head">
+                <div class="pane-head-left">
+                  <h2 class="pane-title" data-i18n="xray.planHeading">CTE 锚点拆分计划</h2>
+                  <span id="plan-status-badge" class="stage-status" data-tone="muted">已跳过</span>
+                </div>
+                <div
+                  id="plan-json-toggle"
+                  class="segmented-control segmented-compact"
+                  role="radiogroup"
+                  aria-label="切换视图模式"
+                  data-i18n-aria="mode.aria"
+                >
+                  <button
+                    class="seg-option active"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-mode="visual"
+                    data-i18n="mode.visual"
+                  >
+                    可视化
+                  </button>
+                  <button
+                    class="seg-option"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-mode="json"
+                    data-i18n="mode.json"
+                  >
+                    原始 JSON
+                  </button>
                 </div>
               </div>
-              <div id="plan-cards-view" class="plan-view"></div>
-              <pre id="plan-json-view" class="json-pre hidden"></pre>
+              <div id="plan-cards-view" class="stage-body plan-host"></div>
+              <pre id="plan-json-view" class="stage-body json-pre hidden"></pre>
             </article>
           </div>
-        </div>
+        </section>
 
-        <!-- View 3: Column Lineage Graph -->
-        <div id="tab-lineage" class="tab-panel" role="tabpanel">
+        <section id="tab-lineage" class="tab-panel" role="tabpanel">
           <div class="lineage-layout">
             <aside class="lineage-sidebar">
-              <h3>Output Columns</h3>
-              <div id="lineage-col-list" class="col-list"></div>
-
-              <div class="lineage-meta-box">
-                <h4>Query Predicates &amp; Params</h4>
-                <div id="lineage-predicates" class="meta-list"></div>
+              <div class="lineage-side-block">
+                <h2 class="pane-title" data-i18n="lineage.outputsHeading">输出列清单</h2>
+                <div id="lineage-col-list" class="col-list"></div>
+              </div>
+              <div class="lineage-side-block lineage-pred-block">
+                <h3 class="section-title" data-i18n="lineage.predicatesHeading">
+                  查询级谓词来源与参数
+                </h3>
+                <div id="lineage-predicates" class="predicate-list"></div>
               </div>
             </aside>
 
             <div class="lineage-main">
-              <div class="subbar">
-                <div class="subbar-left">
-                  <strong id="lineage-selected-title">Select an output column</strong>
-                  <span id="lineage-selected-tags" class="tag-row"></span>
+              <div class="pane-head">
+                <div class="pane-head-left lineage-head-stack">
+                  <h2
+                    id="lineage-selected-title"
+                    class="pane-title"
+                    data-i18n="lineage.noneSelected"
+                  >
+                    未选中输出列
+                  </h2>
+                  <div id="lineage-selected-tags" class="meta-text"></div>
                 </div>
-                <button id="lineage-json-toggle" class="btn btn-ghost" type="button">Raw JSON</button>
+                <div
+                  id="lineage-json-toggle"
+                  class="segmented-control segmented-compact"
+                  role="radiogroup"
+                  aria-label="切换视图模式"
+                  data-i18n-aria="mode.aria"
+                >
+                  <button
+                    class="seg-option active"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-mode="visual"
+                    data-i18n="mode.visual"
+                  >
+                    可视化
+                  </button>
+                  <button
+                    class="seg-option"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-mode="json"
+                    data-i18n="mode.json"
+                  >
+                    原始 JSON
+                  </button>
+                </div>
               </div>
-              <div id="lineage-svg-host" class="svg-host"></div>
-              <div id="lineage-detail-table" class="detail-table"></div>
-              <pre id="lineage-json-view" class="json-pre hidden"></pre>
+              <div id="lineage-svg-host" class="svg-host lineage-svg-host"></div>
+              <div id="lineage-detail-table" class="lineage-detail-table"></div>
+              <pre id="lineage-json-view" class="json-pre lineage-json hidden"></pre>
             </div>
           </div>
-        </div>
+        </section>
 
-        <!-- View 4: Adversarial & Benchmark Lab -->
-        <div id="tab-lab" class="tab-panel" role="tabpanel">
-          <section class="lab-section">
-            <div class="pane-header">
-              <h3>CompileLimits Guardrails</h3>
-              <button id="reset-limits-btn" class="btn btn-ghost" type="button">Reset Defaults</button>
-            </div>
-            <div class="limits-grid">
-              <label class="limit-field">
-                <span>max_source_bytes (0 = default)</span>
-                <input id="limit-source-bytes" type="number" min="0" max="2097152" step="1024" value="0" />
-              </label>
-              <label class="limit-field">
-                <span>max_expansion_steps (0 = default)</span>
-                <input id="limit-expansion-steps" type="number" min="0" max="100000" step="100" value="0" />
-              </label>
-              <label class="limit-field">
-                <span>max_cte_count (0 = default)</span>
-                <input id="limit-cte-count" type="number" min="0" max="256" step="1" value="0" />
-              </label>
-            </div>
-          </section>
+        <section id="tab-lab" class="tab-panel" role="tabpanel">
+          <div class="lab-layout">
+            <section class="lab-band">
+              <div class="section-bar">
+                <h2 class="pane-title" data-i18n="lab.limitsHeading">
+                  编译安全护栏（CompileLimits）
+                </h2>
+                <button
+                  id="reset-limits-btn"
+                  class="action-link"
+                  type="button"
+                  data-i18n="lab.resetLimits"
+                >
+                  恢复默认
+                </button>
+              </div>
+              <div class="limits-grid">
+                <label class="field-group">
+                  <span class="field-label" data-i18n="lab.limitSourceBytes">
+                    最大源码字节数（0 = 默认 256 KiB）
+                  </span>
+                  <input id="limit-source-bytes" class="num-input" type="number" min="0" value="0" />
+                </label>
+                <label class="field-group">
+                  <span class="field-label" data-i18n="lab.limitExpansionSteps">
+                    最大宏展开步数（0 = 默认 4096）
+                  </span>
+                  <input
+                    id="limit-expansion-steps"
+                    class="num-input"
+                    type="number"
+                    min="0"
+                    value="0"
+                  />
+                </label>
+                <label class="field-group">
+                  <span class="field-label" data-i18n="lab.limitCteCount">
+                    最大 CTE 数量（0 = 默认 64）
+                  </span>
+                  <input id="limit-cte-count" class="num-input" type="number" min="0" value="0" />
+                </label>
+              </div>
 
-          <section class="lab-section">
-            <div class="pane-header">
-              <h3>6 Adversarial &amp; Analytics Presets</h3>
-              <button id="run-bench-btn" class="btn btn-primary" type="button" disabled>
-                Run All 6 Presets Benchmark
-              </button>
-            </div>
-            <div id="preset-cards" class="preset-cards"></div>
-          </section>
+              <div class="bench-bar">
+                <button
+                  id="run-bench-btn"
+                  class="btn btn-primary"
+                  type="button"
+                  data-i18n="lab.runBench"
+                >
+                  运行全部 6 项压测
+                </button>
+                <span id="bench-summary" class="meta-text" data-i18n="lab.benchIdle">
+                  在隔离的浏览器 Web Worker 中运行全部 6 个标准预设，校验编译与安全拦截行为。
+                </span>
+              </div>
+              <div id="bench-results" class="bench-results"></div>
+            </section>
 
-          <section class="lab-section">
-            <div class="pane-header">
-              <h3>Worker Benchmark Results</h3>
-              <span id="bench-summary" class="meta-text">Click "Run All 6 Presets Benchmark" to measure</span>
-            </div>
-            <div id="bench-results" class="bench-results"></div>
-          </section>
-        </div>
+            <section class="lab-band">
+              <div class="section-bar">
+                <h2 class="pane-title" data-i18n="lab.presetsHeading">
+                  典型场景与安全测试预设
+                </h2>
+              </div>
+              <div id="preset-cards" class="preset-grid"></div>
+            </section>
+          </div>
+        </section>
       </section>
     </main>
 

@@ -47,6 +47,7 @@ jobs:
             examples/web-studio/index.html \
             examples/web-studio/styles.css \
             examples/web-studio/app.js \
+            examples/web-studio/i18n.js \
             examples/web-studio/worker.js \
             examples/web-studio/worker_core.js \
             examples/web-studio/graph_utils.js \
