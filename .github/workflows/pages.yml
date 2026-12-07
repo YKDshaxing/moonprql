@@ -1,0 +1,75 @@
+name: Deploy Web Studio (GitHub Pages)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "cmd/studio/**"
+      - "examples/web-studio/**"
+      - "scripts/build_web_studio.py"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build & verify Web Studio
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
+
+      - name: Show MoonBit & Node.js versions
+        run: |
+          moon version --all
+          node -v
+
+      - name: Build and verify Web Studio
+        run: python3 scripts/test_web_studio.py
+
+      - name: Stage static site bundle
+        run: |
+          rm -rf /tmp/pages-site
+          mkdir -p /tmp/pages-site/dist
+          cp \
+            examples/web-studio/index.html \
+            examples/web-studio/styles.css \
+            examples/web-studio/app.js \
+            examples/web-studio/worker.js \
+            examples/web-studio/worker_core.js \
+            examples/web-studio/graph_utils.js \
+            /tmp/pages-site/
+          cp examples/web-studio/dist/moonprql_studio.js /tmp/pages-site/dist/
+          touch /tmp/pages-site/.nojekyll
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: /tmp/pages-site
+
+  deploy:
+    name: deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

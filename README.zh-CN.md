@@ -1,5 +1,11 @@
 # MoonPRQL（`YKDshaxing/moonprql`）
 
+[![CI](https://github.com/YKDshaxing/moonprql/actions/workflows/ci.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/actions/workflows/ci.yml)
+[![Release](https://github.com/YKDshaxing/moonprql/actions/workflows/release.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0)
+· [**mooncakes.io (`YKDshaxing/moonprql@0.1.0`)**](https://mooncakes.io/docs/YKDshaxing/moonprql)
+· [**GitHub Release `v0.1.0`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0)
+· [**Apache-2.0**](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE)
+
 使用纯 MoonBit（`moonc >= 1.0.0-rc1`）从零实现的 **PRQL**（*Pipelined Relational Query Language*，0.13.x）多方言 SQL 编译器、静态列血缘分析器、规范格式化器、原生 CLI 与零后端 Web Studio。
 
 零外部依赖，完整支持 **`wasm-gc`**、**`js`**、**`native`** 三目标，且三目标编译与血缘输出字节级一致；内置 **210+ 条真实 SQLite 3 双执行差分用例**，与官方 **`prqlc 0.13.14`** 逐行逐列对拍验证语义等价性。
@@ -25,7 +31,7 @@
 
 > 说明：需使用 `moonc >= 1.0.0-rc1`（已基于 `moonc v1.0.0-rc1+3c0520448` 验证）。
 
-发布至 `mooncakes.io` 后可直接安装：
+已正式发布至 [mooncakes.io](https://mooncakes.io/docs/YKDshaxing/moonprql)，可直接安装：
 
 ```bash
 moon add YKDshaxing/moonprql
@@ -74,6 +80,8 @@ fn main {
 
 ## 原生 CLI 使用示例
 
+可直接从 [**GitHub Release `v0.1.0`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0) 下载四平台零依赖预编译二进制（`windows-x86_64` / `linux-x86_64` / `linux-arm64` / `macos-arm64`，附 `SHA256SUMS`），或从源码本地构建：
+
 ```bash
 # 本地构建 release 原生 CLI 并执行冒烟测试
 python scripts/build_cli.py
@@ -101,7 +109,7 @@ moonprql targets
 | [`examples/basic-compile`](https://github.com/YKDshaxing/moonprql/tree/main/examples/basic-compile) | 三目标（`wasm-gc` / `js` / `native`）多方言编译、格式化与 CTE 计划检视 | `cd examples/basic-compile && moon run --frozen --deny-warn --target wasm-gc .` |
 | [`examples/lineage-audit`](https://github.com/YKDshaxing/moonprql/tree/main/examples/lineage-audit) | 三目标静态列血缘与参数依赖审计示例 | `cd examples/lineage-audit && moon run --frozen --deny-warn --target wasm-gc .` |
 | [`examples/analytics-suite`](https://github.com/YKDshaxing/moonprql/tree/main/examples/analytics-suite) | 5 个多方言分析场景查询（漏斗、留存、归因、递归组织树、集合对账） | `moonprql compile -t sql.sqlite examples/analytics-suite/01_ecommerce_funnel.prql` |
-| [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio) | 基于 `cmd/studio` JS ESM 的零后端离线浏览器 PRQL Studio | `python scripts/build_web_studio.py && python -m http.server 8000 -d examples/web-studio` |
+| [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio) | 基于 `cmd/studio` JS ESM 的零后端离线浏览器 PRQL Studio（支持通过 [`pages.yml`](https://github.com/YKDshaxing/moonprql/blob/main/.github/workflows/pages.yml) 一键部署至 GitHub Pages） | `python scripts/build_web_studio.py && python -m http.server 8000 -d examples/web-studio` |
 
 ---
 
