@@ -33,7 +33,7 @@ PRQL Source (UTF-8)
 
 | Package | Targets | Responsibility |
 |---|---|---|
-| `syntax` | `wasm-gc`, `js`, `native` | PRQL 0.13 lexer, Pratt/pipeline parser, UTF-8 byte `Span` & `position_at`, caret diagnostics, PL JSON serializer, and comment-preserving canonical formatter (`format`). |
+| `syntax` | `wasm-gc`, `js`, `native` | Lexer, Pratt/pipeline parser for the implemented PRQL 0.13 syntax, UTF-8 byte `Span` & `position_at`, caret diagnostics, PL JSON serializer, and comment-preserving canonical formatter (`format`). |
 | `rq` | `wasm-gc`, `js`, `native` | Database-independent Relational Query IR (`Query`, `TableDecl`, `TableRef`, `Relation`, `Transform`, `Compute`, `ColumnMeta`, `ColumnOrigin`), deterministic JSON serializer, and `CompileLimits`. |
 | `semantic` | `wasm-gc`, `js`, `native` | Lexical scope management, `let` scalar/CTE/function evaluation with recursion & expansion-step bounds, relational `Frame` tracking, `std.*` builtin validation, and PL -> RQ lowering. |
 | `sql` | `wasm-gc`, `js`, `native` | Anchor-split CTE materialization (`anchor.mbt`), expression lowering (`expr.mbt`), 7-dialect quoting/escaping/type-cast rules (`dialect.mbt`), SQL rendering (`codegen.mbt`), and CTE plan inspection (`plan_inspect.mbt`). |
@@ -47,9 +47,9 @@ PRQL Source (UTF-8)
 
 ## Anchor-Split CTE Planner (`sql/anchor.mbt`)
 
-Relational pipelines in PRQL allow arbitrary ordering of transforms (`derive` -> `filter` -> `window` -> `filter` -> `group` -> `take` -> `join` -> `sort`), whereas SQL enforces a rigid single-`SELECT` evaluation order (`FROM/JOIN -> WHERE -> GROUP BY -> HAVING -> WINDOW -> QUALIFY -> SELECT -> ORDER BY -> LIMIT/OFFSET`).
+Relational pipelines in PRQL allow flexible ordering of transforms (`derive` -> `filter` -> `window` -> `filter` -> `group` -> `take` -> `join` -> `sort`), whereas SQL enforces a rigid single-`SELECT` evaluation order (`FROM/JOIN -> WHERE -> GROUP BY -> HAVING -> WINDOW -> QUALIFY -> SELECT -> ORDER BY -> LIMIT/OFFSET`).
 
-MoonPRQL's Anchor planner splits a pipeline into minimal deterministic CTE stages (`table_0`, `table_1`, ...) whenever a subsequent transform cannot safely share the same `SELECT` block:
+MoonPRQL's Anchor planner splits supported pipelines into deterministic CTE stages (`table_0`, `table_1`, ...) whenever a subsequent transform cannot safely share the same `SELECT` block:
 
 - `filter` referencing newly derived columns or window results (except dialects supporting `QUALIFY` such as DuckDB and BigQuery where direct `QUALIFY` applies)
 - `derive` referencing window outputs or post-aggregation expressions

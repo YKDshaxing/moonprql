@@ -164,6 +164,9 @@ export const MESSAGES = {
     "lab.cteRec": "{count}（递归）",
 
     "json.truncated": "\n\n/* ... 已截断 {omitted} 字符以保障浏览器渲染性能 ... */",
+
+    "footer.license": "Apache-2.0：查看许可证正文",
+    "footer.notice": "NOTICE：第三方归属与许可声明",
   },
   en: {
     "page.title": "MoonPRQL Web Studio · Offline PRQL to SQL Compiler",
@@ -326,6 +329,9 @@ export const MESSAGES = {
     "lab.cteRec": "{count} (REC)",
 
     "json.truncated": "\n\n/* ... truncated {omitted} chars for browser display budget ... */",
+
+    "footer.license": "Apache-2.0: view the license text",
+    "footer.notice": "NOTICE: third-party notices and licenses",
   },
 };
 

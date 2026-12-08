@@ -14,8 +14,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_ARTIFACT = REPO_ROOT / "_build" / "js" / "release" / "build" / "cmd" / "studio" / "studio.js"
-DIST_DIR = REPO_ROOT / "examples" / "web-studio" / "dist"
+STUDIO_DIR = REPO_ROOT / "examples" / "web-studio"
+DIST_DIR = STUDIO_DIR / "dist"
 DIST_BUNDLE = DIST_DIR / "moonprql_studio.js"
+LEGAL_FILES = ("LICENSE", "NOTICE")
 ATTRIBUTION_BANNER = (
     b"/*!\n"
     b" * MoonPRQL Web Studio Engine (YKDshaxing/moonprql)\n"
@@ -78,6 +80,14 @@ def main() -> int:
     built_bytes = ATTRIBUTION_BANNER + raw_built
     built_hash = sha256_bytes(built_bytes)
 
+    legal_payloads: dict[str, bytes] = {}
+    for name in LEGAL_FILES:
+        src = REPO_ROOT / name
+        if not src.is_file():
+            print(f"error: required legal file missing: {src}", file=sys.stderr)
+            return 1
+        legal_payloads[name] = src.read_bytes()
+
     if args.check:
         if not DIST_BUNDLE.is_file():
             print(
@@ -97,11 +107,29 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"OK: {DIST_BUNDLE} matches build ({len(built_bytes)} bytes, sha256={built_hash[:12]})")
+        for name, expected_bytes in legal_payloads.items():
+            mirror = STUDIO_DIR / name
+            if not mirror.is_file():
+                print(
+                    f"error: studio legal mirror missing: {mirror}\n"
+                    "hint: run `python scripts/build_web_studio.py`",
+                    file=sys.stderr,
+                )
+                return 1
+            if mirror.read_bytes() != expected_bytes:
+                print(
+                    f"error: studio legal mirror is stale: {mirror}\n"
+                    "hint: run `python scripts/build_web_studio.py`",
+                    file=sys.stderr,
+                )
+                return 1
+        print(f"OK: {DIST_BUNDLE} and legal files match build ({len(built_bytes)} bytes, sha256={built_hash[:12]})")
         return 0
 
     atomic_write_bytes(DIST_BUNDLE, built_bytes)
-    print(f"Built {DIST_BUNDLE} ({len(built_bytes)} bytes, sha256={built_hash[:12]})")
+    for name, expected_bytes in legal_payloads.items():
+        atomic_write_bytes(STUDIO_DIR / name, expected_bytes)
+    print(f"Built {DIST_BUNDLE} and synced LICENSE/NOTICE ({len(built_bytes)} bytes, sha256={built_hash[:12]})")
     return 0
 
 

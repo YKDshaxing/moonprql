@@ -1,41 +1,25 @@
-# Upstream Attribution & Compatibility with `prqlc 0.13.14`
+# PRQL 0.13 Compatibility and Upstream Attribution
 
-## Attribution & License Compliance
+MoonPRQL targets complete PRQL 0.13 language and standard-library compatibility. The baseline is the PRQL language documentation, the grammar and `std` declarations tagged `0.13.14`, and the observable behavior of `prqlc 0.13.14`. Engine-specific results and reference implementation anomalies are recorded against concrete inputs. See the repository [`LICENSE`](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) and [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE) for component and data provenance.
 
-- **Upstream Specification**: [PRQL/prql](https://github.com/PRQL/prql) (Apache License 2.0), reference compiler `prqlc 0.13.14`.
-- **Implementation**: MoonPRQL (`YKDshaxing/moonprql`) is an independent, clean-room implementation written from scratch in pure MoonBit under the **Apache License 2.0** ([`LICENSE`](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE)). No Rust source code from `PRQL/prql` is copied or linked.
+## Verified `v0.1.1` / `v0.1.2` Stage
 
----
+`v0.1.2` (an attribution and documentation revision on top of the verified `v0.1.1` compiler baseline, with zero public `.mbti` signature changes) implements a PRQL 0.13 subset and seven SQL targets. The verification suite covers 210 SQLite 3 dual-execution cases, 39 seven-target compile or diagnostic checks, 10 shared compile-time negative cases, and 8 MoonPRQL guardrail checks. The dual-execution oracle compares column names and ordered rows or duplicate-preserving multisets as specified by each case. The dialect matrix checks compiler output and diagnostics.
 
-## Dual-Execution Differential Verification
+## Compatibility Roadmap (Staged Delivery Toward Complete PRQL 0.13)
 
-MoonPRQL validates semantic equivalence against official **`prqlc 0.13.14`** using [`scripts/oracle_diff.py`](https://github.com/YKDshaxing/moonprql/blob/main/scripts/oracle_diff.py) and a deterministic four-table SQLite 3 dataset ([`testdata/sqlite_datasets/schema.sql`](https://github.com/YKDshaxing/moonprql/blob/main/testdata/sqlite_datasets/schema.sql)):
+| Area | Current (`v0.1.1` / `v0.1.2`) behavior and evidence | Final PRQL 0.13 compatibility target |
+|---|---|---|
+| Empty and all-NULL `sum` | `SUM(x)` yields `NULL`. `(sum x) ?? 0` is a portable expression for the current stage. | Apply the reference zero default (`COALESCE(SUM(x), 0)`) with the corresponding aggregate and window semantics. |
+| `rank`, `rank_dense`, and `row_number` | `rank this` and `rank_dense this` work with window ordering. Column arguments to the rank functions are rejected. | Match upstream signatures (`rank col`, `rank_dense col`) and window context. Verify tied values and behavior with and without an enclosing `sort`. |
+| `first` and `last` | MoonPRQL preserves supported explicit frames. The reference probe for `window rows:-1..0` omits the frame from `FIRST_VALUE` and `LAST_VALUE`. | Pin the reference cases and document the default behavior for each applicable window frame. Retain explicit-frame behavior as an explicit extension where it differs from the reference. |
+| Same-scope declarations | A later `let` can replace an existing binding. | Reject duplicate declarations in the same scope and test valid nested bindings. |
+| Duplicate output aliases | `select { z = id, z = amount }` returns `duplicate_column`. The reference accepts it and emits two columns (`_expr_0` and `z`). | Accept reference-valid projections by default and verify column order and names. Offer duplicate-alias rejection as an opt-in strict check. |
+| `intersect` multiplicity | MoonPRQL implements bag intersection (`INTERSECT ALL` multiplicity: `min(left, right)`). In a fixture with two left and three right copies, MoonPRQL returns two rows while reference `std.intersect` (`INNER JOIN`) returns six. | Match the upstream `std.intersect` definition by default. Expose SQL bag-intersection semantics as an explicit extension. |
+| SQLite capabilities | The current compiler rejects `REGEXP`, `STDDEV`, interval literals, and selected optional math operations (`floor`/`ceil`/`pow`/`sqrt`/`ln`/`log10`/`exp`) at compile time. | Verify equivalent rewrites and supported capability profiles. Offer minimal-build restrictions as an opt-in strict policy, with capability diagnostics for unavailable runtime features. |
+| Open-wildcard partitioned `take` | The SQLite CTE path can reject an open `*`. Eligible PostgreSQL `DISTINCT ON` and DuckDB/BigQuery `QUALIFY` paths can compile. | Implement compatible lowering with schema and output-column checks. Verify NULLs, ties, duplicates, helper-column visibility, and downstream CTEs. |
+| ClickHouse outer joins | The planner emits `SETTINGS join_use_nulls = 1` for supported outer joins and rejects incompatible cross-table non-equality join combinations. | Test unmatched rows and non-equality join conditions against declared engine versions and preserve the required NULL semantics. |
+| Grammar, `std.*`, and `from_text` | The parser and resolver implement a subset. This release lacks CSV/JSON `from_text` and rejects SQL lowering of interpolation format specifiers. | Complete the grammar, standard-library signatures and behavior, `from_text`, and the interpolation semantics recognized by the upstream baseline. Document any additional formatting extensions explicitly. |
+| SQL targets | `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, and `sql.bigquery` are implemented in this release. | Add `sql.ansi`, `sql.mssql`, `sql.snowflake`, and `sql.redshift`, followed by `sql.glaredb` and `sql.oracle`. Verify `sql.any` target selection and track engine execution evidence independently of upstream support labels. |
 
-1. **210 SQLite 3 dual-execution cases** (`testdata/oracle/01_sqlite_core.json`, `02_sqlite_join_agg.json`, `03_sqlite_window_set_loop.json`): every query is compiled independently by both `moonprql` and `prqlc 0.13.14` targeting `sql.sqlite`, both SQL statements are executed on fresh in-memory SQLite 3 (`>= 3.39.0`) databases, and the resulting column names and row sets are verified equivalent (ordered row-for-row or 1-to-1 duplicate-preserving multiset comparison; exact integer equality, `1e-9` absolute tolerance for floats; step-budgeted progress handler on recursive `loop` queries).
-2. **39 7-dialect compile matrix cases** (`04_dialects_matrix.json`): verifies dialect-specific SQL generation across `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, and `sql.bigquery`, plus documented SQLite boundaries.
-3. **10 shared compile-time negative cases** (`05_negative_and_guardrails.json`): verifies both compilers cleanly reject invalid PRQL syntax/semantics with exit code `1` (never crashing, timing out, or returning CLI arg error `2`).
-4. **8 MoonPRQL defensive guardrail cases** (`05_negative_and_guardrails.json`): verifies `duplicate_column`, `input_too_large`, `recursion_detected`, `expansion_steps_exceeded`, `parse_depth_exceeded`, `invalid_identifier` cast-injection blocking, and hostile-identifier execution safety on real SQLite 3.
-
----
-
-## Documented Behavioral Differences vs `prqlc 0.13.14`
-
-MoonPRQL intentionally differs from `prqlc 0.13.14` in the following well-defined areas:
-
-1. **Duplicate Output Column Names**:
-   - MoonPRQL rejects explicit duplicate output names such as `select { z = id, z = id }` with `duplicate_column`, whereas `prqlc 0.13.14` permits them.
-2. **Empty-Set `sum` Semantics**:
-   - MoonPRQL compiles `sum x` to standard SQL `SUM(x)` (returning `NULL` over 0 input rows), whereas `prqlc 0.13.14` wraps `sum` in `COALESCE(SUM(x), 0)`. Write `(sum x) ?? 0` when zero-defaulting on empty tables is required identically in both compilers.
-3. **Multiset Bag `intersect` Semantics**:
-   - MoonPRQL implements true multiset bag intersection (`INTERSECT ALL` multiplicity: `min(left_count, right_count)`). In `prqlc 0.13.14`, `intersect` compiles to an `INNER JOIN` which multiplies duplicate rows when the right-hand relation contains duplicates. Both match identically on deduplicated keys.
-4. **Window `rank` / `rank_dense` & Explicit Frames on `first` / `last`**:
-   - MoonPRQL accepts `rank this` / `rank_dense this` using the enclosing `sort` / `window` order (and explicitly rejects `rank col`), whereas `prqlc 0.13.14` requires a column argument `rank col`.
-   - MoonPRQL preserves explicit `rows:` frames on `first` / `last` (`FIRST_VALUE` / `LAST_VALUE`), whereas `prqlc 0.13.14` omits window frame clauses on `first` / `last`.
-5. **Explicit SQLite Compile-Time Safety Rejections**:
-   - On `sql.sqlite`, MoonPRQL explicitly rejects `std.stddev`, regex `~=`, `INTERVAL` literals, and SQLite math extensions (`std.math.floor`, `ceil`, `pow`, `sqrt`, `ln`, `log10`, `exp`) with `unsupported_feature` so queries fail fast at compile time rather than at runtime on standard SQLite builds.
-6. **ClickHouse Outer-Join `SETTINGS join_use_nulls = 1`**:
-   - MoonPRQL automatically appends `SETTINGS join_use_nulls = 1` on `sql.clickhouse` outer joins (`LEFT` / `RIGHT` / `FULL`) to preserve standard SQL `NULL` semantics for unmatched rows.
-7. **`let` Binding Shadowing**:
-   - MoonPRQL permits lexical shadowing of module-level `let` bindings in declaration order, whereas `prqlc 0.13.14` rejects duplicate `let` names in the same scope.
-8. **Partitioned `take` with Open Wildcard**:
-   - MoonPRQL requires closing wildcard `*` with an explicit `select { ... }` before partitioned `group ... (take N)` inside a CTE so generated column projections remain deterministic.
+Acceptance cases compare diagnostics, result columns, rows, ordering, multiplicities, and `NULL` behavior. Compatibility improvements that alter existing defaults will carry explicit migration notes.

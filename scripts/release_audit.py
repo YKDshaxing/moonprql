@@ -24,7 +24,12 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from build_cli import EXPECTED_TARGETS, build_cli, read_moon_mod_metadata, verify_version_sync  # noqa: E402
 from oracle_diff import execute_sqlite_bounded  # noqa: E402
-from package_cli import safe_extract_tar, safe_extract_zip, validate_safe_archive_member_path  # noqa: E402
+from package_cli import (  # noqa: E402
+    safe_extract_tar,
+    safe_extract_zip,
+    validate_notice_bytes,
+    validate_safe_archive_member_path,
+)
 
 REPO_ROOT = SCRIPT_DIR.parent
 THREE_TARGETS = ("wasm-gc", "js", "native")
@@ -134,8 +139,7 @@ def check_metadata_and_lf(repo_root: Path) -> tuple[str, str]:
         if not (repo_root / req_file).is_file():
             raise RuntimeError(f"Required repository file missing: {req_file}")
     notice_bytes = (repo_root / "NOTICE").read_bytes()
-    if b"International Digital Economy Academy" not in notice_bytes:
-        raise RuntimeError("NOTICE missing required moonbitlang/core IDEA attribution")
+    validate_notice_bytes(notice_bytes)
 
     crlf_files: list[str] = []
     skip_dirs = {".git", "_build", ".mooncakes", ".agents", "dist"}
@@ -258,7 +262,12 @@ def audit_moon_package(repo_root: Path, pkg_name: str, version: str) -> Path:
     if unexpected:
         raise RuntimeError(f"Package zip {zip_basename} contains unexpected extra files: {unexpected}")
 
-    print(f"[audit] Fresh moon package verified: {zip_basename} ({len(actual_files)} files, exact inventory match, 0 duplicates).")
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for legal_name in ("LICENSE", "NOTICE"):
+            if zf.read(legal_name) != (repo_root / legal_name).read_bytes():
+                raise RuntimeError(f"Package zip {zip_basename} member {legal_name} differs from repository original")
+
+    print(f"[audit] Fresh moon package verified: {zip_basename} ({len(actual_files)} files, exact inventory match, 0 duplicates, LICENSE/NOTICE byte-identical).")
     return zip_path
 
 

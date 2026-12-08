@@ -4,5 +4,7 @@ PLAN_*.md
 _build/
 .mooncakes/
 /examples/web-studio/dist/
+/examples/web-studio/LICENSE
+/examples/web-studio/NOTICE
 __pycache__/
 *.pyc

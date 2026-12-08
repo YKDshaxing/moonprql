@@ -4,16 +4,23 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STUDIO_DIR = REPO_ROOT / "examples" / "web-studio"
 DIST_BUNDLE = STUDIO_DIR / "dist" / "moonprql_studio.js"
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_web_studio.py"
+
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import package_cli  # noqa: E402
+from package_cli import validate_notice_bytes  # noqa: E402
 
 
 def run_checked(cmd: list[str], cwd: Path = REPO_ROOT, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -64,19 +71,87 @@ def check_static_assets() -> None:
     assert "scripts/build_web_studio.py" in html, "index.html missing initial build hint"
     assert "http.server" in html, "index.html missing initial static preview hint"
 
+    footer_m = re.search(r"<footer\s+class=\"studio-footer\"[^>]*>(.*?)</footer>", html, re.DOTALL)
+    assert footer_m is not None, "index.html missing .studio-footer legal links"
+    footer_links = re.findall(
+        r"<a\b[^>]*href=\"([^\"]+)\"[^>]*data-i18n-aria=\"([^\"]+)\"[^>]*data-i18n-title=\"([^\"]+)\"[^>]*>([^<]+)</a>",
+        footer_m.group(1),
+        re.DOTALL,
+    )
+    assert footer_links == [
+        ("./LICENSE", "footer.license", "footer.license", "Apache-2.0"),
+        ("./NOTICE", "footer.notice", "footer.notice", "NOTICE"),
+    ], f"Unexpected footer legal links: {footer_links!r}"
+
+    license_path = REPO_ROOT / "LICENSE"
     notice_path = REPO_ROOT / "NOTICE"
+    assert license_path.is_file(), "repository LICENSE file missing"
     assert notice_path.is_file(), "repository NOTICE file missing"
+    license_raw = license_path.read_bytes()
     notice_raw = notice_path.read_bytes()
-    assert b"\r\n" not in notice_raw, "NOTICE contains CRLF"
-    assert b"International Digital Economy Academy" in notice_raw, "NOTICE missing moonbitlang/core IDEA attribution"
+    validate_notice_bytes(notice_raw, require_toolchain_credits=True)
+    # Regression guard: dropping the MIT redistribution condition line from the simdutf section must fail.
+    simdutf_pos = notice_raw.index(b"Copyright 2021 The simdutf authors")
+    truncated_notice = notice_raw[:simdutf_pos] + notice_raw[simdutf_pos:].replace(
+        b"The above copyright notice and this permission notice shall be included in all\n",
+        b"",
+        1,
+    )
+    assert truncated_notice != notice_raw, "Regression fixture failed to remove MIT condition line"
+    try:
+        validate_notice_bytes(truncated_notice, require_toolchain_credits=False)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("validate_notice_bytes failed to reject NOTICE missing MIT redistribution condition line")
+
+    # Regression guard: active install missing CREDITS.md must fail even when ~/.moon/CREDITS.md exists.
+    with tempfile.TemporaryDirectory(prefix="moonprql_active_tc_") as tmp_tc:
+        fake_root = Path(tmp_tc)
+        fake_bin = fake_root / "bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        fake_moon = fake_bin / ("moon.exe" if os.name == "nt" else "moon")
+        fake_moon.write_bytes(b"")
+        orig_moon_home = os.environ.get("MOON_HOME")
+        orig_which = package_cli.shutil.which
+        try:
+            # Case A: MOON_HOME points to active root lacking CREDITS.md
+            os.environ["MOON_HOME"] = str(fake_root)
+            try:
+                validate_notice_bytes(notice_raw, require_toolchain_credits=True)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("validate_notice_bytes silently fell back when MOON_HOME lacked CREDITS.md")
+
+            # Case B: MOON_HOME unset, PATH resolves active moon whose root lacks CREDITS.md
+            os.environ.pop("MOON_HOME", None)
+            package_cli.shutil.which = lambda name: str(fake_moon) if name in ("moon", "moonc") else None
+            try:
+                validate_notice_bytes(notice_raw, require_toolchain_credits=True)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("validate_notice_bytes silently fell back when PATH moon lacked CREDITS.md")
+        finally:
+            package_cli.shutil.which = orig_which
+            if orig_moon_home is None:
+                os.environ.pop("MOON_HOME", None)
+            else:
+                os.environ["MOON_HOME"] = orig_moon_home
+
+    assert (STUDIO_DIR / "LICENSE").read_bytes() == license_raw, "examples/web-studio/LICENSE differs from repo LICENSE"
+    assert (STUDIO_DIR / "NOTICE").read_bytes() == notice_raw, "examples/web-studio/NOTICE differs from repo NOTICE"
 
     bundle_text = DIST_BUNDLE.read_text(encoding="utf-8")
     assert "International Digital Economy Academy" in bundle_text, "dist/moonprql_studio.js missing attribution banner"
 
     pages_yml = (REPO_ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
-    assert "NOTICE" in pages_yml and "LICENSE" in pages_yml, "pages.yml must deploy LICENSE and NOTICE"
+    assert "NOTICE" in pages_yml and "LICENSE" in pages_yml and "validate_notice_bytes" in pages_yml, (
+        "pages.yml must deploy LICENSE/NOTICE and enforce validate_notice_bytes"
+    )
 
-    print("[2/5] Static offline security, NOTICE compliance & JS syntax audit: PASS")
+    print("[2/5] Static offline security, NOTICE/footer compliance & JS syntax audit: PASS")
 
 
 def run_node_esm_and_worker_suite() -> dict[str, str]:
@@ -104,6 +179,10 @@ const enKeys = Object.keys(i18n.MESSAGES.en).sort();
 assert.deepEqual(zhKeys, enKeys, "zh and en message keys must match exactly");
 assert.equal(i18n.t("zh", "tab.compiler"), "实时编译");
 assert.equal(i18n.t("en", "tab.compiler"), "Live Compiler");
+assert.equal(i18n.t("zh", "footer.license"), "Apache-2.0：查看许可证正文");
+assert.equal(i18n.t("zh", "footer.notice"), "NOTICE：第三方归属与许可声明");
+assert.equal(i18n.t("en", "footer.license"), "Apache-2.0: view the license text");
+assert.equal(i18n.t("en", "footer.notice"), "NOTICE: third-party notices and licenses");
 assert.equal(i18n.normalizeLang("zh-CN"), "zh");
 assert.equal(i18n.normalizeLang("en-US"), "en");
 for (const role of ["direct", "window_context", "relation_level", "predicate"]) {
@@ -142,7 +221,7 @@ assert.equal(share.sanitizeFilenameSegment("dept_label / 1", "col"), "dept_label
 // 1. studio_info contract
 const info = JSON.parse(mod.studio_info());
 assert.equal(info.ok, true);
-assert.equal(info.version, "0.1.1");
+assert.equal(info.version, "0.1.2");
 assert.deepEqual(info.dialects, [
   "sql.generic",
   "sql.sqlite",

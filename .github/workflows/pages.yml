@@ -6,9 +6,17 @@ on:
     branches:
       - main
     paths:
+      - "moon.mod"
+      - "moonprql.mbt"
+      - "syntax/**"
+      - "rq/**"
+      - "semantic/**"
+      - "sql/**"
+      - "lineage/**"
       - "cmd/studio/**"
       - "examples/web-studio/**"
       - "scripts/build_web_studio.py"
+      - "scripts/test_web_studio.py"
       - "LICENSE"
       - "NOTICE"
 
@@ -46,8 +54,8 @@ jobs:
           rm -rf /tmp/pages-site
           mkdir -p /tmp/pages-site/dist
           cp \
-            LICENSE \
-            NOTICE \
+            examples/web-studio/LICENSE \
+            examples/web-studio/NOTICE \
             examples/web-studio/index.html \
             examples/web-studio/styles.css \
             examples/web-studio/app.js \
@@ -58,7 +66,9 @@ jobs:
             examples/web-studio/graph_utils.js \
             /tmp/pages-site/
           cp examples/web-studio/dist/moonprql_studio.js /tmp/pages-site/dist/
-          grep -q "International Digital Economy Academy" /tmp/pages-site/NOTICE
+          cmp LICENSE /tmp/pages-site/LICENSE
+          cmp NOTICE /tmp/pages-site/NOTICE
+          python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "scripts"); from package_cli import validate_notice_bytes; validate_notice_bytes(Path("/tmp/pages-site/NOTICE").read_bytes(), require_toolchain_credits=True)'
           grep -q "International Digital Economy Academy" /tmp/pages-site/dist/moonprql_studio.js
           touch /tmp/pages-site/.nojekyll
 

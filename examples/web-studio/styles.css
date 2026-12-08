@@ -1444,3 +1444,26 @@ body {
     scroll-behavior: auto !important;
   }
 }
+
+.studio-footer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+
+.studio-footer a {
+  color: inherit;
+  text-underline-offset: 0.15em;
+}
+
+.studio-footer a:hover,
+.studio-footer a:focus-visible {
+  color: var(--accent);
+}

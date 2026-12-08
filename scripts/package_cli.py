@@ -11,6 +11,8 @@ import io
 import json
 import os
 import platform
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -219,7 +221,88 @@ def safe_extract_tar(
     return sorted(file_names)
 
 
-def build_archive_entries(repo_root: Path, binary_path: Path, version: str, plat: str) -> list[tuple[str, bytes, int]]:
+REQUIRED_SIMDUTF_MIT_BLOCK = (
+    b"Copyright 2021 The simdutf authors\n\n"
+    b"Permission is hereby granted, free of charge, to any person obtaining a copy of\n"
+    b"this software and associated documentation files (the \"Software\"), to deal in\n"
+    b"the Software without restriction, including without limitation the rights to\n"
+    b"use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of\n"
+    b"the Software, and to permit persons to whom the Software is furnished to do so,\n"
+    b"subject to the following conditions:\n\n"
+    b"The above copyright notice and this permission notice shall be included in all\n"
+    b"copies or substantial portions of the Software.\n\n"
+    b"THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+    b"IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS\n"
+    b"FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR\n"
+    b"COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER\n"
+    b"IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN\n"
+    b"CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
+)
+
+
+def locate_toolchain_credits() -> Path | None:
+    """Locate CREDITS.md strictly from the active MoonBit installation root without falling back to stale ~/.moon."""
+    moon_home = os.environ.get("MOON_HOME", "").strip()
+    if moon_home:
+        cand = Path(moon_home) / "CREDITS.md"
+        return cand if cand.is_file() else None
+    for tool in ("moon", "moonc"):
+        resolved = shutil.which(tool)
+        if resolved:
+            p = Path(resolved).resolve()
+            root = p.parent.parent if p.parent.name.lower() == "bin" else p.parent
+            cand = root / "CREDITS.md"
+            return cand if cand.is_file() else None
+    fallback = Path.home() / ".moon" / "CREDITS.md"
+    return fallback if fallback.is_file() else None
+
+
+def extract_simdutf_section_from_credits(credits_bytes: bytes) -> bytes:
+    """Extract only the simdutf license section under `## Licenses` from MoonBit CREDITS.md."""
+    text = credits_bytes.replace(b"\r\n", b"\n").decode("utf-8")
+    m = re.search(
+        r"(?ms)^-\s+[^\n]*github\.com/simdutf/simdutf[^\n]*\n(.*?)(?=^\s*-\s+\S|\n##\s+|\Z)",
+        text,
+    )
+    if not m:
+        raise RuntimeError("Could not locate `simdutf` license section in MoonBit toolchain CREDITS.md")
+    body = m.group(1).strip()
+    if "Copyright" not in body or "Permission is hereby granted" not in body or "THE SOFTWARE IS PROVIDED" not in body:
+        raise RuntimeError(
+            "Extracted `simdutf` section from MoonBit toolchain CREDITS.md is missing copyright/permission/disclaimer text"
+        )
+    return body.encode("utf-8")
+
+
+def validate_notice_bytes(raw: bytes, *, require_toolchain_credits: bool = False) -> None:
+    if b"\r\n" in raw:
+        raise RuntimeError("NOTICE contains CRLF; pure LF is required")
+    if b"International Digital Economy Academy" not in raw:
+        raise RuntimeError("NOTICE missing required moonbitlang/core IDEA attribution")
+    if REQUIRED_SIMDUTF_MIT_BLOCK not in raw:
+        raise RuntimeError("NOTICE missing full verbatim simdutf MIT license block")
+    credits_path = locate_toolchain_credits()
+    if credits_path is None:
+        if require_toolchain_credits:
+            raise RuntimeError(
+                "Active MoonBit toolchain CREDITS.md not found; cannot verify simdutf notice against build toolchain"
+            )
+        return
+    tc_block = extract_simdutf_section_from_credits(credits_path.read_bytes())
+    if tc_block not in raw:
+        raise RuntimeError(
+            f"NOTICE simdutf MIT section differs from active toolchain CREDITS.md ({credits_path})"
+        )
+
+
+def build_archive_entries(
+    repo_root: Path,
+    binary_path: Path,
+    version: str,
+    plat: str,
+    *,
+    require_toolchain_credits: bool = True,
+) -> list[tuple[str, bytes, int]]:
     is_windows = plat.startswith("windows-")
     bin_name = native_binary_filename(is_windows=is_windows)
     prefix = f"moonprql-v{version}-{plat}"
@@ -233,8 +316,8 @@ def build_archive_entries(repo_root: Path, binary_path: Path, version: str, plat
         raw = doc_path.read_bytes()
         if b"\r\n" in raw:
             raise RuntimeError(f"CRLF detected in release payload file {doc_path}; pure LF is required")
-        if doc_name == "NOTICE" and b"International Digital Economy Academy" not in raw:
-            raise RuntimeError("NOTICE missing required moonbitlang/core IDEA attribution")
+        if doc_name == "NOTICE":
+            validate_notice_bytes(raw, require_toolchain_credits=require_toolchain_credits)
         entries.append((f"{prefix}/{doc_name}", raw, 0o644))
     entries.sort(key=lambda item: item[0])
     return entries
@@ -339,11 +422,16 @@ def verify_packaged_release(
         if actual_names != expected_names:
             raise RuntimeError(f"Archive inventory mismatch: {actual_names} != {expected_names}")
 
-        extracted_notice = extract_root / expected_prefix / "NOTICE"
-        if not extracted_notice.is_file():
-            raise RuntimeError(f"Expected unpacked NOTICE missing: {extracted_notice}")
-        if b"International Digital Economy Academy" not in extracted_notice.read_bytes():
-            raise RuntimeError("Unpacked NOTICE missing required moonbitlang/core IDEA attribution")
+        entry_map = {name: data for name, data, _ in entries}
+        for doc_name in ("LICENSE", "NOTICE"):
+            extracted_doc = extract_root / expected_prefix / doc_name
+            if not extracted_doc.is_file():
+                raise RuntimeError(f"Expected unpacked {doc_name} missing: {extracted_doc}")
+            actual_doc = extracted_doc.read_bytes()
+            if actual_doc != entry_map[f"{expected_prefix}/{doc_name}"]:
+                raise RuntimeError(f"Unpacked {doc_name} differs byte-for-byte from repository original")
+            if doc_name == "NOTICE":
+                validate_notice_bytes(actual_doc, require_toolchain_credits=True)
 
         extracted_bin = extract_root / expected_prefix / bin_name
         if not extracted_bin.is_file():
