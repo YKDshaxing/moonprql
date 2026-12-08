@@ -239,6 +239,208 @@ REQUIRED_SIMDUTF_MIT_BLOCK = (
     b"CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
 )
 
+REQUIRED_MIMALLOC_MIT_BLOCK = (
+    b"Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen\n\n"
+    b"Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+    b"of this software and associated documentation files (the \"Software\"), to deal\n"
+    b"in the Software without restriction, including without limitation the rights\n"
+    b"to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
+    b"copies of the Software, and to permit persons to whom the Software is\n"
+    b"furnished to do so, subject to the following conditions:\n\n"
+    b"The above copyright notice and this permission notice shall be included in all\n"
+    b"copies or substantial portions of the Software.\n\n"
+    b"THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+    b"IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
+    b"FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
+    b"AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
+    b"LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
+    b"OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
+    b"SOFTWARE."
+)
+
+REQUIRED_NOTICE_BLOCKS: tuple[tuple[str, bytes], ...] = (
+    (
+        "moonbitlang/core IDEA attribution",
+        b"This product includes software developed at\n"
+        b"International Digital Economy Academy (https://www.idea.edu.cn/).",
+    ),
+    (
+        "fdlibm license",
+        b"Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\n"
+        b"Developed at SunSoft, a Sun Microsystems, Inc. business.\n"
+        b"Permission to use, copy, modify, and distribute this\n"
+        b"software is freely granted, provided that this notice\n"
+        b"is preserved.",
+    ),
+    (
+        "V8 BSD-3-Clause license and disclaimer",
+        b"Copyright 2016, the V8 project authors. All rights reserved.\n"
+        b"Redistribution and use in source and binary forms, with or without\n"
+        b"modification, are permitted provided that the following conditions are\n"
+        b"met:\n\n"
+        b"    * Redistributions of source code must retain the above copyright\n"
+        b"      notice, this list of conditions and the following disclaimer.\n"
+        b"    * Redistributions in binary form must reproduce the above\n"
+        b"      copyright notice, this list of conditions and the following\n"
+        b"      disclaimer in the documentation and/or other materials provided\n"
+        b"      with the distribution.\n"
+        b"    * Neither the name of Google Inc. nor the names of its\n"
+        b"      contributors may be used to endorse or promote products derived\n"
+        b"      from this software without specific prior written permission.\n\n"
+        b"THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS\n"
+        b"\"AS IS\" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT\n"
+        b"LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR\n"
+        b"A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT\n"
+        b"OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,\n"
+        b"SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT\n"
+        b"LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,\n"
+        b"DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY\n"
+        b"THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT\n"
+        b"(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE\n"
+        b"OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.",
+    ),
+    (
+        "Golang BSD-3-Clause license and disclaimer",
+        b"License from Golang:\n"
+        b"Copyright 2009 The Go Authors.\n\n"
+        b"Redistribution and use in source and binary forms, with or without\n"
+        b"modification, are permitted provided that the following conditions are\n"
+        b"met:\n\n"
+        b"   * Redistributions of source code must retain the above copyright\n"
+        b"notice, this list of conditions and the following disclaimer.\n"
+        b"   * Redistributions in binary form must reproduce the above\n"
+        b"copyright notice, this list of conditions and the following disclaimer\n"
+        b"in the documentation and/or other materials provided with the\n"
+        b"distribution.\n"
+        b"   * Neither the name of Google LLC nor the names of its\n"
+        b"contributors may be used to endorse or promote products derived from\n"
+        b"this software without specific prior written permission.\n\n"
+        b"THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS\n"
+        b"\"AS IS\" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT\n"
+        b"LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR\n"
+        b"A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT\n"
+        b"OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,\n"
+        b"SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT\n"
+        b"LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,\n"
+        b"DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY\n"
+        b"THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT\n"
+        b"(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE\n"
+        b"OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.",
+    ),
+    (
+        "Arm/musl MIT license and disclaimer",
+        b"Copyright (c) 2017-2018 Arm Limited.\n"
+        b"Copyright (c) 2005-2020 Rich Felker, et al.\n\n"
+        b"Permission is hereby granted, free of charge, to any person obtaining a copy of\n"
+        b"this software and associated documentation files (the \xe2\x80\x9cSoftware\xe2\x80\x9d), to deal in\n"
+        b"the Software without restriction, including without limitation the rights to\n"
+        b"use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of\n"
+        b"the Software, and to permit persons to whom the Software is furnished to do so,\n"
+        b"subject to the following conditions:\n\n"
+        b"The above copyright notice and this permission notice shall be included in all\n"
+        b"copies or substantial portions of the Software.\n\n"
+        b"THE SOFTWARE IS PROVIDED \xe2\x80\x9cAS IS\xe2\x80\x9d, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+        b"IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS\n"
+        b"FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR\n"
+        b"COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER\n"
+        b"IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN\n"
+        b"CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
+    ),
+    (
+        "SunPro/FreeBSD BSD-2-Clause license and disclaimer",
+        b"Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\n\n"
+        b"Developed at SunPro, a Sun Microsystems, Inc. business.\n"
+        b"Permission to use, copy, modify, and distribute this\n"
+        b"software is freely granted, provided that this notice\n"
+        b"is preserved.\n\n"
+        b"Copyright (c) 1992-2026 The FreeBSD Project.\n\n"
+        b"Redistribution and use in source and binary forms, with or without\n"
+        b"modification, are permitted provided that the following conditions\n"
+        b"are met:\n"
+        b"1. Redistributions of source code must retain the above copyright\n"
+        b"   notice, this list of conditions and the following disclaimer.\n"
+        b"2. Redistributions in binary form must reproduce the above copyright\n"
+        b"   notice, this list of conditions and the following disclaimer in the\n"
+        b"   documentation and/or other materials provided with the distribution.\n\n"
+        b"THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND\n"
+        b"ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE\n"
+        b"IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE\n"
+        b"ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE\n"
+        b"FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL\n"
+        b"DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS\n"
+        b"OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)\n"
+        b"HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT\n"
+        b"LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY\n"
+        b"OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF\n"
+        b"SUCH DAMAGE.",
+    ),
+    (
+        "MoonBit Native Runtime IDEA attribution",
+        b"Copyright 2025-2026 International Digital Economy Academy\n"
+        b"Licensed under the Apache License, Version 2.0.",
+    ),
+    (
+        "Orson Peters Zlib license and disclaimer",
+        b"Copyright (c) 2024 Orson Peters\n\n"
+        b"This software is provided 'as-is', without any express or implied warranty. In\n"
+        b"no event will the authors be held liable for any damages arising from the use of\n"
+        b"this software.\n\n"
+        b"Permission is granted to anyone to use this software for any purpose, including\n"
+        b"commercial applications, and to alter it and redistribute it freely, subject to\n"
+        b"the following restrictions:\n\n"
+        b" 1. The origin of this software must not be misrepresented; you must not claim\n"
+        b"    that you wrote the original software. If you use this software in a product,\n"
+        b"    an acknowledgment in the product documentation would be appreciated but is\n"
+        b"    not required.\n\n"
+        b" 2. Altered source versions must be plainly marked as such, and must not be\n"
+        b"    misrepresented as being the original software.\n\n"
+        b" 3. This notice may not be removed or altered from any source distribution.",
+    ),
+    (
+        "libbacktrace FSF BSD-3-Clause license and disclaimer",
+        b"backtrace.h -- Public header file for stack backtrace library.\n"
+        b"   Copyright (C) 2012-2024 Free Software Foundation, Inc.\n"
+        b"   Written by Ian Lance Taylor, Google.\n\n"
+        b"Redistribution and use in source and binary forms, with or without\n"
+        b"modification, are permitted provided that the following conditions are\n"
+        b"met:\n\n"
+        b"    (1) Redistributions of source code must retain the above copyright\n"
+        b"    notice, this list of conditions and the following disclaimer.\n\n"
+        b"    (2) Redistributions in binary form must reproduce the above copyright\n"
+        b"    notice, this list of conditions and the following disclaimer in\n"
+        b"    the documentation and/or other materials provided with the\n"
+        b"    distribution.\n\n"
+        b"    (3) The name of the author may not be used to\n"
+        b"    endorse or promote products derived from this software without\n"
+        b"    specific prior written permission.\n\n"
+        b"THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR\n"
+        b"IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED\n"
+        b"WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE\n"
+        b"DISCLAIMED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT,\n"
+        b"INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES\n"
+        b"(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR\n"
+        b"SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)\n"
+        b"HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,\n"
+        b"STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING\n"
+        b"IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE\n"
+        b"POSSIBILITY OF SUCH DAMAGE.",
+    ),
+    ("simdutf MIT license and disclaimer", REQUIRED_SIMDUTF_MIT_BLOCK),
+    ("mimalloc MIT license and disclaimer", REQUIRED_MIMALLOC_MIT_BLOCK),
+)
+
+
+def scan_binary_components(binary_path: Path) -> dict[str, bool]:
+    """Scan a native executable for known MoonBit runtime / third-party component markers."""
+    data = binary_path.read_bytes()
+    return {
+        "has_moonbit_runtime": b"__moonbit" in data or b"moonbit_" in data,
+        "has_simdutf": b"simdutf" in data or b"SIMDUTF_" in data or b"moonbit_simdutf" in data,
+        "has_mimalloc": b"mimalloc" in data or b"mi_malloc" in data or b"mi_free" in data,
+        "has_libbacktrace": b"backtrace_create_state" in data or b"libbacktrace" in data,
+        "has_tcc": b"tcc_relocate" in data or b"libtcc" in data,
+    }
+
 
 def locate_toolchain_credits() -> Path | None:
     """Locate CREDITS.md strictly from the active MoonBit installation root without falling back to stale ~/.moon."""
@@ -277,10 +479,9 @@ def extract_simdutf_section_from_credits(credits_bytes: bytes) -> bytes:
 def validate_notice_bytes(raw: bytes, *, require_toolchain_credits: bool = False) -> None:
     if b"\r\n" in raw:
         raise RuntimeError("NOTICE contains CRLF; pure LF is required")
-    if b"International Digital Economy Academy" not in raw:
-        raise RuntimeError("NOTICE missing required moonbitlang/core IDEA attribution")
-    if REQUIRED_SIMDUTF_MIT_BLOCK not in raw:
-        raise RuntimeError("NOTICE missing full verbatim simdutf MIT license block")
+    for label, block in REQUIRED_NOTICE_BLOCKS:
+        if block not in raw:
+            raise RuntimeError(f"NOTICE missing complete verbatim block: {label}")
     credits_path = locate_toolchain_credits()
     if credits_path is None:
         if require_toolchain_credits:
@@ -463,6 +664,11 @@ def main() -> int:
     )
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: _build/dist/<platform>).")
     parser.add_argument("--verify", action="store_true", help="Run double-pack reproducibility and unpacked binary smoke tests.")
+    parser.add_argument(
+        "--require-clean-git",
+        action="store_true",
+        help="Fail if git commit is unknown or working tree has uncommitted changes.",
+    )
     args = parser.parse_args()
 
     repo_root = args.repo_root.resolve()
@@ -497,7 +703,17 @@ def main() -> int:
 
     archive_sha = sha256_file(archive_path)
     binary_sha = sha256_file(binary_path)
+    binary_components = scan_binary_components(binary_path)
+    if binary_components["has_tcc"]:
+        raise RuntimeError(
+            f"Unexpected TinyCC (LGPL) markers detected in release binary {binary_path}; "
+            "refusing to package without explicit LGPL distribution audit."
+        )
     git_commit, git_dirty = capture_git_info(repo_root)
+    if args.require_clean_git and (git_commit == "unknown" or git_dirty is not False):
+        raise RuntimeError(
+            f"--require-clean-git failed: git_commit={git_commit!r}, git_dirty={git_dirty!r}"
+        )
     moon_ver = capture_cmd_line(["moon", "version"], repo_root)
     moonc_ver = capture_cmd_line(["moonc", "-v"], repo_root)
 
@@ -508,6 +724,7 @@ def main() -> int:
         "archive": archive_name,
         "archive_sha256": archive_sha,
         "binary": native_binary_filename(is_windows=is_windows),
+        "binary_components": binary_components,
         "binary_platform": binary_plat,
         "binary_sha256": binary_sha,
         "git_commit": git_commit,

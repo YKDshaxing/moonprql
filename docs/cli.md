@@ -33,7 +33,7 @@ The native `moonprql` binary (`cmd/moonprql` + `cli/`) is a zero-dependency exec
 
 - Default (no `--check`/`--write`): formats input and prints canonical PRQL to stdout.
 - `--check`: exits `0` if every input file is already canonically formatted, or `1` if any file differs.
-- `-w, --write`: rewrites modified files **atomically** (writes a sibling `.moonprql.tmp.*` temp file with preserved permissions, checks optimistic concurrency against the snapshot read version to detect concurrent modification conflicts, and atomically replaces the target without leaving temp files behind).
+- `-w, --write`: rewrites modified files via a sibling `.moonprql.tmp.*` temp file with preserved permissions, runs a best-effort pre-replace optimistic concurrency check against the snapshot read version to detect intervening edits, and commits via atomic rename (`renameat` / `FileRenameInfoEx` / `MoveFileExW`) without leaving temp files behind. Note: because no cross-process advisory file lock is held across external editors, a narrow TOCTOU window remains between the final snapshot check and the OS atomic rename if an uncoordinated writer saves simultaneously.
 
 ---
 

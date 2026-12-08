@@ -6,7 +6,9 @@ on:
     branches:
       - main
     paths:
+      - ".github/workflows/pages.yml"
       - "moon.mod"
+      - "moon.pkg"
       - "moonprql.mbt"
       - "syntax/**"
       - "rq/**"
@@ -16,6 +18,7 @@ on:
       - "cmd/studio/**"
       - "examples/web-studio/**"
       - "scripts/build_web_studio.py"
+      - "scripts/package_cli.py"
       - "scripts/test_web_studio.py"
       - "LICENSE"
       - "NOTICE"

@@ -35,6 +35,34 @@ jobs:
           print(f"Verified tag {actual_tag} matches MoonPRQL {version}")
           PY
 
+  verify-suite:
+    name: verify tagged SHA (3-target tests, Studio, clean-source audit)
+    needs: verify-tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
+
+      - name: Verify format, interfaces, and 3-target check & test
+        run: |
+          moon version --all
+          moon fmt --check
+          moon info --frozen
+          git diff --exit-code
+          for t in wasm-gc js native; do
+            moon check --frozen --deny-warn --target "$t"
+            moon test --frozen --deny-warn --target "$t"
+          done
+
+      - name: Verify Web Studio and clean-source Mooncakes package audit
+        run: |
+          python3 scripts/test_web_studio.py
+          python3 scripts/release_audit.py --skip-web-studio
+
   package-cli:
     name: package-cli (${{ matrix.platform }})
     needs: verify-tag
@@ -67,7 +95,7 @@ jobs:
         run: moon version --all
 
       - name: Build, package, and verify reproducible CLI archive
-        run: ${{ matrix.python }} scripts/package_cli.py --platform ${{ matrix.platform }} --verify
+        run: ${{ matrix.python }} scripts/package_cli.py --platform ${{ matrix.platform }} --verify --require-clean-git
 
       - name: Upload platform CLI release artifact
         uses: actions/upload-artifact@v4
@@ -78,7 +106,9 @@ jobs:
 
   publish-release:
     name: verify 4-platform archives & publish GitHub Release
-    needs: package-cli
+    needs:
+      - package-cli
+      - verify-suite
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -115,6 +145,7 @@ jobs:
               SUPPORTED_PLATFORMS,
               safe_extract_tar,
               safe_extract_zip,
+              scan_binary_components,
               validate_notice_bytes,
           )
 
@@ -215,6 +246,14 @@ jobs:
                   hdr_plat = inspect_binary_platform(extracted_bin)
                   if hdr_plat != plat:
                       raise SystemExit(f"[{plat}] Binary header mismatch: {hdr_plat!r} != {plat!r}")
+                  comp_scan = scan_binary_components(extracted_bin)
+                  if comp_scan["has_tcc"]:
+                      raise SystemExit(f"[{plat}] Unexpected TinyCC markers in packaged binary")
+                  if info.get("binary_components") != comp_scan:
+                      raise SystemExit(
+                          f"[{plat}] build-info.json binary_components mismatch: {info.get('binary_components')} != {comp_scan}"
+                      )
+                  print(f"[COMPONENTS] {plat}: {comp_scan}")
 
               shutil.copy2(archive_path, upload_dir / archive_name)
               combined_sums.append((archive_name, inner_sha))
@@ -264,7 +303,7 @@ jobs:
                   f"`{p}` (`{toolchains[p][0]}` / `{toolchains[p][1]}`)"
                   for p in sorted(toolchains)
               ),
-              "- License: Apache-2.0 (each archive bundles byte-verified `LICENSE` and `NOTICE` preserving upstream `moonbitlang/core` IDEA, native runtime/`libbacktrace`, and `simdutf` MIT license notices)",
+              "- License: Apache-2.0 (each archive bundles byte-verified `LICENSE` and `NOTICE` preserving upstream `moonbitlang/core` IDEA, native runtime/`libbacktrace`, `simdutf` MIT, and `mimalloc` MIT license notices)",
               "",
           ]
           Path("/tmp/release-notes.md").write_bytes("\n".join(notes_lines).encode("utf-8"))

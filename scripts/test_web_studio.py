@@ -90,31 +90,60 @@ def check_static_assets() -> None:
     license_raw = license_path.read_bytes()
     notice_raw = notice_path.read_bytes()
     validate_notice_bytes(notice_raw, require_toolchain_credits=True)
-    # Regression guard: dropping the MIT redistribution condition line from the simdutf section must fail.
-    simdutf_pos = notice_raw.index(b"Copyright 2021 The simdutf authors")
-    truncated_notice = notice_raw[:simdutf_pos] + notice_raw[simdutf_pos:].replace(
-        b"The above copyright notice and this permission notice shall be included in all\n",
-        b"",
-        1,
-    )
-    assert truncated_notice != notice_raw, "Regression fixture failed to remove MIT condition line"
-    try:
-        validate_notice_bytes(truncated_notice, require_toolchain_credits=False)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("validate_notice_bytes failed to reject NOTICE missing MIT redistribution condition line")
+    # Regression guards: dropping a condition or disclaimer line from simdutf, mimalloc, Go, or libbacktrace must fail.
+    for anchor, target_line, desc in (
+        (
+            b"Copyright 2021 The simdutf authors",
+            b"The above copyright notice and this permission notice shall be included in all\n",
+            "simdutf MIT redistribution condition",
+        ),
+        (
+            b"Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen",
+            b"The above copyright notice and this permission notice shall be included in all\n",
+            "mimalloc MIT redistribution condition",
+        ),
+        (
+            b"License from Golang:",
+            b"LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR\n",
+            "Golang BSD-3 disclaimer",
+        ),
+        (
+            b"Copyright (C) 2012-2024 Free Software Foundation, Inc.",
+            b"IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED\n",
+            "libbacktrace BSD-3 disclaimer",
+        ),
+    ):
+        pos = notice_raw.index(anchor)
+        truncated = notice_raw[:pos] + notice_raw[pos:].replace(target_line, b"", 1)
+        assert truncated != notice_raw, f"Regression fixture failed to modify {desc}"
+        try:
+            validate_notice_bytes(truncated, require_toolchain_credits=False)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"validate_notice_bytes failed to reject NOTICE missing {desc}")
 
-    # Regression guard: active install missing CREDITS.md must fail even when ~/.moon/CREDITS.md exists.
+    # Regression guard: active install missing CREDITS.md must fail even when a stale ~/.moon/CREDITS.md exists.
     with tempfile.TemporaryDirectory(prefix="moonprql_active_tc_") as tmp_tc:
-        fake_root = Path(tmp_tc)
+        tmp_base = Path(tmp_tc)
+        fake_root = tmp_base / "active_moon"
         fake_bin = fake_root / "bin"
         fake_bin.mkdir(parents=True, exist_ok=True)
         fake_moon = fake_bin / ("moon.exe" if os.name == "nt" else "moon")
         fake_moon.write_bytes(b"")
+        fake_home = tmp_base / "fake_home"
+        stale_dot_moon = fake_home / ".moon"
+        stale_dot_moon.mkdir(parents=True, exist_ok=True)
+        (stale_dot_moon / "CREDITS.md").write_bytes(
+            b"# Credits\n\n## Licenses\n\n- https://github.com/simdutf/simdutf\n\n"
+            + package_cli.REQUIRED_SIMDUTF_MIT_BLOCK
+            + b"\n"
+        )
         orig_moon_home = os.environ.get("MOON_HOME")
         orig_which = package_cli.shutil.which
+        orig_home = Path.home
         try:
+            Path.home = classmethod(lambda cls: fake_home)  # type: ignore[assignment]
             # Case A: MOON_HOME points to active root lacking CREDITS.md
             os.environ["MOON_HOME"] = str(fake_root)
             try:
@@ -134,6 +163,7 @@ def check_static_assets() -> None:
             else:
                 raise AssertionError("validate_notice_bytes silently fell back when PATH moon lacked CREDITS.md")
         finally:
+            Path.home = orig_home  # type: ignore[assignment]
             package_cli.shutil.which = orig_which
             if orig_moon_home is None:
                 os.environ.pop("MOON_HOME", None)

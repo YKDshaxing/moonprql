@@ -18,7 +18,8 @@ Compiled artifacts of MoonPRQL (including native CLI binaries and compiled
 JavaScript/WebAssembly bundles) incorporate code from the MoonBit standard
 library (`moonbitlang/core`, https://github.com/moonbitlang/core), licensed
 under the Apache License, Version 2.0. The following attribution notices are
-reproduced verbatim from the upstream `moonbitlang/core` NOTICE file:
+reproduced from the upstream `moonbitlang/core` NOTICE file (`main` branch
+superset covering `1.0.0-rc1` and `1.0.0-rc2` standard library releases):
 
 This product includes software developed at
 International Digital Economy Academy (https://www.idea.edu.cn/).
@@ -328,6 +329,38 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+================================================================================
+Upstream Component: mimalloc (MIT License)
+================================================================================
+
+MoonBit native release binaries (confirmed in Linux x86_64, Linux arm64, and
+macOS arm64 executables via `mi_malloc`/`mi_free`/`mimalloc` symbols) link the
+MoonBit native runtime (`libmoonbitrun.o`), which incorporates Microsoft
+mimalloc (https://github.com/microsoft/mimalloc). The following MIT license
+notice is reproduced verbatim from upstream `microsoft/mimalloc` LICENSE:
+
+MIT License
+
+Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ================================================================================
 Upstream Specification Attribution & Source Provenance: PRQL 0.13

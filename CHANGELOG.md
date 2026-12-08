@@ -8,10 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
-- **Complete `simdutf` MIT License Attribution & Cross-Platform Distribution Verification**:
-  - Appended the verbatim `simdutf` MIT license notice (from the MoonBit toolchain's `CREDITS.md`) to [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE) after binary symbol auditing confirmed `simdutf` symbols in Linux (`x86_64`, `arm64`) and macOS (`arm64`) native release executables.
-  - Added source provenance documentation in `NOTICE` pinned to `PRQL/prql@0.13.14`.
-  - Added a visible bilingual `Apache-2.0 · NOTICE` footer in Web Studio (`examples/web-studio/index.html`, `i18n.js`, `styles.css`), synced `LICENSE` and `NOTICE` into `examples/web-studio/` during `scripts/build_web_studio.py`, and upgraded `scripts/package_cli.py`, `scripts/test_web_studio.py`, `scripts/release_audit.py`, `.github/workflows/pages.yml`, and `.github/workflows/release.yml` to enforce byte-for-byte `LICENSE`/`NOTICE` equality and `simdutf` MIT text preservation across every distribution channel.
+- **Complete `simdutf` & `mimalloc` MIT License Attribution & Cross-Platform Distribution Verification**:
+  - Appended the verbatim `simdutf` MIT license notice (from the MoonBit toolchain's `CREDITS.md`) and Microsoft `mimalloc` MIT license notice (confirmed via `mi_malloc`/`mi_free`/`mimalloc` symbols in Linux and macOS native release executables) to [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE), fixed the Section 4 wording in `LICENSE` (`the License` -> `this License`), and added source provenance documentation pinned to `PRQL/prql@0.13.14`.
+  - Added a visible bilingual `Apache-2.0 · NOTICE` footer in Web Studio (`examples/web-studio/index.html`, `i18n.js`, `styles.css`), synced `LICENSE` and `NOTICE` into `examples/web-studio/` during `scripts/build_web_studio.py`, and upgraded `scripts/package_cli.py`, `scripts/test_web_studio.py`, `scripts/release_audit.py`, `.github/workflows/pages.yml`, and `.github/workflows/release.yml` to enforce full verbatim license/disclaimer verification across all upstream components, binary linked-component scanning, byte-for-byte `LICENSE`/`NOTICE` equality, and same-SHA `verify-suite` gating (Ubuntu 3-target check/test, Web Studio, and clean-source Mooncakes package audit) before publishing releases.
 
 ### Changed
 

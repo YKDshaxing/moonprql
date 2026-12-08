@@ -93,7 +93,7 @@ Core root-package entry points (see [`moonprql.mbt`](https://github.com/YKDshaxi
 
 ## Native CLI
 
-Download prebuilt native CLI archives (`windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`) with verified `SHA256SUMS` from [**GitHub Releases**](https://github.com/YKDshaxing/moonprql/releases) (published on tagged releases, targeting `v0.1.2`), or build and smoke-test locally from source:
+Download prebuilt native CLI archives (`windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`) with verified `SHA256SUMS` from [**GitHub Releases**](https://github.com/YKDshaxing/moonprql/releases) (published automatically on tagged releases), or build and smoke-test locally from source:
 
 ```bash
 python scripts/build_cli.py
@@ -164,6 +164,6 @@ python scripts/release_audit.py
 
 ## License & Upstream Attribution
 
-MoonPRQL is licensed under the [Apache License 2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE). Release archives, the Mooncakes package, and the staged Web Studio site carry both [`LICENSE`](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) and [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE), which records third-party attribution and license terms (including `moonbitlang/core`, `libbacktrace`, and `simdutf`). The Web Studio JS bundle also includes an attribution header.
+MoonPRQL is licensed under the [Apache License 2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE). Release archives, the Mooncakes package, and the staged Web Studio site carry both [`LICENSE`](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) and [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE), which records third-party attribution and license terms (including `moonbitlang/core`, `libbacktrace`, `simdutf`, and `mimalloc`). The Web Studio JS bundle also includes an attribution header.
 
 MoonPRQL targets complete compatibility with the public PRQL 0.13 language specification pioneered by [PRQL/prql](https://github.com/PRQL/prql) (Apache-2.0, pinned baseline `0.13.14`). See [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) for the compatibility target and current stage behavior.

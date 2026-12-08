@@ -83,7 +83,7 @@ fn main {
 
 ## 原生 CLI 使用示例
 
-可直接从 [**GitHub Releases**](https://github.com/YKDshaxing/moonprql/releases)（随版本 tag 发布，对应 `v0.1.2`）下载四平台预编译归档（`windows-x86_64` / `linux-x86_64` / `linux-arm64` / `macos-arm64`，附 `SHA256SUMS`），或从源码本地构建：
+可从 [**GitHub Releases**](https://github.com/YKDshaxing/moonprql/releases) 获取各正式版本 tag 发布的四平台预编译归档（`windows-x86_64` / `linux-x86_64` / `linux-arm64` / `macos-arm64`，附 `SHA256SUMS`），或从源码本地构建：
 
 ```bash
 # 本地构建 release 原生 CLI 并执行冒烟测试
@@ -147,6 +147,6 @@ python scripts/release_audit.py
 
 ## 开源许可与上游声明
 
-MoonPRQL 采用 [Apache-2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 协议开源。四平台发行归档、Mooncakes 源码包与 Web Studio 静态站点均同包提供 [`LICENSE`](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 和 [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)。第三方归属与完整许可条款（含 `moonbitlang/core`、`libbacktrace` 与 `simdutf`）见 `NOTICE`；Web Studio JS 产物亦包含归属头部说明。
+MoonPRQL 采用 [Apache-2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 协议开源。四平台发行归档、Mooncakes 源码包与 Web Studio 静态站点均同包提供 [`LICENSE`](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 和 [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)。第三方归属与完整许可条款（含 `moonbitlang/core`、`libbacktrace`、`simdutf` 与 `mimalloc`）见 `NOTICE`；Web Studio JS 产物亦包含归属头部说明。
 
 MoonPRQL 面向公开的 PRQL 0.13 语言规范构建，参考上游项目 [PRQL/prql](https://github.com/PRQL/prql)（Apache-2.0，固定基线 `0.13.14`）。兼容目标与当前阶段行为详见 [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)。
