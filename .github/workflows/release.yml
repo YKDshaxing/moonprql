@@ -183,7 +183,7 @@ jobs:
 
               bin_name = native_binary_filename(is_windows=is_win)
               prefix = f"moonprql-v{version}-{plat}"
-              expected_members = sorted(f"{prefix}/{f}" for f in (bin_name, "LICENSE", "README.md", "CHANGELOG.md"))
+              expected_members = sorted(f"{prefix}/{f}" for f in (bin_name, "LICENSE", "NOTICE", "README.md", "CHANGELOG.md"))
               with tempfile.TemporaryDirectory(prefix=f"verify_{plat}_") as td:
                   td_p = Path(td)
                   if is_win:
@@ -194,6 +194,9 @@ jobs:
                           members = safe_extract_tar(tf, td_p, require_normalized_headers=True)
                   if members != expected_members:
                       raise SystemExit(f"[{plat}] Inner archive inventory mismatch: {members} != {expected_members}")
+                  notice_bytes = (td_p / prefix / "NOTICE").read_bytes()
+                  if b"International Digital Economy Academy" not in notice_bytes:
+                      raise SystemExit(f"[{plat}] NOTICE missing required moonbitlang/core IDEA attribution")
                   extracted_bin = td_p / prefix / bin_name
                   bin_sha = sha256_file(extracted_bin)
                   if bin_sha != info.get("binary_sha256"):
@@ -247,7 +250,7 @@ jobs:
               f"- Commit: `{expected_sha}`",
               f"- Release Workflow Run: https://github.com/YKDshaxing/moonprql/actions/runs/{run_id}",
               f"- Toolchain (`linux-x86_64`): `{moon_ver}` / `{moonc_ver}`",
-              "- License: Apache-2.0",
+              "- License: Apache-2.0 (each archive bundles `LICENSE` and `NOTICE` preserving upstream `moonbitlang/core` IDEA & runtime attribution notices per Apache-2.0 Section 4(d))",
               "",
           ]
           Path("/tmp/release-notes.md").write_bytes("\n".join(notes_lines).encode("utf-8"))

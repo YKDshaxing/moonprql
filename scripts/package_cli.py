@@ -226,13 +226,15 @@ def build_archive_entries(repo_root: Path, binary_path: Path, version: str, plat
     entries: list[tuple[str, bytes, int]] = [
         (f"{prefix}/{bin_name}", binary_path.read_bytes(), 0o755),
     ]
-    for doc_name in ("LICENSE", "README.md", "CHANGELOG.md"):
+    for doc_name in ("LICENSE", "NOTICE", "README.md", "CHANGELOG.md"):
         doc_path = repo_root / doc_name
         if not doc_path.is_file():
             raise FileNotFoundError(f"Required release file missing: {doc_path}")
         raw = doc_path.read_bytes()
         if b"\r\n" in raw:
             raise RuntimeError(f"CRLF detected in release payload file {doc_path}; pure LF is required")
+        if doc_name == "NOTICE" and b"International Digital Economy Academy" not in raw:
+            raise RuntimeError("NOTICE missing required moonbitlang/core IDEA attribution")
         entries.append((f"{prefix}/{doc_name}", raw, 0o644))
     entries.sort(key=lambda item: item[0])
     return entries
@@ -336,6 +338,12 @@ def verify_packaged_release(
 
         if actual_names != expected_names:
             raise RuntimeError(f"Archive inventory mismatch: {actual_names} != {expected_names}")
+
+        extracted_notice = extract_root / expected_prefix / "NOTICE"
+        if not extracted_notice.is_file():
+            raise RuntimeError(f"Expected unpacked NOTICE missing: {extracted_notice}")
+        if b"International Digital Economy Academy" not in extracted_notice.read_bytes():
+            raise RuntimeError("Unpacked NOTICE missing required moonbitlang/core IDEA attribution")
 
         extracted_bin = extract_root / expected_prefix / bin_name
         if not extracted_bin.is_file():

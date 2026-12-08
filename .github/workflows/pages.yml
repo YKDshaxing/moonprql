@@ -9,6 +9,8 @@ on:
       - "cmd/studio/**"
       - "examples/web-studio/**"
       - "scripts/build_web_studio.py"
+      - "LICENSE"
+      - "NOTICE"
 
 permissions:
   contents: read
@@ -44,6 +46,8 @@ jobs:
           rm -rf /tmp/pages-site
           mkdir -p /tmp/pages-site/dist
           cp \
+            LICENSE \
+            NOTICE \
             examples/web-studio/index.html \
             examples/web-studio/styles.css \
             examples/web-studio/app.js \
@@ -54,6 +58,8 @@ jobs:
             examples/web-studio/graph_utils.js \
             /tmp/pages-site/
           cp examples/web-studio/dist/moonprql_studio.js /tmp/pages-site/dist/
+          grep -q "International Digital Economy Academy" /tmp/pages-site/NOTICE
+          grep -q "International Digital Economy Academy" /tmp/pages-site/dist/moonprql_studio.js
           touch /tmp/pages-site/.nojekyll
 
       - name: Configure GitHub Pages

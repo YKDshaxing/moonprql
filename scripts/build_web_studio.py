@@ -16,6 +16,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_ARTIFACT = REPO_ROOT / "_build" / "js" / "release" / "build" / "cmd" / "studio" / "studio.js"
 DIST_DIR = REPO_ROOT / "examples" / "web-studio" / "dist"
 DIST_BUNDLE = DIST_DIR / "moonprql_studio.js"
+ATTRIBUTION_BANNER = (
+    b"/*!\n"
+    b" * MoonPRQL Web Studio Engine (YKDshaxing/moonprql)\n"
+    b" * Copyright 2026 YKDshaxing. Licensed under the Apache License, Version 2.0.\n"
+    b" *\n"
+    b" * Incorporates compiled code from moonbitlang/core (Apache-2.0):\n"
+    b" * This product includes software developed at\n"
+    b" * International Digital Economy Academy (https://www.idea.edu.cn/).\n"
+    b" *\n"
+    b" * Full license and third-party notices are distributed in LICENSE and NOTICE.\n"
+    b" */\n"
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -59,10 +71,11 @@ def main() -> int:
     args = parser.parse_args()
 
     run_moon_build()
-    built_bytes = BUILD_ARTIFACT.read_bytes()
-    if not built_bytes:
+    raw_built = BUILD_ARTIFACT.read_bytes()
+    if not raw_built:
         print(f"error: built JS artifact is empty: {BUILD_ARTIFACT}", file=sys.stderr)
         return 1
+    built_bytes = ATTRIBUTION_BANNER + raw_built
     built_hash = sha256_bytes(built_bytes)
 
     if args.check:

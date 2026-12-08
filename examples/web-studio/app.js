@@ -1818,7 +1818,7 @@ function handleWorkerMessage(msgData, gen) {
     state.workerReady = true;
     state.lastBanner = null;
     renderBannerState();
-    dom.versionBadge.textContent = `v${msgData.payload.version || "0.1.0"}`;
+    dom.versionBadge.textContent = `v${msgData.payload.version || "0.1.1"}`;
     setControlsEnabled(true);
     setStatus("status.ready", "ok");
     if (state.presets.length === 0 && Array.isArray(msgData.payload.presets)) {

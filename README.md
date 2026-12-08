@@ -1,11 +1,11 @@
 # MoonPRQL (`YKDshaxing/moonprql`)
 
 [![CI](https://github.com/YKDshaxing/moonprql/actions/workflows/ci.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/actions/workflows/ci.yml)
-[![Release](https://github.com/YKDshaxing/moonprql/actions/workflows/release.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0)
+[![Release](https://github.com/YKDshaxing/moonprql/actions/workflows/release.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.1)
 [![Web Studio](https://github.com/YKDshaxing/moonprql/actions/workflows/pages.yml/badge.svg)](https://ykdshaxing.github.io/moonprql/)
 · [**Live Web Studio (Try Online)**](https://ykdshaxing.github.io/moonprql/?lang=en)
-· [**mooncakes.io (`YKDshaxing/moonprql@0.1.0`)**](https://mooncakes.io/docs/YKDshaxing/moonprql)
-· [**GitHub Release `v0.1.0`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0)
+· [**mooncakes.io (`YKDshaxing/moonprql@0.1.1`)**](https://mooncakes.io/docs/YKDshaxing/moonprql)
+· [**GitHub Release `v0.1.1`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.1)
 · [**Apache-2.0**](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE)
 
 Pure MoonBit (`moonc >= 1.0.0-rc1`) compiler, column lineage analyzer, canonical formatter, native CLI, and zero-backend Web Studio for **PRQL** (*Pipelined Relational Query Language*, 0.13.x).
@@ -44,7 +44,7 @@ Or import it from a local workspace checkout (as demonstrated in [`examples/basi
 ```moonbit
 // moon.mod
 import {
-  "YKDshaxing/moonprql@0.1.0",
+  "YKDshaxing/moonprql@0.1.1",
 }
 ```
 
@@ -92,7 +92,7 @@ Core root-package entry points (see [`moonprql.mbt`](https://github.com/YKDshaxi
 
 ## Native CLI
 
-Download prebuilt zero-dependency binaries (`windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`) with verified `SHA256SUMS` from [**GitHub Release `v0.1.0`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0), or build and smoke-test locally from source:
+Download prebuilt zero-dependency binaries (`windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`) with verified `SHA256SUMS` from [**GitHub Release `v0.1.1`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.1), or build and smoke-test locally from source:
 
 ```bash
 python scripts/build_cli.py
@@ -163,6 +163,6 @@ python scripts/release_audit.py
 
 ## License & Upstream Attribution
 
-Licensed under the [Apache License 2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE).
+Licensed under the [Apache License 2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE). Third-party and upstream standard library/runtime attribution notices (including `moonbitlang/core` International Digital Economy Academy and `libbacktrace` notices under Apache-2.0 Section 4(d)) are preserved in [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE) and bundled with every compiled CLI release archive, Web Studio JS bundle, Mooncakes package, and GitHub Pages deployment.
 
 MoonPRQL is an independent, clean-room MoonBit implementation targeting the public PRQL 0.13 language specification pioneered by [PRQL/prql](https://github.com/PRQL/prql) (Apache-2.0). See [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) for compatibility notes and documented behavioral differences.

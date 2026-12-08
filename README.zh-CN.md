@@ -1,11 +1,11 @@
 # MoonPRQL（`YKDshaxing/moonprql`）
 
 [![CI](https://github.com/YKDshaxing/moonprql/actions/workflows/ci.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/actions/workflows/ci.yml)
-[![Release](https://github.com/YKDshaxing/moonprql/actions/workflows/release.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0)
+[![Release](https://github.com/YKDshaxing/moonprql/actions/workflows/release.yml/badge.svg)](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.1)
 [![Web Studio](https://github.com/YKDshaxing/moonprql/actions/workflows/pages.yml/badge.svg)](https://ykdshaxing.github.io/moonprql/?lang=zh)
 · [**在线体验 Web Studio**](https://ykdshaxing.github.io/moonprql/?lang=zh)
-· [**mooncakes.io (`YKDshaxing/moonprql@0.1.0`)**](https://mooncakes.io/docs/YKDshaxing/moonprql)
-· [**GitHub Release `v0.1.0`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0)
+· [**mooncakes.io (`YKDshaxing/moonprql@0.1.1`)**](https://mooncakes.io/docs/YKDshaxing/moonprql)
+· [**GitHub Release `v0.1.1`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.1)
 · [**Apache-2.0**](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE)
 
 使用纯 MoonBit（`moonc >= 1.0.0-rc1`）从零实现的 **PRQL**（*Pipelined Relational Query Language*，0.13.x）多方言 SQL 编译器、静态列血缘分析器、规范格式化器、原生 CLI 与零后端 Web Studio。
@@ -82,7 +82,7 @@ fn main {
 
 ## 原生 CLI 使用示例
 
-可直接从 [**GitHub Release `v0.1.0`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.0) 下载四平台零依赖预编译二进制（`windows-x86_64` / `linux-x86_64` / `linux-arm64` / `macos-arm64`，附 `SHA256SUMS`），或从源码本地构建：
+可直接从 [**GitHub Release `v0.1.1`**](https://github.com/YKDshaxing/moonprql/releases/tag/v0.1.1) 下载四平台零依赖预编译二进制（`windows-x86_64` / `linux-x86_64` / `linux-arm64` / `macos-arm64`，附 `SHA256SUMS`），或从源码本地构建：
 
 ```bash
 # 本地构建 release 原生 CLI 并执行冒烟测试
@@ -146,6 +146,6 @@ python scripts/release_audit.py
 
 ## 开源许可与上游声明
 
-本项目以 [Apache-2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 协议开源。
+本项目以 [Apache-2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 协议开源。依据 Apache-2.0 第 4(d) 条，[`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE) 完整保留了上游 `moonbitlang/core`（International Digital Economy Academy 等）及原生运行时/`libbacktrace` 归属声明，并随全部四平台 CLI 归档、Web Studio JS 产物、Mooncakes 源码包及 GitHub Pages 站点一并分发。
 
 MoonPRQL 为基于公开 PRQL 0.13 语言规范独立实现的纯 MoonBit 编译器，致敬上游项目 [PRQL/prql](https://github.com/PRQL/prql)（Apache-2.0）。已知兼容性与设计差异详见 [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)。

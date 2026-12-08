@@ -59,7 +59,7 @@ TEXT_EXTENSIONS = {
     ".css",
     ".c",
 }
-TEXT_BASENAMES = {"LICENSE", ".gitignore", ".gitattributes", ".moonignore"}
+TEXT_BASENAMES = {"LICENSE", "NOTICE", ".gitignore", ".gitattributes", ".moonignore"}
 
 CONSUMER_MAIN_MBT = r'''///|
 fn main {
@@ -130,9 +130,12 @@ def check_metadata_and_lf(repo_root: Path) -> tuple[str, str]:
         if required_field not in mod_text:
             raise RuntimeError(f"moon.mod missing required publish metadata: {required_field}")
 
-    for req_file in ("LICENSE", "README.md", "README.zh-CN.md", "CHANGELOG.md"):
+    for req_file in ("LICENSE", "NOTICE", "README.md", "README.zh-CN.md", "CHANGELOG.md"):
         if not (repo_root / req_file).is_file():
             raise RuntimeError(f"Required repository file missing: {req_file}")
+    notice_bytes = (repo_root / "NOTICE").read_bytes()
+    if b"International Digital Economy Academy" not in notice_bytes:
+        raise RuntimeError("NOTICE missing required moonbitlang/core IDEA attribution")
 
     crlf_files: list[str] = []
     skip_dirs = {".git", "_build", ".mooncakes", ".agents", "dist"}
@@ -177,6 +180,7 @@ def expected_library_files(repo_root: Path) -> set[str]:
     expected: set[str] = {
         "CHANGELOG.md",
         "LICENSE",
+        "NOTICE",
         "README.md",
         "README.zh-CN.md",
         "moon.mod",

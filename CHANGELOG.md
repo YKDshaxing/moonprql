@@ -4,6 +4,20 @@ All notable changes to `YKDshaxing/moonprql` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-08
+
+### Added
+
+- **Apache-2.0 Section 4(d) `NOTICE` Compliance Across All Distributions**:
+  - Added repository-root [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE) reproducing upstream `moonbitlang/core` (International Digital Economy Academy and third-party components) as well as MoonBit native runtime and `libbacktrace` attribution notices.
+  - Updated `scripts/package_cli.py`, `.github/workflows/release.yml`, `scripts/build_web_studio.py`, `.github/workflows/pages.yml`, `scripts/test_web_studio.py`, and `scripts/release_audit.py` so every CLI release archive, Mooncakes package, Web Studio JS ESM bundle (`dist/moonprql_studio.js`), and GitHub Pages deployment bundles and enforces `NOTICE` + `LICENSE` preservation.
+- **Bilingual Web Studio Redesign & Productivity Features**:
+  - Redesigned `examples/web-studio` UI with instant **中文 / EN** language switching, zero-backend `#s=` shareable URLs, keyboard shortcuts (`Ctrl/Cmd+Enter`, `Alt/Option+Shift+F`), and `.sql` / `.svg` / `.json` exports, deployed to GitHub Pages.
+
+### Fixed
+
+- **MoonBit `v1.0.0-rc2` Native Compatibility**: Replaced pattern destructuring on `@utf8.Malformed(_)` in `cmd/moonprql/main.mbt` so `moon check --frozen --deny-warn --target native` passes cleanly on both `moonc v1.0.0-rc1` and `v1.0.0-rc2`.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

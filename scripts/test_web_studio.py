@@ -63,7 +63,20 @@ def check_static_assets() -> None:
     html = (STUDIO_DIR / "index.html").read_text(encoding="utf-8")
     assert "scripts/build_web_studio.py" in html, "index.html missing initial build hint"
     assert "http.server" in html, "index.html missing initial static preview hint"
-    print("[2/5] Static offline security & JS syntax audit: PASS")
+
+    notice_path = REPO_ROOT / "NOTICE"
+    assert notice_path.is_file(), "repository NOTICE file missing"
+    notice_raw = notice_path.read_bytes()
+    assert b"\r\n" not in notice_raw, "NOTICE contains CRLF"
+    assert b"International Digital Economy Academy" in notice_raw, "NOTICE missing moonbitlang/core IDEA attribution"
+
+    bundle_text = DIST_BUNDLE.read_text(encoding="utf-8")
+    assert "International Digital Economy Academy" in bundle_text, "dist/moonprql_studio.js missing attribution banner"
+
+    pages_yml = (REPO_ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+    assert "NOTICE" in pages_yml and "LICENSE" in pages_yml, "pages.yml must deploy LICENSE and NOTICE"
+
+    print("[2/5] Static offline security, NOTICE compliance & JS syntax audit: PASS")
 
 
 def run_node_esm_and_worker_suite() -> dict[str, str]:
@@ -129,7 +142,7 @@ assert.equal(share.sanitizeFilenameSegment("dept_label / 1", "col"), "dept_label
 // 1. studio_info contract
 const info = JSON.parse(mod.studio_info());
 assert.equal(info.ok, true);
-assert.equal(info.version, "0.1.0");
+assert.equal(info.version, "0.1.1");
 assert.deepEqual(info.dialects, [
   "sql.generic",
   "sql.sqlite",
