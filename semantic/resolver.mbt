@@ -620,7 +620,7 @@ fn Resolver::resolve_program_inner(
           Err(e) => return Err(e)
         }
       ModuleDef(mod_name, body_stmts) =>
-        match self.register_module(root_env, mod_name, body_stmts) {
+        match self.register_module(root_env, mod_name, body_stmts, stmt.span) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -733,14 +733,24 @@ fn parse_prql_header(
               ),
             )
         }
-        if ver_str.trim().is_empty() {
-          return Err(
-            SemanticError::new(
-              InvalidHeader,
-              "`version` attribute in `prql` header cannot be empty",
-              arg.value.span,
-            ),
-          )
+        match matches_prql_version_req(ver_str) {
+          Some(true) => ()
+          Some(false) =>
+            return Err(
+              SemanticError::new(
+                InvalidHeader,
+                "PRQL 0.13.14 does not satisfy version requirement `\{ver_str}`",
+                arg.value.span,
+              ),
+            )
+          None =>
+            return Err(
+              SemanticError::new(
+                InvalidHeader,
+                "invalid PRQL version requirement `\{ver_str}`",
+                arg.value.span,
+              ),
+            )
         }
         version = Some(ver_str)
       }
@@ -759,6 +769,180 @@ fn parse_prql_header(
 }
 
 ///|
+/// A missing component compares equal for an exact or relational comparator.
+/// Cargo treats a bare version as a caret comparator and a bare wildcard as
+/// a requirement that can only appear on its own.
+fn matches_prql_version_req(requirement : String) -> Bool? {
+  let requirement = requirement.trim(chars=" ")
+  if is_version_wildcard(requirement) {
+    return Some(true)
+  }
+  let mut matches = true
+  let mut count = 0
+  for part in requirement.split(",") {
+    count += 1
+    if count > 32 {
+      return None
+    }
+    match matches_prql_version_comparator(part.trim(chars=" ")) {
+      Some(ok) => matches = matches && ok
+      None => return None
+    }
+  }
+  Some(matches)
+}
+
+///|
+fn is_version_wildcard(part : StringView) -> Bool {
+  part == "*" || part == "x" || part == "X"
+}
+
+///|
+fn parse_version_number(part : StringView) -> UInt64? {
+  if part.is_empty() || (part.length() > 1 && part.has_prefix("0")) {
+    return None
+  }
+  let mut value = 0UL
+  for digit in part {
+    if digit < '0' || digit > '9' {
+      return None
+    }
+    let n = (digit.to_int() - '0'.to_int()).to_uint64()
+    if value > (18446744073709551615UL - n) / 10UL {
+      return None
+    }
+    value = value * 10UL + n
+  }
+  Some(value)
+}
+
+///|
+fn valid_version_identifiers(parts : StringView, prerelease~ : Bool) -> Bool {
+  for ident in parts.split(".") {
+    if ident.is_empty() {
+      return false
+    }
+    let mut numeric = true
+    for ch in ident {
+      match ch {
+        '0'..<='9' => ()
+        'a'..<='z' | 'A'..<='Z' | '-' => numeric = false
+        _ => return false
+      }
+    }
+    if prerelease && numeric && ident.length() > 1 && ident.has_prefix("0") {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn matches_prql_version_comparator(input : StringView) -> Bool? {
+  let mut op = ""
+  let mut version = input
+  for prefix in [">=", "<=", ">", "<", "=", "~", "^"] {
+    if input.strip_prefix(prefix) is Some(rest) {
+      op = prefix
+      version = rest.trim_start(chars=" ")
+      break
+    }
+  }
+  let (version, build) = match version.split_once("+") {
+    Some((base, build)) => (base, Some(build))
+    None => (version, None)
+  }
+  let (version, pre) = match version.split_once("-") {
+    Some((base, pre)) => (base, Some(pre))
+    None => (version, None)
+  }
+  let components = version.split(".").take(4).collect()
+  guard components is [major_part, ..] else { return None }
+  guard parse_version_number(major_part) is Some(major) else { return None }
+  let mut minor = None
+  let mut patch = None
+  match components {
+    [_] => ()
+    [_, m] | [_, m, _] => {
+      if !is_version_wildcard(m) {
+        guard parse_version_number(m) is Some(n) else { return None }
+        minor = Some(n)
+      }
+      if components is [_, _, p] && !is_version_wildcard(p) {
+        guard minor is Some(_) && parse_version_number(p) is Some(n) else {
+          return None
+        }
+        patch = Some(n)
+      }
+    }
+    _ => return None
+  }
+  if (pre is Some(_) || build is Some(_)) && patch is None {
+    return None
+  }
+  if pre is Some(p) && !valid_version_identifiers(p, prerelease=true) {
+    return None
+  }
+  if build is Some(b) && !valid_version_identifiers(b, prerelease=false) {
+    return None
+  }
+  // Compare against the stable PRQL 0.13.14 baseline. A stable release
+  // sorts after every prerelease with the same version numbers.
+  let major_cmp = 0UL.compare(major)
+  let minor_cmp = 13UL.compare(minor.unwrap_or(13UL))
+  let patch_cmp = 14UL.compare(patch.unwrap_or(14UL))
+  let cmp = if major_cmp != 0 {
+    major_cmp
+  } else if minor_cmp != 0 {
+    minor_cmp
+  } else if patch_cmp != 0 {
+    patch_cmp
+  } else if pre is Some(_) {
+    1
+  } else {
+    0
+  }
+  if op == "" &&
+    (
+      (components is [_, _, _] && patch is None) ||
+      (components is [_, _] && minor is None)
+    ) {
+    op = "="
+  }
+  Some(
+    match op {
+      "=" => cmp == 0
+      ">=" => cmp >= 0
+      "<=" => cmp <= 0
+      ">" => cmp > 0
+      "<" => cmp < 0
+      // For 0.13.14, caret and tilde both require matching any supplied
+      // minor and meeting the lower version bound.
+      _ => major_cmp == 0 && minor_cmp == 0 && cmp >= 0
+    },
+  )
+}
+
+///|
+fn check_new_binding(
+  env : Env,
+  name : String,
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  if env.bindings.contains(name) || env.modules.contains(name) {
+    Err(
+      SemanticError::new(
+        InvalidArgument,
+        "duplicate declaration of `\{name}` in the same scope",
+        span,
+      ),
+    )
+  } else {
+    Ok(())
+  }
+}
+
+///|
 fn Resolver::register_var_def(
   self : Resolver,
   env : Env,
@@ -767,6 +951,10 @@ fn Resolver::register_var_def(
   var_kind : @syntax.VarKind,
   span : @syntax.Span,
 ) -> Result[Unit, SemanticError] {
+  match check_new_binding(env, name, span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let bid = self.alloc_binding_id()
   let unwrapped = strip_parens(expr)
   match (var_kind, unwrapped.kind) {
@@ -813,7 +1001,12 @@ fn Resolver::register_module(
   parent_env : Env,
   mod_name : String,
   stmts : Array[@syntax.Stmt],
+  span : @syntax.Span,
 ) -> Result[Unit, SemanticError] {
+  match check_new_binding(parent_env, mod_name, span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let mod_env = Env::new(Some(parent_env))
   parent_env.modules.set(mod_name, mod_env)
   for stmt in stmts {
@@ -824,7 +1017,7 @@ fn Resolver::register_module(
           Err(e) => return Err(e)
         }
       ModuleDef(sub_name, sub_stmts) =>
-        match self.register_module(mod_env, sub_name, sub_stmts) {
+        match self.register_module(mod_env, sub_name, sub_stmts, stmt.span) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -5212,14 +5405,15 @@ fn Resolver::lower_builtin_call(
     Window =>
       match mode {
         Row(true, top_level_atomic_ok) => {
+          // Rank arguments are checked but never evaluated by SQL. Reject
+          // nested window and aggregate calls before they can hoist a Compute.
+          let arg_mode = match spec.canonical {
+            "std.rank" | "std.rank_dense" => Row(false, false)
+            _ => Row(true, false)
+          }
           let lowered_args = match
             self.lower_builtin_args_with_placeholder(
-              spec,
-              args,
-              frame,
-              transforms,
-              Row(true, false),
-              span,
+              spec, args, frame, transforms, arg_mode, span,
             ) {
             Ok(a) => a
             Err(e) => return Err(e)

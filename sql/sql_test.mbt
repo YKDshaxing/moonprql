@@ -1955,7 +1955,7 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
   assert_true(gen_sql.contains("COUNT(*) AS n_all"))
   assert_true(gen_sql.contains("COUNT(*) AS n_col"))
   assert_true(!gen_sql.contains("COUNT(bonus)"))
-  assert_true(gen_sql.contains("SUM(salary) AS total"))
+  assert_true(gen_sql.contains("COALESCE(SUM(salary), 0) AS total"))
   assert_true(gen_sql.contains("AVG(salary) AS avg_sal"))
   assert_true(gen_sql.contains("MIN(salary) AS lo"))
   assert_true(gen_sql.contains("MAX(salary) AS hi"))
@@ -1964,7 +1964,11 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
   assert_true(gen_sql.contains("BOOL_AND(active) AS all_act"))
   assert_true(gen_sql.contains("BOOL_AND(salary > 0) AS all_pos"))
   assert_true(gen_sql.contains("STDDEV(salary) AS sd"))
-  assert_true(gen_sql.contains("SUM(bonus) / SUM(salary) AS ratio"))
+  assert_true(
+    gen_sql.contains(
+      "COALESCE(SUM(bonus), 0) / COALESCE(SUM(salary), 0) AS ratio",
+    ),
+  )
 
   // 2. SQLite dialect: `any` -> `MAX(<x> <> 0)`, `every` -> `MIN(<x> <> 0)`, float division `CAST(... AS REAL)`
   let sqlite_aggs_src =
@@ -1990,7 +1994,9 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
   assert_true(sq_sql.contains("MIN(active <> 0) AS all_act"))
   assert_true(sq_sql.contains("MIN((salary > 0) <> 0) AS all_pos"))
   assert_true(
-    sq_sql.contains("CAST(SUM(bonus) AS REAL) / SUM(salary) AS ratio"),
+    sq_sql.contains(
+      "CAST(COALESCE(SUM(bonus), 0) AS REAL) / COALESCE(SUM(salary), 0) AS ratio",
+    ),
   )
 
   // 3. Multi-key GROUP BY + multiple HAVING (with OR parens) + ORDER BY + LIMIT (pretty & compact)
@@ -2012,7 +2018,7 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
     #|  dept_id,
     #|  role,
     #|  COUNT(*) AS headcount,
-    #|  SUM(salary) AS total
+    #|  COALESCE(SUM(salary), 0) AS total
     #|FROM
     #|  employees
     #|WHERE
@@ -2021,7 +2027,7 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
     #|  dept_id,
     #|  role
     #|HAVING
-    #|  (COUNT(*) >= 3 OR SUM(salary) > 500000)
+    #|  (COUNT(*) >= 3 OR COALESCE(SUM(salary), 0) > 500000)
     #|  AND dept_id <> 0
     #|ORDER BY
     #|  total DESC,
@@ -2034,7 +2040,7 @@ test "Commit 4 GROUP/AGGREGATE: all aggregate functions, Generic vs SQLite, arit
     format: false,
   })
   assert_eq(
-    grouped_compact, "SELECT dept_id, role, COUNT(*) AS headcount, SUM(salary) AS total FROM employees WHERE active GROUP BY dept_id, role HAVING (COUNT(*) >= 3 OR SUM(salary) > 500000) AND dept_id <> 0 ORDER BY total DESC, dept_id LIMIT 10",
+    grouped_compact, "SELECT dept_id, role, COUNT(*) AS headcount, COALESCE(SUM(salary), 0) AS total FROM employees WHERE active GROUP BY dept_id, role HAVING (COUNT(*) >= 3 OR COALESCE(SUM(salary), 0) > 500000) AND dept_id <> 0 ORDER BY total DESC, dept_id LIMIT 10",
   )
 }
 
@@ -2166,8 +2172,8 @@ test "Commit 4 GROUP/AGGREGATE: B4 global agg filter/guard, B5 pre-CTE/const gro
     #|WITH table_0 AS (
     #|  SELECT
     #|    dept_id,
-    #|    SUM(salary) AS total,
-    #|    SUM(salary) * 2 AS doubled
+    #|    COALESCE(SUM(salary), 0) AS total,
+    #|    COALESCE(SUM(salary), 0) * 2 AS doubled
     #|  FROM
     #|    employees
     #|  GROUP BY
@@ -2191,14 +2197,14 @@ test "Commit 4 GROUP/AGGREGATE: B4 global agg filter/guard, B5 pre-CTE/const gro
   let nested_agg_expected =
     #|WITH table_0 AS (
     #|  SELECT
-    #|    SUM(salary) AS dept_total
+    #|    COALESCE(SUM(salary), 0) AS dept_total
     #|  FROM
     #|    employees
     #|  GROUP BY
     #|    dept_id
     #|)
     #|SELECT
-    #|  SUM(dept_total) AS grand_total,
+    #|  COALESCE(SUM(dept_total), 0) AS grand_total,
     #|  COUNT(*) AS dept_count
     #|FROM
     #|  table_0
@@ -2229,7 +2235,7 @@ test "Commit 4 GROUP/AGGREGATE: B4 global agg filter/guard, B5 pre-CTE/const gro
     #|SELECT
     #|  d.name,
     #|  COUNT(*) AS headcount,
-    #|  SUM(e.salary) AS total
+    #|  COALESCE(SUM(e.salary), 0) AS total
     #|FROM
     #|  employees AS e
     #|  INNER JOIN departments AS d ON e.dept_id = d.id
@@ -2238,9 +2244,9 @@ test "Commit 4 GROUP/AGGREGATE: B4 global agg filter/guard, B5 pre-CTE/const gro
     #|GROUP BY
     #|  d.name
     #|HAVING
-    #|  SUM(e.salary) > 100000
+    #|  COALESCE(SUM(e.salary), 0) > 100000
     #|ORDER BY
-    #|  SUM(e.salary) DESC,
+    #|  COALESCE(SUM(e.salary), 0) DESC,
     #|  d.name
     #|LIMIT 5
   assert_eq(compile_prql_ok(full_analytics_src), full_analytics_expected)
@@ -2254,7 +2260,7 @@ test "Commit 4 GROUP/AGGREGATE: B4 global agg filter/guard, B5 pre-CTE/const gro
     #|select { dept_id = total }
   let ac_group_expected =
     #|SELECT
-    #|  SUM(salary) AS dept_id
+    #|  COALESCE(SUM(salary), 0) AS dept_id
     #|FROM
     #|  employees
     #|GROUP BY
@@ -2824,7 +2830,7 @@ test "Commit 4 regression: PRQL 0.13.14 std.count NULL-row counting semantics ac
     #|}
   let other_gen_sql = compile_prql_ok(other_aggs_gen_src, options=gen_opts)
   assert_true(other_gen_sql.contains("COUNT(DISTINCT dept_id) AS n_distinct"))
-  assert_true(other_gen_sql.contains("SUM(bonus) AS total"))
+  assert_true(other_gen_sql.contains("COALESCE(SUM(bonus), 0) AS total"))
   assert_true(other_gen_sql.contains("AVG(bonus) AS avg_b"))
   assert_true(other_gen_sql.contains("MIN(bonus) AS lo"))
   assert_true(other_gen_sql.contains("MAX(bonus) AS hi"))
@@ -2845,7 +2851,7 @@ test "Commit 4 regression: PRQL 0.13.14 std.count NULL-row counting semantics ac
     #|}
   let other_sq_sql = compile_prql_ok(other_aggs_sq_src, options=sq_opts)
   assert_true(other_sq_sql.contains("COUNT(DISTINCT dept_id) AS n_distinct"))
-  assert_true(other_sq_sql.contains("SUM(bonus) AS total"))
+  assert_true(other_sq_sql.contains("COALESCE(SUM(bonus), 0) AS total"))
   assert_true(other_sq_sql.contains("AVG(bonus) AS avg_b"))
   assert_true(other_sq_sql.contains("MIN(bonus) AS lo"))
   assert_true(other_sq_sql.contains("MAX(bonus) AS hi"))
@@ -3237,7 +3243,11 @@ test "Commit 5: window functions, OVER frames, default vs ROWS/RANGE, and promot
         "SUM(amt) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS exp_sum",
       ),
     )
-    assert_true(out.contains("SUM(amt) OVER (ORDER BY seq) AS def_sum"))
+    assert_true(
+      out.contains(
+        "SUM(amt) OVER (ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS def_sum",
+      ),
+    )
     assert_true(
       out.contains(
         "AVG(amt) OVER (ORDER BY seq ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS roll3",
@@ -3270,7 +3280,7 @@ test "Commit 5: window functions, OVER frames, default vs ROWS/RANGE, and promot
     )
   }
 
-  // 3. Bare `OVER ()` (no partition, no sort, no frame) + `group` promoted window + tied-sort default RANGE vs explicit ROWS
+  // 3. Bare `OVER ()` (no partition, no sort, no frame) + `group` promoted window + tied-sort whole partition vs explicit running ROWS
   assert_eq(
     compile_prql_ok(
       "from e | derive { tot = sum salary, n = count this } | select { id, tot, n }",
@@ -3285,16 +3295,16 @@ test "Commit 5: window functions, OVER frames, default vs ROWS/RANGE, and promot
   )
   let ties_src =
     #|from scores
-    #|window sort:val (derive { rk = rank this, drk = rank_dense this, range_run = sum val })
+    #|window sort:val (derive { rk = rank this, drk = rank_dense this, whole_sum = sum val })
     #|window sort:val rows:..0 (derive { rows_run = sum val })
-    #|select { id, val, rk, drk, range_run, rows_run }
+    #|select { id, val, rk, drk, whole_sum, rows_run }
   let ties_expected =
     #|SELECT
     #|  id,
     #|  val,
     #|  RANK() OVER (ORDER BY val) AS rk,
     #|  DENSE_RANK() OVER (ORDER BY val) AS drk,
-    #|  SUM(val) OVER (ORDER BY val) AS range_run,
+    #|  SUM(val) OVER (ORDER BY val ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS whole_sum,
     #|  SUM(val) OVER (ORDER BY val ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rows_run
     #|FROM
     #|  scores
@@ -3458,7 +3468,7 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
     #|WITH table_0 AS (
     #|  SELECT
     #|    id,
-    #|    SUM(salary) OVER (ORDER BY id) AS s,
+    #|    SUM(salary) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS s,
     #|    salary
     #|  FROM
     #|    employees
@@ -3481,7 +3491,7 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
   assert_true(!rec1_closed.contains("WITH "))
   assert_true(
     rec1_closed.contains(
-      "SUM(salary - tax) OVER (PARTITION BY dept + 1 ORDER BY salary - tax) AS r",
+      "SUM(salary - tax) OVER (PARTITION BY dept + 1 ORDER BY salary - tax ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS r",
     ),
   )
   let rec1_open = compile_prql_ok(
@@ -3504,7 +3514,7 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
   )
   assert_true(
     rec2_anon.contains(
-      "SUM(salary) OVER (ORDER BY id) - LAG(salary, 1) OVER (ORDER BY id) AS combo",
+      "SUM(salary) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) - LAG(salary, 1) OVER (ORDER BY id) AS combo",
     ),
   )
 
@@ -3548,7 +3558,7 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
     #|WITH table_0 AS (
     #|  SELECT
     #|    id,
-    #|    SUM(salary) OVER (ORDER BY id) AS s
+    #|    SUM(salary) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS s
     #|  FROM
     #|    e
     #|)
@@ -3565,13 +3575,21 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
   )
   assert_true(nested2.has_prefix("WITH table_0 AS ("))
   assert_true(nested2.contains("LAG(salary, 1) OVER (ORDER BY id) AS _expr_0"))
-  assert_true(nested2.contains("SUM(_expr_0) OVER (ORDER BY id) AS x"))
+  assert_true(
+    nested2.contains(
+      "SUM(_expr_0) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS x",
+    ),
+  )
 
   let nested3 = compile_prql_ok(
     "from e | window sort:id (derive { r = row_number this }) | window sort:-r (derive { r2 = sum salary }) | select { id, r, r2 }",
   )
   assert_true(nested3.has_prefix("WITH table_0 AS ("))
-  assert_true(nested3.contains("SUM(salary) OVER (ORDER BY r DESC) AS r2"))
+  assert_true(
+    nested3.contains(
+      "SUM(salary) OVER (ORDER BY r DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS r2",
+    ),
+  )
 
   // 6. Window + Aggregate (both directions), Window + JOIN (both directions), Window + Take, Window in ORDER BY
   let agg_then_win = compile_prql_ok(
@@ -3581,7 +3599,7 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
     #|WITH table_0 AS (
     #|  SELECT
     #|    dept,
-    #|    SUM(salary) AS tot
+    #|    COALESCE(SUM(salary), 0) AS tot
     #|  FROM
     #|    e
     #|  GROUP BY
@@ -3721,7 +3739,9 @@ test "Commit 5: B3 open-wildcard window CTE boundaries (sound unknown-schema rej
     "from employees | window sort:id (derive { salary = sum salary }) | filter salary > 100 | select { id, salary }",
   )
   assert_true(
-    closed_shadow.contains("SUM(salary) OVER (ORDER BY id) AS salary"),
+    closed_shadow.contains(
+      "SUM(salary) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS salary",
+    ),
   )
   assert_true(closed_shadow.contains("WHERE\n  salary > 100"))
   assert_true(!closed_shadow.contains("*"))
@@ -3896,12 +3916,7 @@ test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" 
   // Blocking #4: dead/unselected invalid windows MUST produce identical diagnostics as selected ones
   let bad_windows : Array[(String, @sql.CompileOptions, @sql.SqlErrorCode)] = [
     (
-      "from e | window sort:id (derive { r = rank salary })",
-      gen_opts,
-      UnsupportedFeature,
-    ),
-    (
-      "from e | window sort:id (derive { r = rank salary })",
+      "from e | window sort:id (derive { r = rank (math.floor salary) })",
       sq_opts,
       UnsupportedFeature,
     ),
@@ -3951,7 +3966,7 @@ test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" 
   }
   // Dead invalid window inside `let` dropped by `select !{r}` is still rejected!
   let _ = compile_prql_err(
-    "let bad = (from e | window sort:id (derive { r = rank salary }))\nfrom bad | select !{r}",
+    "let bad = (from e | window sort:id (derive { r = rank (math.floor salary) }))\nfrom bad | select !{r}",
     UnsupportedFeature,
     options=sq_opts,
   )
@@ -4578,6 +4593,105 @@ test "Commit 5: partitioned take (B5 + Rec 3: ranges, open-*, consecutive, JOIN,
 }
 
 ///|
+test "PRQL rank columns use only the enclosing window order" {
+  let sqlite = @sql.CompileOptions::for_dialect(Sqlite)
+  let bigquery = @sql.CompileOptions::for_dialect(Bigquery)
+  let sorted = "from scores | sort id | derive { r = rank (amount + 1), d = rank_dense amount } | select { id, r, d }"
+  for opts in [sqlite, bigquery] {
+    let sql = compile_prql_ok(sorted, options=opts)
+    assert_true(sql.contains("RANK() OVER (ORDER BY id) AS r"))
+    assert_true(sql.contains("DENSE_RANK() OVER (ORDER BY id) AS d"))
+    assert_false(sql.contains("amount"))
+  }
+  let no_sort = "from scores | derive { r = rank amount, d = rank_dense amount } | select { r, d }"
+  let sql = compile_prql_ok(no_sort, options=sqlite)
+  assert_true(sql.contains("RANK() OVER () AS r"))
+  assert_true(sql.contains("DENSE_RANK() OVER () AS d"))
+  let err = compile_prql_err(no_sort, UnsupportedFeature, options=bigquery)
+  assert_true(err.message.contains("requires an explicit `ORDER BY`"))
+  assert_eq(
+    compile_prql_ok(
+      "from t | derive { r = rank_dense (s\"tick()\") } | select { r }",
+      options=sqlite,
+    ),
+    "SELECT\n  DENSE_RANK() OVER () AS r\nFROM\n  t",
+  )
+}
+
+///|
+test "rank validation columns do not force runtime window or CTE dependencies" {
+  let sqlite = @sql.CompileOptions::for_dialect(Sqlite)
+  for (rank, sql_name) in [("rank", "RANK()"), ("rank_dense", "DENSE_RANK()")] {
+    for
+      source in [
+        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), r = \{rank} x} | select {r}",
+        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\")} | take 1 | derive {r = \{rank} x} | select {r}",
+        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), y = x + 1, r = \{rank} y} | select {r}",
+      ] {
+      let sql = compile_prql_ok(source, options=sqlite)
+      assert_true(sql.contains("\{sql_name} OVER () AS r"))
+      assert_false(sql.contains("LAG("))
+      assert_false(sql.contains("ABS("))
+    }
+    for
+      (suffix, expected) in [
+        ("derive {r = \{rank} x} | select {r, x}", "\{sql_name} OVER ()"),
+        (
+          "sort x | derive {r = \{rank} x} | select {r}",
+          "\{sql_name} OVER (ORDER BY x)",
+        ),
+        (
+          "group x (derive {r = \{rank} x}) | select {r}",
+          "\{sql_name} OVER (PARTITION BY x)",
+        ),
+      ] {
+      let sql = compile_prql_ok(
+        "from [{id=1}] | derive {x = lag 0 id} | \{suffix}",
+        options=sqlite,
+      )
+      assert_true(sql.contains("LAG("))
+      assert_true(sql.contains(expected))
+    }
+    let _ = compile_prql_err(
+      "from t | derive {r = \{rank} (name ~= \"^A\")} | select {id}",
+      UnsupportedFeature,
+      options=sqlite,
+    )
+    let _ = compile_prql_err(
+      "from t | derive {x = lag (-1) id, r = \{rank} x} | select {r}",
+      UnsupportedFeature,
+      options=sqlite,
+    )
+    let _ = compile_prql_err(
+      "from t | aggregate {x = stddev id} | derive {r = \{rank} x} | select {r}",
+      UnsupportedFeature,
+      options=sqlite,
+    )
+  }
+}
+
+///|
+test "PRQL sum defaults empty aggregates to zero and keeps window nulls" {
+  let sqlite = @sql.CompileOptions::for_dialect(Sqlite)
+  for
+    src in [
+      "from sales | filter id < 0 | aggregate { total = sum amount }", "from sales | filter amount == null | aggregate { total = sum amount }",
+    ] {
+    assert_true(
+      compile_prql_ok(src, options=sqlite).contains(
+        "COALESCE(SUM(amount), 0) AS total",
+      ),
+    )
+  }
+  let window_sql = compile_prql_ok(
+    "from sales | filter amount == null | derive { total = sum amount } | select { total }",
+    options=sqlite,
+  )
+  assert_true(window_sql.contains("SUM(amount) OVER () AS total"))
+  assert_false(window_sql.contains("COALESCE"))
+}
+
+///|
 test "Commit 5: negative diagnostics and hand-constructed RQ IR guardrails (B4 frames/offsets/arity/contexts)" {
   let gen_opts = @sql.CompileOptions::for_dialect(Generic)
   let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
@@ -4595,20 +4709,14 @@ test "Commit 5: negative diagnostics and hand-constructed RQ IR guardrails (B4 f
     // LAG / LEAD negative, float, dynamic, param offsets
      "from e | window sort:id (derive { x = lag (-1) salary }) | select { x }", "from e | window sort:id (derive { x = lead (-2) salary }) | select { x }",
     "from e | window sort:id (derive { x = lag 1.5 salary }) | select { x }", "from e | window sort:id (derive { x = lead $k salary }) | select { x }",
-    // 1-arg rank / rank_dense / row_number -> UnsupportedFeature (hint mentions `this`)
-     "from e | window sort:id (derive { r = rank salary }) | select { r }", "from e | window sort:id (derive { r = rank_dense salary }) | select { r }",
-    "from e | window sort:id (derive { r = row_number salary }) | select { r }",
+    // Only row_number keeps the relation placeholder as its sole argument form.
+     "from e | window sort:id (derive { r = row_number salary }) | select { r }",
   ]
   for src in unsupported_both {
     for opts in dialects {
       let _ = compile_prql_err(src, UnsupportedFeature, options=opts)
     }
   }
-  let rank_err = compile_prql_err(
-    "from e | window sort:id (derive { r = rank salary }) | select { r }",
-    UnsupportedFeature,
-  )
-  assert_true(rank_err.hint.unwrap_or("").contains("this"))
 
   // ROWS with `-9223372036854775808` (INT64_MIN) -> InvalidIr
   for opts in dialects {
@@ -4749,23 +4857,70 @@ test "Commit 5: negative diagnostics and hand-constructed RQ IR guardrails (B4 f
   }
   assert_eq(e_nc.code, InvalidIr)
 
-  // 2e. Wrong arities: row_number with 2 args, lag with 1 arg -> InvalidIr; unknown window builtin -> UnsupportedFeature
-  let q_rn2 = mk_win_q({
-    id: 3,
-    expr: {
-      kind: BuiltinCall("std.row_number", [
-        { kind: ColumnRef(1), span: z, },
-        { kind: ColumnRef(2), span: z, },
-      ]),
+  // 2e. Wrong arities: ranking functions with 2 args and lag with 1 -> InvalidIr.
+  for name in ["std.row_number", "std.rank", "std.rank_dense"] {
+    let q = mk_win_q({
+      id: 3,
+      expr: {
+        kind: BuiltinCall(name, [
+          { kind: ColumnRef(1), span: z, },
+          { kind: ColumnRef(2), span: z, },
+        ]),
+        span: z,
+      },
+      window: Some(empty_win),
+      is_aggregation: false,
+      name: Some("w"),
       span: z,
-    },
-    window: Some(empty_win),
-    is_aggregation: false,
-    name: Some("w"),
-    span: z,
-  })
-  guard @sql.compile_query(q_rn2) is Err(e_rn2) else { fail("expected Err") }
-  assert_eq(e_rn2.code, InvalidIr)
+    })
+    guard @sql.compile_query(q) is Err(err) else { fail("expected Err") }
+    assert_eq(err.code, InvalidIr)
+  }
+
+  for rank in ["std.rank", "std.rank_dense"] {
+    for nested in ["std.lag", "std.sum"] {
+      let q = mk_win_q({
+        id: 3,
+        expr: {
+          kind: BuiltinCall(rank, [
+            {
+              kind: BuiltinCall(nested, [{ kind: ColumnRef(2), span: z, }]),
+              span: z,
+            },
+          ]),
+          span: z,
+        },
+        window: Some(empty_win),
+        is_aggregation: false,
+        name: Some("w"),
+        span: z,
+      })
+      guard @sql.compile_query(q) is Err(err) else {
+        fail("expected InvalidIr for \{rank} containing \{nested}")
+      }
+      assert_eq(err.code, InvalidIr)
+      assert_true(err.message.contains(nested))
+    }
+    for cid in [0, 3] {
+      let q = mk_win_q({
+        id: 3,
+        expr: {
+          kind: BuiltinCall(rank, [{ kind: ColumnRef(cid), span: z, }]),
+          span: z,
+        },
+        window: Some(empty_win),
+        is_aggregation: false,
+        name: Some("w"),
+        span: z,
+      })
+      guard @sql.compile_query(q) is Err(err) else {
+        fail(
+          "expected InvalidIr for \{rank} referencing a wildcard or its own column",
+        )
+      }
+      assert_eq(err.code, InvalidIr)
+    }
+  }
 
   let q_lag1 = mk_win_q({
     id: 3,
@@ -5177,7 +5332,7 @@ test "Commit 5 Round-3 audit fixes (#1-#5 + Non-blocking): sort-take window guar
   assert_eq(count_substr(b2_sw_anon_sq, "OVER ("), 1)
   assert_true(
     b2_sw_anon_sq.contains(
-      "INSTR(name, CAST(SUM(tick()) OVER (ORDER BY id) AS TEXT)) = 1 AS ok",
+      "INSTR(name, CAST(SUM(tick()) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS TEXT)) = 1 AS ok",
     ),
   )
 
@@ -6648,7 +6803,7 @@ test "Commit 7: Generic/SQLite recursive loop core, hierarchy joins, derive inli
     options=s_opts,
   )
   assert_true(lhs_post_agg_sql.contains("WITH RECURSIVE table_0 AS ("))
-  assert_true(lhs_post_agg_sql.contains("SUM(n) AS total"))
+  assert_true(lhs_post_agg_sql.contains("COALESCE(SUM(n), 0) AS total"))
 
   // 7. `table_0` collision avoidance with external table named `table_0`
   let tbl0_sql = compile_prql_ok(

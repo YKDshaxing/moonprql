@@ -336,6 +336,31 @@
       "id": "pipe_065_dept_budget_utilization_tiers",
       "ordered": true,
       "prql": "let dept_cost = (\n  from employees\n  group { dept_id } (\n    aggregate { payroll = sum (salary + (bonus ?? 0)) }\n  )\n)\n\nfrom d=departments\njoin side:left c=dept_cost (d.id == c.dept_id)\nderive {\n  payroll = c.payroll ?? 0,\n  util = (payroll | as float) / d.budget,\n  status = case [\n    util >= 0.5 => \"high\",\n    util > 0.0 => \"normal\",\n    true => \"idle\",\n  ],\n}\nsort { d.id }\nselect { dept_id = d.id, dept_name = d.name, payroll, status }\n"
+    },
+    {
+      "id": "pipe_066_window_sum_all_null_preserves_null",
+      "ordered": true,
+      "prql": "from events\nfilter amount == null\nderive { total = sum amount }\nsort id\nselect { id, total }\n"
+    },
+    {
+      "id": "pipe_067_window_sum_with_sort_defaults_to_whole_partition",
+      "ordered": true,
+      "prql": "from events\nsort id\nderive { total = sum amount }\nselect { id, amount, total }\n"
+    },
+    {
+      "id": "pipe_068_rank_columns_with_sort_and_ties",
+      "ordered": true,
+      "prql": "from events\nsort amount\nderive { r = rank amount, d = rank_dense amount }\nsort id\nselect { id, r, d }\n"
+    },
+    {
+      "id": "pipe_069_rank_columns_without_sort",
+      "ordered": true,
+      "prql": "from events\nderive { r = rank amount, d = rank_dense amount }\nsort id\nselect { id, r, d }\n"
+    },
+    {
+      "id": "pipe_070_nested_module_shadows_outer_declaration",
+      "ordered": true,
+      "prql": "let n = 1\nmodule inner {\n  let n = 2\n}\nfrom events\nsort id\nselect { id, outer_n = n, inner_n = inner.n }\n"
     }
   ]
 }

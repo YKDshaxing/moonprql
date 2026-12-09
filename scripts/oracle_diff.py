@@ -578,7 +578,14 @@ def main() -> int:
                     except Exception as exc:
                         failures.append(f"[{cid}] moonprql did not emit valid JSON diagnostic: {exc} ({err_m!r})")
                         continue
-                    if diag.get("code") in (None, "", "invalid_argument"):
+                    code = diag.get("code")
+                    expected_code = case.get("expected_code")
+                    if expected_code is not None and code != expected_code:
+                        failures.append(f"[{cid}] moonprql error code mismatch: got {code!r}, expected {expected_code!r}")
+                        continue
+                    # The CLI also uses invalid_argument for usage errors.
+                    is_usage_error = code == "invalid_argument" and (expected_code is None or not diag.get("span"))
+                    if not code or is_usage_error:
                         failures.append(f"[{cid}] moonprql emitted non-compile error code: {diag}")
                         continue
                     if rc_p != 1 or not err_p.strip():

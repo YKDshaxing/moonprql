@@ -351,6 +351,16 @@
       "id": "join_070_join_with_let_function",
       "ordered": true,
       "prql": "let enrich_dept = tbl -> (\n  tbl\n  select { emp_id = id, emp_name = name, dept_id, salary }\n  join side:left d=departments (this.dept_id == d.id)\n  select { emp_id, emp_name, dept_name = d.name ?? \"Other\", salary }\n)\n\nfrom employees\nfilter active == 1\nenrich_dept\nsort { emp_id }\n"
+    },
+    {
+      "id": "agg_071_sum_empty_returns_zero",
+      "ordered": false,
+      "prql": "from events\nfilter id < 0\naggregate { total = sum amount }\n"
+    },
+    {
+      "id": "agg_072_sum_all_null_returns_zero",
+      "ordered": false,
+      "prql": "from events\nfilter amount == null\naggregate { total = sum amount }\n"
     }
   ]
 }

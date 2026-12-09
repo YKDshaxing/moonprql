@@ -146,6 +146,49 @@ test "prql header directive validates all 7 targets and rejects invalid headers"
 }
 
 ///|
+test "prql header checks Cargo version requirements against 0.13.14" {
+  let matching = [
+    "0", "0.13", "0.13.14", "^0.13.10", "~0.13", "~0.13.14", ">=0.13.14", "<=0.13",
+    ">0.13.13", "=0.13", "=0.13.14", "<0.14", "*", "x", "0.13.*", "0.X.*", "^0.13.*",
+    " >= 0.13.0 , < 0.14.0 ", "0.13.x, >0.13.13", ">=0.13.14-rc.1", "~0.13.14+build.001",
+    "<18446744073709551615.0.0",
+  ]
+  for req in matching {
+    let query = assert_ok_resolve("prql version:\"\{req}\"\nfrom employees")
+    assert_eq(query.def.version, Some(req))
+  }
+  let unmet = [
+    ">=999.0.0", ">=0.14", "0.12", "0.13.15", "1", "^0.0.1", "~0.12", "~0.13.15",
+    "<=0.13.13", ">0.13", "=0.13.13", "<0.13", "=0.13.14-rc.1", "<0.13.14-rc.1",
+    "0.12.*", ">=0.13, <0.13.14",
+  ]
+  for req in unmet {
+    let err = assert_err_resolve(
+      "prql version:\"\{req}\"\nfrom employees",
+      InvalidHeader,
+    )
+    assert_true(err.message.contains("does not satisfy"))
+  }
+  let malformed = [
+    "", " ", "bad", "v0.13", "0..13", ".13", "0.13.", "0.13.14.0", "00.13", "0.013",
+    "0.13.014", "18446744073709551616", "0.13-rc", "0.13.14-", "0.13.14-rc.01", "0.13.14+",
+    "0.13.14+foo..bar", "0.*.14", "= *", "*, >=0.13", ">=0.13 <0.14", ">=0.13 || <0.14",
+    "0.13,", ",0.13", "0.13,,<0.14",
+  ]
+  for req in malformed {
+    let err = assert_err_resolve(
+      "prql version:\"\{req}\"\nfrom employees",
+      InvalidHeader,
+    )
+    assert_true(err.message.contains("invalid PRQL version requirement"))
+  }
+  let _ = assert_err_resolve(
+    "prql version:\"0.13\"\nprql version:\"*\"\nfrom employees",
+    InvalidHeader,
+  )
+}
+
+///|
 test "basic transforms: from, filter, derive overwrite & left-to-right, select, sort, take" {
   let src =
     #|from e=employees
@@ -694,6 +737,40 @@ test "let/into lazy CTE cache, modules, custom functions, and non-recursive nest
     "let f = a b -> a + b\nfrom t | derive {x = f 1}",
     InvalidArity,
   )
+}
+
+///|
+test "let and into reject duplicates only in the current scope" {
+  let duplicates = [
+    "let n = 1\nlet n = 2\nfrom employees", "let n = 1\nfrom employees | into n\nfrom n",
+    "from employees | into n\nlet n = 1\nfrom employees", "from employees | into n\nfrom departments | into n\nfrom n",
+    "module m {\n let n = 1\n let n = 2\n}\nfrom employees", "module m {\n let n = 1\n from employees | into n\n}\nfrom employees",
+    "let n = 1\nmodule n {\n let inner = 2\n}\nfrom employees", "module n {\n let inner = 2\n}\nlet n = 1\nfrom employees",
+    "module n {\n let a = 1\n}\nmodule n {\n let b = 1\n}\nfrom employees",
+  ]
+  for src in duplicates {
+    let err = assert_err_resolve(src, InvalidArgument)
+    assert_true(err.message.contains("duplicate declaration of `n`"))
+  }
+  let src =
+    #|let n = 1
+    #|let identity = n -> n
+    #|module m {
+    #|  let n = 2
+    #|  module nested {
+    #|    let n = 3
+    #|  }
+    #|}
+    #|from (from [{ id = 1 }] | derive { n = n + 10 })
+    #|derive { n = n + 1 }
+    #|select { local = n, arg = identity 4, inner = m.n, deep = m.nested.n }
+  let q = assert_ok_resolve(src)
+  assert_eq(q.relation.columns, [
+    Single(Some("local")),
+    Single(Some("arg")),
+    Single(Some("inner")),
+    Single(Some("deep")),
+  ])
 }
 
 ///|

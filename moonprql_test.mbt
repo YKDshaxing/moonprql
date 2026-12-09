@@ -198,8 +198,8 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
       "unsupported_feature",
     ),
     (
-      "from employees | window sort:id (derive { r = rank salary }) | select { id }",
-      "unsupported_feature",
+      "from [{ id = 1, salary = 10 }] | derive { r = rank nonexistent } | select { id }",
+      "undefined_ident",
     ),
     (
       "let ranked = (from employees | window sort:id (derive { r = row_number this }) | filter r <= 5)\nfrom ranked | select !{r}",
@@ -234,6 +234,8 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   }
   assert_true(join_agg_sql.contains("LEFT JOIN"))
   assert_true(join_agg_sql.contains("GROUP BY"))
+  assert_true(join_agg_sql.contains("COALESCE(SUM("))
+  assert_true(join_agg_sql.contains("), 0) AS total_sal"))
   assert_true(join_agg_sql.contains("HAVING"))
   assert_true(join_agg_sql.contains("ORDER BY"))
   assert_true(join_agg_sql.contains("LIMIT 5"))
@@ -348,6 +350,50 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   assert_false(r3_let_sql.contains("SELECT\n  *"))
   assert_false(r3_let_sql.contains(".*"))
   assert_false(r3_let_sql.contains("_expr_0"))
+}
+
+///|
+test "compile PRQL rank with a column and a compatible placeholder" {
+  let source = "from [{ id = 1, salary = 10 }] | sort id | derive { r = rank salary, d = rank_dense salary, legacy = rank this } | select { r, d, legacy }"
+  guard @moonprql.compile(source) is Ok(sql) else {
+    fail("expected rank to compile")
+  }
+  assert_true(sql.contains("RANK() OVER (ORDER BY id) AS r"))
+  assert_true(sql.contains("DENSE_RANK() OVER (ORDER BY id) AS d"))
+  assert_true(sql.contains("RANK() OVER (ORDER BY id) AS legacy"))
+}
+
+///|
+test "rank arguments cannot hoist windows even when the rank is unused" {
+  for name in ["rank", "rank_dense"] {
+    for output in ["r", "id"] {
+      for
+        (arg, builtin) in [
+          ("lag 1 (s\"tick()\")", "std.lag"),
+          ("sum x", "std.sum"),
+        ] {
+        let source = "from t | derive { r = \{name} (\{arg}) } | select { \{output} }"
+        guard @moonprql.compile(source) is Err(Semantic(err)) else {
+          fail("expected a semantic error for \{source}")
+        }
+        assert_eq(err.code.as_str(), "invalid_argument")
+        assert_true(err.message.contains(builtin))
+        guard @moonprql.lineage(source) is Err(lineage_err) else {
+          fail("expected lineage to reject \{source}")
+        }
+        assert_eq(lineage_err.code, err.code)
+        assert_eq(lineage_err.span, err.span)
+      }
+    }
+  }
+  let macro_source = "let hidden = value -> lag 1 value\nfrom t | derive { r = rank (1 + (hidden (s\"tick()\"))) } | select { r }"
+  guard @moonprql.compile(macro_source) is Err(Semantic(err)) else {
+    fail(
+      "expected a semantic error for a nested window expanded through a macro",
+    )
+  }
+  assert_eq(err.code.as_str(), "invalid_argument")
+  assert_true(err.message.contains("std.lag"))
 }
 
 ///|

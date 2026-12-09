@@ -97,6 +97,77 @@ jobs:
       - name: Build, package, and verify reproducible CLI archive
         run: ${{ matrix.python }} scripts/package_cli.py --platform ${{ matrix.platform }} --verify --require-clean-git
 
+      - name: Inspect CLI dependencies and verify toolchain attributions
+        shell: ${{ matrix.python }} {0}
+        env:
+          RELEASE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          import os
+          import re
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          platform = os.environ["RELEASE_PLATFORM"]
+          system = platform.split("-", 1)[0]
+          binary = Path("_build/cli-stage") / platform / (
+              "moonprql.exe" if system == "windows" else "moonprql"
+          )
+          tool, *args = {
+              "linux": ["ldd"],
+              "macos": ["otool", "-L"],
+              "windows": ["llvm-objdump", "-p"],
+          }[system]
+          print(f"Dynamic library dependencies for {binary}", flush=True)
+          inspector = shutil.which(tool)
+          if inspector:
+              result = subprocess.run([inspector, *args, str(binary)], check=False)
+              if result.returncode:
+                  print(f"{tool} exited with {result.returncode}; see diagnostics above.")
+          else:
+              print(f"{tool} unavailable; skipping dynamic library diagnostics.")
+
+          data = binary.read_bytes()
+          copyright_strings = {
+              match.group().decode("ascii")
+              for match in re.finditer(rb"[\x20-\x7e]{4,}", data)
+              if b"copyright" in match.group().lower()
+          }
+          if system == "windows":
+              for match in re.finditer(rb"(?:[\x20-\x7e]\x00){4,}", data):
+                  value = match.group().decode("utf-16-le")
+                  if "copyright" in value.lower():
+                      copyright_strings.add(value)
+          print(f"Embedded copyright strings ({len(copyright_strings)} unique)")
+          for value in sorted(copyright_strings):
+              print(f"  {value}")
+
+          moon_home = os.environ.get("MOON_HOME", "").strip()
+          if moon_home:
+              root = Path(moon_home)
+          else:
+              moon = shutil.which("moon") or shutil.which("moonc")
+              if not moon:
+                  raise SystemExit("Unable to locate the active MoonBit toolchain")
+              root = Path(moon).resolve().parent
+              if root.name.lower() == "bin":
+                  root = root.parent
+          upstream = root / "lib" / "core" / "NOTICE"
+          if not upstream.is_file():
+              print(f"Active toolchain core NOTICE not present at {upstream}")
+          else:
+              upstream_text = upstream.read_text(encoding="utf-8")
+              paragraphs = [
+                  " ".join(block.split())
+                  for block in re.split(r"\n(?:[^\S\n]*\n)+", upstream_text)
+                  if block.strip()
+              ]
+              notice = " ".join(Path("NOTICE").read_text(encoding="utf-8").split())
+              missing = [paragraph for paragraph in paragraphs if paragraph not in notice]
+              if missing:
+                  raise SystemExit("Missing core NOTICE paragraphs:\n  " + "\n  ".join(missing))
+              print(f"Repository NOTICE covers all {len(paragraphs)} paragraphs in {upstream}")
+
       - name: Upload platform CLI release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -273,7 +344,7 @@ jobs:
               "- **Static Column Lineage (`lineage`)**: Traces known output columns, source tables, dependency roles, transform tags, `$param` refs, and marks unknown wildcards or `s-string` fragments as incomplete/opaque in deterministic JSON graphs.",
               "- **Native CLI (`moonprql`)**: Prebuilt archives for Windows (`x86_64`), Linux (`x86_64`, `arm64`), and macOS (`arm64`), with `compile`, `parse`, `resolve`, `lineage`, atomic `fmt --write`, `targets`, and `--error-format json`.",
               "- **Offline Bilingual Web Studio (`examples/web-studio`)**: MoonBit JS ESM engine (`cmd/studio`) running in a browser Module Web Worker with visible `Apache-2.0` and `NOTICE` links.",
-              "- **Verified Quality & Compatibility Target**: Tested across `wasm-gc` / `js` / `native`, verified with 210 SQLite 3 dual-execution differential cases against `prqlc 0.13.14`, 39 seven-target compile/diagnostic checks, 10 shared negative cases, 8 guardrail checks, and clean-source Mooncakes package audit. See `docs/upstream.md` for the full PRQL 0.13 compatibility roadmap.",
+              "- **Verified Quality & Compatibility Target**: Tested across `wasm-gc` / `js` / `native`, verified with 217 SQLite 3 dual-execution differential cases against `prqlc 0.13.14`, 39 seven-target compile/diagnostic checks, 13 shared negative cases, 8 guardrail checks, and clean-source Mooncakes package audit. See `docs/upstream.md` for the full PRQL 0.13 compatibility roadmap.",
               "",
               "## Installation",
               "",

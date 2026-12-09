@@ -98,6 +98,24 @@
     {
       "id": "guard_018_moonprql_identifier_sqlite_safety",
       "kind": "identifier_sqlite_safety"
+    },
+    {
+      "id": "neg_019_shared_duplicate_let",
+      "kind": "shared_negative",
+      "prql": "let n = 1\nlet n = 2\nfrom employees\nselect { x = n }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_020_shared_unsatisfied_version_requirement",
+      "kind": "shared_negative",
+      "prql": "prql version:\">=999.0.0\"\nfrom employees\n",
+      "expected_code": "invalid_header"
+    },
+    {
+      "id": "neg_021_shared_rank_unknown_column",
+      "kind": "shared_negative",
+      "prql": "from [{ amount = 10 }]\nderive { r = rank nonexistent }\n",
+      "expected_code": "undefined_ident"
     }
   ]
 }

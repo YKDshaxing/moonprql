@@ -217,15 +217,12 @@ fn last_select_cids(transforms : Array[@rq.Transform]) -> Array[Int32]? {
 
 ///|
 fn is_relation_level_builtin(name : String) -> Bool {
-  name == "std.count" ||
-  name == "std.row_number" ||
-  name == "std.rank" ||
-  name == "std.rank_dense"
+  name == "std.count" || name == "std.row_number"
 }
 
 ///|
-/// Iteratively collect column refs, parameters, s-string opacity, and 0-arg
-/// relation-level builtin calls from an `@rq.Expr` without recursion.
+/// Iteratively collect column refs, parameters, s-string opacity, and calls
+/// with relation-level dependencies from an `@rq.Expr` without recursion.
 fn collect_expr_deps(root : @rq.Expr) -> ExprDeps {
   let col_refs : Array[Int32] = []
   let params : Array[String] = []
@@ -245,6 +242,10 @@ fn collect_expr_deps(root : @rq.Expr) -> ExprDeps {
             stack.push(rhs)
             stack.push(lhs)
           }
+          BuiltinCall("std.rank" | "std.rank_dense", _) =>
+            // Scalar ranking arguments are validation-only. The rank depends
+            // on the rowset here and on the partition/order keys on its Compute.
+            has_relation_level_call = true
           BuiltinCall(name, args) => {
             if args.is_empty() && is_relation_level_builtin(name) {
               has_relation_level_call = true

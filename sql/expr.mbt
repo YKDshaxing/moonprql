@@ -3455,7 +3455,17 @@ fn render_builtin_call(
         Ok(c) => c
         Err(e) => return Err(e)
       }
-      expect_1_func("SUM", name, args, span, arg_ctx)
+      let sum = match expect_1_func("SUM", name, args, span, arg_ctx) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      if ctx.validate_only {
+        return Ok(sum)
+      }
+      match ctx.budget.charge_bytes(13, span) {
+        Ok(_) => Ok(atom_expr("COALESCE(" + sum.sql + ", 0)"))
+        Err(e) => Err(e)
+      }
     }
     "std.average" => {
       let arg_ctx = match require_aggregate_ctx(name, span, ctx) {
@@ -3943,6 +3953,18 @@ fn render_window_compute(
       )
   }
   let span = comp.expr.span
+  if (
+      name == "std.rank" || name == "std.rank_dense" || name == "std.row_number"
+    ) &&
+    args.length() > 1 {
+    return Err(
+      SqlError::new(
+        InvalidIr,
+        "`\{name}` expects at most 1 argument, got \{args.length()}",
+        span,
+      ),
+    )
+  }
   if ctx.dialect == Bigquery && win.sort.is_empty() {
     match name {
       "std.rank"
@@ -3978,38 +4000,36 @@ fn render_window_compute(
           ),
         )
       }
-      match args {
-        [] =>
-          if ctx.validate_only {
-            ""
-          } else {
-            let sql_fn = match name {
-              "std.row_number" => "ROW_NUMBER()"
-              "std.rank" => "RANK()"
-              _ => "DENSE_RANK()"
-            }
-            match ctx.budget.charge_bytes(utf8_byte_len(sql_fn), span) {
-              Ok(_) => sql_fn
-              Err(e) => return Err(e)
-            }
-          }
-        [_] =>
+      if args is [arg] {
+        if name == "std.row_number" {
           return Err(
             SqlError::new(
               UnsupportedFeature,
               "`\{name}` with a column argument is not supported in SQL window functions",
               span,
-              hint="use the `this` placeholder (e.g. `rank this`) and specify ordering in `window sort:...`",
+              hint="use the `this` placeholder (e.g. `row_number this`)",
             ),
           )
-        _ =>
-          return Err(
-            SqlError::new(
-              InvalidIr,
-              "`\{name}` expects 0 arguments, got \{args.length()}",
-              span,
-            ),
-          )
+        }
+        // The PRQL argument is validation-only. Keep windows and aggregates
+        // disabled here as well for callers that construct RQ directly.
+        match validate_discarded_expr(arg, arg_ctx) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      if ctx.validate_only {
+        ""
+      } else {
+        let sql_fn = match name {
+          "std.row_number" => "ROW_NUMBER()"
+          "std.rank" => "RANK()"
+          _ => "DENSE_RANK()"
+        }
+        match ctx.budget.charge_bytes(utf8_byte_len(sql_fn), span) {
+          Ok(_) => sql_fn
+          Err(e) => return Err(e)
+        }
       }
     }
     "std.lag" | "std.lead" => {
@@ -4283,11 +4303,15 @@ fn render_window_compute(
         ),
       )
   }
-  let effective_frame : @rq.WindowFrame? = if ctx.dialect == Clickhouse &&
-    (name == "std.lag" || name == "std.lead") {
-    Some({ kind: Rows, start: None, end: None, })
-  } else {
-    win.frame
+  let effective_frame : @rq.WindowFrame? = match (name, win.frame) {
+    ("std.sum", None) if !win.sort.is_empty() =>
+      // PRQL's default is the whole partition even when it is ordered.
+      Some({ kind: Rows, start: None, end: None, })
+    ("std.sum", Some({ kind: Rows, start: None, end: None, })) if win.sort.is_empty() =>
+      None
+    ("std.lag" | "std.lead", _) if ctx.dialect == Clickhouse =>
+      Some({ kind: Rows, start: None, end: None, })
+    _ => win.frame
   }
   let over_sql = match
     render_over_clause(win.partition, win.sort, effective_frame, comp.span, ctx) {

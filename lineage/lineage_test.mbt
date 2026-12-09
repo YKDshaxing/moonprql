@@ -409,6 +409,28 @@ test "duplicate names, anonymous columns, multi-layer CTE wildcard drilling, and
 }
 
 ///|
+test "rank column arguments track the rowset and actual window keys" {
+  let lin = resolve_and_analyze(
+    "from employees | group dept (sort id | derive { r = rank (salary + 1), d = rank_dense (s\"tick()\") }) | select { r, d }",
+  )
+  for name in ["r", "d"] {
+    guard lin.column_by_name(name) is Some(column) else {
+      fail("missing rank column \{name}")
+    }
+    assert_eq(source_names(column.sources), [
+      "employees.*:relation_level", "employees.dept:window_context", "employees.id:window_context",
+    ])
+    assert_eq(tag_names(column.transforms), ["windowed"])
+    assert_false(column.is_opaque)
+  }
+  let unsorted = resolve_and_analyze(
+    "from employees | derive { r = rank salary } | select { r }",
+  )
+  guard unsorted.column_by_name("r") is Some(rank) else { fail("missing r") }
+  assert_eq(source_names(rank.sources), ["employees.*:relation_level"])
+}
+
+///|
 test "aggregates, count this vs count col, windows, and rowset prefix isolation" {
   // Aggregates + group keys + `count this` vs `count salary`
   let agg_src =

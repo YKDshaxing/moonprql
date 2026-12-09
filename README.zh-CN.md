@@ -11,7 +11,7 @@
 
 MoonPRQL 是用 MoonBit 实现的 **PRQL 0.13**（*Pipelined Relational Query Language*）编译工具集。`v0.1.1` / `v0.1.2` 阶段支持已实现的 PRQL 0.13 语法和语义子集，提供 7 个 SQL 目标、静态列级血缘、保留注释的格式化器、原生 CLI 与零后端双语 Web Studio。
 
-MoonBit 库无额外 Mooncakes 包依赖，覆盖 **`wasm-gc`**、**`js`** 和 **`native`** 三目标测试。已发布的验证包括与官方 **`prqlc 0.13.14`** 对比的 **210 条 SQLite 3 双执行用例**、**39 条** 7 方言编译或诊断用例、**10 条**共同负例与 **8 条**护栏用例。项目以完整 PRQL 0.13 兼容为最终交付目标，进度与边界见[兼容性说明](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)。
+MoonBit 库无额外 Mooncakes 包依赖，覆盖 **`wasm-gc`**、**`js`** 和 **`native`** 三目标测试。`v0.1.2` 本地候选版通过与官方 **`prqlc 0.13.14`** 对比的 **217 条 SQLite 3 双执行用例**、**39 条** 7 方言编译或诊断用例、**13 条**共同负例与 **8 条**护栏用例。项目以完整 PRQL 0.13 兼容为最终交付目标。[兼容性说明](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)
 
 [English README](https://github.com/YKDshaxing/moonprql/blob/main/README.md) · [编译器架构](https://github.com/YKDshaxing/moonprql/blob/main/docs/architecture.md) · [7 大 SQL 方言矩阵](https://github.com/YKDshaxing/moonprql/blob/main/docs/dialects.md) · [列血缘分析](https://github.com/YKDshaxing/moonprql/blob/main/docs/lineage.md) · [CLI 参考手册](https://github.com/YKDshaxing/moonprql/blob/main/docs/cli.md) · [上游兼容与差异说明](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) · [变更日志](https://github.com/YKDshaxing/moonprql/blob/main/CHANGELOG.md)
 
@@ -25,7 +25,7 @@ MoonBit 库无额外 Mooncakes 包依赖，覆盖 **`wasm-gc`**、**`js`** 和 *
   - `sql`：锚点 CTE 自动拆解引擎（`WITH table_0 AS (...), ...`）与 **7 个 SQL 目标**安全转义代码生成：`sql.generic`、`sql.sqlite`、`sql.postgres`、`sql.mysql`、`sql.duckdb`、`sql.clickhouse`、`sql.bigquery`。
 - **静态输出列血缘分析（`lineage`）**：静态追踪已知输出列的上游源表/源列、依赖角色（`direct` / `window_context` / `relation_level` / `predicate`）、变换标签（`derived` / `aggregated` / `windowed` / `joined` / `set_op` / `looped` / `s_string_opaque`）以及 `$param` 绑定参数，并显式标记未知通配符与不透明 `s"..."` 片段，输出确定性 JSON 血缘图。
 - **防御性资源与转义护栏（`ParseLimits` & `CompileLimits`）**：对源码大小、嵌套深度、直接/间接递归宏（`recursion_detected`）、指数级宏展开（`expansion_steps_exceeded`）与 CTE 物化数量设置资源上限，并提供按方言区分的标识符引用、强转类型白名单校验与字符串转义。
-- **双引擎真实执行与兼容验证**：**210 条 `sql.sqlite` 真实 SQLite 3 双执行等价用例**（MoonPRQL vs 官方 `prqlc 0.13.14` 逐行比对），另含 **39 条** 7 方言编译或诊断用例、**10 条**共同编译期负例与 **8 条**护栏校验。
+- **双引擎真实执行与兼容验证**在 SQLite 3 中逐行比对 MoonPRQL 和官方 `prqlc 0.13.14` 的 **217 条双执行用例**，另含 **39 条** 7 方言编译或诊断用例、**13 条**共同编译期负例与 **8 条**护栏校验。
 - **零依赖原生 CLI 与在线双语 Web Studio**：提供支持 `compile` / `parse` / `resolve` / `lineage` / `fmt` / `targets` 的原生可执行文件，以及已上线零后端 **中文 / EN** 交互式工作台 [**ykdshaxing.github.io/moonprql**](https://ykdshaxing.github.io/moonprql/?lang=zh)（源码见 [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio)），支持 `#s=` 分享链接、快捷键与 `.sql`/`.json`/`.svg` 一键导出。
 
 ---

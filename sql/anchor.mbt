@@ -1640,48 +1640,9 @@ fn Planner::collect_live_cids(
       }
       Compute(comp) => {
         let refs : Array[Int32] = []
-        let rseen : Map[Int32, Bool] = Map([])
-        collect_expr_cids(comp.expr, refs, rseen)
+        collect_compute_cids(comp, refs, Map([]))
         for cid in refs {
           add_if_live(cid)
-        }
-        match comp.window {
-          Some(win) => {
-            for pcid in win.partition {
-              add_if_live(pcid)
-            }
-            for cs in win.sort {
-              add_if_live(cs.column)
-            }
-            match win.frame {
-              Some(wf) => {
-                match wf.start {
-                  Some(se) => {
-                    let srefs : Array[Int32] = []
-                    let sseen : Map[Int32, Bool] = Map([])
-                    collect_expr_cids(se, srefs, sseen)
-                    for cid in srefs {
-                      add_if_live(cid)
-                    }
-                  }
-                  None => ()
-                }
-                match wf.end {
-                  Some(ee) => {
-                    let erefs : Array[Int32] = []
-                    let eseen : Map[Int32, Bool] = Map([])
-                    collect_expr_cids(ee, erefs, eseen)
-                    for cid in erefs {
-                      add_if_live(cid)
-                    }
-                  }
-                  None => ()
-                }
-              }
-              None => ()
-            }
-          }
-          None => ()
         }
       }
       Join(_, _, cond, _) => {
@@ -1750,6 +1711,236 @@ fn Planner::collect_live_cids(
     add_if_live(cs.column)
   }
   needed_all
+}
+
+///|
+fn rank_validation_arg(comp : @rq.Compute) -> (String, @rq.Expr)? {
+  match (comp.window, comp.expr.kind) {
+    (Some(_), BuiltinCall("std.rank" | "std.rank_dense" as name, [arg])) =>
+      Some((name, arg))
+    _ => None
+  }
+}
+
+///|
+fn collect_compute_cids(
+  comp : @rq.Compute,
+  refs : Array[Int32],
+  seen : Map[Int32, Bool],
+) -> Unit {
+  if rank_validation_arg(comp) is None {
+    collect_expr_cids(comp.expr, refs, seen)
+  }
+  if comp.window is Some(win) {
+    for cid in win.partition {
+      if !seen.contains(cid) {
+        seen.set(cid, true)
+        refs.push(cid)
+      }
+    }
+    for sort in win.sort {
+      if !seen.contains(sort.column) {
+        seen.set(sort.column, true)
+        refs.push(sort.column)
+      }
+    }
+    if win.frame is Some(frame) {
+      if frame.start is Some(start) {
+        collect_expr_cids(start, refs, seen)
+      }
+      if frame.end is Some(end) {
+        collect_expr_cids(end, refs, seen)
+      }
+    }
+  }
+}
+
+///|
+fn collect_compute_dependencies(
+  refs : Array[Int32],
+  computes : Map[Int32, @rq.Compute],
+) -> Map[Int32, Bool] {
+  let found : Map[Int32, Bool] = Map([])
+  let mut i = 0
+  while i < refs.length() {
+    let cid = refs[i]
+    i += 1
+    if !found.contains(cid) && computes.get(cid) is Some(comp) {
+      found.set(cid, true)
+      collect_compute_cids(comp, refs, Map([]))
+    }
+  }
+  found
+}
+
+///|
+/// Bind logical columns before CTE projection. A previously defined column is
+/// a value in this scope, even if its computation is never evaluated by SQL.
+fn Planner::rank_validation_ctx(
+  self : Planner,
+  stage : StageState,
+  visible : Map[Int32, Bool],
+  refs : Array[Int32],
+) -> ExprRenderCtx {
+  let bindings : Map[Int32, ColBinding] = Map([])
+  for cid in refs {
+    if visible.get(cid) is Some(true) {
+      continue
+    }
+    let mut in_scope = visible.get(cid) is Some(false)
+    if !in_scope {
+      for wc, is_wildcard in visible {
+        if is_wildcard && self.cid_matches_setop_wildcard(stage, cid, wc) {
+          in_scope = true
+          break
+        }
+      }
+    }
+    if in_scope && self.query.column_meta(cid) is Some(meta) {
+      bindings.set(cid, Source(meta.name.unwrap_or("_v"), ""))
+    }
+  }
+  {
+    query: self.query,
+    dialect: self.dialect,
+    bindings,
+    qualify_source_cols: false,
+    allow_aggregates: false,
+    allow_windows: false,
+    order_by_aliases: None,
+    order_by_has_wildcard: false,
+    expanding_cids: [],
+    known_float_cids: self.known_float_cids,
+    validate_only: true,
+    budget: self.budget,
+  }
+}
+
+///|
+/// Validate rank operands in the logical pipeline, then release their column
+/// references before planning runtime CTEs. Validate dead operand computes too
+/// so discarding them cannot hide diagnostics such as invalid window offsets.
+fn Planner::prepare_rank_pipeline(
+  self : Planner,
+  transforms : Array[@rq.Transform],
+  stage : StageState,
+) -> Result[Array[@rq.Transform], SqlError] {
+  let rank_refs : Array[Int32] = []
+  let ref_seen : Map[Int32, Bool] = Map([])
+  let mut has_rank_arg = false
+  for transform in transforms {
+    if transform is Compute(comp) && rank_validation_arg(comp) is Some((_, arg)) {
+      has_rank_arg = true
+      collect_expr_cids(arg, rank_refs, ref_seen)
+    }
+  }
+  if !has_rank_arg {
+    return Ok(transforms)
+  }
+  let computes : Map[Int32, @rq.Compute] = Map([])
+  if !rank_refs.is_empty() {
+    for transform in transforms {
+      if transform is Compute(comp) {
+        computes.set(comp.id, comp)
+      }
+    }
+  }
+  let candidates = collect_compute_dependencies(rank_refs, computes)
+  let live = if candidates.is_empty() {
+    Map([])
+  } else {
+    // Treat candidate computes as inputs when scanning for genuine consumers.
+    // Their dependencies only stay live if a runtime consumer reaches them.
+    let roots : Array[@rq.Transform] = []
+    let candidate_computes : Map[Int32, @rq.Compute] = Map([])
+    for transform in transforms {
+      match transform {
+        Compute(comp) if candidates.contains(comp.id) && !comp.is_aggregation =>
+          candidate_computes.set(comp.id, comp)
+        _ => roots.push(transform)
+      }
+    }
+    let runtime_refs = self.collect_live_cids(roots, 0, [])
+    collect_compute_dependencies(runtime_refs, candidate_computes)
+  }
+  let mut visible : Map[Int32, Bool] = Map([])
+  let runtime : Array[@rq.Transform] = []
+  for transform in transforms {
+    match transform {
+      From(tref) | Join(_, tref, _, _) =>
+        for (kind, cid) in tref.columns {
+          visible.set(cid, kind == Wildcard)
+        }
+      Select(cids) => {
+        visible = Map([])
+        for cid in cids {
+          visible.set(cid, self.is_wildcard_cid(cid))
+        }
+      }
+      Aggregate(keys, cids) => {
+        visible = Map([])
+        for cid in keys {
+          visible.set(cid, false)
+        }
+        for cid in cids {
+          visible.set(cid, false)
+        }
+      }
+      SetOp(_, _, mapping, _) => {
+        visible = Map([])
+        for (cid, _, _) in mapping {
+          visible.set(cid, self.is_wildcard_cid(cid))
+        }
+      }
+      Compute(comp) => {
+        let mut planned = comp
+        if rank_validation_arg(comp) is Some((name, arg)) {
+          let refs = []
+          collect_expr_cids(arg, refs, Map([]))
+          let ctx = self.rank_validation_ctx(stage, visible, refs)
+          match validate_discarded_expr(arg, ctx) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          planned = {
+            ..comp,
+            expr: { ..comp.expr, kind: BuiltinCall(name, []), },
+          }
+        }
+        let is_candidate = candidates.contains(comp.id)
+        // Keep aggregate computes for `Transform::Aggregate`'s list of IDs.
+        // Its later projection can still omit an aggregate value that is unused.
+        let keep = !is_candidate ||
+          comp.is_aggregation ||
+          live.contains(comp.id)
+        if !keep || (is_candidate && comp.is_aggregation) {
+          let refs = []
+          collect_compute_cids(planned, refs, Map([]))
+          let ctx = self.rank_validation_ctx(stage, visible, refs)
+          let checked = if planned.window is Some(_) {
+            render_window_compute(planned, { ..ctx, allow_windows: true, })
+          } else {
+            render_expr(planned.expr, {
+              ..ctx,
+              allow_aggregates: comp.is_aggregation,
+            })
+          }
+          match checked {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        visible.set(comp.id, false)
+        if keep {
+          runtime.push(Compute(planned))
+        }
+        continue
+      }
+      _ => ()
+    }
+    runtime.push(transform)
+  }
+  Ok(runtime)
 }
 
 ///|
@@ -2093,27 +2284,11 @@ fn Planner::open_consumer_must_inline_table_decl(
         match tr {
           Compute(comp) => {
             let refs : Array[Int32] = []
-            let seen : Map[Int32, Bool] = Map([])
-            collect_expr_cids(comp.expr, refs, seen)
+            collect_compute_cids(comp, refs, Map([]))
             for rcid in refs {
               if cid_shadows_extra(rcid) {
                 return true
               }
-            }
-            match comp.window {
-              Some(win) => {
-                for pcid in win.partition {
-                  if cid_shadows_extra(pcid) {
-                    return true
-                  }
-                }
-                for cs in win.sort {
-                  if cid_shadows_extra(cs.column) {
-                    return true
-                  }
-                }
-              }
-              None => ()
             }
           }
           Filter(pred) => {
@@ -2186,27 +2361,11 @@ fn Planner::open_consumer_must_inline_table_decl(
       }
       Compute(comp) => {
         let refs : Array[Int32] = []
-        let seen : Map[Int32, Bool] = Map([])
-        collect_expr_cids(comp.expr, refs, seen)
+        collect_compute_cids(comp, refs, Map([]))
         for cid in refs {
           if extra_single_cids.contains(cid) {
             return true
           }
-        }
-        match comp.window {
-          Some(win) => {
-            for pcid in win.partition {
-              if extra_single_cids.contains(pcid) {
-                return true
-              }
-            }
-            for cs in win.sort {
-              if extra_single_cids.contains(cs.column) {
-                return true
-              }
-            }
-          }
-          None => ()
         }
       }
       Sort(sorts) =>
@@ -3199,6 +3358,10 @@ fn Planner::plan_pipeline(
     Ok(s) => s
     Err(e) => return Err(e)
   }
+  transforms = match self.prepare_rank_pipeline(transforms, stage) {
+    Ok(prepared) => prepared
+    Err(e) => return Err(e)
+  }
   // Walk intermediate transforms 1 ..< transforms.length() - 1.
   let mut cur = stage
   let pending_agg_computes : Array[@rq.Compute] = []
@@ -3274,37 +3437,11 @@ fn Planner::plan_pipeline(
               }
             }
             // Eagerly validate every window compute in the exact current stage scope
-            // before any dead-column pruning so invalid windows (e.g. `rank salary`,
+            // before any dead-column pruning so invalid windows (e.g. `lag (-1) salary`,
             // non-int frame, SQLite `stddev`) always emit identical diagnostics whether
             // selected or dropped downstream.
             let val_cids : Array[Int32] = []
-            let vseen : Map[Int32, Bool] = Map([])
-            collect_expr_cids(comp.expr, val_cids, vseen)
-            for pcid in win.partition {
-              if !vseen.contains(pcid) {
-                vseen.set(pcid, true)
-                val_cids.push(pcid)
-              }
-            }
-            for cs in win.sort {
-              if !vseen.contains(cs.column) {
-                vseen.set(cs.column, true)
-                val_cids.push(cs.column)
-              }
-            }
-            match win.frame {
-              Some(wf) => {
-                match wf.start {
-                  Some(se) => collect_expr_cids(se, val_cids, vseen)
-                  None => ()
-                }
-                match wf.end {
-                  Some(ee) => collect_expr_cids(ee, val_cids, vseen)
-                  None => ()
-                }
-              }
-              None => ()
-            }
+            collect_compute_cids(comp, val_cids, Map([]))
             let base_val_ctx = self.build_stage_expr_ctx(
               cur,
               val_cids,
