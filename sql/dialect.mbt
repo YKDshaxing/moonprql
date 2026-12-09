@@ -1,3 +1,8 @@
+// The SQL keyword table was curated by hand using SQLite's public-domain
+// keyword documentation (https://sqlite.org/lang_keywords.html) and the
+// target databases' public SQL syntax manuals. It contains no code derived
+// from third-party restricted licenses or copyrighted third-party data tables.
+
 ///|
 /// Target SQL dialect supported by the MoonPRQL SQL backend.
 #derive(Eq, Debug)

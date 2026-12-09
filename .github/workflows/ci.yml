@@ -83,7 +83,7 @@ jobs:
       - name: Build release CLI
         run: python3 scripts/build_cli.py
 
-      - name: Run 210+ dual-oracle SQLite 3 differential suite
+      - name: Run dual-oracle SQLite 3 differential suite
         run: python3 scripts/oracle_diff.py --prqlc /tmp/prqlc-bin/prqlc
 
   web-studio:

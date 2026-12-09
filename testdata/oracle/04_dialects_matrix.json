@@ -254,6 +254,14 @@
       "prql": "from employees\nsort { -salary }\nwindow (\n  derive { rk = rank this, drk = rank_dense this }\n)\nsort { -salary, id }\nselect { id, rk, drk }\n",
       "moonprql_contains": ["RANK() OVER", "DENSE_RANK() OVER"],
       "prqlc_expect": "skip"
+    },
+    {
+      "id": "dia_040_postgres_ordered_stddev_full_partition",
+      "dialect": "sql.postgres",
+      "prql": "from audit_sales\nsort id\nderive {sd = stddev amount}\nselect {id, sd}\n",
+      "moonprql_contains": [
+        "STDDEV(amount) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+      ]
     }
   ]
 }

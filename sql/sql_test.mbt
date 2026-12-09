@@ -911,11 +911,7 @@ test "Explicit rejection of unsupported transforms and features (never silently 
     "from employees | select { id, depth = 0 } | loop (join side:full e=employees (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })",
     UnsupportedFeature,
   )
-  // Partitioned take without explicit sort or with open wildcard `*`
-  let _ = compile_prql_err(
-    "from e | group dept_id (take 2) | select { dept_id }",
-    UnsupportedFeature,
-  )
+  // Partitioned take with an open wildcard `*`.
   let _ = compile_prql_err(
     "from e | group dept_id (sort -salary | take 2)",
     UnsupportedFeature,
@@ -4402,11 +4398,13 @@ test "Commit 5: partitioned take (B5 + Rec 3: ranges, open-*, consecutive, JOIN,
     r_max2.contains("WHERE\n  _expr_0 BETWEEN 2 AND 9223372036854775807"),
   )
 
-  // 2. Unsorted partitioned take & ALL open-`*` partitioned take (including `take 0` and `take 1..`) -> UnsupportedFeature
-  let _ = compile_prql_err(
-    "from e | group dept (take 2) | select { dept }",
-    UnsupportedFeature,
+  // 2. Unsorted partitioned take still selects by partition, with no window ORDER BY.
+  let unsorted = compile_prql_ok(
+    "from e | sort id | group dept (take 2) | select { dept, id }",
   )
+  assert_true(unsorted.contains("ROW_NUMBER() OVER (PARTITION BY dept)"))
+  assert_true(unsorted.contains("WHERE\n  _expr_0 <= 2"))
+  // An open wildcard is still unsupported on this dialect.
   let _ = compile_prql_err(
     "from e | group dept (sort -salary | take 2)",
     UnsupportedFeature,
@@ -4619,9 +4617,43 @@ test "PRQL rank columns use only the enclosing window order" {
 }
 
 ///|
+test "ordered aggregate window defaults apply at every level and preserve explicit frames" {
+  let whole = "ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+  let sql = compile_prql_ok(
+    "from sales | sort id | derive {s = sum (min amount), a = average amount, c = count this, m = max amount, sd = stddev amount, last_value = last amount} | select {id, s, a, c, m, sd, last_value}",
+  )
+  for
+    func in [
+      "MIN(amount)", "AVG(amount)", "COUNT(*)", "MAX(amount)", "STDDEV(amount)",
+    ] {
+    assert_true(sql.contains("\{func} OVER (\{whole})"))
+  }
+  assert_true(sql.contains("SUM(_expr_0) OVER (\{whole})"))
+  assert_true(sql.contains("LAST_VALUE(amount) OVER (ORDER BY id)"))
+  for
+    (options, frame) in [
+      ("rows:-1..0", "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"),
+      ("range:-1..0", "RANGE BETWEEN 1 PRECEDING AND CURRENT ROW"),
+      ("rolling:2", "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"),
+      ("expanding:true", "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+    ] {
+    let framed = compile_prql_ok(
+      "from sales | sort id | window \{options} (derive {s = sum (min amount)}) | select {id, s}",
+    )
+    assert_true(framed.contains("MIN(amount) OVER (ORDER BY id \{frame})"))
+    assert_true(framed.contains("SUM(_expr_0) OVER (ORDER BY id \{frame})"))
+  }
+}
+
+///|
 test "rank validation columns do not force runtime window or CTE dependencies" {
   let sqlite = @sql.CompileOptions::for_dialect(Sqlite)
-  for (rank, sql_name) in [("rank", "RANK()"), ("rank_dense", "DENSE_RANK()")] {
+  for
+    (rank, sql_name) in [
+      ("rank", "RANK()"),
+      ("rank_dense", "DENSE_RANK()"),
+      ("row_number", "ROW_NUMBER()"),
+    ] {
     for
       source in [
         "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), r = \{rank} x} | select {r}",
@@ -4709,8 +4741,6 @@ test "Commit 5: negative diagnostics and hand-constructed RQ IR guardrails (B4 f
     // LAG / LEAD negative, float, dynamic, param offsets
      "from e | window sort:id (derive { x = lag (-1) salary }) | select { x }", "from e | window sort:id (derive { x = lead (-2) salary }) | select { x }",
     "from e | window sort:id (derive { x = lag 1.5 salary }) | select { x }", "from e | window sort:id (derive { x = lead $k salary }) | select { x }",
-    // Only row_number keeps the relation placeholder as its sole argument form.
-     "from e | window sort:id (derive { r = row_number salary }) | select { r }",
   ]
   for src in unsupported_both {
     for opts in dialects {
@@ -8398,8 +8428,8 @@ test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and bu
       #|  id,
       #|  lagInFrame(toNullable(val), 1, NULL) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS prev_v,
       #|  leadInFrame(toNullable(val), 2, NULL) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS next_v,
-      #|  stddevSamp(val) OVER (PARTITION BY dept ORDER BY id) AS sd,
-      #|  MAX(ok <> 0) OVER (PARTITION BY dept ORDER BY id) AS a
+      #|  stddevSamp(val) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS sd,
+      #|  MAX(ok <> 0) OVER (PARTITION BY dept ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS a
       #|FROM
       #|  t
     ),

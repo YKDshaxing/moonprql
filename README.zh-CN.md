@@ -11,7 +11,7 @@
 
 MoonPRQL 是用 MoonBit 实现的 **PRQL 0.13**（*Pipelined Relational Query Language*）编译工具集。`v0.1.1` / `v0.1.2` 阶段支持已实现的 PRQL 0.13 语法和语义子集，提供 7 个 SQL 目标、静态列级血缘、保留注释的格式化器、原生 CLI 与零后端双语 Web Studio。
 
-MoonBit 库无额外 Mooncakes 包依赖，覆盖 **`wasm-gc`**、**`js`** 和 **`native`** 三目标测试。`v0.1.2` 本地候选版通过与官方 **`prqlc 0.13.14`** 对比的 **217 条 SQLite 3 双执行用例**、**39 条** 7 方言编译或诊断用例、**13 条**共同负例与 **8 条**护栏用例。项目以完整 PRQL 0.13 兼容为最终交付目标。[兼容性说明](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)
+MoonBit 库无额外 Mooncakes 包依赖。`v0.1.2` 本地候选版通过 **160 项 `wasm-gc`**、**164 项 `js`**、**160 项 `native`** 单测，以及 **299 项 Oracle 对拍或护栏检查**。项目以完整 PRQL 0.13 兼容为最终交付目标。[兼容性说明](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)
 
 [English README](https://github.com/YKDshaxing/moonprql/blob/main/README.md) · [编译器架构](https://github.com/YKDshaxing/moonprql/blob/main/docs/architecture.md) · [7 大 SQL 方言矩阵](https://github.com/YKDshaxing/moonprql/blob/main/docs/dialects.md) · [列血缘分析](https://github.com/YKDshaxing/moonprql/blob/main/docs/lineage.md) · [CLI 参考手册](https://github.com/YKDshaxing/moonprql/blob/main/docs/cli.md) · [上游兼容与差异说明](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) · [变更日志](https://github.com/YKDshaxing/moonprql/blob/main/CHANGELOG.md)
 
@@ -25,7 +25,7 @@ MoonBit 库无额外 Mooncakes 包依赖，覆盖 **`wasm-gc`**、**`js`** 和 *
   - `sql`：锚点 CTE 自动拆解引擎（`WITH table_0 AS (...), ...`）与 **7 个 SQL 目标**安全转义代码生成：`sql.generic`、`sql.sqlite`、`sql.postgres`、`sql.mysql`、`sql.duckdb`、`sql.clickhouse`、`sql.bigquery`。
 - **静态输出列血缘分析（`lineage`）**：静态追踪已知输出列的上游源表/源列、依赖角色（`direct` / `window_context` / `relation_level` / `predicate`）、变换标签（`derived` / `aggregated` / `windowed` / `joined` / `set_op` / `looped` / `s_string_opaque`）以及 `$param` 绑定参数，并显式标记未知通配符与不透明 `s"..."` 片段，输出确定性 JSON 血缘图。
 - **防御性资源与转义护栏（`ParseLimits` & `CompileLimits`）**：对源码大小、嵌套深度、直接/间接递归宏（`recursion_detected`）、指数级宏展开（`expansion_steps_exceeded`）与 CTE 物化数量设置资源上限，并提供按方言区分的标识符引用、强转类型白名单校验与字符串转义。
-- **双引擎真实执行与兼容验证**在 SQLite 3 中逐行比对 MoonPRQL 和官方 `prqlc 0.13.14` 的 **217 条双执行用例**，另含 **39 条** 7 方言编译或诊断用例、**13 条**共同编译期负例与 **8 条**护栏校验。
+- **双引擎真实执行与兼容验证**在 SQLite 3 中比对 MoonPRQL 和官方 `prqlc 0.13.14` 的 **231 条双执行用例**，另含 **40 条** 7 方言编译或诊断用例、**20 条**共同编译期负例与 **8 条**护栏校验。
 - **零依赖原生 CLI 与在线双语 Web Studio**：提供支持 `compile` / `parse` / `resolve` / `lineage` / `fmt` / `targets` 的原生可执行文件，以及已上线零后端 **中文 / EN** 交互式工作台 [**ykdshaxing.github.io/moonprql**](https://ykdshaxing.github.io/moonprql/?lang=zh)（源码见 [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio)），支持 `#s=` 分享链接、快捷键与 `.sql`/`.json`/`.svg` 一键导出。
 
 ---
@@ -34,13 +34,13 @@ MoonBit 库无额外 Mooncakes 包依赖，覆盖 **`wasm-gc`**、**`js`** 和 *
 
 > 说明：需使用 `moonc >= 1.0.0-rc1`（已有 `moonc v1.0.0-rc1` 与 `v1.0.0-rc2` 验证记录）。
 
-已正式发布至 [mooncakes.io](https://mooncakes.io/docs/YKDshaxing/moonprql)，可直接安装：
+以下命令安装 Mooncakes 最新已发布版本，目前是 `0.1.1`。[Mooncakes 包页面](https://mooncakes.io/docs/YKDshaxing/moonprql)
 
 ```bash
 moon add YKDshaxing/moonprql
 ```
 
-本地源码工作区引入方式可参考 [`examples/basic-compile`](https://github.com/YKDshaxing/moonprql/tree/main/examples/basic-compile) 与 [`examples/lineage-audit`](https://github.com/YKDshaxing/moonprql/tree/main/examples/lineage-audit)。
+试用本地 `0.1.2` 候选版时，在 `moon.work` 工作区中引用源码。仓库内的两个示例已配置好本地引用。[基础编译](https://github.com/YKDshaxing/moonprql/tree/main/examples/basic-compile) · [血缘审计](https://github.com/YKDshaxing/moonprql/tree/main/examples/lineage-audit)
 
 ---
 
@@ -143,10 +143,12 @@ python scripts/test_web_studio.py
 python scripts/release_audit.py
 ```
 
+对拍使用 `prqlc 0.13.14`。可以用环境变量 `PRQLC_BIN` 指定路径。两者均未设置时，脚本从 `PATH` 查找。显式配置的路径无效时直接报错。
+
 ---
 
 ## 开源许可与上游声明
 
-MoonPRQL 采用 [Apache-2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 协议开源。四平台发行归档、Mooncakes 源码包与 Web Studio 静态站点均同包提供 [`LICENSE`](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 和 [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)。第三方归属与完整许可条款（含 `moonbitlang/core`、`libbacktrace`、`simdutf` 与 `mimalloc`）见 `NOTICE`；Web Studio JS 产物亦包含归属头部说明。
+MoonPRQL 采用 Apache-2.0。`v0.1.2` 本地已核对 58 文件的 Mooncakes 源码包、5 文件的 Windows CLI 归档和 Web Studio 静态站点。三类产物均携带仓库的 `LICENSE` 和 **19,344 字节**的 `NOTICE`，其中记录 `moonbitlang/core`、`libbacktrace`、`simdutf` 和 `mimalloc` 的归属与许可条款。Web Studio 的 JS 产物也包含归属头部说明。[LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) · [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)
 
 MoonPRQL 面向公开的 PRQL 0.13 语言规范构建，参考上游项目 [PRQL/prql](https://github.com/PRQL/prql)（Apache-2.0，固定基线 `0.13.14`）。兼容目标与当前阶段行为详见 [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)。

@@ -132,16 +132,16 @@ test "prql header directive validates all 7 targets and rejects invalid headers"
   let _ = assert_err_resolve("prql version:123\nfrom employees", InvalidHeader)
   let _ = assert_err_resolve(
     "prql target:sql.sqlite\nprql target:sql.postgres\nfrom employees",
-    InvalidHeader,
+    SyntaxError,
   )
   let _ = assert_err_resolve(
     "module m {\n  prql target:sql.sqlite\n}\nfrom employees",
-    InvalidHeader,
+    SyntaxError,
   )
   // Missing / multiple queries and wrapped syntax errors
   let _ = assert_err_resolve("let x = 1", MissingQuery)
   let _ = assert_err_resolve("from a\ninto t", MissingQuery)
-  let _ = assert_err_resolve("from a\n\nfrom b", MultipleQueries)
+  let _ = assert_err_resolve("from a\n\nfrom b", InvalidArgument)
   let _ = assert_err_resolve("from (", SyntaxError)
 }
 
@@ -184,7 +184,7 @@ test "prql header checks Cargo version requirements against 0.13.14" {
   }
   let _ = assert_err_resolve(
     "prql version:\"0.13\"\nprql version:\"*\"\nfrom employees",
-    InvalidHeader,
+    SyntaxError,
   )
 }
 
@@ -1185,6 +1185,36 @@ test "regression: apply_loop preserves preceding select/select! and backfills Lo
   }
   assert_true(has_dept_id)
   assert_true(has_id)
+}
+
+///|
+test "group starts without the outer sort and restores it after a row pipeline" {
+  let q = assert_ok_resolve(
+    "from sales | sort id | group dept (derive {r = rank amount, d = rank_dense amount}) | derive {after = lag 1 amount} | select {id, r, d, after}",
+  )
+  guard q.relation.kind is Pipeline(transforms) else {
+    fail("expected Pipeline")
+  }
+  let mut group_windows = 0
+  let mut outer_windows = 0
+  for transform in transforms {
+    match transform {
+      Compute({ name: Some("r" | "d"), window: Some(win), .. }) => {
+        assert_eq(win.partition.length(), 1)
+        assert_true(win.sort.is_empty())
+        group_windows += 1
+      }
+      Compute({ name: Some("after"), window: Some(win), .. }) => {
+        assert_true(win.partition.is_empty())
+        assert_eq(win.sort.length(), 1)
+        assert_eq(q.columns[win.sort[0].column].name, Some("id"))
+        outer_windows += 1
+      }
+      _ => ()
+    }
+  }
+  assert_eq(group_windows, 2)
+  assert_eq(outer_windows, 1)
 }
 
 ///|

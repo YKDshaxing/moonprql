@@ -361,6 +361,76 @@
       "id": "pipe_070_nested_module_shadows_outer_declaration",
       "ordered": true,
       "prql": "let n = 1\nmodule inner {\n  let n = 2\n}\nfrom events\nsort id\nselect { id, outer_n = n, inner_n = inner.n }\n"
+    },
+    {
+      "id": "pipe_071_group_rank_ignores_outer_sort",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\ngroup dept (derive {r = rank amount, d = rank_dense amount})\nselect {id, r, d}\nsort id\n"
+    },
+    {
+      "id": "pipe_072_group_rank_uses_inner_sort",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\ngroup dept (sort amount | derive {r = rank amount, d = rank_dense amount})\nselect {id, r, d}\nsort id\n"
+    },
+    {
+      "id": "pipe_073_group_take_uses_inner_sort",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\ngroup dept (sort {-amount, id} | take 1)\nselect {id, dept, amount}\nsort id\n"
+    },
+    {
+      "id": "pipe_074_group_take_without_inner_sort",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\ngroup dept (take 1)\nselect {id, dept, amount}\nsort id\n"
+    },
+    {
+      "id": "pipe_075_group_aggregate_after_outer_sort",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\ngroup dept (aggregate {s = sum amount})\nsort dept\n"
+    },
+    {
+      "id": "pipe_076_composed_aggregate_window_whole_partition",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nderive {s = sum (min amount)}\nselect {id, s}\nsort id\n"
+    },
+    {
+      "id": "pipe_077_independent_aggregate_windows_whole_partition",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nderive {lo = min amount, hi = max amount, avg = average amount, n = count amount, s = sum amount, last_amount = last amount}\nselect {id, lo, hi, avg, n, s, last_amount}\nsort id\n"
+    },
+    {
+      "id": "pipe_078_composed_aggregate_window_rolling",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rolling:2 (derive {s = sum (min amount), m = min amount})\nselect {id, s, m}\nsort id\n"
+    },
+    {
+      "id": "pipe_079_composed_aggregate_window_range",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow range:-1..0 (derive {s = sum (min amount), m = min amount})\nselect {id, s, m}\nsort id\n"
+    },
+    {
+      "id": "pipe_080_composed_aggregate_window_expanding",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow expanding:true (derive {s = sum (min amount), m = min amount})\nselect {id, s, m}\nsort id\n"
+    },
+    {
+      "id": "pipe_081_row_number_column_uses_sort",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nderive {r = row_number amount}\nselect {id, r}\nsort id\n"
+    },
+    {
+      "id": "pipe_082_explicit_let_main",
+      "ordered": true,
+      "prql": "let main = (from audit_sales | select {id} | sort id)\n"
+    },
+    {
+      "id": "pipe_083_explicit_into_main",
+      "ordered": true,
+      "prql": "from audit_sales | select {id} | sort id | into main\n"
+    },
+    {
+      "id": "pipe_084_nested_module_implicit_main",
+      "ordered": true,
+      "prql": "module report {\n  from audit_sales | select {id}\n}\nfrom report.main | sort id\n"
     }
   ]
 }

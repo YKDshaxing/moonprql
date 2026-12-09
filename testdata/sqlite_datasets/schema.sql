@@ -81,3 +81,7 @@ INSERT INTO events VALUES
   (8, 3, 'buy', 1, 200.0, 'vip'),
   (9, 3, 'refund', 2, -50.0, 'return'),
   (10, 3, 'buy', 3, NULL, NULL);
+
+-- Descending amounts and a trailing NULL expose accidental running frames.
+CREATE TABLE audit_sales (id INTEGER PRIMARY KEY, dept TEXT, amount INTEGER);
+INSERT INTO audit_sales VALUES (1, 'A', 30), (2, 'A', 20), (3, 'B', 10), (4, 'C', NULL);

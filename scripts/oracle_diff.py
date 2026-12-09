@@ -70,21 +70,18 @@ def parse_sqlite_version(ver: str) -> tuple[int, ...]:
 
 
 def resolve_prqlc(explicit: str | None) -> Path:
-    candidates: list[Path] = []
-    if explicit:
-        candidates.append(Path(explicit))
-    env_bin = os.environ.get("PRQLC_BIN", "").strip()
-    if env_bin:
-        candidates.append(Path(env_bin))
+    source = "--prqlc" if explicit is not None else "PRQLC_BIN"
+    configured = explicit if explicit is not None else os.environ.get("PRQLC_BIN")
+    if configured is not None:
+        path = Path(configured).resolve()
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise FileNotFoundError(f"{source} does not point to an executable prqlc file: {configured!r}")
+        return path
     which = shutil.which("prqlc")
     if which:
-        candidates.append(Path(which))
-    candidates.append(Path(r"D:\tools\moonprql-engines\bin\prqlc.exe"))
-    for cand in candidates:
-        if cand.is_file():
-            return cand.resolve()
+        return Path(which).resolve()
     raise FileNotFoundError(
-        "Could not locate `prqlc` binary. Pass --prqlc <path> or set PRQLC_BIN / PATH."
+        "Could not locate prqlc on PATH. Pass --prqlc <path> or set PRQLC_BIN."
     )
 
 
@@ -435,9 +432,12 @@ def main() -> int:
     parser.add_argument("--min-guardrails", type=int, default=DEFAULT_MIN_GUARDRAILS)
     args = parser.parse_args()
 
+    try:
+        prqlc_bin = resolve_prqlc(args.prqlc)
+        prqlc_ver = verify_prqlc_version(prqlc_bin)
+    except (OSError, RuntimeError) as exc:
+        parser.error(str(exc))
     moonprql_bin = resolve_moonprql(args.moonprql)
-    prqlc_bin = resolve_prqlc(args.prqlc)
-    prqlc_ver = verify_prqlc_version(prqlc_bin)
     sqlite_ver = sqlite3.sqlite_version
     sqlite_ver_tuple = parse_sqlite_version(sqlite_ver)
     if sqlite_ver_tuple < (3, 39, 0):

@@ -152,9 +152,7 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
 
   // Unsupported transforms / features remain explicitly diagnosed (never silently dropped)
   let unsupported_cases : Array[(String, String)] = [
-    (
-      "from employees | group dept (take 2) | select {dept, name}", "unsupported_feature",
-    ),
+    ("from employees | group dept (take 2)", "unsupported_feature"),
     (
       "from employees | group dept (sort {-salary, id} | take 2)", "unsupported_feature",
     ),
@@ -350,6 +348,49 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   assert_false(r3_let_sql.contains("SELECT\n  *"))
   assert_false(r3_let_sql.contains(".*"))
   assert_false(r3_let_sql.contains("_expr_0"))
+}
+
+///|
+test "compile recognizes the same main entry for let, into and implicit queries" {
+  let query = "from sales | select {id}"
+  guard @moonprql.compile(query) is Ok(expected) else {
+    fail("expected an implicit main query to compile")
+  }
+  for source in ["let main = (\{query})", "\{query} | into main"] {
+    assert_eq(@moonprql.compile(source).unwrap(), expected)
+    let other = "from src | select {id}"
+    for combined in ["\{source}\n\{other}", "\{other}\n\{source}"] {
+      guard @moonprql.compile(combined) is Err(Semantic(err)) else {
+        fail("expected a duplicate main declaration")
+      }
+      assert_eq(err.code.as_str(), "invalid_argument")
+      assert_true(err.message.contains("duplicate declaration of `main`"))
+    }
+  }
+  let external = @moonprql.compile("from main | select {id}").unwrap()
+  assert_true(external.contains("FROM\n  main"))
+  let through_binding = @moonprql.compile(
+    "let source = (from main | select {id})\nfrom source",
+  ).unwrap()
+  assert_true(through_binding.contains("FROM\n    main"))
+  guard @moonprql.compile("let main = main") is Err(Semantic(_)) else {
+    fail("expected a bare recursive entry to fail")
+  }
+}
+
+///|
+test "compile rejects repeated and misplaced prql headers during parsing" {
+  for
+    source in [
+      "prql version:\"0.13\"\nprql target:sql.sqlite\nfrom sales", "let x = 1\nprql target:sql.sqlite\nfrom sales",
+      "@{a=1}\nprql target:sql.sqlite\nfrom sales",
+    ] {
+    guard @moonprql.compile(source) is Err(Semantic(err)) else {
+      fail("expected a syntax diagnostic")
+    }
+    assert_eq(err.code.as_str(), "syntax_error")
+    assert_true(err.message.contains("only once, at the start"))
+  }
 }
 
 ///|

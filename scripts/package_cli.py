@@ -442,23 +442,6 @@ def scan_binary_components(binary_path: Path) -> dict[str, bool]:
     }
 
 
-def locate_toolchain_credits() -> Path | None:
-    """Locate CREDITS.md strictly from the active MoonBit installation root without falling back to stale ~/.moon."""
-    moon_home = os.environ.get("MOON_HOME", "").strip()
-    if moon_home:
-        cand = Path(moon_home) / "CREDITS.md"
-        return cand if cand.is_file() else None
-    for tool in ("moon", "moonc"):
-        resolved = shutil.which(tool)
-        if resolved:
-            p = Path(resolved).resolve()
-            root = p.parent.parent if p.parent.name.lower() == "bin" else p.parent
-            cand = root / "CREDITS.md"
-            return cand if cand.is_file() else None
-    fallback = Path.home() / ".moon" / "CREDITS.md"
-    return fallback if fallback.is_file() else None
-
-
 def extract_simdutf_section_from_credits(credits_bytes: bytes) -> bytes:
     """Extract only the simdutf license section under `## Licenses` from MoonBit CREDITS.md."""
     text = credits_bytes.replace(b"\r\n", b"\n").decode("utf-8")
@@ -476,24 +459,42 @@ def extract_simdutf_section_from_credits(credits_bytes: bytes) -> bytes:
     return body.encode("utf-8")
 
 
-def validate_notice_bytes(raw: bytes, *, require_toolchain_credits: bool = False) -> None:
-    if b"\r\n" in raw:
-        raise RuntimeError("NOTICE contains CRLF; pure LF is required")
+def validate_notice_bytes(raw: bytes, *, moon_executable: Path | None = None) -> int:
+    """Check distribution notices against the installation of the moon on PATH."""
+    if b"\r" in raw:
+        raise RuntimeError("NOTICE contains carriage returns; pure LF is required")
     for label, block in REQUIRED_NOTICE_BLOCKS:
         if block not in raw:
             raise RuntimeError(f"NOTICE missing complete verbatim block: {label}")
-    credits_path = locate_toolchain_credits()
-    if credits_path is None:
-        if require_toolchain_credits:
-            raise RuntimeError(
-                "Active MoonBit toolchain CREDITS.md not found; cannot verify simdutf notice against build toolchain"
-            )
-        return
-    tc_block = extract_simdutf_section_from_credits(credits_path.read_bytes())
+    active_moon = moon_executable if moon_executable is not None else shutil.which("moon")
+    if active_moon is None or not Path(active_moon).is_file():
+        raise RuntimeError(f"Cannot locate the active moon executable: {active_moon!r}")
+    bin_dir = Path(active_moon).resolve().parent
+    toolchain = bin_dir.parent if bin_dir.name.lower() == "bin" else bin_dir
+
+    core_notice = toolchain / "lib" / "core" / "NOTICE"
+    try:
+        upstream = core_notice.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"Cannot read active toolchain core NOTICE at {core_notice}: {exc}") from exc
+    paragraphs = [" ".join(block.split()) for block in re.split(r"\n(?:[^\S\n]*\n)+", upstream) if block.strip()]
+    if not paragraphs:
+        raise RuntimeError(f"Active toolchain core NOTICE has no non-empty paragraphs: {core_notice}")
+    notice = " " + " ".join(raw.decode("utf-8").split()) + " "
+    missing = [paragraph for paragraph in paragraphs if f" {paragraph} " not in notice]
+    if missing:
+        raise RuntimeError(f"NOTICE missing paragraphs from {core_notice}:\n  " + "\n  ".join(missing))
+
+    credits_path = toolchain / "CREDITS.md"
+    try:
+        tc_block = extract_simdutf_section_from_credits(credits_path.read_bytes())
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"Cannot read active toolchain CREDITS.md at {credits_path}: {exc}") from exc
     if tc_block not in raw:
         raise RuntimeError(
             f"NOTICE simdutf MIT section differs from active toolchain CREDITS.md ({credits_path})"
         )
+    return len(paragraphs)
 
 
 def build_archive_entries(
@@ -501,8 +502,6 @@ def build_archive_entries(
     binary_path: Path,
     version: str,
     plat: str,
-    *,
-    require_toolchain_credits: bool = True,
 ) -> list[tuple[str, bytes, int]]:
     is_windows = plat.startswith("windows-")
     bin_name = native_binary_filename(is_windows=is_windows)
@@ -518,7 +517,7 @@ def build_archive_entries(
         if b"\r\n" in raw:
             raise RuntimeError(f"CRLF detected in release payload file {doc_path}; pure LF is required")
         if doc_name == "NOTICE":
-            validate_notice_bytes(raw, require_toolchain_credits=require_toolchain_credits)
+            validate_notice_bytes(raw)
         entries.append((f"{prefix}/{doc_name}", raw, 0o644))
     entries.sort(key=lambda item: item[0])
     return entries
@@ -632,7 +631,7 @@ def verify_packaged_release(
             if actual_doc != entry_map[f"{expected_prefix}/{doc_name}"]:
                 raise RuntimeError(f"Unpacked {doc_name} differs byte-for-byte from repository original")
             if doc_name == "NOTICE":
-                validate_notice_bytes(actual_doc, require_toolchain_credits=True)
+                validate_notice_bytes(actual_doc)
 
         extracted_bin = extract_root / expected_prefix / bin_name
         if not extracted_bin.is_file():

@@ -11,12 +11,14 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STUDIO_DIR = REPO_ROOT / "examples" / "web-studio"
 DIST_BUNDLE = STUDIO_DIR / "dist" / "moonprql_studio.js"
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_web_studio.py"
 
+sys.dont_write_bytecode = True
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import package_cli  # noqa: E402
@@ -89,7 +91,7 @@ def check_static_assets() -> None:
     assert notice_path.is_file(), "repository NOTICE file missing"
     license_raw = license_path.read_bytes()
     notice_raw = notice_path.read_bytes()
-    validate_notice_bytes(notice_raw, require_toolchain_credits=True)
+    paragraphs = validate_notice_bytes(notice_raw)
     # Regression guards: dropping a condition or disclaimer line from simdutf, mimalloc, Go, or libbacktrace must fail.
     for anchor, target_line, desc in (
         (
@@ -117,58 +119,75 @@ def check_static_assets() -> None:
         truncated = notice_raw[:pos] + notice_raw[pos:].replace(target_line, b"", 1)
         assert truncated != notice_raw, f"Regression fixture failed to modify {desc}"
         try:
-            validate_notice_bytes(truncated, require_toolchain_credits=False)
+            validate_notice_bytes(truncated)
         except RuntimeError:
             pass
         else:
             raise AssertionError(f"validate_notice_bytes failed to reject NOTICE missing {desc}")
 
-    # Regression guard: active install missing CREDITS.md must fail even when a stale ~/.moon/CREDITS.md exists.
     with tempfile.TemporaryDirectory(prefix="moonprql_active_tc_") as tmp_tc:
         tmp_base = Path(tmp_tc)
         fake_root = tmp_base / "active_moon"
-        fake_bin = fake_root / "bin"
-        fake_bin.mkdir(parents=True, exist_ok=True)
-        fake_moon = fake_bin / ("moon.exe" if os.name == "nt" else "moon")
-        fake_moon.write_bytes(b"")
-        fake_home = tmp_base / "fake_home"
-        stale_dot_moon = fake_home / ".moon"
-        stale_dot_moon.mkdir(parents=True, exist_ok=True)
-        (stale_dot_moon / "CREDITS.md").write_bytes(
+        fake_moon = fake_root / "bin" / ("moon.exe" if os.name == "nt" else "moon")
+        fake_moon.parent.mkdir(parents=True)
+        fake_moon.touch()
+        core_notice = fake_root / "lib" / "core" / "NOTICE"
+        core_notice.parent.mkdir(parents=True)
+
+        def expect_notice_failure(diagnostic: str) -> None:
+            try:
+                validate_notice_bytes(notice_raw, moon_executable=fake_moon)
+            except RuntimeError as exc:
+                if diagnostic not in str(exc):
+                    raise AssertionError(f"Expected {diagnostic!r} in {exc}") from exc
+            else:
+                raise AssertionError(f"NOTICE validation accepted a toolchain with {diagnostic}")
+
+        expect_notice_failure("Cannot read active toolchain core NOTICE")
+        core_notice.mkdir()
+        expect_notice_failure("Cannot read active toolchain core NOTICE")
+        core_notice.rmdir()
+        for empty_notice in (b"", b" \n\t\n"):
+            core_notice.write_bytes(empty_notice)
+            expect_notice_failure("has no non-empty paragraphs")
+        idea = b"This product includes software developed at\r\n International Digital Economy Academy (https://www.idea.edu.cn/)."
+        core_notice.write_bytes(idea + b"\r\n\r\nMissing upstream attribution.\r\n")
+        expect_notice_failure("Missing upstream attribution.")
+
+        core_notice.write_bytes(idea)
+        stale_root = tmp_base / "stale_moon"
+        stale_core = stale_root / "lib" / "core" / "NOTICE"
+        stale_core.parent.mkdir(parents=True)
+        stale_core.write_bytes(idea)
+        credits = (
             b"# Credits\n\n## Licenses\n\n- https://github.com/simdutf/simdutf\n\n"
             + package_cli.REQUIRED_SIMDUTF_MIT_BLOCK
             + b"\n"
         )
-        orig_moon_home = os.environ.get("MOON_HOME")
-        orig_which = package_cli.shutil.which
-        orig_home = Path.home
-        try:
-            Path.home = classmethod(lambda cls: fake_home)  # type: ignore[assignment]
-            # Case A: MOON_HOME points to active root lacking CREDITS.md
-            os.environ["MOON_HOME"] = str(fake_root)
+        (stale_root / "CREDITS.md").write_bytes(credits)
+        expect_notice_failure("Cannot read active toolchain CREDITS.md")
+        with patch.dict(os.environ, {"MOON_HOME": str(stale_root)}), patch(
+            "package_cli.shutil.which", return_value=str(fake_moon)
+        ):
             try:
-                validate_notice_bytes(notice_raw, require_toolchain_credits=True)
-            except RuntimeError:
-                pass
+                validate_notice_bytes(notice_raw)
+            except RuntimeError as exc:
+                if str(fake_root / "CREDITS.md") not in str(exc):
+                    raise AssertionError(f"Expected CREDITS.md from active moon, got {exc}") from exc
             else:
-                raise AssertionError("validate_notice_bytes silently fell back when MOON_HOME lacked CREDITS.md")
-
-            # Case B: MOON_HOME unset, PATH resolves active moon whose root lacks CREDITS.md
-            os.environ.pop("MOON_HOME", None)
-            package_cli.shutil.which = lambda name: str(fake_moon) if name in ("moon", "moonc") else None
+                raise AssertionError("NOTICE validation used CREDITS.md from MOON_HOME instead of active moon")
+            (fake_root / "CREDITS.md").write_bytes(credits)
+            core_notice.unlink()
             try:
-                validate_notice_bytes(notice_raw, require_toolchain_credits=True)
-            except RuntimeError:
-                pass
+                validate_notice_bytes(notice_raw)
+            except RuntimeError as exc:
+                if str(core_notice) not in str(exc):
+                    raise AssertionError(f"Expected core NOTICE from active moon, got {exc}") from exc
             else:
-                raise AssertionError("validate_notice_bytes silently fell back when PATH moon lacked CREDITS.md")
-        finally:
-            Path.home = orig_home  # type: ignore[assignment]
-            package_cli.shutil.which = orig_which
-            if orig_moon_home is None:
-                os.environ.pop("MOON_HOME", None)
-            else:
-                os.environ["MOON_HOME"] = orig_moon_home
+                raise AssertionError("NOTICE validation used core NOTICE from MOON_HOME instead of active moon")
+        core_notice.write_bytes(idea)
+        if validate_notice_bytes(notice_raw, moon_executable=fake_moon) != 1:
+            raise AssertionError("NOTICE validation did not count the normalized attribution paragraph")
 
     assert (STUDIO_DIR / "LICENSE").read_bytes() == license_raw, "examples/web-studio/LICENSE differs from repo LICENSE"
     assert (STUDIO_DIR / "NOTICE").read_bytes() == notice_raw, "examples/web-studio/NOTICE differs from repo NOTICE"
@@ -181,7 +200,7 @@ def check_static_assets() -> None:
         "pages.yml must deploy LICENSE/NOTICE and enforce validate_notice_bytes"
     )
 
-    print("[2/5] Static offline security, NOTICE/footer compliance & JS syntax audit: PASS")
+    print(f"[2/5] Static offline security, NOTICE/footer compliance & JS syntax audit: PASS ({paragraphs} active core NOTICE paragraphs)")
 
 
 def run_node_esm_and_worker_suite() -> dict[str, str]:

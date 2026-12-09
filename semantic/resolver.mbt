@@ -606,14 +606,23 @@ fn Resolver::resolve_program_inner(
 ) -> Result[@rq.Query, SemanticError] {
   let root_env = Env::new(None)
   let mut query_def = @rq.QueryDef::empty()
-  let mut main_query : @syntax.Expr? = None
-  for stmt in program.stmts {
+  for i, stmt in program.stmts {
     match stmt.kind {
-      PrqlHeader(args) =>
-        match parse_prql_header(args, query_def, stmt.span) {
+      PrqlHeader(args) => {
+        if i != 0 || !stmt.annotations.is_empty() {
+          return Err(
+            SemanticError::new(
+              InvalidHeader,
+              "the `prql` header is allowed only once, at the start of the program",
+              stmt.span,
+            ),
+          )
+        }
+        match parse_prql_header(args, stmt.span) {
           Ok(updated) => query_def = updated
           Err(e) => return Err(e)
         }
+      }
       VarDef(name, expr, var_kind) =>
         match self.register_var_def(root_env, name, expr, var_kind, stmt.span) {
           Ok(_) => ()
@@ -625,22 +634,23 @@ fn Resolver::resolve_program_inner(
           Err(e) => return Err(e)
         }
       Query(expr) =>
-        match main_query {
-          None => main_query = Some(expr)
-          Some(_) =>
-            return Err(
-              SemanticError::new(
-                MultipleQueries,
-                "multiple top-level queries are not allowed; use `into <name>` or `let <name> = (...)` for intermediate relations",
-                stmt.span,
-              ),
-            )
+        match self.register_var_def(root_env, "main", expr, Into, stmt.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
         }
     }
   }
-  let query_expr = match main_query {
-    Some(e) => e
-    None =>
+  let (main_id, query_expr) = match root_env.bindings.get("main") {
+    Some(Var(id, _, expr, _, _, _)) => (id, expr)
+    Some(Func(_, _, _, _, _, _)) =>
+      return Err(
+        SemanticError::new(
+          InvalidArgument,
+          "the `main` declaration must be a relation",
+          program.span,
+        ),
+      )
+    Some(_) | None =>
       return Err(
         SemanticError::new(
           MissingQuery,
@@ -650,7 +660,11 @@ fn Resolver::resolve_program_inner(
         ),
       )
   }
-  let ctx : EvalCtx = { env: root_env, active_calls: [], active_vars: [], }
+  let ctx : EvalCtx = {
+    env: root_env,
+    active_calls: [],
+    active_vars: [main_id],
+  }
   let relation = match self.resolve_relation_expr(query_expr, ctx) {
     Ok(r) => r
     Err(e) => return Err(e)
@@ -661,7 +675,6 @@ fn Resolver::resolve_program_inner(
 ///|
 fn parse_prql_header(
   args : Array[@syntax.NamedArg],
-  current : @rq.QueryDef,
   stmt_span : @syntax.Span,
 ) -> Result[@rq.QueryDef, SemanticError] {
   if args.is_empty() {
@@ -673,8 +686,8 @@ fn parse_prql_header(
       ),
     )
   }
-  let mut version = current.version
-  let mut target = current.target
+  let mut version = None
+  let mut target = None
   let targets = supported_targets()
   for arg in args {
     match arg.name {
@@ -765,7 +778,7 @@ fn parse_prql_header(
         )
     }
   }
-  Ok({ version, target, other: current.other, })
+  Ok({ version, target, other: [], })
 }
 
 ///|
@@ -1029,14 +1042,11 @@ fn Resolver::register_module(
             stmt.span,
           ),
         )
-      Query(_) =>
-        return Err(
-          SemanticError::new(
-            InvalidTransform,
-            "standalone query pipeline is not allowed inside `module \{mod_name}`",
-            stmt.span,
-          ),
-        )
+      Query(expr) =>
+        match self.register_var_def(mod_env, "main", expr, Into, stmt.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
     }
   }
   Ok(())
@@ -1210,6 +1220,14 @@ fn Resolver::resolve_pipeline_start(
             SemanticError::new(
               InvalidTransform,
               "internal relation binding used without active pipeline",
+              unwrapped.span,
+            ),
+          )
+        Some(Var(bid, "main", _, _, _, _)) if ctx.active_vars.contains(bid) =>
+          Err(
+            SemanticError::new(
+              RecursionDetected,
+              "cyclic relation reference to `main`",
               unwrapped.span,
             ),
           )
@@ -1704,8 +1722,15 @@ fn Resolver::resolve_relation_arg_with_alias(
     None => inner_alias
   }
   match target_expr.kind {
-    Ident(parts) =>
-      match ctx.env.lookup(parts) {
+    Ident(parts) => {
+      let binding = match ctx.env.lookup(parts) {
+        // A table reference to the active entry resolves to a database table.
+        // This also covers sources referenced through another relation binding.
+        Some(Var(bid, "main", _, _, _, _)) if ctx.active_vars.contains(bid) =>
+          None
+        other => other
+      }
+      match binding {
         Some(Var(bid, vname, vexpr, _, venv, vspan)) => {
           if ctx.active_vars.contains(bid) {
             return Err(
@@ -1802,6 +1827,7 @@ fn Resolver::resolve_relation_arg_with_alias(
           self.instantiate_table_ref(tid, alias_name, target_expr.span)
         }
       }
+    }
     Array(rows) => {
       let rel = match self.resolve_inline_table(rows, ctx, target_expr.span) {
         Ok(r) => r
@@ -3095,6 +3121,7 @@ fn Resolver::apply_group(
   let prev_sort = state.frame.sort.copy()
   let prev_window_frame = state.frame.window_frame
   state.frame.partition = group_cids
+  state.frame.sort = []
   let next_state = match self.apply_pipeline_stage(state, args[1], ctx) {
     Ok(s) => s
     Err(e) => return Err(e)
@@ -5405,10 +5432,11 @@ fn Resolver::lower_builtin_call(
     Window =>
       match mode {
         Row(true, top_level_atomic_ok) => {
-          // Rank arguments are checked but never evaluated by SQL. Reject
+          // Ranking arguments are checked but never evaluated by SQL. Reject
           // nested window and aggregate calls before they can hoist a Compute.
           let arg_mode = match spec.canonical {
-            "std.rank" | "std.rank_dense" => Row(false, false)
+            "std.rank" | "std.rank_dense" | "std.row_number" =>
+              Row(false, false)
             _ => Row(true, false)
           }
           let lowered_args = match

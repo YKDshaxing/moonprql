@@ -226,7 +226,7 @@ fn Parser::parse_stmt_list(
     if stop_at_rbrace && self.current().kind == RBrace {
       break
     }
-    match self.parse_stmt(stop_at_rbrace) {
+    match self.parse_stmt(stop_at_rbrace, !stop_at_rbrace && stmts.is_empty()) {
       Ok(stmt) => stmts.push(stmt)
       Err(e) => return Err(e)
     }
@@ -239,6 +239,7 @@ fn Parser::parse_stmt_list(
 fn Parser::parse_stmt(
   self : Parser,
   in_module : Bool,
+  allow_header : Bool,
 ) -> Result[Stmt, SyntaxError] {
   let anns = match self.parse_annotations() {
     Ok(a) => a
@@ -253,6 +254,15 @@ fn Parser::parse_stmt(
   if self.current().kind == Ident("prql") {
     match (self.peek(1).kind, self.peek(2).kind) {
       (Ident(_), Colon) | (QuotedIdent(_), Colon) => {
+        if !allow_header || !anns.is_empty() {
+          return Err(
+            SyntaxError::new(
+              InvalidStatement,
+              "the `prql` header is allowed only once, at the start of the program",
+              self.current().span,
+            ),
+          )
+        }
         let head_tok = self.advance()
         let args : Array[NamedArg] = []
         let mut end_span = head_tok.span
@@ -431,8 +441,8 @@ fn Parser::parse_query_stmt(
       if is_statement_keyword_start(self, delta) {
         break
       }
-      // Blank line followed by `from` starts a separate query statement.
-      if delta >= 2 && next.kind == Ident("from") {
+      // A new `from` starts a separate statement, including after one newline.
+      if next.kind == Ident("from") {
         break
       }
       self.skip_newlines()

@@ -217,7 +217,7 @@ fn last_select_cids(transforms : Array[@rq.Transform]) -> Array[Int32]? {
 
 ///|
 fn is_relation_level_builtin(name : String) -> Bool {
-  name == "std.count" || name == "std.row_number"
+  name == "std.count"
 }
 
 ///|
@@ -242,7 +242,7 @@ fn collect_expr_deps(root : @rq.Expr) -> ExprDeps {
             stack.push(rhs)
             stack.push(lhs)
           }
-          BuiltinCall("std.rank" | "std.rank_dense", _) =>
+          BuiltinCall("std.rank" | "std.rank_dense" | "std.row_number", _) =>
             // Scalar ranking arguments are validation-only. The rank depends
             // on the rowset here and on the partition/order keys on its Compute.
             has_relation_level_call = true

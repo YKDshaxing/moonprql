@@ -4,7 +4,7 @@ All notable changes to `YKDshaxing/moonprql` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.2] - 2026-12-08
+## [0.1.2] - 2026-12-09
 
 ### Added
 
@@ -14,17 +14,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Changed
 
-- Canonicalized `LICENSE` byte-for-byte against the Apache-2.0 text. The CLI release job reports dynamic dependencies and embedded copyright strings and checks every paragraph of the active toolchain's `lib/core/NOTICE` against the repository `NOTICE` after normalizing whitespace.
+- Canonicalized `LICENSE` byte-for-byte against the Apache-2.0 text and documented the SQL keyword table's public sources. CLI packaging, the Mooncakes release audit, Studio, and Pages use the same active-toolchain `core/NOTICE` check and fail on missing, unreadable, empty, or incomplete attributions. The CLI release job also reports dynamic dependencies and embedded copyright strings.
+- Tagged releases run the SHA-256-verified `prqlc 0.13.14` Oracle suite before publication. Oracle resolves the reference compiler from `--prqlc`, `PRQLC_BIN`, or `PATH` in that order and rejects an invalid configured path immediately.
 - **PRQL 0.13 Compatibility Roadmap & Documentation Precision**:
   - Updated [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md), [`docs/dialects.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/dialects.md), [`docs/architecture.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/architecture.md), [`README.md`](https://github.com/YKDshaxing/moonprql/blob/main/README.md), [`README.zh-CN.md`](https://github.com/YKDshaxing/moonprql/blob/main/README.zh-CN.md), and the release notes template to clearly distinguish the verified `v0.1.1`/`v0.1.2` subset from MoonPRQL's final complete PRQL 0.13 compatibility target (including all remaining `prqlc 0.13.14` SQL targets and standard semantics, with zero public `.mbti` signature changes).
   - The remaining stages cover open-wildcard partitioned `take`, duplicate output aliases, CSV/JSON `from_text`, six SQL targets and `sql.any`, function type checking, and SQLite timezone normalization. The final checklist covers types and modules, dates and diagnostics, windows and sets, and numeric precision.
 
 ### Fixed
 
-- A. With `prqlc 0.13.14` as the reference, aggregate `sum` returns zero for empty and all-NULL inputs. Window `sum` preserves NULL results and defaults to the whole partition when ordered without an explicit frame.
-- B. `rank col` and `rank_dense col` use the enclosing window order and track rowset, partition, and ordering dependencies. Rank arguments accept scalar expressions and reject nested window or aggregate calls before an unused computation can be emitted. `rank this`, `rank_dense this`, and `row_number this` remain supported.
-- D. Duplicate `let` and `into` declarations in the same lexical scope return a semantic diagnostic. Nested lexical shadowing and `derive` column replacement remain supported.
-- H. `prql version:` validates Cargo version requirements against PRQL `0.13.14` and reports `invalid_header` for invalid or unsatisfied requirements.
+- A. Aggregate `sum` returns zero on empty or all-NULL inputs. Window `sum` preserves NULL results. Ordered aggregate windows, including both levels of `sum (min amount)`, default to the whole partition and preserve explicit frames.
+- B. `rank`, `rank_dense`, and `row_number` accept a scalar operand and use the window order. `group` isolates its sort so an outer sort cannot change group ranks or supply the order for a partitioned `take`. Nested rank operands with window or aggregate calls remain tracked in the compatibility roadmap.
+- D. Implicit queries, `let main`, and `into main` use the same module scope. A sole explicit relation compiles as the entry point, and collisions report a duplicate declaration. Nested lexical shadowing and `derive` column replacement remain supported.
+- H. A single `prql` header may appear before other statements. `prql version:` validates Cargo version requirements against PRQL `0.13.14` and reports `invalid_header` for invalid or unsatisfied requirements.
 
 ## [0.1.1] - 2026-12-08
 

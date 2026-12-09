@@ -116,6 +116,48 @@
       "kind": "shared_negative",
       "prql": "from [{ amount = 10 }]\nderive { r = rank nonexistent }\n",
       "expected_code": "undefined_ident"
+    },
+    {
+      "id": "neg_022_shared_duplicate_main_let_first",
+      "kind": "shared_negative",
+      "prql": "let main = (from audit_sales | select {id})\nfrom events | select {id}\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_023_shared_duplicate_main_let_last",
+      "kind": "shared_negative",
+      "prql": "from events | select {id}\nlet main = (from audit_sales | select {id})\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_024_shared_duplicate_main_into_first",
+      "kind": "shared_negative",
+      "prql": "from audit_sales | select {id} | into main\nfrom events | select {id}\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_025_shared_duplicate_main_into_last",
+      "kind": "shared_negative",
+      "prql": "from events | select {id}\nfrom audit_sales | select {id} | into main\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_026_shared_duplicate_prql_header",
+      "kind": "shared_negative",
+      "prql": "prql version:\"0.13\"\nprql target:sql.sqlite\nfrom audit_sales\n",
+      "expected_code": "syntax_error"
+    },
+    {
+      "id": "neg_027_shared_misplaced_prql_header",
+      "kind": "shared_negative",
+      "prql": "let x = 1\nprql target:sql.sqlite\nfrom audit_sales\n",
+      "expected_code": "syntax_error"
+    },
+    {
+      "id": "neg_028_shared_nested_prql_header",
+      "kind": "shared_negative",
+      "prql": "module m {\n  prql target:sql.sqlite\n}\nfrom audit_sales\n",
+      "expected_code": "syntax_error"
     }
   ]
 }

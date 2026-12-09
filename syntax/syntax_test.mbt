@@ -433,6 +433,21 @@ test "disambiguate unary call args, binary subtraction, ranges, and wildcards" {
 }
 
 ///|
+test "a prql header is allowed only at the beginning of the program" {
+  let _ = assert_ok_parse(
+    "# comment\n\nprql version:\"0.13\" target:sql.sqlite\nfrom sales",
+  )
+  for
+    source in [
+      "prql version:\"0.13\"\nprql target:sql.sqlite\nfrom sales", "let x = 1\nprql target:sql.sqlite\nfrom sales",
+      "from sales\nprql target:sql.sqlite", "module m {\nprql target:sql.sqlite\n}\nfrom sales",
+      "@{a=1}\nprql target:sql.sqlite\nfrom sales",
+    ] {
+    let _ = assert_err_code(source, InvalidStatement)
+  }
+}
+
+///|
 test "parse prql header, annotations, let, custom functions, module, into, case" {
   let src =
     #|#! Analytics query header

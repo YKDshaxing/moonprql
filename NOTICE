@@ -375,8 +375,9 @@ under Apache License 2.0 — full Apache License 2.0 text is included in the
 accompanying LICENSE file). No Rust source code from PRQL/prql is copied or
 linked.
 
-Source provenance note: SQL reserved-keyword lists and cast-type mappings in
-`sql/dialect.mbt`, built-in dispatch metadata in `semantic/std.mbt`, and the
-SQLite/differential fixtures in `testdata/sqlite_datasets/schema.sql` and
-`testdata/oracle/*.json` are independently authored for MoonPRQL rather than
-copied from external licensed data files or upstream test suites.
+The SQL keyword table in `sql/dialect.mbt` was curated by hand using SQLite's
+public-domain keyword documentation (https://sqlite.org/lang_keywords.html)
+and the target databases' public SQL syntax manuals. It contains no code
+derived from third-party restricted licenses or copyrighted third-party data
+tables. The cast-type mappings, built-in dispatch metadata, and differential
+test fixtures were authored for MoonPRQL.

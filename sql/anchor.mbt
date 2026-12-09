@@ -1439,16 +1439,6 @@ fn Planner::validate_pipeline(
             Err(e) => return Err(e)
           }
         }
-        if !take.partition.is_empty() && take.sort.is_empty() {
-          return Err(
-            SqlError::new(
-              UnsupportedFeature,
-              "partitioned `take` without an explicit `sort` is not supported in SQL backend",
-              span,
-              hint="add `sort ...` inside `group` before `take` (e.g. `group dept (sort -salary | take 2)`)",
-            ),
-          )
-        }
       }
       Select(cids) => {
         if cids.is_empty() {
@@ -1716,8 +1706,15 @@ fn Planner::collect_live_cids(
 ///|
 fn rank_validation_arg(comp : @rq.Compute) -> (String, @rq.Expr)? {
   match (comp.window, comp.expr.kind) {
-    (Some(_), BuiltinCall("std.rank" | "std.rank_dense" as name, [arg])) =>
-      Some((name, arg))
+    (
+      Some(_),
+      BuiltinCall(
+        "std.rank"
+        | "std.rank_dense"
+        | "std.row_number" as name,
+        [arg],
+      ),
+    ) => Some((name, arg))
     _ => None
   }
 }
@@ -3704,16 +3701,6 @@ fn Planner::plan_pipeline(
           Err(e) => return Err(e)
         }
         if !take.partition.is_empty() {
-          if take.sort.is_empty() {
-            return Err(
-              SqlError::new(
-                UnsupportedFeature,
-                "partitioned `take` without an explicit `sort` is not supported in SQL backend",
-                span,
-                hint="add `sort ...` inside `group` before `take` (e.g. `group dept (sort -salary | take 2)`)",
-              ),
-            )
-          }
           let part_range = match
             eval_partition_take_range(take, self.dialect, span) {
             Ok(r) => r

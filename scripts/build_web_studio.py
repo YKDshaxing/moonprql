@@ -12,6 +12,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from package_cli import validate_notice_bytes  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_ARTIFACT = REPO_ROOT / "_build" / "js" / "release" / "build" / "cmd" / "studio" / "studio.js"
 STUDIO_DIR = REPO_ROOT / "examples" / "web-studio"
@@ -72,14 +75,6 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    run_moon_build()
-    raw_built = BUILD_ARTIFACT.read_bytes()
-    if not raw_built:
-        print(f"error: built JS artifact is empty: {BUILD_ARTIFACT}", file=sys.stderr)
-        return 1
-    built_bytes = ATTRIBUTION_BANNER + raw_built
-    built_hash = sha256_bytes(built_bytes)
-
     legal_payloads: dict[str, bytes] = {}
     for name in LEGAL_FILES:
         src = REPO_ROOT / name
@@ -87,6 +82,15 @@ def main() -> int:
             print(f"error: required legal file missing: {src}", file=sys.stderr)
             return 1
         legal_payloads[name] = src.read_bytes()
+    validate_notice_bytes(legal_payloads["NOTICE"])
+
+    run_moon_build()
+    raw_built = BUILD_ARTIFACT.read_bytes()
+    if not raw_built:
+        print(f"error: built JS artifact is empty: {BUILD_ARTIFACT}", file=sys.stderr)
+        return 1
+    built_bytes = ATTRIBUTION_BANNER + raw_built
+    built_hash = sha256_bytes(built_bytes)
 
     if args.check:
         if not DIST_BUNDLE.is_file():

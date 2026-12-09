@@ -64,7 +64,7 @@ TEXT_EXTENSIONS = {
     ".css",
     ".c",
 }
-TEXT_BASENAMES = {"LICENSE", "NOTICE", ".gitignore", ".gitattributes", ".moonignore"}
+TEXT_BASENAMES = {"LICENSE", "NOTICE", ".gitignore", ".gitattributes", ".moonignore", ".nojekyll"}
 
 CONSUMER_MAIN_MBT = r'''///|
 fn main {
@@ -119,7 +119,7 @@ def run_cmd(
 ) -> subprocess.CompletedProcess[bytes] | subprocess.CompletedProcess[str]:
     if capture_bytes:
         return subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, check=False)
+    return subprocess.run(cmd, cwd=cwd, encoding="utf-8", errors="backslashreplace", capture_output=True, check=False)
 
 
 def check_metadata_and_lf(repo_root: Path) -> tuple[str, str]:
@@ -139,7 +139,8 @@ def check_metadata_and_lf(repo_root: Path) -> tuple[str, str]:
         if not (repo_root / req_file).is_file():
             raise RuntimeError(f"Required repository file missing: {req_file}")
     notice_bytes = (repo_root / "NOTICE").read_bytes()
-    validate_notice_bytes(notice_bytes)
+    paragraphs = validate_notice_bytes(notice_bytes)
+    print(f"[audit] NOTICE verified ({len(notice_bytes)} bytes, {paragraphs} active core NOTICE paragraphs).")
 
     crlf_files: list[str] = []
     skip_dirs = {".git", "_build", ".mooncakes", ".agents", "dist"}
@@ -148,10 +149,12 @@ def check_metadata_and_lf(repo_root: Path) -> tuple[str, str]:
         for fname in files:
             p = Path(root) / fname
             if p.suffix.lower() in TEXT_EXTENSIONS or p.name in TEXT_BASENAMES:
-                if b"\r\n" in p.read_bytes():
+                raw = p.read_bytes()
+                raw.decode("utf-8")
+                if b"\r" in raw:
                     crlf_files.append(p.relative_to(repo_root).as_posix())
     if crlf_files:
-        raise RuntimeError(f"CRLF line endings detected (pure LF required): {crlf_files}")
+        raise RuntimeError(f"Carriage returns detected (pure LF required): {crlf_files}")
 
     return pkg_name, version
 
@@ -354,9 +357,10 @@ def audit_unpacked_and_external_consumer(zip_path: Path, pkg_name: str, version:
                 == outputs["js"].replace(b"\r\n", b"\n")
                 == outputs["native"].replace(b"\r\n", b"\n")
             ):
+                output_size = len(outputs["wasm-gc"].replace(b"\r\n", b"\n"))
                 print(
                     "[audit] Isolated external consumer 3-target output identical across wasm-gc/js/native "
-                    "(Windows native CRT line-ending translation noted; exact LF bytes identical)."
+                    f"({output_size} bytes after normalizing Windows CRT line endings)."
                 )
             else:
                 raise RuntimeError(

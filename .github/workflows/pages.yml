@@ -71,7 +71,7 @@ jobs:
           cp examples/web-studio/dist/moonprql_studio.js /tmp/pages-site/dist/
           cmp LICENSE /tmp/pages-site/LICENSE
           cmp NOTICE /tmp/pages-site/NOTICE
-          python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "scripts"); from package_cli import validate_notice_bytes; validate_notice_bytes(Path("/tmp/pages-site/NOTICE").read_bytes(), require_toolchain_credits=True)'
+          python3 -B -c 'import sys; from pathlib import Path; sys.path.insert(0, "scripts"); from package_cli import validate_notice_bytes; validate_notice_bytes(Path("/tmp/pages-site/NOTICE").read_bytes())'
           grep -q "International Digital Economy Academy" /tmp/pages-site/dist/moonprql_studio.js
           touch /tmp/pages-site/.nojekyll
 

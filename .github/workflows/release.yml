@@ -36,7 +36,7 @@ jobs:
           PY
 
   verify-suite:
-    name: verify tagged SHA (3-target tests, Studio, clean-source audit)
+    name: verify tagged SHA (3-target tests, Oracle, Studio, clean-source audit)
     needs: verify-tag
     runs-on: ubuntu-24.04
     steps:
@@ -57,6 +57,24 @@ jobs:
             moon check --frozen --deny-warn --target "$t"
             moon test --frozen --deny-warn --target "$t"
           done
+
+      - name: Download & verify official prqlc 0.13.14
+        run: |
+          set -euo pipefail
+          URL="https://github.com/PRQL/prql/releases/download/0.13.14/prqlc-0.13.14-x86_64-unknown-linux-musl.tar.gz"
+          EXPECTED_SHA="3eef70514df6e13cf157225bb549c651ed32de05e5379b43d5d1c4c02248d53b"
+          mkdir -p /tmp/prqlc-bin
+          curl -fsSL "$URL" -o /tmp/prqlc.tar.gz
+          echo "$EXPECTED_SHA  /tmp/prqlc.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/prqlc.tar.gz -C /tmp/prqlc-bin
+          chmod +x /tmp/prqlc-bin/prqlc
+          /tmp/prqlc-bin/prqlc --version
+
+      - name: Build release CLI
+        run: python3 scripts/build_cli.py
+
+      - name: Run dual-oracle SQLite 3 differential suite
+        run: python3 scripts/oracle_diff.py --prqlc /tmp/prqlc-bin/prqlc
 
       - name: Verify Web Studio and clean-source Mooncakes package audit
         run: |
@@ -106,7 +124,15 @@ jobs:
           import re
           import shutil
           import subprocess
+          import sys
           from pathlib import Path
+
+          sys.dont_write_bytecode = True
+          sys.path.insert(0, "scripts")
+          from package_cli import validate_notice_bytes
+
+          paragraphs = validate_notice_bytes(Path("NOTICE").read_bytes())
+          print(f"Repository NOTICE covers all {paragraphs} paragraphs in the active toolchain core NOTICE", flush=True)
 
           platform = os.environ["RELEASE_PLATFORM"]
           system = platform.split("-", 1)[0]
@@ -142,32 +168,6 @@ jobs:
           for value in sorted(copyright_strings):
               print(f"  {value}")
 
-          moon_home = os.environ.get("MOON_HOME", "").strip()
-          if moon_home:
-              root = Path(moon_home)
-          else:
-              moon = shutil.which("moon") or shutil.which("moonc")
-              if not moon:
-                  raise SystemExit("Unable to locate the active MoonBit toolchain")
-              root = Path(moon).resolve().parent
-              if root.name.lower() == "bin":
-                  root = root.parent
-          upstream = root / "lib" / "core" / "NOTICE"
-          if not upstream.is_file():
-              print(f"Active toolchain core NOTICE not present at {upstream}")
-          else:
-              upstream_text = upstream.read_text(encoding="utf-8")
-              paragraphs = [
-                  " ".join(block.split())
-                  for block in re.split(r"\n(?:[^\S\n]*\n)+", upstream_text)
-                  if block.strip()
-              ]
-              notice = " ".join(Path("NOTICE").read_text(encoding="utf-8").split())
-              missing = [paragraph for paragraph in paragraphs if paragraph not in notice]
-              if missing:
-                  raise SystemExit("Missing core NOTICE paragraphs:\n  " + "\n  ".join(missing))
-              print(f"Repository NOTICE covers all {len(paragraphs)} paragraphs in {upstream}")
-
       - name: Upload platform CLI release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -185,6 +185,11 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain for archive NOTICE verification
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+        with:
+          version: latest
 
       - name: Download all 4 platform CLI artifacts
         uses: actions/download-artifact@v4
@@ -344,7 +349,7 @@ jobs:
               "- **Static Column Lineage (`lineage`)**: Traces known output columns, source tables, dependency roles, transform tags, `$param` refs, and marks unknown wildcards or `s-string` fragments as incomplete/opaque in deterministic JSON graphs.",
               "- **Native CLI (`moonprql`)**: Prebuilt archives for Windows (`x86_64`), Linux (`x86_64`, `arm64`), and macOS (`arm64`), with `compile`, `parse`, `resolve`, `lineage`, atomic `fmt --write`, `targets`, and `--error-format json`.",
               "- **Offline Bilingual Web Studio (`examples/web-studio`)**: MoonBit JS ESM engine (`cmd/studio`) running in a browser Module Web Worker with visible `Apache-2.0` and `NOTICE` links.",
-              "- **Verified Quality & Compatibility Target**: Tested across `wasm-gc` / `js` / `native`, verified with 217 SQLite 3 dual-execution differential cases against `prqlc 0.13.14`, 39 seven-target compile/diagnostic checks, 13 shared negative cases, 8 guardrail checks, and clean-source Mooncakes package audit. See `docs/upstream.md` for the full PRQL 0.13 compatibility roadmap.",
+              "- **Verified Quality & Compatibility Target**: Tested across `wasm-gc` / `js` / `native`, with 299 Oracle checks (231 SQLite 3 dual-execution cases against `prqlc 0.13.14`, 40 seven-target compile/diagnostic checks, 20 shared negatives, and 8 guardrail checks) and a clean-source Mooncakes package audit. See `docs/upstream.md` for the full PRQL 0.13 compatibility roadmap.",
               "",
               "## Installation",
               "",

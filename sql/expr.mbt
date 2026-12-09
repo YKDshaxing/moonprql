@@ -4001,16 +4001,6 @@ fn render_window_compute(
         )
       }
       if args is [arg] {
-        if name == "std.row_number" {
-          return Err(
-            SqlError::new(
-              UnsupportedFeature,
-              "`\{name}` with a column argument is not supported in SQL window functions",
-              span,
-              hint="use the `this` placeholder (e.g. `row_number this`)",
-            ),
-          )
-        }
         // The PRQL argument is validation-only. Keep windows and aggregates
         // disabled here as well for callers that construct RQ directly.
         match validate_discarded_expr(arg, arg_ctx) {
@@ -4304,11 +4294,20 @@ fn render_window_compute(
       )
   }
   let effective_frame : @rq.WindowFrame? = match (name, win.frame) {
-    ("std.sum", None) if !win.sort.is_empty() =>
-      // PRQL's default is the whole partition even when it is ordered.
+    (
+      "std.sum"
+      | "std.min"
+      | "std.max"
+      | "std.average"
+      | "std.count"
+      | "std.stddev"
+      | "std.any"
+      | "std.every",
+      None,
+    ) if !win.sort.is_empty() =>
+      // PRQL aggregate windows cover the whole partition by default. With
+      // ORDER BY, SQL needs an explicit frame to avoid a running aggregate.
       Some({ kind: Rows, start: None, end: None, })
-    ("std.sum", Some({ kind: Rows, start: None, end: None, })) if win.sort.is_empty() =>
-      None
     ("std.lag" | "std.lead", _) if ctx.dialect == Clickhouse =>
       Some({ kind: Rows, start: None, end: None, })
     _ => win.frame
