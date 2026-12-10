@@ -116,10 +116,12 @@ jobs:
         run: ${{ matrix.python }} scripts/package_cli.py --platform ${{ matrix.platform }} --verify --require-clean-git
 
       - name: Inspect CLI dependencies and verify toolchain attributions
-        shell: ${{ matrix.python }} {0}
+        shell: bash
         env:
           RELEASE_PLATFORM: ${{ matrix.platform }}
         run: |
+          set -euo pipefail
+          ${{ matrix.python }} - <<'PY'
           import os
           import re
           import shutil
@@ -167,6 +169,7 @@ jobs:
           print(f"Embedded copyright strings ({len(copyright_strings)} unique)")
           for value in sorted(copyright_strings):
               print(f"  {value}")
+          PY
 
       - name: Upload platform CLI release artifact
         uses: actions/upload-artifact@v4
@@ -349,7 +352,7 @@ jobs:
               "- **Static Column Lineage (`lineage`)**: Traces known output columns, source tables, dependency roles, transform tags, `$param` refs, and marks unknown wildcards or `s-string` fragments as incomplete/opaque in deterministic JSON graphs.",
               "- **Native CLI (`moonprql`)**: Prebuilt archives for Windows (`x86_64`), Linux (`x86_64`, `arm64`), and macOS (`arm64`), with `compile`, `parse`, `resolve`, `lineage`, atomic `fmt --write`, `targets`, and `--error-format json`.",
               "- **Offline Bilingual Web Studio (`examples/web-studio`)**: MoonBit JS ESM engine (`cmd/studio`) running in a browser Module Web Worker with visible `Apache-2.0` and `NOTICE` links.",
-              "- **Verified Quality & Compatibility Target**: Tested across `wasm-gc` / `js` / `native`, with 299 Oracle checks (231 SQLite 3 dual-execution cases against `prqlc 0.13.14`, 40 seven-target compile/diagnostic checks, 20 shared negatives, and 8 guardrail checks) and a clean-source Mooncakes package audit. See `docs/upstream.md` for the full PRQL 0.13 compatibility roadmap.",
+              "- **Verified Quality & Compatibility Target**: Tested across `wasm-gc` / `js` / `native` (173 / 177 / 173 unit tests), with 330 Oracle checks (254 SQLite 3 dual-execution cases against `prqlc 0.13.14`, 47 seven-target compile/diagnostic checks, 21 shared negatives, and 8 guardrail checks) and a clean-source Mooncakes package audit. See `docs/upstream.md` for the full PRQL 0.13 compatibility roadmap.",
               "",
               "## Installation",
               "",
