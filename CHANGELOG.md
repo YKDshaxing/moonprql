@@ -4,7 +4,7 @@ All notable changes to `YKDshaxing/moonprql` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.2] - 2026-12-09
+## [0.1.2] - 2026-12-10
 
 ### Added
 
@@ -26,6 +26,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - B. `rank`, `rank_dense`, and `row_number` accept a scalar operand and use the window order. `group` isolates its sort so an outer sort cannot change group ranks or supply the order for a partitioned `take`. Nested rank operands with window or aggregate calls remain tracked in the compatibility roadmap.
 - D. Implicit queries, `let main`, and `into main` use the same module scope. A sole explicit relation compiles as the entry point, and collisions report a duplicate declaration. Nested lexical shadowing and `derive` column replacement remain supported.
 - H. A single `prql` header may appear before other statements. `prql version:` validates Cargo version requirements against PRQL `0.13.14` and reports `invalid_header` for invalid or unsatisfied requirements.
+- `fmt` chooses short string delimiters, including for raw strings nested inside interpolations. It also preserves quoted aliases such as `` `*` `` and keyword-named functions such as `` `into` ``.
+- Within a `derive` tuple, a qualified read such as `t.x` makes the original input column visible to subsequent unqualified reads of `x`. The next stage starts with the replacement in its output frame.
+- Non-aggregating `group` pipelines keep original partition keys available to explicit projections. An open wildcard output also includes same-named columns derived inside the group.
+- Consecutive compatible `take` slices share a single limit and offset. Anonymous expressions receive `_expr_N` names when projected through a CTE.
+- Multi-piece `f"..."` interpolation and `std.concat` use `CONCAT` on six targets and `||` on SQLite. DuckDB keeps the surrounding text when an interpolated value is `NULL`.
+- The CLI help explains that `fmt` uses LF outside string literals and preserves their embedded newlines. Embedded newlines in literals and raw SQL can still appear with `--compact`.
 
 ## [0.1.1] - 2026-12-08
 

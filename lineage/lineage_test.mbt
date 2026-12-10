@@ -25,6 +25,16 @@ fn tag_names(tags : Array[@lineage.TransformTag]) -> Array[String] {
 }
 
 ///|
+test "open group key selected through a let retains the input column lineage" {
+  let lin = resolve_and_analyze(
+    "let q = (from t | group a (derive {a='changed'}))\nfrom q | select {a}",
+  )
+  guard lin.column_by_name("a") is Some(col) else { fail("missing a") }
+  assert_eq(source_names(col.sources), ["t.a:direct"])
+  assert_false(col.is_incomplete)
+}
+
+///|
 test "basic projection, pure rename vs derived, chained overwrite, and params" {
   let src =
     #|prql target:sql.postgres

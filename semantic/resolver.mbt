@@ -93,6 +93,9 @@ priv struct Resolver {
   tref_col_cache : Map[Int32, Map[String, Int32]]
   wildcard_origins : Map[Int32, WildcardOrigin]
   wildcard_col_cache : Map[Int32, Map[String, Int32]]
+  mut derive_wildcard_refs : Map[Int32, Bool]?
+  // Inner projection cid -> original partition key cid for open group outputs.
+  open_group_keys : Map[Int32, Int32]
 }
 
 ///|
@@ -171,6 +174,8 @@ fn Resolver::new(limits : @rq.CompileLimits) -> Resolver {
     tref_col_cache: Map([]),
     wildcard_origins: Map([]),
     wildcard_col_cache: Map([]),
+    derive_wildcard_refs: None,
+    open_group_keys: Map([]),
   }
 }
 
@@ -369,7 +374,12 @@ fn Resolver::instantiate_table_ref(
   let ref_cols : Array[(@rq.RelationColumn, Int32)] = []
   let frame_cols : Array[FrameColumn] = []
   let col_cache : Map[String, Int32] = Map([])
-  for rel_col in decl.relation.columns {
+  let shadowed_keys : Array[(String, Int32)] = []
+  let projected = match decl.relation.kind {
+    Pipeline(trs) if trs.last() is Some(Select(cids)) => cids
+    _ => []
+  }
+  for i, rel_col in decl.relation.columns {
     match rel_col {
       Single(col_name) => {
         let cname = match col_name {
@@ -384,7 +394,13 @@ fn Resolver::instantiate_table_ref(
         ref_cols.push((Single(col_name), cid))
         frame_cols.push(Single(col_name, cid, effective_alias))
         match col_name {
-          Some(n) => col_cache.set(n, cid)
+          Some(n) =>
+            if projected.get(i) is Some(source_cid) &&
+              self.open_group_keys.contains(source_cid) {
+              shadowed_keys.push((n, cid))
+            } else {
+              col_cache.set(n, cid)
+            }
           None => ()
         }
       }
@@ -402,6 +418,14 @@ fn Resolver::instantiate_table_ref(
   }
   self.table_ref_columns.set(tref_id, ref_cols)
   self.tref_col_cache.set(tref_id, col_cache)
+  // Keep each derived slot in the positional schema. References by name use
+  // the original key from the wildcard, just as they did in the declaration.
+  for (name, projected_cid) in shadowed_keys {
+    match self.materialize_table_ref_column(tid, tref_id, name, span) {
+      Ok(key_cid) => self.open_group_keys.set(projected_cid, key_cid)
+      Err(e) => return Err(e)
+    }
+  }
   let tref : @rq.TableRef = {
     id: tref_id,
     source: tid,
@@ -2180,9 +2204,76 @@ fn Resolver::apply_filter(
 }
 
 ///|
+/// Look up a previously resolved wildcard column without creating a new cid.
+fn Resolver::lookup_materialized_wildcard_column(
+  self : Resolver,
+  tref : Int32,
+  wc_cid : Int32,
+  name : String,
+) -> Int32? {
+  let cache = match self.wildcard_origins.get(wc_cid) {
+    Some(Table(_, origin_tref)) => self.tref_col_cache.get(origin_tref)
+    Some(SetOpWildcard(_, _, _) | LoopWildcard(_, _, _)) =>
+      self.wildcard_col_cache.get(wc_cid)
+    None => self.tref_col_cache.get(tref)
+  }
+  match cache {
+    Some(cols) => cols.get(name)
+    None => None
+  }
+}
+
+///|
+fn Resolver::lookup_derive_input(
+  self : Resolver,
+  frame : Frame,
+  name : String,
+  lookup : FrameLookup,
+) -> FrameLookup {
+  // Compare the explicit input with wildcard columns discovered in this tuple.
+  // A tuple alias can be replaced by the discovered input for scalar lookup.
+  guard self.derive_wildcard_refs is Some(refs) &&
+    lookup is FoundSingle(cid, _, _) else {
+    return lookup
+  }
+  let input_cid = self.open_group_keys.get(cid).unwrap_or(cid)
+  let mut found : FrameLookup = if self.columns[input_cid].origin
+    is Computed(_, _) {
+    NotFound
+  } else {
+    lookup
+  }
+  for col in frame.columns {
+    if col is All(table_alias, _, tref, wc) &&
+      self.lookup_materialized_wildcard_column(tref, wc, name) is Some(input) &&
+      refs.contains(input) {
+      if found is FoundSingle(previous, _, _) &&
+        self.open_group_keys.get(previous).unwrap_or(previous) != input {
+        return Ambiguous(
+          "column `\{name}` is ambiguous; qualify it with a table alias",
+        )
+      }
+      found = FoundSingle(input, Some(name), table_alias)
+    }
+  }
+  if found is NotFound {
+    lookup
+  } else {
+    found
+  }
+}
+
+///|
 /// `derive { a = ..., b = a + 1 }`
-/// Updates `Frame` sequentially from left to right, replacing matching `Single`
-/// columns in-place and adding `Single` entries to shadow `All` wildcards.
+/// Updates `Frame` from left to right, replacing matching `Single` columns
+/// in-place and adding `Single` entries to shadow `All` wildcards.
+///
+/// Later items see columns introduced earlier in the same `derive` (and
+/// redefinitions of previously computed columns), but a redefinition of a
+/// relation-sourced input column does not hide that input from the rest of the
+/// tuple. For open inputs, resolving a wildcard column (including `t.x`)
+/// also makes that input visible to later items in the tuple. A fresh
+/// `derive` starts with the output frame of the preceding stage.
 fn Resolver::apply_derive(
   self : Resolver,
   state : PipelineState,
@@ -2217,20 +2308,27 @@ fn Resolver::apply_derive(
       ),
     )
   }
+  // Frame used to evaluate the tuple items: it keeps relation-sourced input
+  // columns visible even after an item redefines their name.
+  let eval_frame = state.frame.clone()
+  let wildcard_refs : Map[Int32, Bool] = Map([])
   for pair in items {
     let (item_u, item_ctx) = pair
     let (col_name, rhs) : (String?, @syntax.Expr) = match item_u.kind {
       Assign(name, val) => (Some(name), val)
       _ => (None, item_u)
     }
-    let lowered = match
-      self.lower_expr(
-        rhs,
-        state.frame,
-        state.transforms,
-        Row(true, true),
-        item_ctx,
-      ) {
+    let saved_refs = self.derive_wildcard_refs
+    self.derive_wildcard_refs = Some(wildcard_refs)
+    let result = self.lower_expr(
+      rhs,
+      eval_frame,
+      state.transforms,
+      Row(true, true),
+      item_ctx,
+    )
+    self.derive_wildcard_refs = saved_refs
+    let lowered = match result {
       Ok(l) => l
       Err(e) => return Err(e)
     }
@@ -2257,6 +2355,24 @@ fn Resolver::apply_derive(
         span: item_u.span,
       }),
     )
+    let keep_input_visible = match col_name {
+      Some(name) =>
+        match eval_frame.lookup_unqualified(name) {
+          FoundSingle(old_cid, _, _) =>
+            self.open_group_keys.contains(old_cid) ||
+            !(self.columns[old_cid].origin is Computed(_, _))
+          FoundWildcard(_, tref, wc_cid, _) =>
+            match self.lookup_materialized_wildcard_column(tref, wc_cid, name) {
+              Some(old_cid) => wildcard_refs.contains(old_cid)
+              None => false
+            }
+          NotFound | Ambiguous(_) => false
+        }
+      None => false
+    }
+    if !keep_input_visible {
+      eval_frame.upsert_derived(col_name, cid)
+    }
     state.frame.upsert_derived(col_name, cid)
   }
   Ok(state)
@@ -3120,6 +3236,7 @@ fn Resolver::apply_group(
   let prev_partition = state.frame.partition.copy()
   let prev_sort = state.frame.sort.copy()
   let prev_window_frame = state.frame.window_frame
+  let input_frame = state.frame.clone()
   state.frame.partition = group_cids
   state.frame.sort = []
   let next_state = match self.apply_pipeline_stage(state, args[1], ctx) {
@@ -3131,8 +3248,114 @@ fn Resolver::apply_group(
   if !did_aggregate {
     next_state.frame.sort = prev_sort
     next_state.frame.window_frame = prev_window_frame
+    self.restore_group_keys(next_state.frame, input_frame, group_cids)
   }
   Ok(next_state)
+}
+
+///|
+/// On exit from a non-aggregating `group`, match `prqlc` 0.13.14: the group
+/// keys lead the output relation and always keep their original values, so an
+/// inner `select` that drops a key cannot remove it and an inner `derive` that
+/// reuses a key name cannot replace it. When an open wildcard already
+/// projects the key, keep the inner column in the output and bind explicit
+/// references to the original key.
+fn Resolver::restore_group_keys(
+  self : Resolver,
+  frame : Frame,
+  input_frame : Frame,
+  group_cids : Array[Int32],
+) -> Unit {
+  let key_cols : Array[FrameColumn] = []
+  let key_names : Array[(String, String?, Int32, Bool)] = []
+  for cid in group_cids {
+    let mut entry : FrameColumn? = None
+    for col in input_frame.columns {
+      match col {
+        Single(_, c, _) if c == cid => {
+          entry = Some(col)
+          break
+        }
+        _ => ()
+      }
+    }
+    let (name, alias_name, explicit) = match entry {
+      Some(Single(n, _, a)) => (n, a, true)
+      _ => {
+        let meta_name = if cid >= 0 && cid < self.columns.length() {
+          self.columns[cid].name
+        } else {
+          None
+        }
+        let mut alias_name : String? = None
+        if cid >= 0 && cid < self.columns.length() {
+          match self.columns[cid].origin {
+            TableColumn(_, tref, _) =>
+              for input in input_frame.inputs {
+                if input.table_ref_id == tref {
+                  alias_name = input.alias_name
+                  break
+                }
+              }
+            _ => ()
+          }
+        }
+        (meta_name, alias_name, false)
+      }
+    }
+    let covered_by_wildcard = !explicit &&
+      name is Some(n) &&
+      frame.columns
+      .iter()
+      .any(fn(col) {
+        match col {
+          All(_, _, tref, wc_cid) =>
+            self.lookup_materialized_wildcard_column(tref, wc_cid, n) ==
+            Some(cid)
+          Single(_, _, _) => false
+        }
+      })
+    match name {
+      Some(n) => key_names.push((n, alias_name, cid, covered_by_wildcard))
+      None => ()
+    }
+    if !covered_by_wildcard {
+      key_cols.push(Single(name, cid, alias_name))
+    }
+  }
+  let rest : Array[FrameColumn] = []
+  for col in frame.columns {
+    match col {
+      Single(n, cid, a) => {
+        if group_cids.contains(cid) {
+          continue
+        }
+        let mut keep = true
+        for key in key_names {
+          let (key_name, key_alias, key_cid, covered_by_wildcard) = key
+          if n == Some(key_name) && (a is None || a == key_alias) {
+            if covered_by_wildcard {
+              self.open_group_keys.set(cid, key_cid)
+            } else {
+              keep = false
+            }
+            break
+          }
+        }
+        if keep {
+          rest.push(col)
+        }
+      }
+      All(_, _, _, _) => rest.push(col)
+    }
+  }
+  frame.columns.clear()
+  for col in key_cols {
+    frame.columns.push(col)
+  }
+  for col in rest {
+    frame.columns.push(col)
+  }
 }
 
 ///|
@@ -4521,11 +4744,20 @@ fn Resolver::resolve_frame_lookup(
   span : @syntax.Span,
 ) -> Result[Int32, SemanticError] {
   match lookup {
-    FoundSingle(cid, _, _) => Ok(cid)
+    FoundSingle(cid, _, _) => Ok(self.open_group_keys.get(cid).unwrap_or(cid))
     FoundWildcard(tid, tref_id, wc_cid, _) => {
       // Extract bare column name from possibly qualified `display_name`.
       let col_only = last_segment(display_name)
-      self.materialize_wildcard_column(tid, tref_id, wc_cid, col_only, span)
+      match
+        self.materialize_wildcard_column(tid, tref_id, wc_cid, col_only, span) {
+        Ok(cid) => {
+          if self.derive_wildcard_refs is Some(refs) {
+            refs.set(cid, true)
+          }
+          Ok(cid)
+        }
+        Err(e) => Err(e)
+      }
     }
     Ambiguous(msg) => Err(SemanticError::new(AmbiguousColumn, msg, span))
     NotFound =>
@@ -4705,10 +4937,11 @@ fn Resolver::lower_ident(
     let single_lookup : FrameLookup = match mode {
       PureScalar => NotFound
       Join(left, right) => lookup_join_single(left, right, name)
-      _ => frame.find_single(name)
+      _ => self.lookup_derive_input(frame, name, frame.find_single(name))
     }
     match single_lookup {
       FoundSingle(cid, _, _) => {
+        let cid = self.open_group_keys.get(cid).unwrap_or(cid)
         match self.check_aggregate_column(cid, mode, display, span) {
           Ok(_) => ()
           Err(e) => return Err(e)
@@ -4808,7 +5041,11 @@ fn Resolver::lower_ident(
       lookup_join_qualified(left, right, alias_name, col_name)
     _ =>
       if alias_name == "this" {
-        frame.lookup_unqualified(col_name)
+        self.lookup_derive_input(
+          frame,
+          col_name,
+          frame.lookup_unqualified(col_name),
+        )
       } else {
         frame.lookup_qualified(alias_name, col_name)
       }

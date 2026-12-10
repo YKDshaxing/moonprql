@@ -225,6 +225,8 @@ priv struct StageState {
   mut distinct_on_order : Array[@rq.ColumnSort]
   /// Active `ORDER BY` carried in this stage.
   mut order_by : Array[@rq.ColumnSort]
+  /// True if this stage establishes its own ordering instead of inheriting it.
+  mut has_local_order : Bool
   /// Active `LIMIT` / `OFFSET` clause if a non-no-op `Take` has been applied.
   mut take : LimitClause?
   /// True once a non-no-op `Take` has been applied in this stage.
@@ -275,6 +277,7 @@ fn StageState::new_from_cte(
     distinct_on: [],
     distinct_on_order: [],
     order_by,
+    has_local_order: false,
     take: None,
     has_take: false,
   }
@@ -3460,7 +3463,15 @@ fn Planner::plan_pipeline(
           }
           None =>
             if !cur.has_aggregate {
-              if cur.has_take ||
+              // Row-local arithmetic can share the SELECT with LIMIT.
+              // Keep other expressions on the original side of the boundary.
+              let take_requires_split = cur.has_take &&
+                (
+                  !cur.window_computes.is_empty() ||
+                  !is_simple_take_projection(comp.expr) ||
+                  stage_expr_contains_any_sstring(cur, comp.expr, Map([]))
+                )
+              if take_requires_split ||
                 !cur.distinct_on.is_empty() ||
                 self.expr_reuses_window_compute(comp.expr, cur) ||
                 (
@@ -3591,6 +3602,7 @@ fn Planner::plan_pipeline(
         cur.has_aggregate = true
         cur.group_by = partition_cids.copy()
         cur.order_by = []
+        cur.has_local_order = false
         for comp in pending_agg_computes {
           cur.agg_computes.set(comp.id, comp)
         }
@@ -3694,6 +3706,7 @@ fn Planner::plan_pipeline(
           }
         }
         cur.order_by = sorts
+        cur.has_local_order = true
       }
       Take(take) => {
         match ensure_no_pending_agg(span) {
@@ -4300,6 +4313,16 @@ fn Planner::plan_pipeline(
           Ok(c) => c
           Err(e) => return Err(e)
         }
+        if cur.take is Some(previous) &&
+          cur.distinct_on.is_empty() &&
+          cur.qualifies.is_empty() &&
+          !cur.has_aggregate &&
+          cur.window_computes.is_empty() &&
+          (take.sort.is_empty() || take.sort == cur.order_by) &&
+          combine_take_clauses(previous, clause) is Some(combined) {
+          cur.take = Some(combined)
+          continue
+        }
         let open_after = self.stage_has_live_wildcard_before(
           transforms,
           i,
@@ -4355,6 +4378,7 @@ fn Planner::plan_pipeline(
         }
         if !take.sort.is_empty() && cur.order_by.is_empty() {
           cur.order_by = take.sort
+          cur.has_local_order = true
         }
         match clause {
           NoOp => ()
@@ -4437,6 +4461,24 @@ fn Planner::plan_pipeline(
     return Err(
       SqlError::new(InvalidIr, "pipeline must end with `Select`", span),
     )
+  }
+  // Preserve hidden sort columns when this projection establishes its own
+  // limited ordering. An inherited order already has its columns in the input
+  // CTE, so the final projection can use them directly.
+  if !is_cte &&
+    cur.has_take &&
+    cur.has_local_order &&
+    cur.order_by.iter().any(fn(sort) { !final_cids.contains(sort.column) }) &&
+    !final_cids.iter().any(fn(cid) { self.is_wildcard_cid(cid) }) &&
+    raw_transforms.last() is Some(Select(original_outputs)) &&
+    original_outputs
+    .iter()
+    .any(fn(cid) { cur.stage_computes.get(cid) is Some({ name: None, .. }) }) {
+    cur = match
+      self.split_stage_into_cte(cur, transforms, last_idx, false, true, span) {
+      Ok(next) => next
+      Err(e) => return Err(e)
+    }
   }
   if !cur.window_computes.is_empty() {
     let open_at_end = self.stage_has_live_wildcard_before(
@@ -4774,6 +4816,7 @@ fn Planner::init_stage_from_tref(
         distinct_on: [],
         distinct_on_order: [],
         order_by: [],
+        has_local_order: false,
         take: None,
         has_take: false,
       })
@@ -4897,6 +4940,7 @@ fn Planner::init_stage_from_tref(
         distinct_on: [],
         distinct_on_order: [],
         order_by: [],
+        has_local_order: false,
         take: None,
         has_take: false,
       })
@@ -5982,6 +6026,16 @@ fn Planner::sort_windows_used_downstream(
     }
   }
   false
+}
+
+///|
+fn is_simple_take_projection(expr : @rq.Expr) -> Bool {
+  match expr.kind {
+    ColumnRef(_) | Literal(_) => true
+    Binary(Add | Sub | Mul, left, right) =>
+      is_simple_take_projection(left) && is_simple_take_projection(right)
+    _ => false
+  }
 }
 
 ///|

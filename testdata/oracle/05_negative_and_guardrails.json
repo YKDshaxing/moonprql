@@ -158,6 +158,12 @@
       "kind": "shared_negative",
       "prql": "module m {\n  prql target:sql.sqlite\n}\nfrom audit_sales\n",
       "expected_code": "syntax_error"
+    },
+    {
+      "id": "neg_029_shared_derive_ambiguous_explicit_and_wildcard_columns",
+      "kind": "shared_negative",
+      "prql": "from t | join u (t.id==u.id) | select {t.x,u.*} | derive {x=100,k=u.x,m=x} | select {x,k,m}\n",
+      "expected_code": "ambiguous_column"
     }
   ]
 }

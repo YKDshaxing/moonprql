@@ -376,6 +376,76 @@
       "id": "core_075_duplicate_rows_preserved",
       "ordered": false,
       "prql": "from orders\nfilter id == 101 || id == 102\nselect { emp_id, channel, status, quantity, unit_price }\n"
+    },
+    {
+      "id": "core_076_derive_overwrite_reads_input_in_same_tuple",
+      "ordered": true,
+      "prql": "from [{x=2}] | derive {x=x+1,y=x*10} | select {x,y}\n"
+    },
+    {
+      "id": "core_077_derive_overwrite_visible_in_next_stage",
+      "ordered": true,
+      "prql": "from [{x=2}] | derive {x=x+1} | derive {y=x*10} | select {x,y}\n"
+    },
+    {
+      "id": "core_078_derive_overwrite_wildcard_read_inside_function",
+      "ordered": true,
+      "prql": "let prior_salary = delta -> salary + delta\nfrom employees | derive {before = prior_salary 1, salary = 3, after = salary * 10} | select {id, salary, before, after} | sort id\n"
+    },
+    {
+      "id": "core_079_anonymous_projections_between_takes",
+      "ordered": true,
+      "prql": "from [{v=1},{v=3}] | sort v | take 1 | select {v+1,v*2} | take 1\n"
+    },
+    {
+      "id": "core_080_mixed_projections_between_takes",
+      "ordered": true,
+      "prql": "from [{v=1},{v=3}] | sort v | take 2 | select {d=v+1,v*2} | take 1\n"
+    },
+    {
+      "id": "core_081_derive_qualified_read_restores_input",
+      "ordered": false,
+      "prql": "from t | derive {x=100,k=t.x,m=x} | select {x,k,m}\n"
+    },
+    {
+      "id": "core_082_derive_next_stage_reads_overwrite",
+      "ordered": false,
+      "prql": "from t | derive {x=100,k=t.x} | derive {m=x} | select {x,k,m}\n"
+    },
+    {
+      "id": "core_083_derive_new_tuple_qualified_read_restores_input",
+      "ordered": false,
+      "prql": "from t | derive {x=100} | derive {k=t.x,m=x} | select {x,k,m}\n"
+    },
+    {
+      "id": "core_084_anonymous_projection_with_merged_takes",
+      "ordered": true,
+      "prql": "from t | sort id | take 3 | select {x+1,id} | take 2\n"
+    },
+    {
+      "id": "core_085_anonymous_projection_with_merged_take_range",
+      "ordered": true,
+      "prql": "from t | sort id | take 3 | select {x+1,id} | take 2..4\n"
+    },
+    {
+      "id": "core_086_anonymous_projections_cross_cte_with_one_take",
+      "ordered": true,
+      "prql": "from [{v=1},{v=3}] | sort v | take 1 | select {v+1,v*2}\n"
+    },
+    {
+      "id": "core_087_derive_qualified_read_across_join",
+      "ordered": false,
+      "prql": "from t | join u=t (t.id==u.id) | derive {x=100,k=t.x,m=x} | select {x,k,m}\n"
+    },
+    {
+      "id": "core_088_anonymous_projection_after_take_filter_inherits_order",
+      "ordered": true,
+      "prql": "from t | sort id | take 3 | filter id > 1 | select {x+1} | take 2\n"
+    },
+    {
+      "id": "core_089_anonymous_projection_after_take_filter_with_explicit_sort",
+      "ordered": true,
+      "prql": "from t | sort id | take 3 | filter id > 1 | sort {id} | select {x+1} | take 2\n"
     }
   ]
 }

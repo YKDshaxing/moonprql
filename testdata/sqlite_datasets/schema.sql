@@ -85,3 +85,11 @@ INSERT INTO events VALUES
 -- Descending amounts and a trailing NULL expose accidental running frames.
 CREATE TABLE audit_sales (id INTEGER PRIMARY KEY, dept TEXT, amount INTEGER);
 INSERT INTO audit_sales VALUES (1, 'A', 30), (2, 'A', 20), (3, 'B', 10), (4, 'C', NULL);
+
+-- Open-schema derive, grouping, and anonymous projection regressions.
+CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER, a TEXT);
+INSERT INTO t VALUES (1, 2, 'A'), (2, 4, 'B'), (3, 6, 'A');
+
+-- Case C from the local project proposal.
+CREATE TABLE sales (id INTEGER PRIMARY KEY, dept TEXT, amount INT);
+INSERT INTO sales VALUES (1, 'A', 10), (2, 'A', 10), (3, 'B', 20), (4, 'C', NULL);

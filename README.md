@@ -11,7 +11,7 @@
 
 MoonPRQL is a MoonBit compiler and tooling suite for **PRQL 0.13** (*Pipelined Relational Query Language*). The `v0.1.1` / `v0.1.2` stage implements a PRQL 0.13 subset, seven SQL targets, static column lineage, a comment-preserving formatter, a native CLI, and a bilingual, zero-backend Web Studio.
 
-The MoonBit library has no additional Mooncakes package dependencies. The local `v0.1.2` candidate passed **160 `wasm-gc`**, **164 `js`**, and **160 `native`** tests, plus **299 Oracle checks** against `prqlc 0.13.14` and for MoonPRQL guardrails. The project's final delivery target is complete PRQL 0.13 compatibility. [Compatibility roadmap](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)
+The MoonBit library has no additional Mooncakes package dependencies. The local `v0.1.2` candidate passed **173 `wasm-gc`**, **177 `js`**, and **173 `native`** tests, plus **330 Oracle checks** against `prqlc 0.13.14` and for MoonPRQL guardrails. The project's final delivery target is complete PRQL 0.13 compatibility. [Compatibility roadmap](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)
 
 [中文文档 (README.zh-CN.md)](https://github.com/YKDshaxing/moonprql/blob/main/README.zh-CN.md) · [Architecture](https://github.com/YKDshaxing/moonprql/blob/main/docs/architecture.md) · [SQL Dialects](https://github.com/YKDshaxing/moonprql/blob/main/docs/dialects.md) · [Column Lineage](https://github.com/YKDshaxing/moonprql/blob/main/docs/lineage.md) · [CLI Reference](https://github.com/YKDshaxing/moonprql/blob/main/docs/cli.md) · [Upstream & Compatibility](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) · [Changelog](https://github.com/YKDshaxing/moonprql/blob/main/CHANGELOG.md)
 
@@ -25,7 +25,7 @@ The MoonBit library has no additional Mooncakes package dependencies. The local 
   - `sql`: Anchor-split CTE planner (`WITH table_0 AS (...), ...`) and dialect-safe code generator for **7 SQL targets**: `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`.
 - **Static Column Lineage Analyzer (`lineage`)**: traces known output columns, joins, aggregations, window partition/sort contexts, set operations, recursive loops, and `$param` bindings into deterministic JSON graphs; unknown wildcard columns and raw `s"..."` SQL fragments are explicitly marked incomplete or opaque.
 - **Defensive Guardrails (`ParseLimits` & `CompileLimits`)**: resource limits against oversized inputs, deep nesting, recursive macro loops (`recursion_detected`), exponential macro expansion (`expansion_steps_exceeded`), excessive CTE materialization, plus SQL identifier quoting, cast-type whitelist validation, and dialect-aware string escaping.
-- **Dual-Execution & Compatibility Oracle** compares MoonPRQL and official `prqlc 0.13.14` on **231 queries run in SQLite 3** and includes **40** seven-target compile or diagnostic checks, **20** shared negative tests, and **8** guardrail checks.
+- **Dual-Execution & Compatibility Oracle** compares MoonPRQL and official `prqlc 0.13.14` on **254 queries run in SQLite 3** and includes **47** seven-target compile or diagnostic checks, **21** shared negative tests, and **8** guardrail checks.
 - **Native CLI & Live Bilingual Web Studio**: zero-dependency native `moonprql` executable (`compile`, `parse`, `resolve`, `lineage`, `fmt`, `targets`) and live zero-backend **中文 / EN** browser studio at [**ykdshaxing.github.io/moonprql**](https://ykdshaxing.github.io/moonprql/?lang=en) (source in [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio)) with shareable `#s=` URLs, keyboard shortcuts, and `.sql`/`.json`/`.svg` exports.
 
 ---
@@ -99,6 +99,9 @@ Example commands:
 moonprql compile -t sql.postgres examples/analytics-suite/01_ecommerce_funnel.prql
 
 # Canonical formatting check / atomic in-place write
+# (the shell expands the glob in Bash/zsh; `fmt --check` accepts multiple files.
+#  Windows PowerShell passes `*.prql` literally, so use:
+#  moonprql fmt --check (Get-ChildItem examples/analytics-suite/*.prql).FullName)
 moonprql fmt --check examples/analytics-suite/*.prql
 moonprql fmt --write query.prql
 

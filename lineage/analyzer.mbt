@@ -1225,9 +1225,10 @@ fn Analyzer::expand_pipeline_table_slot(
       Some(n) => Some(n)
       None => explicit_col_name
     }
-    // Check unique explicit named Single slot first (defensive for synthetic RQ).
-    match target_name {
-      Some(cname) if !cname.is_empty() => {
+    // A known appended slot comes from the wildcard, even when a projected
+    // column has the same name. Only synthetic references lack a slot.
+    match (slot_idx_opt, target_name) {
+      (None, Some(cname)) if !cname.is_empty() => {
         let matched_singles : Array[Int32] = []
         for i in 0..<rel_cols.length() {
           match rel_cols[i] {

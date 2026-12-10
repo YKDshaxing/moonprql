@@ -608,7 +608,7 @@ fn render_help(topic : String?) -> String {
       "Compile a PRQL query into SQL.\n\n" +
       "Options:\n" +
       "  -t, --target <DIALECT>         Override SQL target dialect (e.g. sqlite, sql.postgres)\n" +
-      "      --compact                  Emit compact single-line SQL\n" +
+      "      --compact                  Emit compact SQL\n" +
       "      --no-signature             Omit the trailing MoonPRQL signature comment\n" +
       "  -o, --output <FILE>            Write SQL to FILE (or `-` for stdout; use `-o=--` for `--`)\n" +
       "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
@@ -636,7 +636,8 @@ fn render_help(topic : String?) -> String {
       "  -h, --help                     Show this help message\n"
     Some("fmt") =>
       "Usage: moonprql fmt [OPTIONS] [FILE...]\n\n" +
-      "Canonically format PRQL source code (UTF-8 without BOM, LF line endings).\n\n" +
+      "Canonically format PRQL source code as UTF-8 without BOM.\n" +
+      "Use LF line endings outside string literals and preserve newlines inside them.\n\n" +
       "Options:\n" +
       "      --check                    Check formatting without modifying files (exit 1 if unformatted)\n" +
       "  -w, --write                    Atomically rewrite unformatted files in place\n" +

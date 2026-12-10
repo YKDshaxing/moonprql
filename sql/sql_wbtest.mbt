@@ -454,6 +454,7 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
       distinct_on_order: [],
       order_by: [],
       take: None,
+      has_local_order: false,
       has_take: false,
     }
   }
@@ -726,6 +727,7 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
     distinct_on_order: [],
     order_by: [],
     take: None,
+    has_local_order: false,
     has_take: false,
   }
   assert_true(depends_on_window(stage, 10))
@@ -1383,6 +1385,7 @@ test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits
       distinct_on_order: [],
       order_by: [],
       take: None,
+      has_local_order: false,
       has_take: false,
     }
     let planner = Planner::new(q_gb, d, @rq.CompileLimits::default())

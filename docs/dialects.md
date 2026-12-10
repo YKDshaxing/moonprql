@@ -22,7 +22,7 @@ The remaining enumerated targets in `prqlc 0.13.14` are `sql.ansi`, `sql.mssql`,
 | `group` + `take 1` | Window `ROW_NUMBER` CTE | Window `ROW_NUMBER` CTE | `DISTINCT ON` (when eligible) | Window `ROW_NUMBER` CTE | `QUALIFY` | Window `ROW_NUMBER` CTE | `QUALIFY` |
 | Post-window `filter` | CTE split | CTE split | CTE split | CTE split | `QUALIFY` | CTE split | `QUALIFY` |
 | `$param` placeholders | `$name` | `$name` | 1-based `$1`..`$65535` only | **Rejected** (`unsupported_feature`) | `$name` | **Rejected** (`unsupported_feature`) | `@name` (letter/`_` prefix) |
-| `f"..."` interpolation without format specifiers | `\|\|` | `\|\|` | `\|\|` | `CONCAT(...)` | `\|\|` | `\|\|` | `\|\|` |
+| Multi-piece `f"..."` interpolation without format specifiers | `CONCAT(...)` | `\|\|` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` |
 | `std.stddev` | `STDDEV(x)` | **Rejected** (`unsupported_feature`) | `STDDEV(x)` | `STDDEV_SAMP(x)` | `STDDEV(x)` | `stddevSamp(x)` | `STDDEV(x)` |
 | Math extensions (`floor`/`ceil`/`pow`/`sqrt`/`ln`/`log10`/`exp`) | Lowered (`FLOOR`, `CEIL`, `POW`/`POWER`, `SQRT`, `LN`, `LOG10`, `EXP`) | **Rejected** (`unsupported_feature`) | Lowered (`POWER`, etc.) | Lowered | Lowered | Lowered | Lowered |
 | Interval literals (`3days`, integer units) | `INTERVAL` | **Rejected** (`unsupported_feature`) | `INTERVAL` | `INTERVAL` (date `+`/`-` only) | `INTERVAL` | `INTERVAL` | `INTERVAL` |
@@ -31,6 +31,7 @@ The remaining enumerated targets in `prqlc 0.13.14` are `sql.ansi`, `sql.mssql`,
 > **Applicability Notes (`v0.1.1` / `v0.1.2` stage)**:
 > - The window, `group` + `take 1`, and CTE rows apply to eligible query shapes. A live open wildcard (`*`) can prevent a CTE split in this release. PostgreSQL `DISTINCT ON` and DuckDB/BigQuery `QUALIFY` apply only where the planner can preserve semantics.
 > - `f"..."` and `s"..."` format specifiers (`:fmt`) are rejected during SQL lowering in this release.
+> - DuckDB `CONCAT` skips `NULL` arguments. For inputs `NULL` and `"x"`, `f"a{v}z"` returns `az` and `axz`, respectively. SQLite uses `||`, which returns `NULL` when an operand is `NULL`.
 > - On `sql.clickhouse`, queries requiring `SETTINGS join_use_nulls = 1` for an outer join currently reject cross-table non-equality `JOIN ON` conditions in the same query (`unsupported_feature`).
 
 ---

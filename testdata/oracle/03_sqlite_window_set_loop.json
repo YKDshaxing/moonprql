@@ -431,6 +431,51 @@
       "id": "pipe_084_nested_module_implicit_main",
       "ordered": true,
       "prql": "module report {\n  from audit_sales | select {id}\n}\nfrom report.main | sort id\n"
+    },
+    {
+      "id": "pipe_085_group_keeps_original_partition_key",
+      "ordered": true,
+      "prql": "from [{g='A',k=4},{g='A',k=8},{g='B',k=6}] | group g (sort k | derive {g=k,r=row_number k}) | select {g,k,r} | sort k\n"
+    },
+    {
+      "id": "pipe_086_group_select_take_retains_partition_key",
+      "ordered": false,
+      "prql": "from [{id=1,v=4,d='A'},{id=2,v=8,d='B'}] | group d (select {id,v} | take 1)\n"
+    },
+    {
+      "id": "pipe_087_group_open_projection_keeps_inner_alias",
+      "ordered": false,
+      "prql": "from t | group a (derive {a=\"changed\"})\n"
+    },
+    {
+      "id": "pipe_088_group_explicit_projection_reads_original_key",
+      "ordered": false,
+      "prql": "from t | group a (derive {a=\"changed\"}) | select {a}\n"
+    },
+    {
+      "id": "pipe_089_proposal_case_c_closed_projection",
+      "ordered": true,
+      "prql": "from sales | select {id, dept, amount} | group dept (sort {-amount, id} | take 1) | sort id\n"
+    },
+    {
+      "id": "pipe_090_open_group_key_survives_let_binding",
+      "ordered": false,
+      "prql": "let q = (from t | group a (derive {a=\"changed\"}))\nfrom q | select {a}\n"
+    },
+    {
+      "id": "pipe_091_open_group_key_survives_nested_let_bindings",
+      "ordered": false,
+      "prql": "let q = (from t | group a (derive {a=\"changed\"}))\nlet r = (from q)\nfrom r | select {r.a}\n"
+    },
+    {
+      "id": "pipe_092_open_group_key_visible_within_derive_overwrite",
+      "ordered": false,
+      "prql": "from t | group a (derive {a=\"changed\"}) | derive {a=\"outer\", k=a} | select {a,k}\n"
+    },
+    {
+      "id": "pipe_093_open_group_key_overwrite_visible_in_next_derive",
+      "ordered": false,
+      "prql": "from t | group a (derive {a=\"changed\"}) | derive {a=\"outer\"} | derive {k=a} | select {a,k}\n"
     }
   ]
 }

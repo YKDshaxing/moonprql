@@ -283,7 +283,7 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
     ..@moonprql.CompileOptions::for_dialect(Sqlite),
     limits: { ..@moonprql.CompileLimits::default(), max_cte_count: 1, },
   }
-  let multi_cte = "from e | take 10 | take 5 | take 2"
+  let multi_cte = "from e | take 10 | filter x > 0 | take 5 | sort x"
   guard @moonprql.compile_with_options(multi_cte, tight_cte) is Err(cte_err) else {
     fail("expected CteLimitExceeded")
   }
@@ -653,4 +653,72 @@ test "root facade exposes inspect_sql_plan and inspect_query_plan" {
   assert_eq(c_err.code_str(), "cte_limit_exceeded")
   assert_eq(i_err.code_str(), c_err.code_str())
   assert_eq(i_err.span(), c_err.span())
+}
+
+///|
+test "formatted output of quoted symbols and raw strings compiles to identical SQL" {
+  let queries = [
+    "from [{x = r'''a\"\"\"b'c'''}] | select {x}", "from sales | select {`*`=id}",
+    "let `into` = n:2 tbl -> (tbl | take n)\n\nfrom sales | `into` n:1 | select {id}",
+    "from sales | derive {`in` = 1, `case` = 2, `true` = 3} | select {`in`, `case`, `true`}",
+    "from sales | select {a = r'x\"y', b = r\"p'q\", c = r\"\"\"\"x\"\"\" y\"\"\"\"}",
+  ]
+  for q in queries {
+    guard @moonprql.compile(q) is Ok(sql0) else { fail("compile failed: \{q}") }
+    guard @moonprql.format(q) is Ok(f1) else { fail("format failed: \{q}") }
+    guard @moonprql.compile(f1) is Ok(sql1) else {
+      fail("formatted output no longer compiles:\n\{f1}")
+    }
+    assert_eq(sql1, sql0)
+    assert_eq(@moonprql.format(f1), Ok(f1))
+  }
+}
+
+///|
+test "formatter keeps interpolated strings compilable with short inner delimiters" {
+  let quote_run = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\""
+  let cases = [
+    ("from t | select {z=f\"pre {r'a\"b'} post\"}", "r'a\"b'"),
+    ("from t | select {z=s\"({r'a\"b'})\"}", "r'a\"b'"),
+    (
+      "from t | select {z=f\"pre {r\"\"\"a\":}b'c\"\"\"} post\"}", "r\"\"\"a\":}b'c\"\"\"",
+    ),
+    ("from t | select {z=f\"pre {r'a\\'} post\"}", "r\"a\\\""),
+    ("from t | select {z=f\"pre {\"a\\\"b\"} post\"}", "'a\"b'"),
+    (
+      "from t | select {z=f\"pre {f'inner {r\"a:b}\"}'} post\"}", "f\"inner {r\"a:b}\"}\"",
+    ),
+    ("from t | select {z=r'a\{quote_run}b'}", "r'a\{quote_run}b'"),
+    ("from t | select {z=f\"{r'a\{quote_run}b'}\"}", "r'a\{quote_run}b'"),
+  ]
+  for (source, expected_literal) in cases {
+    guard @moonprql.compile(source) is Ok(before) else {
+      fail("expected input to compile: \{source}")
+    }
+    guard @moonprql.format(source) is Ok(formatted) else {
+      fail("expected input to format: \{source}")
+    }
+    assert_true(formatted.contains(expected_literal))
+    assert_eq(@moonprql.compile(formatted), Ok(before))
+    assert_eq(@moonprql.format(formatted), Ok(formatted))
+    if source.contains(quote_run) {
+      assert_true(formatted.length() <= source.length() + 2)
+    }
+  }
+}
+
+///|
+test "formatter round-trips quoted named arguments in f-strings and s-strings" {
+  for prefix in ["f", "s"] {
+    let source = "let fn = `into`:2 -> `into`\nfrom t | select {z=\{prefix}\"pre {fn into:3} post\"}"
+    guard @moonprql.compile(source) is Ok(sql) else {
+      fail("expected original \{prefix}-string to compile")
+    }
+    guard @moonprql.format(source) is Ok(formatted) else {
+      fail("expected original \{prefix}-string to format")
+    }
+    assert_true(formatted.contains("{fn `into`:3}"))
+    assert_eq(@moonprql.compile(formatted), Ok(sql))
+    assert_eq(@moonprql.format(formatted), Ok(formatted))
+  }
 }

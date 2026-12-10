@@ -2655,8 +2655,12 @@ fn render_in(
 }
 
 ///|
-/// Join already-rendered SQL expression pieces with ` || `, parenthesizing any piece
-/// whose precedence is `< PREC_ATOM` to prevent SQLite's high `||` binding-power bug.
+/// Join already-rendered SQL expression pieces for `f"..."` / `std.concat`.
+/// Matches `prqlc` 0.13.14: `sql.sqlite` uses ` || ` (parenthesizing any piece
+/// whose precedence is `< PREC_ATOM` to avoid SQLite's high `||` binding power),
+/// while every other dialect uses `CONCAT(...)`, so engines whose `CONCAT`
+/// skips `NULL` (PostgreSQL, DuckDB) do not silently turn the whole string
+/// into `NULL`.
 fn join_concat_pieces(
   pieces : Array[RenderedExpr],
   span : @syntax.Span,
@@ -2674,7 +2678,7 @@ fn join_concat_pieces(
   if pieces.length() == 1 {
     return Ok(pieces[0])
   }
-  if ctx.dialect == Mysql {
+  if ctx.dialect != Sqlite {
     let sb = StringBuilder()
     sb.write_string("CONCAT(")
     for i in 0..<pieces.length() {
@@ -4647,6 +4651,37 @@ priv enum LimitClause {
   Static(Int64?, Int64?)
   /// Parameterized `take $n` -> `LIMIT $n`.
   ParamLimit(String)
+}
+
+///|
+/// Compose two row slices over the same ordering. Return None when their
+/// offsets cannot be combined into a single SQL LIMIT/OFFSET.
+fn combine_take_clauses(
+  first : LimitClause,
+  second : LimitClause,
+) -> LimitClause? {
+  guard first is Static(first_limit, first_offset) else { return None }
+  if second is NoOp {
+    return Some(first)
+  }
+  guard second is Static(second_limit, second_offset) else { return None }
+  let start = first_offset.unwrap_or(0L)
+  let skip = second_offset.unwrap_or(0L)
+  let limit = match first_limit {
+    Some(n) => {
+      let remaining = (n - skip).max(0L)
+      Some(second_limit.unwrap_or(remaining).min(remaining))
+    }
+    None => second_limit
+  }
+  if limit == Some(0L) {
+    return Some(Static(limit, None))
+  }
+  if start > 9223372036854775807L - skip {
+    return None
+  }
+  let offset = start + skip
+  Some(Static(limit, if offset == 0L { None } else { Some(offset) }))
 }
 
 ///|

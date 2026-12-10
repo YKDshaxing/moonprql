@@ -262,6 +262,55 @@
       "moonprql_contains": [
         "STDDEV(amount) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
       ]
+    },
+    {
+      "id": "dia_041_generic_fstring_interpolation",
+      "dialect": "sql.generic",
+      "prql": "from items | select {s=f\"a{v}z\"}\n",
+      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
+      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+    },
+    {
+      "id": "dia_042_sqlite_fstring_interpolation",
+      "dialect": "sql.sqlite",
+      "prql": "from items | select {s=f\"a{v}z\"}\n",
+      "moonprql_contains": ["'a' || v || 'z' AS s"],
+      "prqlc_contains": ["'a' || v || 'z' AS s"]
+    },
+    {
+      "id": "dia_043_postgres_fstring_interpolation",
+      "dialect": "sql.postgres",
+      "prql": "from items | select {s=f\"a{v}z\"}\n",
+      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
+      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+    },
+    {
+      "id": "dia_044_mysql_fstring_interpolation",
+      "dialect": "sql.mysql",
+      "prql": "from items | select {s=f\"a{v}z\"}\n",
+      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
+      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+    },
+    {
+      "id": "dia_045_duckdb_fstring_interpolation",
+      "dialect": "sql.duckdb",
+      "prql": "from [{v=null},{v=\"x\"}] | select {s=f\"a{v}z\"} | sort s\n",
+      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
+      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+    },
+    {
+      "id": "dia_046_clickhouse_fstring_interpolation",
+      "dialect": "sql.clickhouse",
+      "prql": "from items | select {s=f\"a{v}z\"}\n",
+      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
+      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+    },
+    {
+      "id": "dia_047_bigquery_fstring_interpolation",
+      "dialect": "sql.bigquery",
+      "prql": "from items | select {s=f\"a{v}z\"}\n",
+      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
+      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
     }
   ]
 }

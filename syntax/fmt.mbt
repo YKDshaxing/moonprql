@@ -99,16 +99,32 @@ fn Formatter::emit_inline_comment(
 }
 
 ///|
-fn is_plain_ident(s : String) -> Bool {
-  if s == "*" {
-    return true
-  }
-  if s.is_empty() {
-    return false
-  }
+/// Words the lexer or parser treats specially when they appear as bare
+/// identifiers. Binding names, call heads, and path segments spelled like these
+/// must stay backtick-quoted, otherwise re-parsing the formatted output can turn
+/// them into literals, statement keywords (`let`, `prql`, `module`), pipeline
+/// tails (`into name`), `case [...]` blocks, lambdas (`func`), or the `in`
+/// operator.
+fn is_reserved_ident_word(s : String) -> Bool {
   match s {
-    "true" | "false" | "null" | "let" => return false
-    _ => ()
+    "true"
+    | "false"
+    | "null"
+    | "let"
+    | "into"
+    | "prql"
+    | "module"
+    | "case"
+    | "func"
+    | "in" => true
+    _ => false
+  }
+}
+
+///|
+fn is_plain_ident(s : String) -> Bool {
+  if s.is_empty() || is_reserved_ident_word(s) {
+    return false
   }
   let mut first = true
   for ch in s {
@@ -140,21 +156,42 @@ fn format_ident_path(parts : Array[String]) -> String {
     if i > 0 {
       sb.write_char('.')
     }
-    sb.write_string(format_ident_part(parts[i]))
+    // A bare `*` (all columns, `rel.*`) lexes as the `Star` token, which the
+    // parser maps to the same identifier segment as `` `*` ``.
+    if parts[i] == "*" {
+      sb.write_char('*')
+    } else {
+      sb.write_string(format_ident_part(parts[i]))
+    }
   }
   sb.to_string()
+}
+
+///|
+/// Positional call arguments may only use a bare `*` when it is the sole first
+/// argument; elsewhere `f a *` would re-parse as multiplication.
+fn format_call_arg_ident(parts : Array[String], bare_star_ok : Bool) -> String {
+  if parts is ["*"] && !bare_star_ok {
+    "`*`"
+  } else {
+    format_ident_path(parts)
+  }
 }
 
 ///|
 fn write_escaped_string_body(
   sb : StringBuilder,
   s : String,
+  quote : Char,
   escape_braces : Bool,
 ) -> Unit {
   for ch in s {
     let code = ch.to_int()
     match ch {
-      '"' => sb.write_string("\\\"")
+      _ if ch == quote => {
+        sb.write_char('\\')
+        sb.write_char(ch)
+      }
       '\\' => sb.write_string("\\\\")
       '\n' => sb.write_string("\\n")
       '\r' => sb.write_string("\\r")
@@ -183,10 +220,20 @@ fn write_escaped_string_body(
 
 ///|
 fn format_string_literal(s : String) -> String {
+  let mut single_quotes = 0
+  let mut double_quotes = 0
+  for ch in s {
+    match ch {
+      '\'' => single_quotes += 1
+      '"' => double_quotes += 1
+      _ => ()
+    }
+  }
+  let quote = if single_quotes < double_quotes { '\'' } else { '"' }
   let sb = StringBuilder()
-  sb.write_char('"')
-  write_escaped_string_body(sb, s, false)
-  sb.write_char('"')
+  sb.write_char(quote)
+  write_escaped_string_body(sb, s, quote, false)
+  sb.write_char(quote)
   sb.to_string()
 }
 
@@ -201,13 +248,74 @@ fn contains_char(s : String, target : Char) -> Bool {
 }
 
 ///|
+fn first_and_last_char(s : String) -> (Char?, Char?) {
+  let mut first : Char? = None
+  let mut last : Char? = None
+  for ch in s {
+    if first is None {
+      first = Some(ch)
+    }
+    last = Some(ch)
+  }
+  (first, last)
+}
+
+///|
+fn longest_char_run(s : String, target : Char) -> Int32 {
+  let mut best = 0
+  let mut run = 0
+  for ch in s {
+    if ch == target {
+      run += 1
+      if run > best {
+        best = run
+      }
+    } else {
+      run = 0
+    }
+  }
+  best
+}
+
+///|
+/// Pick a raw-string delimiter that the lexer will close exactly at the end of
+/// `s`: the quote character must not start or end the body (the lexer would
+/// fold it into the delimiter), and the delimiter must be longer than any run
+/// of that quote inside the body. Two quotes are reserved for the empty string,
+/// so multi-quote delimiters start at three.
+fn raw_string_delimiter(s : String) -> String? {
+  let (first, last) = first_and_last_char(s)
+  let mut best_quote = '"'
+  let mut best_count : Int32? = None
+  for quote in ['"', '\''] {
+    if first == Some(quote) || last == Some(quote) {
+      continue
+    }
+    let run = longest_char_run(s, quote)
+    let count = if run == 0 { 1 } else if run + 1 < 3 { 3 } else { run + 1 }
+    if best_count is None || (best_count is Some(best) && count < best) {
+      best_quote = quote
+      best_count = Some(count)
+    }
+  }
+  guard best_count is Some(count) else { return None }
+  let sb = StringBuilder()
+  for _ in 0..<count {
+    sb.write_char(best_quote)
+  }
+  Some(sb.to_string())
+}
+
+///|
 fn format_raw_string_literal(s : String) -> String {
-  if !contains_char(s, '"') {
-    "r\"" + s + "\""
-  } else if !contains_char(s, '\'') {
-    "r'" + s + "'"
-  } else {
-    "r\"\"\"" + s + "\"\"\""
+  if s.is_empty() {
+    return "r\"\""
+  }
+  match raw_string_delimiter(s) {
+    Some(delim) => "r" + delim + s + delim
+    // No raw delimiter can represent a body that starts with one quote kind
+    // and ends with the other; an escaped plain string has the same value.
+    None => format_string_literal(s)
   }
 }
 
@@ -221,7 +329,7 @@ fn format_interp_string(
   sb.write_char('"')
   for item in items {
     match item {
-      Literal(s) => write_escaped_string_body(sb, s, true)
+      Literal(s) => write_escaped_string_body(sb, s, '"', true)
       Expr(expr, fmt_spec) => {
         sb.write_char('{')
         sb.write_string(format_expr(expr, 0, true))
@@ -336,6 +444,9 @@ fn is_relational_transform(expr : Expr) -> Bool {
 fn stage_needs_explicit_pipe(expr : Expr) -> Bool {
   match expr.kind {
     FuncCall({ kind: Ident(["in"]), .. }, _, _) | Ident(["in"]) => true
+    // A line that starts with `from` begins a new statement unless it is
+    // continued with an explicit `|`.
+    FuncCall({ kind: Ident(["from"]), .. }, _, _) | Ident(["from"]) => true
     _ => false
   }
 }
@@ -443,20 +554,30 @@ fn format_expr(expr : Expr, indent : Int32, inline_pipe : Bool) -> String {
       format_ident_part(name) + " = " + format_expr(value, indent, true)
     FuncCall(callee, args, named_args) => {
       let sb = StringBuilder()
-      sb.write_string(format_expr(callee, indent, true))
+      match callee.kind {
+        Ident(parts) => sb.write_string(format_call_arg_ident(parts, false))
+        _ => sb.write_string(format_expr(callee, indent, true))
+      }
       for narg in named_args {
         sb.write_char(' ')
         sb.write_string(format_ident_part(narg.name))
         sb.write_char(':')
         sb.write_string(format_expr(narg.value, indent, true))
       }
-      for arg in args {
+      for i in 0..<args.length() {
+        let arg = args[i]
         sb.write_char(' ')
         match arg.kind {
           Assign(alias_name, val) => {
             sb.write_string(format_ident_part(alias_name))
             sb.write_char('=')
             sb.write_string(format_expr(val, indent, true))
+          }
+          Ident(parts) => {
+            let bare_star_ok = named_args.is_empty() &&
+              i == 0 &&
+              args.length() == 1
+            sb.write_string(format_call_arg_ident(parts, bare_star_ok))
           }
           _ => sb.write_string(format_expr(arg, indent, true))
         }
@@ -512,6 +633,9 @@ fn format_expr(expr : Expr, indent : Int32, inline_pipe : Bool) -> String {
           if i > 0 {
             sb.write_char('\n')
             write_indent(sb, indent)
+            if stage_needs_explicit_pipe(stages[i]) {
+              sb.write_string("| ")
+            }
           }
           sb.write_string(format_expr(stages[i], indent, false))
         }
@@ -660,6 +784,9 @@ fn Formatter::emit_pipeline_with_comments(
     let stage = stages[i]
     self.emit_leading_comments(stage.span.start, indent)
     write_indent(self.out, indent)
+    if i > 0 && stage_needs_explicit_pipe(stage) {
+      self.out.write_string("| ")
+    }
     self.out.write_string(format_expr(stage, indent, false))
     let next_bound = if i + 1 < stages.length() {
       Some(stages[i + 1].span.start)

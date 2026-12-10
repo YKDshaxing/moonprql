@@ -396,75 +396,145 @@ fn Lexer::lex_plain_or_raw_string(
 }
 
 ///|
-/// Split a raw `{expr}` or `{expr:fmt}` interpolation payload at a top-level `:`,
-/// ignoring colons inside nested quotes, backticks, parentheses, brackets, or braces,
-/// and ignoring named-argument colons when followed by an identifier/value inside a call.
-fn split_interpolation_format(raw : String) -> (String, String?) {
-  let chars : Array[Char] = []
-  for ch in raw {
-    chars.push(ch)
-  }
-  let n = chars.length()
-  let mut depth_paren = 0
-  let mut depth_brace = 0
-  let mut depth_bracket = 0
-  let mut in_quote : Char? = None
-  let mut escape = false
-  let mut colon_idx = -1
-  for i in 0..<n {
-    let ch = chars[i]
-    match in_quote {
-      Some(q) =>
-        if escape {
-          escape = false
-        } else if ch == '\\' && q != '`' {
-          escape = true
-        } else if ch == q {
-          in_quote = None
-        }
-      None =>
-        match ch {
-          '"' | '\'' | '`' => in_quote = Some(ch)
-          '(' => depth_paren += 1
-          ')' => if depth_paren > 0 { depth_paren -= 1 }
-          '{' => depth_brace += 1
-          '}' => if depth_brace > 0 { depth_brace -= 1 }
-          '[' => depth_bracket += 1
-          ']' => if depth_bracket > 0 { depth_bracket -= 1 }
-          ':' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
-            // In PRQL interpolation `{expr:format}`, format specs are placed at the end
-            // after an expression without spaces around `:`, e.g. `{amount:.2f}` or `{x:04d}`.
-            // If there is whitespace before the identifier preceding `:`, it may be a named arg
-            // like `{func side:left}` rather than a format spec.
-            let mut has_space_before_word = false
-            let mut j = i - 1
-            while j >= 0 && is_ident_continue(chars[j]) {
-              j -= 1
-            }
-            if j >= 0 && is_horizontal_space(chars[j]) {
-              has_space_before_word = true
-            }
-            if !has_space_before_word {
-              colon_idx = i
-            }
+/// Scan an interpolation and find its optional top-level format specifier.
+/// Use the normal string lexer for quoted expressions, including raw and
+/// multi-quote strings, so braces and colons inside them stay in the expression.
+fn Lexer::lex_interpolation(
+  self : Lexer,
+  nested_strings : Int32,
+) -> Result[RawInterpolatePart, SyntaxError] {
+  let start_byte = self.current_byte()
+  let _ = self.advance() // consume '{'
+  let expr_byte = self.current_byte()
+  let expr_start = self.idx
+  let mut brace_depth = 1
+  let mut paren_depth = 0
+  let mut bracket_depth = 0
+  let mut format_start : Int32? = None
+  let mut quoted_arg_colon : Int32? = None
+  while self.peek(0) is Some(ch) {
+    let token_start = self.current_byte()
+    let prefix = if (ch == 'r' || ch == 'f' || ch == 's') &&
+      !(self.peek(-1) is Some(prev) && is_ident_continue(prev)) &&
+      (self.peek(1) == Some('"') || self.peek(1) == Some('\'')) {
+      let _ = self.advance()
+      Some(ch)
+    } else {
+      None
+    }
+    match self.peek(0) {
+      Some('"' | '\'' as quote) =>
+        if prefix == Some('f') || prefix == Some('s') {
+          match
+            self.lex_interpolated_string(token_start, quote, nested_strings + 1) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
           }
-          _ => ()
+        } else {
+          match
+            self.lex_plain_or_raw_string(
+              token_start,
+              quote,
+              prefix == Some('r'),
+            ) {
+            Ok(_) => ()
+            Err(e) if e.code == UnterminatedString => break
+            Err(e) => return Err(e)
+          }
         }
+      Some('`') => {
+        let mut before_arg = self.idx - 1
+        while before_arg >= expr_start &&
+              is_horizontal_space(self.chars[before_arg]) {
+          before_arg -= 1
+        }
+        let follows_expr = before_arg >= expr_start && before_arg < self.idx - 1
+        let _ = self.advance()
+        while !self.eof() && self.peek(0) != Some('`') {
+          let _ = self.advance()
+        }
+        let _ = self.advance()
+        if follows_expr {
+          let mut offset = 0
+          while self.peek(offset) is Some(space) && is_horizontal_space(space) {
+            offset += 1
+          }
+          if self.peek(offset) == Some(':') {
+            quoted_arg_colon = Some(self.idx + offset)
+          }
+        }
+      }
+      Some('{') => {
+        brace_depth += 1
+        let _ = self.advance()
+      }
+      Some('}') => {
+        brace_depth -= 1
+        if brace_depth == 0 {
+          let end = self.idx
+          let _ = self.advance()
+          return Ok(
+            match format_start {
+              Some(i) =>
+                Expr(
+                  self.slice_chars(expr_start, i),
+                  expr_byte,
+                  Some(self.slice_chars(i + 1, end)),
+                )
+              None => Expr(self.slice_chars(expr_start, end), expr_byte, None)
+            },
+          )
+        }
+        let _ = self.advance()
+      }
+      Some('(') => {
+        paren_depth += 1
+        let _ = self.advance()
+      }
+      Some(')') => {
+        if paren_depth > 0 {
+          paren_depth -= 1
+        }
+        let _ = self.advance()
+      }
+      Some('[') => {
+        bracket_depth += 1
+        let _ = self.advance()
+      }
+      Some(']') => {
+        if bracket_depth > 0 {
+          bracket_depth -= 1
+        }
+        let _ = self.advance()
+      }
+      Some(':') if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 => {
+        // A colon after a whitespace-delimited identifier can introduce a named argument.
+        let mut before_word = self.idx - 1
+        while before_word >= expr_start &&
+              is_ident_continue(self.chars[before_word]) {
+          before_word -= 1
+        }
+        if quoted_arg_colon != Some(self.idx) &&
+          (
+            before_word < expr_start ||
+            !is_horizontal_space(self.chars[before_word])
+          ) {
+          format_start = Some(self.idx)
+        }
+        let _ = self.advance()
+      }
+      _ => {
+        let _ = self.advance()
+      }
     }
   }
-  if colon_idx < 0 {
-    (raw, None)
-  } else {
-    let expr_sb = StringBuilder()
-    for i in 0..<colon_idx {
-      expr_sb.write_char(chars[i])
-    }
-    let fmt_sb = StringBuilder()
-    for i in (colon_idx + 1)..<n {
-      fmt_sb.write_char(chars[i])
-    }
-    (expr_sb.to_string(), Some(fmt_sb.to_string()))
-  }
+  Err(
+    SyntaxError::new(
+      UnterminatedInterpolation,
+      "unterminated `{...}` interpolation inside string literal",
+      Span::new(start_byte, self.current_byte()),
+    ),
+  )
 }
 
 ///|
@@ -472,7 +542,17 @@ fn Lexer::lex_interpolated_string(
   self : Lexer,
   start_byte : Int32,
   quote : Char,
+  nested_strings : Int32,
 ) -> Result[Array[RawInterpolatePart], SyntaxError] {
+  if nested_strings > self.limits.max_parse_depth {
+    return Err(
+      SyntaxError::new(
+        ParseDepthExceeded,
+        "nesting depth exceeds limit of \{self.limits.max_parse_depth}",
+        Span::new(start_byte, self.current_byte()),
+      ),
+    )
+  }
   let (delim_len, is_empty) = self.read_open_quotes(quote)
   if is_empty {
     return Ok([])
@@ -502,61 +582,10 @@ fn Lexer::lex_interpolated_string(
             parts.push(Literal(prefix))
             lit_sb.reset()
           }
-          let interp_start_byte = self.current_byte()
-          let _ = self.advance() // consume '{'
-          let expr_byte_start = self.current_byte()
-          let expr_char_start = self.idx
-          let mut brace_depth = 1
-          let mut in_quote : Char? = None
-          let mut escape = false
-          while !self.eof() && brace_depth > 0 {
-            let ch = self.peek(0).unwrap()
-            match in_quote {
-              Some(q) => {
-                let _ = self.advance()
-                if escape {
-                  escape = false
-                } else if ch == '\\' && q != '`' {
-                  escape = true
-                } else if ch == q {
-                  in_quote = None
-                }
-              }
-              None =>
-                match ch {
-                  '"' | '\'' | '`' => {
-                    let _ = self.advance()
-                    in_quote = Some(ch)
-                  }
-                  '{' => {
-                    let _ = self.advance()
-                    brace_depth += 1
-                  }
-                  '}' => {
-                    brace_depth -= 1
-                    if brace_depth > 0 {
-                      let _ = self.advance()
-                    }
-                  }
-                  _ => {
-                    let _ = self.advance()
-                  }
-                }
-            }
+          match self.lex_interpolation(nested_strings) {
+            Ok(part) => parts.push(part)
+            Err(e) => return Err(e)
           }
-          if brace_depth != 0 {
-            return Err(
-              SyntaxError::new(
-                UnterminatedInterpolation,
-                "unterminated `{...}` interpolation inside string literal",
-                Span::new(interp_start_byte, self.current_byte()),
-              ),
-            )
-          }
-          let raw_expr = self.slice_chars(expr_char_start, self.idx)
-          let _ = self.advance() // consume closing '}'
-          let (expr_src, fmt_spec) = split_interpolation_format(raw_expr)
-          parts.push(Expr(expr_src, expr_byte_start, fmt_spec))
         }
       Some('}') =>
         if self.peek(1) == Some('}') {
@@ -1070,12 +1099,12 @@ fn Lexer::lex_all(self : Lexer) -> Result[LexResult, SyntaxError] {
           Err(e) => Err(e)
         }
       } else if ch == 'f' {
-        match self.lex_interpolated_string(start_byte, quote) {
+        match self.lex_interpolated_string(start_byte, quote, 0) {
           Ok(parts) => Ok(TokenKind::FStringLit(parts))
           Err(e) => Err(e)
         }
       } else {
-        match self.lex_interpolated_string(start_byte, quote) {
+        match self.lex_interpolated_string(start_byte, quote, 0) {
           Ok(parts) => Ok(TokenKind::SStringLit(parts))
           Err(e) => Err(e)
         }

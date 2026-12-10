@@ -265,6 +265,184 @@ test "basic transforms: from, filter, derive overwrite & left-to-right, select, 
 }
 
 ///|
+test "derive binds an input overwrite within one tuple and across stages" {
+  let cases = [
+    ("derive {x=x+1,y=x*10}", false),
+    ("derive {x=x+1} | derive {y=x*10}", true),
+  ]
+  for case in cases {
+    let (derive_stages, reads_updated_x) = case
+    let q = assert_ok_resolve("from [{x=2}] | \{derive_stages} | select {x,y}")
+    guard q.relation.kind is Pipeline(transforms) &&
+      transforms.last() is Some(Select([x_cid, y_cid])) else {
+      fail("expected final select of x and y")
+    }
+    guard q.columns[x_cid].origin
+      is Computed(
+        { kind: Binary(Add, { kind: ColumnRef(input_x), .. }, _), .. },
+        Derived,
+      ) else {
+      fail("expected x to be derived from the input column")
+    }
+    guard q.columns[y_cid].origin
+      is Computed(
+        { kind: Binary(Mul, { kind: ColumnRef(y_input), .. }, _), .. },
+        Derived,
+      ) else {
+      fail("expected y to multiply a column")
+    }
+    assert_eq(y_input, if reads_updated_x { x_cid } else { input_x })
+  }
+}
+
+///|
+test "qualified wildcard reads restore the input binding within a derive tuple" {
+  let cases = [
+    ("derive {x=100,k=t.x,m=x}", true),
+    ("derive {x=100,k=t.x,m=this.x}", true),
+    ("derive {x=100} | derive {k=t.x,m=x}", true),
+    ("derive {x=100,k=t.x} | derive {m=x}", false),
+    ("derive {x=100,m=x,k=t.x}", false),
+  ]
+  for (stages, reads_input) in cases {
+    let q = assert_ok_resolve("from t | \{stages} | select {x,k,m}")
+    guard q.relation.kind is Pipeline(transforms) &&
+      transforms.last() is Some(Select([x, k, m])) &&
+      q.columns[k].origin is Computed({ kind: ColumnRef(input_x), .. }, Derived) &&
+      q.columns[m].origin is Computed({ kind: ColumnRef(m_input), .. }, Derived) else {
+      fail("expected k and m to reference columns in \{stages}")
+    }
+    guard q.columns[input_x].origin is TableColumn(_, _, "x") else {
+      fail("expected qualified t.x to read the input column")
+    }
+    assert_eq(m_input, if reads_input { input_x } else { x })
+  }
+  let joined = "from t | join u=t (t.id==u.id)"
+  let q = assert_ok_resolve(
+    joined + " | derive {x=100,k=t.x,m=x} | select {x,k,m}",
+  )
+  guard q.relation.kind is Pipeline(transforms) &&
+    transforms.last() is Some(Select([_, k, m])) &&
+    q.columns[k].origin is Computed({ kind: ColumnRef(input_x), .. }, Derived) &&
+    q.columns[m].origin is Computed({ kind: ColumnRef(m_input), .. }, Derived) else {
+    fail("expected a qualified lookup to resolve x across the join")
+  }
+  assert_eq(m_input, input_x)
+  let _ = assert_err_resolve(
+    joined + " | derive {x=100,k=t.x,j=u.x,m=x}",
+    AmbiguousColumn,
+  )
+}
+
+///|
+test "derive reports ambiguity between an explicit input and a discovered wildcard column" {
+  let source = "from t | join u (t.id==u.id) | select {t.x,u.*}"
+  for items in ["x=100,k=u.x,m=x", "k=u.x,m=x"] {
+    let _ = assert_err_resolve(source + " | derive {\{items}}", AmbiguousColumn)
+  }
+  let _ = assert_ok_resolve(
+    source + " | derive {x=100,m=x,k=u.x} | select {x,k,m}",
+  )
+  let _ = assert_ok_resolve(
+    "from t | select {t.x,t.*} | derive {x=100,k=t.x,m=x} | select {x,k,m}",
+  )
+}
+
+///|
+test "group restores original partition keys ahead of the inner output" {
+  let ranked = assert_ok_resolve(
+    "from [{g='A',k=4},{g='A',k=8},{g='B',k=6}] | group g (sort k | derive {g=k,r=row_number k}) | select {g,k,r} | sort k",
+  )
+  guard ranked.relation.kind is Pipeline(transforms) &&
+    transforms.last() is Some(Select([g, _, r])) else {
+    fail("expected final select of g, k, and r")
+  }
+  guard ranked.columns[g].origin is TableColumn(_, _, "g") else {
+    fail("expected the original g in the output")
+  }
+  guard transforms
+    .iter()
+    .any(fn(t) {
+      t is Compute({ id, window: Some({ partition: [p], .. }), .. }) &&
+      id == r &&
+      p == g
+    }) else {
+    fail("expected row_number to partition by the output g")
+  }
+  let top = assert_ok_resolve(
+    "from [{id=1,v=4,d='A'},{id=2,v=8,d='B'}] | group d (select {id,v} | take 1)",
+  )
+  assert_eq(top.relation.columns, [
+    Single(Some("d")),
+    Single(Some("id")),
+    Single(Some("v")),
+  ])
+}
+
+///|
+test "open group projects inner aliases and resolves explicit keys from the input" {
+  let source = "from t | group a (derive {a='changed'})"
+  let open_query = assert_ok_resolve(source)
+  assert_eq(open_query.relation.columns, [Wildcard, Single(Some("a"))])
+  guard open_query.relation.kind is Pipeline(open_transforms) &&
+    open_transforms.last() is Some(Select([_, inner_a])) &&
+    open_query.columns[inner_a].origin
+    is Computed({ kind: Literal(String("changed")), .. }, Derived) else {
+    fail("expected the open output to include the derived a")
+  }
+  for projection in ["a", "t.a", "this.a"] {
+    let closed_query = assert_ok_resolve(source + " | select {\{projection}}")
+    guard closed_query.relation.kind is Pipeline(closed_transforms) &&
+      closed_transforms.last() is Some(Select([a])) &&
+      closed_query.columns[a].origin is TableColumn(_, _, "a") else {
+      fail("expected \{projection} to select the original partition key")
+    }
+  }
+}
+
+///|
+test "open group key binding survives relation references and a derive overwrite" {
+  let source = "from t | group a (derive {a='changed'})"
+  let binding = "let q = (\{source})\n"
+  for
+    query in [
+      binding + "from q | select {q.a}",
+      binding + "let r = (from q)\nfrom r | select {a}",
+    ] {
+    let q = assert_ok_resolve(query)
+    guard q.relation.kind is Pipeline(transforms) &&
+      transforms[0] is From(tref) &&
+      transforms.last() is Some(Select([a])) &&
+      tref.columns is [(_, _), (_, derived), (_, key)] else {
+      fail(
+        "expected a wildcard, derived slot, and original key on the relation reference",
+      )
+    }
+    assert_eq(a, key)
+    assert_true(a != derived)
+  }
+  for
+    (suffix, reads_original) in [
+      ("derive {a='outer', k=a}", true),
+      ("derive {a='outer'} | derive {k=a}", false),
+    ] {
+    let q = assert_ok_resolve(source + " | \{suffix} | select {a,k}")
+    guard q.relation.kind is Pipeline(transforms) &&
+      transforms.last() is Some(Select([a, k])) &&
+      q.columns[k].origin is Computed({ kind: ColumnRef(key), .. }, Derived) else {
+      fail("expected k to reference a column")
+    }
+    if reads_original {
+      guard q.columns[key].origin is TableColumn(_, _, "a") else {
+        fail("expected k to reference the original group key")
+      }
+    } else {
+      assert_eq(key, a)
+    }
+  }
+}
+
+///|
 test "select exclusion !{...} and duplicate column enforcement" {
   // Valid exclusion on closed frame
   let q1 = assert_ok_resolve(

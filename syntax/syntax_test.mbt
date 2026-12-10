@@ -768,3 +768,44 @@ test "formatter preserves precedence, handles synthetic ASTs, CRLF, params, and 
     "(a + b) * c\n\n(a ** b) ** c\n",
   )
 }
+
+///|
+test "formatter keeps raw strings, quoted symbols, and keyword-named idents re-parseable" {
+  let queries = [
+    "from [{x = r'''a\"\"\"b'c'''}] | select {x}", "from t | select {a = r\"x'y\", b = r'p\"q', c = r'''\"\"''', d = r\"\"}",
+    "from t | select {a = r\"\"\"\"x'\"\"\"\", b = r\"\"\"\"\"x\"\"\"\" y\"\"\"\"\", c = r\"\"\"\"x'\"\"\"\"}",
+    "from t | select {a = r\"\"\"x\"\"y\"\"\"}", "from sales | select {`*`=id}",
+    "from sales | derive {`*` = id, `into` = 1, `in` = 2, `case` = 3}", "let `into` = n:2 tbl -> (tbl | take n)\n\nfrom sales\n`into` n:1\nselect {id}",
+    "let `prql` = x -> x + 1\nlet `module` = x -> x\nlet `func` = x -> x\nlet `let` = x -> x\nfrom t\nselect {a = `prql` 1, b = `module` 2, c = `func` 3, d = `let` 4}",
+    "from t | select {`true`, `false`, `null`, `case`, t.`in`, t.*}", "from t | derive {y = f `*` 1, z = g x:1 `*`, w = count *}",
+    "from a\n| from b\nselect {x}",
+  ]
+  for q in queries {
+    let _ = assert_fmt_idempotent_and_roundtrip(q)
+  }
+  let raw = assert_fmt_idempotent_and_roundtrip(queries[0])
+  assert_true(raw.contains("r'''a\"\"\"b'c'''"))
+  let star = assert_fmt_idempotent_and_roundtrip(queries[4])
+  assert_true(star.contains("select {`*` = id}"))
+  let into = assert_fmt_idempotent_and_roundtrip(queries[6])
+  assert_true(into.contains("let `into` = tbl n:2 ->"))
+  assert_true(into.contains("\n`into` n:1\n"))
+  let mixed = assert_fmt_idempotent_and_roundtrip(
+    "from t | select {a = r'''\"x'y''', b = r\"x'\"}",
+  )
+  assert_true(mixed.contains("a = r'''\"x'y'''"))
+  assert_true(mixed.contains("b = r\"x'\""))
+  // A body that starts with one quote kind and ends with the other (only
+  // reachable through a synthetic AST) has no raw spelling; it falls back to an
+  // escaped plain string with the same value.
+  let z = @syntax.Span::empty(0)
+  let raw_lit : @syntax.Expr = { kind: Literal(RawString("\"x'")), span: z, }
+  let synthetic : @syntax.Program = {
+    stmts: [{ kind: Query(raw_lit), annotations: [], span: z, }],
+    comments: [],
+    span: z,
+  }
+  let mixed_fmt = @syntax.format_program(synthetic)
+  assert_eq(mixed_fmt, "\"\\\"x'\"\n")
+  assert_eq(@syntax.format(mixed_fmt), Ok(mixed_fmt))
+}

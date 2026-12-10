@@ -344,8 +344,14 @@ test "targets version and help subcommands" {
   assert_true(host_h.stdout_buf.to_string().contains("Usage: moonprql compile"))
 
   let host_h2 = MockHost::new()
-  assert_eq(@cli.run(["fmt", "-h"], host_h2.io()), @cli.EXIT_OK)
-  assert_true(host_h2.stdout_buf.to_string().contains("Usage: moonprql fmt"))
+  assert_eq(@cli.run(["fmt", "--help"], host_h2.io()), @cli.EXIT_OK)
+  let fmt_help = host_h2.stdout_buf.to_string()
+  assert_true(fmt_help.contains("Usage: moonprql fmt"))
+  assert_true(
+    fmt_help.contains(
+      "Use LF line endings outside string literals and preserve newlines inside them.",
+    ),
+  )
 }
 
 ///|

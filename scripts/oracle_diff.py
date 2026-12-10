@@ -552,11 +552,17 @@ def main() -> int:
                                 case_ok = False
 
                 if p_exp != "skip":
-                    rc_p, _, err_p = compile_prqlc(prqlc_bin, prql, dialect)
-                    if p_exp == "ok" and rc_p != 0:
-                        failures.append(f"[{cid}] prqlc expected ok on {dialect}, got rc={rc_p}: {err_p.strip()}")
-                        case_ok = False
-                    elif p_exp == "err" and rc_p == 0:
+                    rc_p, sql_p, err_p = compile_prqlc(prqlc_bin, prql, dialect)
+                    if p_exp == "ok":
+                        if rc_p != 0:
+                            failures.append(f"[{cid}] prqlc expected ok on {dialect}, got rc={rc_p}: {err_p.strip()}")
+                            case_ok = False
+                        else:
+                            for sub in case.get("prqlc_contains", []):
+                                if sub not in sql_p:
+                                    failures.append(f"[{cid}] prqlc SQL on {dialect} missing {sub!r}:\n{sql_p}")
+                                    case_ok = False
+                    elif rc_p == 0:
                         failures.append(f"[{cid}] prqlc expected error on {dialect}, got rc=0")
                         case_ok = False
 

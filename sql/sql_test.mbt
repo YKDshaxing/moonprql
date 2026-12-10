@@ -36,6 +36,50 @@ fn compile_prql_err(
 }
 
 ///|
+test "anonymous projections get a name when the ordered take needs a CTE" {
+  let options = @sql.CompileOptions::for_dialect(Sqlite)
+  let merged = compile_prql_ok(
+    "from t | sort id | take 3 | select {x+1,id} | take 2",
+    options~,
+  )
+  assert_eq(
+    merged, "SELECT\n  x + 1,\n  id\nFROM\n  t\nORDER BY\n  id\nLIMIT 2",
+  )
+  let ranged = compile_prql_ok(
+    "from t | sort id | take 3 | select {x+1,id} | take 2..4",
+    options~,
+  )
+  assert_eq(ranged, merged + " OFFSET 1")
+  let literal = "from [{v=1},{v=3}] | sort v | take 1 | select {v+1,v*2}"
+  let materialized = compile_prql_ok(literal, options~)
+  assert_eq(compile_prql_ok(literal + " | take 1", options~), materialized)
+  assert_true(materialized.contains("v + 1 AS _expr_0"))
+  assert_true(materialized.contains("v * 2 AS _expr_1"))
+  assert_true(
+    materialized.has_suffix(
+      "SELECT\n  _expr_0,\n  _expr_1\nFROM\n  table_1\nORDER BY\n  v",
+    ),
+  )
+}
+
+///|
+test "a take over inherited ordering leaves a new anonymous projection inline" {
+  let options = @sql.CompileOptions::for_dialect(Sqlite)
+  let prefix = "from t | sort id | take 3 | filter id > 1"
+  let projection = " | select {x+1} | take 2"
+  let inherited = compile_prql_ok(prefix + projection, options~)
+  assert_true(!inherited.contains("table_1 AS"))
+  assert_true(
+    inherited.has_suffix(
+      "SELECT\n  x + 1\nFROM\n  table_0\nWHERE\n  id > 1\nORDER BY\n  id\nLIMIT 2",
+    ),
+  )
+  let resorted = compile_prql_ok(prefix + " | sort {id}" + projection, options~)
+  assert_true(resorted.contains("table_1 AS"))
+  assert_true(resorted.contains("x + 1 AS _expr_0"))
+}
+
+///|
 test "Dialect API, implemented_dialects, target resolution priority, and unsupported dialects" {
   assert_eq(@sql.implemented_dialects(), [
     "sql.generic", "sql.sqlite", "sql.postgres", "sql.mysql", "sql.duckdb", "sql.clickhouse",
@@ -473,23 +517,13 @@ test "Anchor CTE (B2): ORDER BY across CTEs, consecutive takes, Alias Capture, a
     #|    employees
     #|  ORDER BY
     #|    salary DESC
-    #|  LIMIT 10
-    #|),
-    #|table_1 AS (
-    #|  SELECT
-    #|    name,
-    #|    salary
-    #|  FROM
-    #|    table_0
-    #|  ORDER BY
-    #|    salary DESC
     #|  LIMIT 3 OFFSET 2
     #|)
     #|SELECT
     #|  name,
     #|  salary
     #|FROM
-    #|  table_1
+    #|  table_0
     #|ORDER BY
     #|  name
   assert_eq(compile_prql_ok(double_take_src), double_take_expected)
@@ -704,7 +738,7 @@ test "Expressions, NULL comparisons, double-minus guard, division, dates, f-stri
   assert_true(gen.contains("amount / (qty + 1) AS fdiv"))
   assert_true(gen.contains("CAST((amount + 1) / qty AS INT) AS idiv"))
   assert_true(gen.contains("COALESCE(a, b, 0) AS co"))
-  assert_true(gen.contains("'total: ' || (amount + 2) AS lbl"))
+  assert_true(gen.contains("CONCAT('total: ', amount + 2) AS lbl"))
   assert_true(gen.contains("'' AS empty_f"))
   assert_true(gen.contains("DATE '2026-12-01' AS d"))
   assert_true(gen.contains("TIME '08:30:00' AS t"))
@@ -795,7 +829,7 @@ test "std.* argument reordering and Generic vs SQLite dialect matrix" {
   assert_true(gen.contains("ROUND(price, 2) AS rd2"))
   assert_true(gen.contains("TO_CHAR(created_at, '%Y-%m-%d') AS dt"))
   assert_true(gen.contains("COALESCE(a, b, c) AS co"))
-  assert_true(gen.contains("(a + 1) || b AS cc"))
+  assert_true(gen.contains("CONCAT(a + 1, b) AS cc"))
 
   let sq = compile_prql_ok(
     common,
@@ -7999,7 +8033,7 @@ test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and bu
       #|  a % b AS md,
       #|  POWER(a, 2) AS pw,
       #|  name ~ '^foo' AS rx,
-      #|  name || '-' || id AS ct
+      #|  CONCAT(name, '-', id) AS ct
       #|FROM
       #|  t
     ),
@@ -8039,7 +8073,7 @@ test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and bu
       #|  a % b AS md,
       #|  POWER(a, 2) AS pw,
       #|  REGEXP_MATCHES(name, '^foo') AS rx,
-      #|  name || '-' || id AS ct
+      #|  CONCAT(name, '-', id) AS ct
       #|FROM
       #|  t
     ),
@@ -8059,7 +8093,7 @@ test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and bu
       #|  a % b AS md,
       #|  POWER(a, 2) AS pw,
       #|  match(name, '^foo') AS rx,
-      #|  name || '-' || id AS ct
+      #|  CONCAT(name, '-', id) AS ct
       #|FROM
       #|  t
     ),
@@ -8079,7 +8113,7 @@ test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and bu
       #|  MOD(a, b) AS md,
       #|  POWER(a, 2) AS pw,
       #|  REGEXP_CONTAINS(name, '^foo') AS rx,
-      #|  name || '-' || id AS ct
+      #|  CONCAT(name, '-', id) AS ct
       #|FROM
       #|  t
     ),
