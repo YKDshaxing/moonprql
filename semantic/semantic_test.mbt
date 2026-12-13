@@ -2133,3 +2133,582 @@ test "M1 review regressions: CSV BOM/CR/blank-lines, relation frame shadow, func
     Single(Some("amount")),
   ])
 }
+
+///|
+test "M2A: type declarations, alias expansion, structural validation, and import resolution" {
+  // 1. Scalar, chained, forward, cross-module, and lexical `closure_env` type aliases
+  let src_aliases =
+    #|type MyInt = int
+    #|type NumAlias = MyInt
+    #|type Fwd = Target
+    #|type Target = text
+    #|module m {
+    #|  type LocalInt = int
+    #|  let inc_local = x <LocalInt> -> x + 1
+    #|  let inc_qual = x <m.LocalInt> -> x + 1
+    #|}
+    #|let f = a <NumAlias> b <Fwd> -> a
+    #|from t | select { x = f 10 "hi", y = m.inc_local 1, z = m.inc_qual 2 }
+  let _ = assert_ok_resolve(src_aliases)
+
+  // Diagnostic preserves original alias AND expanded type
+  let alias_err = assert_err_resolve(
+    "type MyInt = int\nlet f = x <MyInt> -> x + 1\nfrom t | select { a = f \"bad\" }",
+    InvalidArgument,
+  )
+  assert_true(alias_err.message.contains("`MyInt` (expands to `int`)"))
+  assert_true(alias_err.message.contains("`text`"))
+
+  // 2. Structural types: tuple, array, relation alias `[{a = int}]`, function type
+  let src_struct =
+    #|type Row = {a = int, b = text, ..}
+    #|type Pos = {int, text}
+    #|type Ints = [int]
+    #|type Rel = [{a = int}]
+    #|type Fn = func int text -> bool
+    #|let use_row = r <Row> -> 1
+    #|let use_pos = p <Pos> -> 1
+    #|let use_arr = xs <Ints> -> 1
+    #|let use_rel = r <Rel> -> (r | take 1)
+    #|let use_fn = g <Fn> -> 1
+    #|let h = a b -> a == 1
+    #|from [{a = 1}]
+    #|use_rel
+    #|select {
+    #|  r1 = use_row {a = 1, b = "ok"},
+    #|  r2 = use_row null,
+    #|  p1 = use_pos {1, "ok"},
+    #|  a1 = use_arr [1, 2, 3],
+    #|  a2 = use_arr null,
+    #|  f1 = use_fn h,
+    #|  f2 = use_fn null,
+    #|}
+  let _ = assert_ok_resolve(src_struct)
+  // Direct structured annotations in `<...>` without `type` alias
+  let _ = assert_ok_resolve(
+    "let f = r <{a = int, b = text}> xs <[int]> g <func int -> int> -> 1\nfrom t | select { x = f {a = 1, b = \"hi\"} [1, 2] (k -> k + 1) }",
+  )
+  // Structural mismatches rejected
+  let _ = assert_err_resolve(
+    "type Row = {a = int, b = text}\nlet f = r <Row> -> 1\nfrom t | select { x = f 123 }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type Row = {a = int, b = text}\nlet f = r <Row> -> 1\nfrom t | select { x = f {a = \"bad\", b = \"ok\"} }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type Ints = [int]\nlet f = xs <Ints> -> 1\nfrom t | select { x = f 123 }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type Ints = [int]\nlet f = xs <Ints> -> 1\nfrom t | select { x = f [\"bad\"] }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type Rel = [{a = int}]\nlet f = r <Rel> -> 1\nfrom t | select { x = f [{a = \"bad\"}] }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type Fn = func int -> int\nlet f = g <Fn> -> 1\nfrom t | select { x = f 123 }",
+    InvalidArgument,
+  )
+
+  // 3. Eager Pass 2 `type` validation (cycles, unknown types, values used as types)
+  let _ = assert_err_resolve("type A = A\nfrom t", RecursionDetected)
+  let _ = assert_err_resolve(
+    "type A = B\ntype B = A\nfrom t",
+    RecursionDetected,
+  )
+  let _ = assert_err_resolve("type A = [A]\nfrom t", RecursionDetected)
+  let _ = assert_err_resolve("type A = {x = A}\nfrom t", RecursionDetected)
+  let _ = assert_err_resolve(
+    "type A = func A -> int\nfrom t",
+    RecursionDetected,
+  )
+  let _ = assert_err_resolve("type T = UnknownTy\nfrom t", UndefinedIdent)
+  let _ = assert_err_resolve(
+    "module m { type Bad = UnknownTy }\nfrom t",
+    UndefinedIdent,
+  )
+  let _ = assert_err_resolve("let x = 1\ntype T = x\nfrom t", InvalidArgument)
+
+  // 4. Misusing a type as value/table/call rejected (never falls through to wildcard); `as MyInt` passthrough works
+  let _ = assert_err_resolve(
+    "type MyInt = int\nfrom t | select { a = MyInt }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve("type MyInt = int\nfrom MyInt", InvalidArgument)
+  let _ = assert_err_resolve(
+    "type MyInt = int\nfrom t | select { a = MyInt 1 }",
+    InvalidArgument,
+  )
+  let q_cast = assert_ok_resolve(
+    "type MyInt = int\nfrom t | select { a = as MyInt x }",
+  )
+  assert_true(q_cast.to_json().contains("\"ty\":\"MyInt\""))
+
+  // 5. `import` for vars, funcs (preserving closure env), relations, types, re-exports, forward imports, `std.*`
+  let src_imports =
+    #|import m.v
+    #|import dbl = m.double_with_k
+    #|import m.base_rel
+    #|import m.MyInt
+    #|import I = std.int
+    #|import std.math.abs
+    #|import my_abs = std.math.abs
+    #|import m_math = std.math
+    #|import s = std.select
+    #|import f_from = std.from
+    #|import cast = std.as
+    #|import my_in = std.in
+    #|module a {
+    #|  let deep = 7
+    #|}
+    #|module b {
+    #|  import a.deep
+    #|}
+    #|import b.deep
+    #|module m {
+    #|  let k = 10
+    #|  let v = 3
+    #|  let double_with_k = x -> x * 2 + k
+    #|  let base_rel = (from [{id = 1, val = -5}])
+    #|  type MyInt = int
+    #|}
+    #|let check_t = x <MyInt> y <I> -> x + y
+    #|f_from base_rel
+    #|filter (id | my_in [1, 2])
+    #|s {
+    #|  id,
+    #|  a = abs val,
+    #|  b = my_abs val,
+    #|  c = m_math.abs val,
+    #|  d = dbl v,
+    #|  e = deep,
+    #|  g = check_t 1 2,
+    #|  h = (val | cast int),
+    #|}
+  let _ = assert_ok_resolve(src_imports)
+  // `import ft = std.from_text` both direct and piped, plus imported string variable
+  let _ = assert_ok_resolve(
+    "module data { let raw = \"a,b\\n1,2\\n\" }\nimport data.raw\nimport ft = std.from_text\nft raw | select {a}",
+  )
+  let _ = assert_ok_resolve(
+    "import ft = std.from_text\n\"a,b\\n1,2\\n\" | ft | select {a}",
+  )
+  // `import m.main` supplies entry query when no top-level query exists
+  let _ = assert_ok_resolve(
+    "module m {\n  let k = 5\n  let main = (from sales | select {id, k})\n}\nimport m.main",
+  )
+
+  // 6. Lazy missing import: unused OK, used on open table MUST report UndefinedIdent (never penetrate wildcard!)
+  let _ = assert_ok_resolve("import m.nonexistent\nfrom t | select {id}")
+  let _ = assert_err_resolve(
+    "import m.nonexistent\nfrom t | select {a = nonexistent}",
+    UndefinedIdent,
+  )
+  let _ = assert_err_resolve(
+    "import m.nonexistent\nfrom nonexistent",
+    UndefinedIdent,
+  )
+  // Explicit column shadows imported name
+  let _ = assert_ok_resolve(
+    "module m { let x = 100 }\nimport m.x\nfrom [{x = 1}] | select {v = x}",
+  )
+
+  // 7. Wildcard import `import m.*` rejected with InvalidArgument
+  let _ = assert_err_resolve("import m.*\nfrom t", InvalidArgument)
+
+  // 8. Import cycles reliably caught as RecursionDetected
+  let _ = assert_err_resolve(
+    "import x\nfrom t | select {a = x}",
+    RecursionDetected,
+  )
+  let _ = assert_err_resolve(
+    "module a { import b.x }\nmodule b { import a.x }\nfrom t | select {v = a.x}",
+    RecursionDetected,
+  )
+
+  // 9. Bidirectional same-scope duplicate declarations across let/into/type/module/import/main
+  let dup_cases : Array[String] = [
+    "module m { let x = 1 }\nimport m.x\nlet x = 2\nfrom t", "module m { let x = 1 }\nlet x = 2\nimport m.x\nfrom t",
+    "module m1 { let x = 1 }\nmodule m2 { let x = 2 }\nimport m1.x\nimport m2.x\nfrom t",
+    "module m { let x = 1 }\nimport m.x\nfrom s | into x\nfrom t", "module m { let x = 1 }\nfrom s | into x\nimport m.x\nfrom t",
+    "module m { let x = 1 }\nimport m.x\ntype x = int\nfrom t", "type x = int\nlet x = 1\nfrom t",
+    "let x = 1\ntype x = int\nfrom t", "type T = int\ntype T = text\nfrom t", "module m { let main = (from s) }\nimport m.main\nfrom t",
+    "from t\nmodule m { let main = (from s) }\nimport m.main",
+  ]
+  for src in dup_cases {
+    let _ = assert_err_resolve(src, InvalidArgument)
+  }
+}
+
+///|
+test "M2A review fixes: B3 tuple arity/position, B4 func signatures, B5 return_ty, and N1 95-layer type chain" {
+  // B3: Closed tuple `{a = int, b = text}` full truth table
+  let closed_reject : Array[String] = [
+    "{}", "{a = 1}", "{a = 1, b = \"a\", c = 3}", "{a = 1, c = 2}", "{b = \"x\", a = 1}",
+    "{a = 1, b = 2}",
+  ]
+  for arg in closed_reject {
+    let _ = assert_err_resolve(
+      "type R = {a = int, b = text}\nlet f = r <R> -> 1\nfrom t | select { z = f \{arg} }",
+      InvalidArgument,
+    )
+  }
+  let closed_accept : Array[String] = [
+    "{a = 1, c = \"z\"}", "{a = 1, b = \"z\"}", "{1, \"z\"}",
+  ]
+  for arg in closed_accept {
+    let _ = assert_ok_resolve(
+      "type R = {a = int, b = text}\nlet f = r <R> -> 1\nfrom t | select { z = f \{arg} }",
+    )
+  }
+  // B3: Open tuple `{a = int, ..}`, empty `{}`, and `{..}`
+  let _ = assert_err_resolve(
+    "type R = {a = int, ..}\nlet f = r <R> -> 1\nfrom t | select { z = f {} }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type R = {a = int, ..}\nlet f = r <R> -> 1\nfrom t | select { z = f {a = \"bad\"} }",
+    InvalidArgument,
+  )
+  for arg in ["{a = 1}", "{a = 1, b = \"x\"}", "{1, \"x\"}"] {
+    let _ = assert_ok_resolve(
+      "type R = {a = int, ..}\nlet f = r <R> -> 1\nfrom t | select { z = f \{arg} }",
+    )
+  }
+  let _ = assert_ok_resolve(
+    "type Empty = {}\nlet f = r <Empty> -> 1\nfrom t | select { z = f {} }",
+  )
+  let _ = assert_err_resolve(
+    "type Empty = {}\nlet f = r <Empty> -> 1\nfrom t | select { z = f {a = 1} }",
+    InvalidArgument,
+  )
+  let _ = assert_ok_resolve(
+    "type Any = {..}\nlet f = r <Any> -> 1\nfrom t | select { a = f {}, b = f {x = 1} }",
+  )
+
+  // B4: Function type signature validation (`func int -> int` vs bare `func`)
+  let _ = assert_err_resolve(
+    "type F = func int -> int\nlet f = g <F> -> 1\nlet h = a b -> a + b\nfrom t | select { z = f h }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type F = func int -> int\nlet f = g <F> -> 1\nlet h = a <text> -> 1\nfrom t | select { z = f h }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type F = func int -> int\nlet f = g <F> -> 1\nlet h = a <int> -> <text> \"hi\"\nfrom t | select { z = f h }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type F = func int -> int\nlet f = g <F> -> 1\nfrom t | select { z = f (a b -> a + b) }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "type F = func int -> int\nlet f = g <F> -> 1\nfrom t | select { z = f std.text.replace }",
+    InvalidArgument,
+  )
+  let _ = assert_ok_resolve(
+    "type F = func int -> int\nlet f = g <F> -> 1\nlet h1 = a -> a + 1\nlet h2 = a <int> -> <int> a + 1\nfrom t | select { a = f h1, b = f h2, c = f (x -> x), d = f std.math.abs }",
+  )
+  let _ = assert_ok_resolve(
+    "let f = g <func> -> 1\nlet h = a b -> a + b\nfrom t | select { z = f h }",
+  )
+
+  // B5: Function `return_ty` validation (missing imports, unknown types, lambdas, pipeline funcs)
+  let _ = assert_err_resolve(
+    "import bad = m.missing\nlet f = x -> <bad> x\nfrom t | select { z = f 1 }",
+    UndefinedIdent,
+  )
+  let _ = assert_err_resolve(
+    "let f = x -> <Bad> x\nfrom t | select { z = f 1 }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "from t | select { z = (x -> <Bad> x) 1 }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let p = r -> <Bad> (r | take 1)\nfrom t | p",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "import bad = m.missing\nlet p = r -> <bad> (r | take 1)\nfrom t | p",
+    UndefinedIdent,
+  )
+  // Uncalled function with invalid return_ty does not error (matches prqlc 0.13.14)
+  let _ = assert_ok_resolve("let f = x -> <Bad> x\nfrom t | select { id }")
+  // Valid return_ty alias passes
+  let _ = assert_ok_resolve(
+    "type MyInt = int\nlet f = x <MyInt> -> <MyInt> x + 1\nfrom t | select { z = f 1 }",
+  )
+
+  // N1: 95-layer non-cyclic type alias chain + 20-layer diamond DAG resolve in O(N) without ExpansionStepsExceeded
+  let chain_sb = StringBuilder()
+  chain_sb.write_string("type T0 = int\n")
+  for i in 1..<95 {
+    chain_sb.write_string("type T\{i} = T\{i - 1}\n")
+  }
+  let chain_prefix = chain_sb.to_string()
+  let _ = assert_ok_resolve(
+    chain_prefix + "let f = x <T94> -> x + 1\nfrom t | select { z = f 1 }",
+  )
+  let _ = assert_err_resolve(
+    chain_prefix + "let f = x <T94> -> x + 1\nfrom t | select { z = f \"bad\" }",
+    InvalidArgument,
+  )
+  let dag_sb = StringBuilder()
+  dag_sb.write_string("type D0 = int\n")
+  for i in 1..<=20 {
+    dag_sb.write_string("type D\{i} = {a = D\{i - 1}, b = D\{i - 1}}\n")
+  }
+  let _ = assert_ok_resolve(dag_sb.to_string() + "from t | select { id }")
+}
+
+///|
+test "M2A review R2: N1-R1 30-layer diamond DAG bounded diagnostics/compat and B4-R1 std.* signatures" {
+  // N1-R1: 30-layer diamond DAG mismatch must terminate instantly with strictly bounded diagnostic (< 512 bytes)
+  let d30_sb = StringBuilder()
+  d30_sb.write_string("type D0 = int\n")
+  for i in 1..<=30 {
+    d30_sb.write_string("type D\{i} = {a = D\{i - 1}, b = D\{i - 1}}\n")
+  }
+  let d30_prefix = d30_sb.to_string()
+  let dag_err = assert_err_resolve(
+    d30_prefix + "let f = x <D30> -> 1\nfrom t | select { z = f 123 }",
+    InvalidArgument,
+  )
+  assert_true(dag_err.message.length() < 512)
+  assert_true(dag_err.message.contains("`D30`"))
+
+  // N1-R1: 30-layer diamond DAG compatibility check (both equal and mismatched leaf) runs in O(N) via memoization
+  let e30_ok_sb = StringBuilder()
+  e30_ok_sb.write_string(d30_prefix)
+  e30_ok_sb.write_string("type E0 = int\n")
+  for i in 1..<=30 {
+    e30_ok_sb.write_string("type E\{i} = {a = E\{i - 1}, b = E\{i - 1}}\n")
+  }
+  let _ = assert_ok_resolve(
+    e30_ok_sb.to_string() +
+    "type F = func D30 -> int\nlet f = g <F> -> 1\nlet h = x <E30> -> 1\nfrom t | select { z = f h }",
+  )
+  let e30_bad_sb = StringBuilder()
+  e30_bad_sb.write_string(d30_prefix)
+  e30_bad_sb.write_string("type E0 = text\n")
+  for i in 1..<=30 {
+    e30_bad_sb.write_string("type E\{i} = {a = E\{i - 1}, b = E\{i - 1}}\n")
+  }
+  let dag_compat_err = assert_err_resolve(
+    e30_bad_sb.to_string() +
+    "type F = func D30 -> int\nlet f = g <F> -> 1\nlet h = x <E30> -> 1\nfrom t | select { z = f h }",
+    InvalidArgument,
+  )
+  assert_true(dag_compat_err.message.length() < 512)
+
+  // N1-R1: Deeply nested non-aliased inline type truncates cleanly with `...` and stays < 512 bytes
+  let deep_inline = "{a = {a = {a = {a = {a = {a = {a = {a = int}}}}}}}}"
+  let inline_err = assert_err_resolve(
+    "let f = x <\{deep_inline}> -> 1\nfrom t | select { z = f 123 }",
+    InvalidArgument,
+  )
+  assert_true(inline_err.message.length() < 512)
+  assert_true(inline_err.message.contains("..."))
+
+  // B4-R1: Direct `std.*` symbols against `type F = func int -> int`
+  let std_reject_direct : Array[String] = [
+    "std.as", "std.filter", "std.select", "std.derive", "std.sort", "std.take", "std.group",
+    "std.aggregate", "std.join", "std.window", "std.append", "std.remove", "std.intersect",
+    "std.loop", "std.from", "std.from_text", "std.math.round", "std.math.pow", "std.text.replace",
+    "std.text.lower", "std.in", "std.coalesce", "std.lag", "std.sum", "std.count",
+    "math.round",
+  ]
+  for sym in std_reject_direct {
+    let _ = assert_err_resolve(
+      "type F = func int -> int\nlet f = g <F> -> 1\nfrom t | select { z = f \{sym} }",
+      InvalidArgument,
+    )
+  }
+  let std_accept_direct : Array[String] = [
+    "std.math.abs", "std.math.floor", "std.math.ceil", "std.math.sqrt", "std.text.length",
+    "math.abs",
+  ]
+  for sym in std_accept_direct {
+    let _ = assert_ok_resolve(
+      "type F = func int -> int\nlet f = g <F> -> 1\nfrom t | select { z = f \{sym} }",
+    )
+  }
+  // B4-R1: Imported aliases against `type F = func int -> int`
+  for
+    pair in [
+      ("cast", "std.as"),
+      ("flt", "std.filter"),
+      ("sel", "std.select"),
+      ("tk", "std.take"),
+      ("rnd", "std.math.round"),
+    ] {
+    let (al, target) = pair
+    let _ = assert_err_resolve(
+      "import \{al} = \{target}\ntype F = func int -> int\nlet f = g <F> -> 1\nfrom t | select { z = f \{al} }",
+      InvalidArgument,
+    )
+  }
+  let _ = assert_ok_resolve(
+    "import a = std.math.abs\ntype F = func int -> int\nlet f = g <F> -> 1\nfrom t | select { z = f a }",
+  )
+  // B4-R1: Exact matching signatures for 2-arg std.* and transforms pass
+  let _ = assert_ok_resolve(
+    "type F2 = func int int -> int\ntype FFilter = func bool relation -> relation\ntype FText = func text -> text\nlet f2 = g <F2> -> 1\nlet ff = g <FFilter> -> 1\nlet ft = g <FText> -> 1\nfrom t | select { a = f2 std.as, b = f2 std.math.round, c = f2 std.coalesce, d = ff std.filter, e = ft std.text.lower }",
+  )
+}
+
+///|
+fn test_utf8_byte_len(s : String) -> Int32 {
+  let mut total : Int32 = 0
+  for ch in s {
+    let code = ch.to_int()
+    if code <= 0x7F {
+      total += 1
+    } else if code <= 0x7FF {
+      total += 2
+    } else if code <= 0xFFFF {
+      total += 3
+    } else {
+      total += 4
+    }
+  }
+  total
+}
+
+///|
+fn extract_expanded_type_text(msg : String) -> String {
+  let marker = "(expands to `"
+  let end_marker = "`), but found type"
+  let start = match msg.find(marker) {
+    Some(i) => i + marker.length()
+    None => return ""
+  }
+  let end = match msg.find(end_marker) {
+    Some(j) => j
+    None => return ""
+  }
+  if end < start {
+    return ""
+  }
+  let sb = StringBuilder()
+  let mut idx = 0
+  for ch in msg {
+    if idx >= start && idx < end {
+      sb.write_char(ch)
+    }
+    idx += 1
+  }
+  sb.to_string()
+}
+
+///|
+test "M2A review R3: B6 fail-closed tuple compatibility (1021/1022/1024 + step limit) and N2 UTF-8 256-byte cap" {
+  // B6: 1021, 1022, and 1024 element tuple comparisons NEVER fail-open
+  let mk_tuple_ty = fn(n : Int32, last_ty : String) -> String {
+    let sb = StringBuilder()
+    sb.write_char('{')
+    for i in 0..<n {
+      if i > 0 {
+        sb.write_string(", ")
+      }
+      if i + 1 == n {
+        sb.write_string(last_ty)
+      } else {
+        sb.write_string("int")
+      }
+    }
+    sb.write_char('}')
+    sb.to_string()
+  }
+  for n in [1021, 1022, 1024] {
+    let t_int = mk_tuple_ty(n, "int")
+    let t_txt = mk_tuple_ty(n, "text")
+    let ok_src = "type A = \{t_int}\ntype B = \{t_int}\ntype F = func A -> int\nlet f = g <F> -> 1\nlet h = x <B> -> 1\nfrom t | select { z = f h }"
+    let _ = assert_ok_resolve(ok_src)
+    let bad_src = "type A = \{t_int}\ntype B = \{t_txt}\ntype F = func A -> int\nlet f = g <F> -> 1\nlet h = x <B> -> 1\nfrom t | select { z = f h }"
+    let _ = assert_err_resolve(bad_src, InvalidArgument)
+  }
+
+  // B6: Exhausting max_expansion_steps during structural compatibility MUST fail-closed with ExpansionStepsExceeded
+  let t400_int = mk_tuple_ty(400, "int")
+  let t400_txt = mk_tuple_ty(400, "text")
+  let tight_limits : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 900,
+  }
+  // Control: Pass 2 definition resolution fits well under 900 steps without calling `f h`
+  let ctrl_src = "type A = \{t400_int}\ntype B = \{t400_txt}\ntype F = func A -> int\nlet f = g <F> -> 1\nlet h = x <B> -> 1\nfrom t | select { z = 1 }"
+  guard @semantic.resolve_with_limits(ctrl_src, tight_limits) is Ok(_) else {
+    fail(
+      "expected control without structural compatibility check to fit within 900 steps",
+    )
+  }
+  let over_src = "type A = \{t400_int}\ntype B = \{t400_txt}\ntype F = func A -> int\nlet f = g <F> -> 1\nlet h = x <B> -> 1\nfrom t | select { z = f h }"
+  guard @semantic.resolve_with_limits(over_src, tight_limits) is Err(step_err) else {
+    fail("expected ExpansionStepsExceeded, must never fail-open")
+  }
+  assert_eq(step_err.code, ExpansionStepsExceeded)
+
+  // N2: CJK multi-byte field names (3 UTF-8 bytes per CJK char) strictly stay <= 256 UTF-8 bytes
+  let cjk_sb = StringBuilder()
+  cjk_sb.write_char('{')
+  for i in 0..<20 {
+    if i > 0 {
+      cjk_sb.write_string(", ")
+    }
+    cjk_sb.write_string("中文字段名_\{i} = int")
+  }
+  cjk_sb.write_char('}')
+  let cjk_err = assert_err_resolve(
+    "type CjkRow = \{cjk_sb.to_string()}\nlet f = x <CjkRow> -> 1\nfrom t | select { z = f 123 }",
+    InvalidArgument,
+  )
+  let cjk_expanded = extract_expanded_type_text(cjk_err.message)
+  assert_true(!cjk_expanded.is_empty())
+  assert_true(cjk_expanded.has_suffix("..."))
+  assert_true(test_utf8_byte_len(cjk_expanded) <= 256)
+
+  // N2: CJK field names crossing the 256 UTF-8 byte boundary (80..=86 CJK chars => 248..=266 UTF-8 bytes)
+  for cjk_len in 80..<=86 {
+    let name_sb = StringBuilder()
+    for _ in 0..<cjk_len {
+      name_sb.write_char('中')
+    }
+    let ty_str = "{\{name_sb.to_string()} = int}"
+    let b_err = assert_err_resolve(
+      "type CjkBound = \{ty_str}\nlet f = x <CjkBound> -> 1\nfrom t | select { z = f 123 }",
+      InvalidArgument,
+    )
+    let b_exp = extract_expanded_type_text(b_err.message)
+    assert_true(test_utf8_byte_len(b_exp) <= 256)
+  }
+
+  // N2: Exact 256-byte boundary and surrounding lengths (252..=260 bytes) never exceed 256 UTF-8 bytes
+  for field_len in 240..<=255 {
+    let name_sb = StringBuilder()
+    for _ in 0..<field_len {
+      name_sb.write_char('a')
+    }
+    let ty_str = "{\{name_sb.to_string()} = int}"
+    let b_err = assert_err_resolve(
+      "type Bound = \{ty_str}\nlet f = x <Bound> -> 1\nfrom t | select { z = f 123 }",
+      InvalidArgument,
+    )
+    let b_exp = extract_expanded_type_text(b_err.message)
+    let bytes = test_utf8_byte_len(b_exp)
+    assert_true(bytes <= 256)
+    if test_utf8_byte_len(ty_str) == 256 {
+      assert_eq(bytes, 256)
+      assert_false(b_exp.contains("..."))
+    } else if test_utf8_byte_len(ty_str) > 256 {
+      assert_true(b_exp.has_suffix("..."))
+    }
+  }
+}

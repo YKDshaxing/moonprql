@@ -403,6 +403,7 @@ test "B5 GROUP BY integer-literal CAST fallback and B4.2 expr_contains_aggregate
       unmat_sstring_source: NoUnmatSString,
       source_cols: Map([]),
       wildcard_cids: Map([(0, 0)]),
+      wildcard_has_extra_cols: Map([]),
       stage_computes: Map([
         (
           1,
@@ -714,6 +715,7 @@ test "Commit 5 whitebox: eval_partition_take_range, parse_window_frame_bound, an
     unmat_sstring_source: NoUnmatSString,
     source_cols: Map([]),
     wildcard_cids: Map([]),
+    wildcard_has_extra_cols: Map([]),
     stage_computes: Map([(11, dep_comp), (20, cyc_a), (21, cyc_b)]),
     window_computes: Map([(10, win_comp)]),
     wheres: [],
@@ -1348,6 +1350,7 @@ test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits
       unmat_sstring_source: NoUnmatSString,
       source_cols: Map([]),
       wildcard_cids: Map([]),
+      wildcard_has_extra_cols: Map([]),
       stage_computes: Map([
         (
           1,

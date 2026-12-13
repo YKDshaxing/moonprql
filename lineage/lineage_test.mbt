@@ -817,3 +817,46 @@ test "Case E and Case F lineage: demoted duplicate aliases and from_text inline 
   guard lin_empty.column_by_name("k") is Some(ck) else { fail("missing k") }
   assert_eq(source_names(ck.sources), ["<inline>.k:direct"])
 }
+
+///|
+test "M2A Case C lineage: open-wildcard partitioned take, post-window filter, and group overwrite" {
+  // 1. Open-wildcard partitioned take tracks wildcard output + partition/sort predicates
+  let lin_ptake = resolve_and_analyze(
+    "from sales | group dept (sort {-amount, id} | take 2) | sort id",
+  )
+  assert_false(lin_ptake.is_incomplete)
+  assert_eq(lin_ptake.columns.length(), 1)
+  assert_true(lin_ptake.columns[0].is_wildcard)
+  assert_eq(source_names(lin_ptake.columns[0].sources), ["sales.*:direct"])
+  assert_eq(source_names(lin_ptake.predicate_sources), [
+    "sales.dept:predicate", "sales.amount:predicate", "sales.id:predicate",
+  ])
+
+  // 2. Open-wildcard post-window filter tracks window column + filter predicate + wildcard
+  let lin_win = resolve_and_analyze(
+    "from sales | group dept (sort {-amount, id} | derive { r = row_number this }) | filter r <= 2",
+  )
+  assert_false(lin_win.is_incomplete)
+  assert_eq(lin_win.columns.length(), 2)
+  assert_true(lin_win.columns[0].is_wildcard)
+  guard lin_win.column_by_name("r") is Some(col_r) else { fail("missing r") }
+  assert_eq(tag_names(col_r.transforms), ["windowed"])
+  assert_eq(source_names(col_r.sources), [
+    "sales.*:relation_level", "sales.dept:window_context", "sales.amount:window_context",
+    "sales.id:window_context",
+  ])
+  assert_eq(source_names(lin_win.predicate_sources), [
+    "sales.*:predicate", "sales.dept:predicate", "sales.amount:predicate", "sales.id:predicate",
+  ])
+
+  // 3. g6 open-wildcard group overwrite tracks overwritten derived col + window col + predicate
+  let lin_g6 = resolve_and_analyze(
+    "from sales | group dept (sort amount | derive { dept = amount, r = row_number amount }) | filter r == 1 | sort id",
+  )
+  assert_false(lin_g6.is_incomplete)
+  guard lin_g6.column_by_name("r") is Some(g6_r) else { fail("missing r") }
+  assert_eq(tag_names(g6_r.transforms), ["windowed"])
+  assert_eq(source_names(lin_g6.predicate_sources), [
+    "sales.*:predicate", "sales.dept:predicate", "sales.amount:predicate", "sales.id:predicate",
+  ])
+}

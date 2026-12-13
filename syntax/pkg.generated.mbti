@@ -197,6 +197,8 @@ pub(all) enum StmtKind {
   PrqlHeader(Array[NamedArg])
   VarDef(String, Expr, VarKind)
   ModuleDef(String, Array[Stmt])
+  TypeDef(String, TypeExpr)
+  Import(String?, Array[String])
   Query(Expr)
 }
 
@@ -263,6 +265,8 @@ pub(all) enum TokenKind {
   False
   Null
   Let
+  Type
+  Import
   Newline
   Pipe
   LParen
@@ -300,6 +304,26 @@ pub(all) enum TokenKind {
   Eof
 }
 pub fn TokenKind::describe(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TypeExpr {
+  kind : TypeExprKind
+  span : Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TypeExprKind {
+  Named(Array[String])
+  Tuple(Array[TypeTupleField])
+  Array(TypeExpr?)
+  Func(Array[TypeExpr]?, TypeExpr?)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TypeTupleField {
+  Single(String?, TypeExpr)
+  Wildcard
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) enum UnaryOp {

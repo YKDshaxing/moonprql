@@ -85,6 +85,31 @@ fn strip_span_param(p : @syntax.FuncParam) -> @syntax.FuncParam {
 }
 
 ///|
+fn strip_span_type_expr(ty : @syntax.TypeExpr) -> @syntax.TypeExpr {
+  let zero = @syntax.Span::empty(0)
+  let kind : @syntax.TypeExprKind = match ty.kind {
+    Named(parts) => Named(parts)
+    Tuple(fields) =>
+      Tuple(
+        fields.map(fn(f) {
+          match f {
+            Single(n, t) =>
+              @syntax.TypeTupleField::Single(n, strip_span_type_expr(t))
+            Wildcard => Wildcard
+          }
+        }),
+      )
+    Array(elem) => Array(elem.map(strip_span_type_expr))
+    Func(params, ret) =>
+      Func(
+        params.map(fn(ps) { ps.map(strip_span_type_expr) }),
+        ret.map(strip_span_type_expr),
+      )
+  }
+  { kind, span: zero, }
+}
+
+///|
 fn strip_span_stmt(stmt : @syntax.Stmt) -> @syntax.Stmt {
   let zero = @syntax.Span::empty(0)
   let anns : Array[@syntax.Annotation] = stmt.annotations.map(fn(a) {
@@ -99,6 +124,8 @@ fn strip_span_stmt(stmt : @syntax.Stmt) -> @syntax.Stmt {
       )
     VarDef(n, v, k) => VarDef(n, strip_span_expr(v), k)
     ModuleDef(n, body) => ModuleDef(n, body.map(strip_span_stmt))
+    TypeDef(n, ty) => TypeDef(n, strip_span_type_expr(ty))
+    Import(a, p) => Import(a, p)
     Query(e) => Query(strip_span_expr(e))
   }
   { kind, annotations: anns, span: zero, }
@@ -808,4 +835,175 @@ test "formatter keeps raw strings, quoted symbols, and keyword-named idents re-p
   let mixed_fmt = @syntax.format_program(synthetic)
   assert_eq(mixed_fmt, "\"\\\"x'\"\n")
   assert_eq(@syntax.format(mixed_fmt), Ok(mixed_fmt))
+}
+
+///|
+test "M2A: parse, format roundtrip, JSON, and negatives for type, import, and structured type annotations" {
+  let src =
+    #|@{doc = "scalar alias"}
+    #|type MyInt = int
+    #|
+    #|type StdInt = std.int
+    #|
+    #|type ModT = a.b.T
+    #|
+    #|type EmptyRec = {}
+    #|
+    #|type AnyRec = {..}
+    #|
+    #|type Row = {a = int, b = text, ..}
+    #|
+    #|type PosRec = {int, text}
+    #|
+    #|type EmptyArr = []
+    #|
+    #|type Ints = [int]
+    #|
+    #|type Rel = [{a = int, ..}]
+    #|
+    #|type F0 = func
+    #|
+    #|type F1 = func -> int
+    #|
+    #|type F2 = func int text -> bool
+    #|
+    #|type F3 = func [int] -> [text]
+    #|
+    #|type F4 = func -> func int -> bool
+    #|
+    #|@{note = "import"}
+    #|import std.math.abs
+    #|
+    #|import a = std.math.abs
+    #|
+    #|import m.x
+    #|
+    #|import alias = a.b.v
+    #|
+    #|module inner {
+    #|  type Local = {k = int, v = text}
+    #|
+    #|  import std.select
+    #|
+    #|  let f = r <{a = int, b = text, ..}> xs <[int]> g <func int -> bool> -> <[{a = int}]> r
+    #|}
+    #|
+    #|from `type`
+    #|select {`type`, `import`, x = abs -1}
+  let prog = assert_ok_parse(src)
+  assert_eq(prog.stmts.length(), 21)
+  guard prog.stmts[0].kind is TypeDef("MyInt", { kind: Named(["int"]), .. }) else {
+    fail("expected TypeDef MyInt")
+  }
+  assert_eq(prog.stmts[0].annotations.length(), 1)
+  guard prog.stmts[5].kind
+    is TypeDef(
+      "Row",
+      {
+        kind: Tuple(
+          [
+            Single(Some("a"), { kind: Named(["int"]), .. }),
+            Single(Some("b"), { kind: Named(["text"]), .. }),
+            Wildcard,
+          ],
+        ),
+        ..
+      },
+    ) else {
+    fail("expected TypeDef Row")
+  }
+  guard prog.stmts[9].kind
+    is TypeDef(
+      "Rel",
+      {
+        kind: Array(
+          Some(
+            {
+              kind: Tuple(
+                [Single(Some("a"), { kind: Named(["int"]), .. }), Wildcard],
+              ),
+              ..
+            },
+          ),
+        ),
+        ..
+      },
+    ) else {
+    fail("expected TypeDef Rel")
+  }
+  guard prog.stmts[12].kind
+    is TypeDef(
+      "F2",
+      {
+        kind: Func(
+          Some([{ kind: Named(["int"]), .. }, { kind: Named(["text"]), .. }]),
+          Some({ kind: Named(["bool"]), .. }),
+        ),
+        ..
+      },
+    ) else {
+    fail("expected TypeDef F2")
+  }
+  guard prog.stmts[15].kind is Import(None, ["std", "math", "abs"]) else {
+    fail("expected Import std.math.abs")
+  }
+  assert_eq(prog.stmts[15].annotations.length(), 1)
+  guard prog.stmts[16].kind is Import(Some("a"), ["std", "math", "abs"]) else {
+    fail("expected Import a = std.math.abs")
+  }
+  let formatted = assert_fmt_idempotent_and_roundtrip(src)
+  assert_true(formatted.contains("type Row = {a = int, b = text, ..}"))
+  assert_true(formatted.contains("type F2 = func int text -> bool"))
+  assert_true(formatted.contains("import a = std.math.abs"))
+  assert_true(formatted.contains("from `type`"))
+  assert_true(formatted.contains("`import`"))
+
+  // Backtick-quoted `type` and `import` names in type/import declarations stay roundtrip-safe
+  let kw_src =
+    #|type `type` = int
+    #|import `import` = std.math.`abs`
+    #|from t | select {a = `import` -1}
+  let kw_fmt = assert_fmt_idempotent_and_roundtrip(kw_src)
+  assert_true(kw_fmt.contains("type `type` = int"))
+  assert_true(kw_fmt.contains("import `import` = std.math.abs"))
+
+  // Multiline tuple type formats cleanly and roundtrips
+  let ml_src = "type M = {\n  a = int,\n  b = text,\n  ..\n}\nfrom t"
+  let ml_fmt = assert_fmt_idempotent_and_roundtrip(ml_src)
+  assert_true(ml_fmt.contains("type M = {a = int, b = text, ..}"))
+
+  // JSON serialization includes type_def and import shapes
+  let json = prog.to_json()
+  assert_true(json.contains("\"kind\":\"type_def\""))
+  assert_true(json.contains("\"kind\":\"named\""))
+  assert_true(json.contains("\"kind\":\"tuple\""))
+  assert_true(json.contains("\"kind\":\"wildcard\""))
+  assert_true(json.contains("\"kind\":\"array\""))
+  assert_true(json.contains("\"kind\":\"func\""))
+  assert_true(json.contains("\"kind\":\"import\""))
+  assert_true(json.contains("\"alias\":\"a\""))
+
+  // Wildcard import parses cleanly into AST (explicitly rejected by semantic resolver)
+  let wc_imp = assert_ok_parse("import m.*\nfrom t")
+  guard wc_imp.stmts[0].kind is Import(None, ["m", "*"]) else {
+    fail("expected Import(None, [m, *])")
+  }
+  let _ = assert_fmt_idempotent_and_roundtrip("import m.*\nfrom t")
+
+  // Negative syntax cases: bare `type`/`import` keywords & invalid type/import syntax
+  let bad_sources : Array[String] = [
+    "from t | select {type}", "from t | select {import}", "let type = 1\nfrom t",
+    "let import = 1\nfrom t", "from t | select {t.type}", "from t | select {t.import}",
+    "type T int", "type T =", "type T =\n  int", "type T = int || float", "type T = int | float",
+    "type T = [int, text]", "type T = {a = int, .., b = text}", "type T = func ->",
+    "type T = func int", "type T = (int)", "type 123 = int", "import", "import m.",
+    "import m.{x, y}", "import m.*.x", "import *", "from t | select { a = (import m.x) }",
+    "let f = x <int || float> -> x\nfrom t", "let f = x <int | float> -> x\nfrom t",
+    "let f = x <> -> x\nfrom t",
+  ]
+  for bad in bad_sources {
+    guard @syntax.parse(bad) is Err(_) else {
+      fail("expected syntax error for:\n" + bad)
+    }
+  }
 }

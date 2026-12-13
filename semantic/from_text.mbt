@@ -11,49 +11,59 @@ priv enum FromTextFormat {
 /// Returns `Some((named_args, span))` only when `first_stage` is NOT already a
 /// `from`/`from_text` relation producer and `second_stage` is a 0-positional-arg
 /// `from_text` call not shadowed by a user binding.
-fn match_piped_from_text_stage(
+fn Resolver::match_piped_from_text_stage(
+  self : Resolver,
   first_stage : @syntax.Expr,
   second_stage : @syntax.Expr,
   ctx : EvalCtx,
-) -> (Array[@syntax.NamedArg], @syntax.Span)? {
+) -> Result[(Array[@syntax.NamedArg], @syntax.Span)?, SemanticError] {
   let first_u = strip_parens(first_stage)
   match first_u.kind {
-    FuncCall(callee, _, _) if is_relation_producer_call(callee, ctx) =>
-      return None
+    FuncCall(callee, _, _) =>
+      match self.is_relation_producer_call(callee, ctx) {
+        Ok(true) => return Ok(None)
+        Ok(false) => ()
+        Err(e) => return Err(e)
+      }
     _ => ()
   }
   let u = strip_parens(second_stage)
   match u.kind {
     Ident(parts) =>
-      match ctx.env.lookup(parts) {
-        Some(_) => None
-        None =>
+      match self.resolve_env_lookup(ctx.env, parts, u.span) {
+        Ok(Some(StdTransform("from_text"))) => Ok(Some(([], u.span)))
+        Ok(Some(_)) => Ok(None)
+        Ok(None) =>
           if lookup_transform_name(parts) == Some("from_text") {
-            Some(([], u.span))
+            Ok(Some(([], u.span)))
           } else {
-            None
+            Ok(None)
           }
+        Err(e) => Err(e)
       }
     FuncCall(callee, args, named_args) => {
       if !args.is_empty() {
-        return None
+        return Ok(None)
       }
       let callee_u = strip_parens(callee)
       match callee_u.kind {
         Ident(parts) =>
-          match ctx.env.lookup(parts) {
-            Some(_) => None
-            None =>
+          match self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+            Ok(Some(StdTransform("from_text"))) =>
+              Ok(Some((named_args, u.span)))
+            Ok(Some(_)) => Ok(None)
+            Ok(None) =>
               if lookup_transform_name(parts) == Some("from_text") {
-                Some((named_args, u.span))
+                Ok(Some((named_args, u.span)))
               } else {
-                None
+                Ok(None)
               }
+            Err(e) => Err(e)
           }
-        _ => None
+        _ => Ok(None)
       }
     }
-    _ => None
+    _ => Ok(None)
   }
 }
 
@@ -73,8 +83,8 @@ fn Resolver::resolve_const_string_arg(
   match u.kind {
     Literal(String(s)) | Literal(RawString(s)) => Ok(s)
     Ident(parts) =>
-      match u_ctx.env.lookup(parts) {
-        Some(Var(bid, vname, vexpr, Let, venv, _)) => {
+      match self.resolve_env_lookup(u_ctx.env, parts, u.span) {
+        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
           if u_ctx.active_vars.contains(bid) {
             return Err(
               SemanticError::new(
@@ -97,6 +107,7 @@ fn Resolver::resolve_const_string_arg(
           }
           self.resolve_const_string_arg(vexpr, var_ctx)
         }
+        Err(e) => Err(e)
         _ =>
           Err(
             SemanticError::new(

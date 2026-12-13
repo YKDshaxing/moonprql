@@ -42,12 +42,40 @@ pub(all) struct Stmt {
 }
 
 ///|
+/// Structured type expression in a PRQL 0.13 `type` declaration.
+#derive(Eq, Debug)
+pub(all) struct TypeExpr {
+  kind : TypeExprKind
+  span : Span
+}
+
+///|
+/// Variants of PRQL 0.13 type expressions.
+#derive(Eq, Debug)
+pub(all) enum TypeExprKind {
+  Named(Array[String])
+  Tuple(Array[TypeTupleField])
+  Array(TypeExpr?)
+  Func(Array[TypeExpr]?, TypeExpr?)
+}
+
+///|
+/// Field inside a tuple/record type expression (`{a = int, b = text, ..}`).
+#derive(Eq, Debug)
+pub(all) enum TypeTupleField {
+  Single(String?, TypeExpr)
+  Wildcard
+}
+
+///|
 /// Variants of PRQL statements.
 #derive(Eq, Debug)
 pub(all) enum StmtKind {
   PrqlHeader(Array[NamedArg])
   VarDef(String, Expr, VarKind)
   ModuleDef(String, Array[Stmt])
+  TypeDef(String, TypeExpr)
+  Import(String?, Array[String])
   Query(Expr)
 }
 

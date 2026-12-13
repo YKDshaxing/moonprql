@@ -1284,6 +1284,8 @@ fn Lexer::lex_all(self : Lexer) -> Result[LexResult, SyntaxError] {
         "false" => TokenKind::False
         "null" => TokenKind::Null
         "let" => TokenKind::Let
+        "type" => TokenKind::Type
+        "import" => TokenKind::Import
         _ => TokenKind::Ident(word)
       }
       match

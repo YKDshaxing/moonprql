@@ -111,6 +111,8 @@ fn is_reserved_ident_word(s : String) -> Bool {
     | "false"
     | "null"
     | "let"
+    | "type"
+    | "import"
     | "into"
     | "prql"
     | "module"
@@ -362,6 +364,60 @@ fn format_literal(lit : Literal) -> String {
     Time(s) => "@" + s
     Timestamp(s) => "@" + s
     ValueAndUnit(v, u) => v + u
+  }
+}
+
+///|
+fn format_type_expr(ty : TypeExpr) -> String {
+  match ty.kind {
+    Named(parts) => format_ident_path(parts)
+    Tuple(fields) => {
+      if fields.is_empty() {
+        return "{}"
+      }
+      let sb = StringBuilder()
+      sb.write_char('{')
+      for i in 0..<fields.length() {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        match fields[i] {
+          Single(Some(name), fty) => {
+            sb.write_string(format_ident_part(name))
+            sb.write_string(" = ")
+            sb.write_string(format_type_expr(fty))
+          }
+          Single(None, fty) => sb.write_string(format_type_expr(fty))
+          Wildcard => sb.write_string("..")
+        }
+      }
+      sb.write_char('}')
+      sb.to_string()
+    }
+    Array(None) => "[]"
+    Array(Some(elem)) => "[" + format_type_expr(elem) + "]"
+    Func(None, None) => "func"
+    Func(Some(params), Some(ret)) => {
+      let sb = StringBuilder()
+      sb.write_string("func")
+      for p in params {
+        sb.write_char(' ')
+        sb.write_string(format_type_expr(p))
+      }
+      sb.write_string(" -> ")
+      sb.write_string(format_type_expr(ret))
+      sb.to_string()
+    }
+    Func(Some(params), None) => {
+      let sb = StringBuilder()
+      sb.write_string("func")
+      for p in params {
+        sb.write_char(' ')
+        sb.write_string(format_type_expr(p))
+      }
+      sb.to_string()
+    }
+    Func(None, Some(ret)) => "func -> " + format_type_expr(ret)
   }
 }
 
@@ -889,6 +945,29 @@ fn Formatter::emit_stmt(
       self.emit_stmt_list(body, indent + 1)
       write_indent(self.out, indent)
       self.out.write_char('}')
+      self.emit_inline_comment(stmt.span.end, next_stmt_start)
+      self.out.write_char('\n')
+    }
+    TypeDef(name, ty) => {
+      write_indent(self.out, indent)
+      self.out.write_string("type ")
+      self.out.write_string(format_ident_part(name))
+      self.out.write_string(" = ")
+      self.out.write_string(format_type_expr(ty))
+      self.emit_inline_comment(stmt.span.end, next_stmt_start)
+      self.out.write_char('\n')
+    }
+    Import(alias_opt, path) => {
+      write_indent(self.out, indent)
+      self.out.write_string("import ")
+      match alias_opt {
+        Some(a) => {
+          self.out.write_string(format_ident_part(a))
+          self.out.write_string(" = ")
+        }
+        None => ()
+      }
+      self.out.write_string(format_ident_path(path))
       self.emit_inline_comment(stmt.span.end, next_stmt_start)
       self.out.write_char('\n')
     }

@@ -633,6 +633,41 @@ def main() -> int:
                     guardrail_passed += 1
                     passed_guardrail_ids.add(cid)
 
+                elif kind == "moonprql_sqlite_assert":
+                    prql = case["prql"]
+                    setup_sql = case.get("setup_sql", schema_sql)
+                    rc_m, sql_m, err_m = compile_moonprql(moonprql_bin, prql, "sql.sqlite")
+                    if rc_m != 0:
+                        failures.append(f"[{cid}] moonprql compile failed (rc={rc_m}): {err_m.strip()}")
+                        continue
+                    try:
+                        cols_m, rows_m = execute_sqlite_bounded(setup_sql, sql_m, f"{cid}:moonprql")
+                    except Exception as exc:
+                        failures.append(f"[{cid}] moonprql SQLite exec failed: {exc}\nSQL:\n{sql_m}")
+                        continue
+                    if "expected_columns" in case and cols_m != case["expected_columns"]:
+                        failures.append(
+                            f"[{cid}] SQLite columns mismatch: got {cols_m!r}, expected {case['expected_columns']!r}\nSQL:\n{sql_m}"
+                        )
+                        continue
+                    expected_rows = [tuple(r) for r in case["expected_rows"]]
+                    ordered = bool(case.get("ordered", True))
+                    if ordered:
+                        row_ok = len(rows_m) == len(expected_rows) and all(
+                            rows_equal(rm, re) for rm, re in zip(rows_m, expected_rows)
+                        )
+                    else:
+                        row_ok = len(rows_m) == len(expected_rows) and (
+                            match_unordered_rows(rows_m, expected_rows) is None
+                        )
+                    if not row_ok:
+                        failures.append(
+                            f"[{cid}] SQLite rows mismatch:\n  got={rows_m!r}\n  expected={expected_rows!r}\nSQL:\n{sql_m}"
+                        )
+                        continue
+                    guardrail_passed += 1
+                    passed_guardrail_ids.add(cid)
+
                 else:
                     failures.append(f"[{cid}] unknown negative_and_guardrails kind: {kind!r}")
             else:

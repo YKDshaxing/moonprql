@@ -546,6 +546,46 @@
       "id": "core_109_func_param_func_range_std_and_inline_array",
       "ordered": true,
       "prql": "let apply = g <func> x -> g x\nlet dbl = n <std.int> -> n * 2\nlet in_r = r <std.range> -> (id | in r)\nlet accept_arr = xs <std.array> -> 1\nfrom employees\nfilter (in_r 1..3)\nsort { id }\nselect { id, d = apply dbl id, ok = accept_arr [{ a = 1 }] }\n"
+    },
+    {
+      "id": "core_110_type_scalar_and_chained_alias",
+      "ordered": true,
+      "prql": "type MyInt = int\ntype NumAlias = MyInt\nlet add_one = x <NumAlias> -> x + 1\nfrom employees\nsort { id }\nselect { id, next_sal = add_one salary }\n"
+    },
+    {
+      "id": "core_111_type_module_qualified_and_cast_as",
+      "ordered": true,
+      "prql": "type MyInt = int\nmodule m {\n  type BigId = int\n  let bump = x <m.BigId> -> x + 10\n}\ntype Alias = m.BigId\nlet bump2 = x <Alias> -> m.bump x\nfrom departments\nsort { id }\nselect { id, bumped = bump2 id, casted = (budget | as int) }\n"
+    },
+    {
+      "id": "core_112_type_tuple_array_relation_func",
+      "ordered": true,
+      "prql": "type Row = {a = int, b = text, ..}\ntype Ints = [int]\ntype Rel = [{id = int}]\ntype Fn = func int -> int\nlet top_two = r <Rel> -> (r | sort { id } | take 2)\nlet use_row = r <Row> -> 1\nlet use_arr = xs <Ints> -> 2\nlet apply_fn = g <Fn> x -> g x\nlet dbl = n -> n * 2\nfrom employees\ntop_two\nselect { id, r = use_row {a = 1, b = \"ok\"}, a = use_arr [1, 2], d = apply_fn dbl id }\n"
+    },
+    {
+      "id": "core_113_import_module_var_func_rel_type",
+      "ordered": true,
+      "prql": "module lib {\n  let offset = 100\n  let bump = x -> x + 5\n  let top_depts = (from departments | filter id <= 30 | select { id, name })\n  type DeptId = int\n}\nimport lib.offset\nimport b = lib.bump\nimport lib.top_depts\nimport lib.DeptId\nlet fmt_id = x <DeptId> -> b x + offset\nfrom top_depts\nsort { id }\nselect { id, code = fmt_id id, name }\n"
+    },
+    {
+      "id": "core_114_import_forward_and_reexport",
+      "ordered": true,
+      "prql": "import b.base_val\nimport scale = b.scale_it\nmodule a {\n  let base_val = 7\n  let scale_it = x -> x * 3\n}\nmodule b {\n  import a.base_val\n  import a.scale_it\n}\nfrom departments\nsort { id }\nselect { id, v = scale id + base_val }\n"
+    },
+    {
+      "id": "core_115_import_std_builtins_and_transforms",
+      "ordered": true,
+      "prql": "import std.math.abs\nimport my_round = std.math.round\nimport f = std.from\nimport s = std.select\nimport flt = std.filter\nimport cast = std.as\nimport my_in = std.in\nimport I = std.int\nlet id_ok = x <I> -> x\nf events\nflt amount != null && (id | my_in 1..6)\nsort { id }\ns { id = id_ok id, a = abs amount, r = (amount | my_round 0), ai = (amount | cast int) }\n"
+    },
+    {
+      "id": "core_116_import_std_from_text",
+      "ordered": true,
+      "prql": "import ft = std.from_text\nft \"k,v\n1,10\n2,20\n\"\nsort { k }\n"
+    },
+    {
+      "id": "core_117_import_module_relation_alias",
+      "ordered": true,
+      "prql": "module report {\n  let top_depts = (from departments | filter id <= 20 | select { id, name })\n}\nimport r = report.top_depts\nfrom r\nsort { id }\n"
     }
   ]
 }

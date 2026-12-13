@@ -945,9 +945,9 @@ test "Explicit rejection of unsupported transforms and features (never silently 
     "from employees | select { id, depth = 0 } | loop (join side:full e=employees (this.id == e.manager_id) | select { id = e.id, depth = depth + 1 })",
     UnsupportedFeature,
   )
-  // Partitioned take with an open wildcard `*`.
+  // Partitioned take across multi-table double wildcards (`e.*, d.*`) remains rejected.
   let _ = compile_prql_err(
-    "from e | group dept_id (sort -salary | take 2)",
+    "from e=employees | join d=departments (e.dept_id == d.id) | group d.name (sort {-e.salary, e.id} | take 1)",
     UnsupportedFeature,
   )
   // std.stddev is supported on Generic, explicitly rejected on SQLite (both aggregate and window)
@@ -1856,13 +1856,13 @@ test "Commit 4 JOIN: left/right CTE splits, 3-way chains, inlined join lets (B2)
     #|WITH table_0 AS (
     #|  SELECT
     #|    *,
-    #|    UPPER(name) AS _expr_0
+    #|    UPPER(name) AS _mp_expr_0
     #|  FROM
     #|    departments
     #|)
     #|SELECT
     #|  e.name,
-    #|  d._expr_0 AS name
+    #|  d._mp_expr_0 AS name
     #|FROM
     #|  employees AS e
     #|  INNER JOIN table_0 AS d ON e.dept_id = d.id
@@ -3573,12 +3573,25 @@ test "Commit 5: window Anchor CTE splitting (B1 filter, Rec 1 scalar inline, Rec
   assert_true(rec2_dep_closed.has_prefix("WITH table_0 AS ("))
   assert_true(rec2_dep_closed.contains("diff * 2 AS diff2"))
 
-  // Open `*` referencing named window splits CTE to avoid duplicate window evaluation
-  // and rejects unknown-schema open `*` materialization with UnsupportedFeature.
-  let _ = compile_prql_err(
+  // Open `*` referencing named window splits CTE once to avoid duplicate window evaluation
+  let rec2_open = compile_prql_ok(
     "from e | window sort:id (derive { r = row_number this }) | derive { r2 = r + r }",
-    UnsupportedFeature,
   )
+  let rec2_open_expected =
+    #|WITH table_0 AS (
+    #|  SELECT
+    #|    *,
+    #|    ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0
+    #|  FROM
+    #|    e
+    #|)
+    #|SELECT
+    #|  *,
+    #|  _mp_expr_0 AS r,
+    #|  _mp_expr_0 + _mp_expr_0 AS r2
+    #|FROM
+    #|  table_0
+  assert_eq(rec2_open, rec2_open_expected)
 
   // 5. Nested windows (named -> window, anonymous `sum (lag 1 salary)`, and window sort/partition depending on window)
   let nested1 = compile_prql_ok(
@@ -3727,11 +3740,10 @@ test "Commit 5: B3 open-wildcard window CTE boundaries (sound unknown-schema rej
     ok_open_single, "SELECT\n  *,\n  ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS r\nFROM\n  employees",
   )
 
-  // 2. ANY CTE split with live window computations while `*` remains open on an unknown-schema
-  //    table (`ExternRef`/`SString`) is explicitly rejected (`UnsupportedFeature`) to prevent
-  //    unreferenced base-column collisions (e.g. SQLite `employees(id, r)` -> `r, r:1`),
-  //    silent column reordering, duplicate evaluation, or dropped-column leakage.
-  let open_cte_rejected : Array[String] = [
+  // 2a. Case C: single-wildcard open-`*` window CTE splits now compile cleanly across Generic/SQLite
+  //     (preserving column order, downgrading base-column collisions and non-final columns to `_expr_k`,
+  //      and deduplicating outer `SELECT *`).
+  let open_cte_supported : Array[String] = [
     "from employees | window partition:dept sort:{-salary, id} (derive { r = row_number this }) | filter r <= 2",
     "from employees | window sort:id (derive { r = row_number this }) | filter r <= 1",
     "from employees | window sort:id (derive { r = row_number this }) | filter id <= 1",
@@ -3754,6 +3766,18 @@ test "Commit 5: B3 open-wildcard window CTE boundaries (sound unknown-schema rej
     "let ranked = (from employees | window sort:id (derive { r = row_number this }) | filter r <= 5)\nfrom ranked | select !{r}",
     "let ranked = (from employees | window sort:id (derive { r = row_number this }))\nfrom ranked | filter r <= 2",
     "let ranked = (from employees | window sort:id (derive { r = row_number this }))\nfrom ranked | filter id <= 2",
+  ]
+  for opts in dialects {
+    for src in open_cte_supported {
+      let sql = compile_prql_ok(src, options=opts)
+      assert_true(sql.contains("WITH table_0 AS ("))
+    }
+  }
+  // 2b. Double-wildcard cross-CTE, multi-table unmaterialized other-table column refs,
+  //     and right-side open-wildcard `join` TableDecls remain explicitly rejected.
+  let open_cte_rejected : Array[String] = [
+    "from e=employees | join d=depts (e.dept_id == d.id) | window partition:e.dept_id sort:e.id (derive { r = sum d.budget }) | filter r > 0",
+    "from e=employees | join d=depts (e.dept_id == d.id) | window partition:e.dept_id sort:e.id (derive { r = sum d.budget }) | filter d.budget > 0 | select { e.*, r }",
     "let ranked = (from employees | window sort:id (derive { r = row_number this }))\nfrom d=departments | join r=ranked (d.id == r.id) | select { d.name, r.r }",
     "let d_extra = (from departments | derive { tag = \"x\" })\nfrom e=employees | join r=d_extra (e.dept_id == r.id) | select !{r.tag}",
   ]
@@ -3923,11 +3947,17 @@ test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" 
   assert_eq(copy_closed, copy_closed_expected)
 
   // Blocking #3: chained reuse of anonymous window wrapper (`x = (lag 0 s"tick()") + 1`, `copy = x`)
-  let _ = compile_prql_err(
+  // now splits cleanly on open `*` while evaluating `OVER (...)` strictly ONCE!
+  let chained_open = compile_prql_ok(
     "from employees | window sort:id (derive { x = (lag 0 s\"tick()\") + 1 }) | derive { copy = x }",
-    UnsupportedFeature,
     options=sq_opts,
   )
+  assert_true(chained_open.has_prefix("WITH table_0 AS ("))
+  assert_true(
+    chained_open.contains("LAG(tick(), 0) OVER (ORDER BY id) + 1 AS _mp_expr_0"),
+  )
+  assert_true(chained_open.contains("_mp_expr_0 AS x"))
+  assert_true(chained_open.contains("_mp_expr_0 AS copy"))
   let chained_closed = compile_prql_ok(
     "from employees | window sort:id (derive { x = (lag 0 s\"tick()\") + 1 }) | derive { copy = x } | select { id, x, copy }",
     options=sq_opts,
@@ -4438,17 +4468,39 @@ test "Commit 5: partitioned take (B5 + Rec 3: ranges, open-*, consecutive, JOIN,
   )
   assert_true(unsorted.contains("ROW_NUMBER() OVER (PARTITION BY dept)"))
   assert_true(unsorted.contains("WHERE\n  _expr_0 <= 2"))
-  // An open wildcard is still unsupported on this dialect.
-  let _ = compile_prql_err(
+  // Single-table open wildcard partitioned `take` compiles cleanly via CTE (Case C);
+  // `take 1..` stays a zero-CTE NoOp, while multi-table double wildcards stay rejected.
+  let open_ptake2 = compile_prql_ok(
     "from e | group dept (sort -salary | take 2)",
-    UnsupportedFeature,
   )
-  let _ = compile_prql_err(
+  assert_eq(
+    open_ptake2,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT
+      #|    *,
+      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS _mp_expr_0
+      #|  FROM
+      #|    e
+      #|)
+      #|SELECT
+      #|  *
+      #|FROM
+      #|  table_0
+      #|WHERE
+      #|  _mp_expr_0 <= 2
+    ),
+  )
+  let open_ptake0 = compile_prql_ok(
     "from e | group dept (sort -salary | take 0)",
-    UnsupportedFeature,
   )
-  let _ = compile_prql_err(
+  assert_true(open_ptake0.contains("WHERE\n  _mp_expr_0 <= 0"))
+  let open_ptake_noop = compile_prql_ok(
     "from e | group dept (sort -salary | take 1..)",
+  )
+  assert_eq(open_ptake_noop, "SELECT\n  *\nFROM\n  e")
+  let _ = compile_prql_err(
+    "from e=employees | join d=depts (e.dept_id == d.id) | group d.name (sort {-e.salary, e.id} | take 1)",
     UnsupportedFeature,
   )
 
@@ -6967,8 +7019,8 @@ test "Commit 7: Open-wildcard loop, B1/B2 let-inlining and set-op composition, a
     #|  select { id = e.id, depth = depth + 1 }
     #|)
   let b3_shadow_sql = compile_prql_ok(b3_shadow, options=s_opts)
-  assert_true(b3_shadow_sql.contains("id + 0 AS _expr_0"))
-  assert_true(b3_shadow_sql.contains("e._expr_0"))
+  assert_true(b3_shadow_sql.contains("id + 0 AS _mp_expr_0"))
+  assert_true(b3_shadow_sql.contains("e._mp_expr_0"))
 
   //   2) trailing untaken `sort` on right-hand joined helper inside `loop` -> UnsupportedFeature
   let _ = compile_prql_err(
@@ -9674,4 +9726,290 @@ test "Case J: sql.sqlite temporal normalization and dialect isolation" {
   assert_true(
     ch.contains("parseDateTimeBestEffort('2026-12-08T09:00:00Z') AS ts"),
   )
+}
+
+///|
+test "M2A Case C: open-wildcard partitioned take, window CTE, g6/g7 overwrites, QUALIFY order-only, and 7-dialect matrix" {
+  // 1. Open-`*` partitioned `take 1` & `take 2` across all 7 dialects
+  let pt1 = "from sales | group dept (sort {-amount, id} | take 1) | sort id"
+  let pt2 = "from sales | group dept (sort {-amount, id} | take 2) | sort id"
+  let win_flt = "from sales | group dept (sort {-amount, id} | derive { r = row_number this }) | filter r <= 2 | sort id"
+
+  for d in [@sql.Dialect::Generic, Sqlite, Mysql, Clickhouse] {
+    let opts = @sql.CompileOptions::for_dialect(d)
+    let s1 = compile_prql_ok(pt1, options=opts)
+    assert_true(s1.contains("WITH table_0 AS ("))
+    assert_true(
+      s1.contains(
+        "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC, id) AS _mp_expr_0",
+      ),
+    )
+    assert_true(s1.contains("WHERE\n  _mp_expr_0 <= 1"))
+    let wf = compile_prql_ok(win_flt, options=opts)
+    assert_true(wf.contains("WITH table_0 AS ("))
+    assert_true(wf.contains("WHERE\n  _mp_expr_0 <= 2"))
+    assert_true(wf.contains("_mp_expr_0 AS r"))
+  }
+
+  // Postgres: `take 1` preserves `DISTINCT ON`; `take 2` uses CTE; post-window filter uses CTE
+  let pg_opts = @sql.CompileOptions::for_dialect(Postgres)
+  let pg_pt1 = compile_prql_ok(pt1, options=pg_opts)
+  assert_true(pg_pt1.contains("DISTINCT ON (dept)"))
+  let pg_pt2 = compile_prql_ok(pt2, options=pg_opts)
+  assert_true(pg_pt2.contains("WITH table_0 AS ("))
+  assert_true(pg_pt2.contains("WHERE\n  _mp_expr_0 <= 2"))
+  let pg_wf = compile_prql_ok(win_flt, options=pg_opts)
+  assert_true(pg_wf.contains("WITH table_0 AS ("))
+  assert_true(pg_wf.contains("WHERE\n  _mp_expr_0 <= 2"))
+  assert_true(pg_wf.contains("_mp_expr_0 AS r"))
+
+  // DuckDB & BigQuery: partitioned `take` and post-window filter preserve `QUALIFY`
+  for d in [@sql.Dialect::Duckdb, Bigquery] {
+    let opts = @sql.CompileOptions::for_dialect(d)
+    let q1 = compile_prql_ok(pt1, options=opts)
+    assert_true(q1.contains("QUALIFY"))
+    assert_false(q1.contains("WITH "))
+    let qwf = compile_prql_ok(win_flt, options=opts)
+    assert_true(qwf.contains("QUALIFY"))
+    assert_false(qwf.contains("WITH "))
+    // Window ONLY in ORDER BY with open `*` and QUALIFY splits CTE cleanly (L8478-8487 fix)
+    let q_ord = compile_prql_ok(
+      "from sales | window sort:id (derive { r = row_number this }) | filter amount > 100 | sort r | select !{r}",
+      options=opts,
+    )
+    assert_true(q_ord.contains("WITH table_0 AS ("))
+    assert_true(q_ord.contains("ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0"))
+    assert_true(q_ord.contains("QUALIFY\n    amount > 100"))
+    assert_true(q_ord.contains("ORDER BY\n  _mp_expr_0"))
+  }
+
+  // 2. g6 and g7 open-`*` + `group` overwrite cases (all CTE computes isolated as `_mp_expr_k`; logical aliases restored in outer SELECT)
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let g6_sql = compile_prql_ok(
+    "from sales | group dept (sort amount | derive { dept = amount, r = row_number amount }) | filter r == 1 | sort id",
+    options=sq_opts,
+  )
+  assert_eq(
+    g6_sql,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT
+      #|    *,
+      #|    amount AS _mp_expr_0,
+      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount) AS _mp_expr_1
+      #|  FROM
+      #|    sales
+      #|)
+      #|SELECT
+      #|  *,
+      #|  _mp_expr_0 AS dept,
+      #|  _mp_expr_1 AS r
+      #|FROM
+      #|  table_0
+      #|WHERE
+      #|  _mp_expr_1 = 1
+      #|ORDER BY
+      #|  id
+    ),
+  )
+
+  let g7_sql = compile_prql_ok(
+    "from sales | group dept (derive { dept = id } | sort {-amount, id} | take 1) | sort id",
+    options=sq_opts,
+  )
+  assert_eq(
+    g7_sql,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT
+      #|    *,
+      #|    id AS _mp_expr_0,
+      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC, id) AS _mp_expr_1
+      #|  FROM
+      #|    sales
+      #|)
+      #|SELECT
+      #|  *,
+      #|  _mp_expr_0 AS dept
+      #|FROM
+      #|  table_0
+      #|WHERE
+      #|  _mp_expr_1 <= 1
+      #|ORDER BY
+      #|  id
+    ),
+  )
+
+  // 3. Base-column collision, excluded window, rederived window, and reordered select { r, sales.* }
+  let shadow_sql = compile_prql_ok(
+    "from sales | window sort:id (derive { amount = sum amount }) | filter amount > 100 | sort id",
+    options=sq_opts,
+  )
+  assert_true(shadow_sql.contains("AS _mp_expr_0"))
+  assert_true(
+    shadow_sql.contains(
+      "SELECT\n  *,\n  _mp_expr_0 AS amount\nFROM\n  table_0\nWHERE\n  _mp_expr_0 > 100",
+    ),
+  )
+
+  let excl_sql = compile_prql_ok(
+    "from sales | window sort:id (derive { r = row_number this }) | filter r <= 2 | select !{r} | sort id",
+    options=sq_opts,
+  )
+  assert_true(
+    excl_sql.contains("ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0"),
+  )
+  assert_true(
+    excl_sql.contains("SELECT\n  *\nFROM\n  table_0\nWHERE\n  _mp_expr_0 <= 2"),
+  )
+
+  let rederive_sql = compile_prql_ok(
+    "from sales | window sort:id (derive { r = row_number this }) | filter r <= 2 | derive { r = r * 10 } | sort id",
+    options=sq_opts,
+  )
+  assert_true(
+    rederive_sql.contains("ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0"),
+  )
+  assert_true(rederive_sql.contains("_mp_expr_0 * 10 AS r"))
+  assert_true(rederive_sql.contains("WHERE\n  _mp_expr_0 <= 2"))
+
+  let reorder_sql = compile_prql_ok(
+    "from sales | window sort:id (derive { r = row_number this }) | filter r <= 2 | select { r, sales.* } | sort id",
+    options=sq_opts,
+  )
+  assert_true(
+    reorder_sql.contains(
+      "SELECT\n    ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0,\n    *\n  FROM\n    sales",
+    ),
+  )
+  assert_true(
+    reorder_sql.contains(
+      "SELECT\n  _mp_expr_0 AS r,\n  *\nFROM\n  table_0\nWHERE\n  _mp_expr_0 <= 2",
+    ),
+  )
+
+  // 4. Multi-table join narrowed to single wildcard `e.*` succeeds; unmaterialized `d.id` rejected
+  let narrow_join_ptake = compile_prql_ok(
+    "from e=employees | join d=departments (e.dept_id == d.id) | group d.name (sort {-e.salary, e.id} | take 1) | select { e.* }",
+    options=sq_opts,
+  )
+  assert_true(narrow_join_ptake.contains("SELECT\n    e.*,\n    ROW_NUMBER()"))
+  let _ = compile_prql_err(
+    "from e=employees | join d=departments (e.dept_id == d.id) | group d.name (sort {-e.salary, e.id} | take 1) | filter d.id == 20 | select { e.* }",
+    UnsupportedFeature,
+    options=sq_opts,
+  )
+}
+
+///|
+test "M2A review fixes: B1 open-wildcard set-op extra columns and B2 unreferenced base-column shadowing" {
+  let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let pg_opts = @sql.CompileOptions::for_dialect(Postgres)
+  let gen_opts = @sql.CompileOptions::for_dialect(Generic)
+
+  // B1: Open-wildcard CTE with extra hidden physical columns cannot enter set operations (left or right, append/remove/intersect)
+  let b1_sqlite_cases : Array[String] = [
+    "from t | group dept (sort id | take 1) | append t", "from t | sort id | derive { r = row_number this } | filter r <= 2 | select !{r} | append t",
+    "from t | append (from t | group dept (sort id | take 1))", "from t | append (from t | sort id | derive { r = row_number this } | filter r <= 2 | select !{r})",
+    "let top1 = (from t | group dept (sort id | take 1))\nfrom top1 | append t",
+    "let top1 = (from t | group dept (sort id | take 1))\nfrom t | append top1",
+    "let ranked = (from t | sort id | derive { r = row_number this } | filter r <= 2)\nfrom ranked | select !{r} | append t",
+  ]
+  for src in b1_sqlite_cases {
+    let _ = compile_prql_err(src, UnsupportedFeature, options=sq_opts)
+  }
+  // B1 on Generic & Postgres for append, remove, intersect (both left and right)
+  let b1_compound_cases : Array[String] = [
+    "from t | group dept (sort id | take 2) | append t", "from t | append (from t | group dept (sort id | take 2))",
+    "from t | group dept (sort id | take 2) | remove t", "from t | remove (from t | group dept (sort id | take 2))",
+    "from t | group dept (sort id | take 2) | intersect t", "from t | intersect (from t | group dept (sort id | take 2))",
+    "from t | sort id | derive { r = row_number this } | filter r <= 2 | select !{r} | remove t",
+    "from t | intersect (from t | sort id | derive { r = row_number this } | filter r <= 2 | select !{r})",
+  ]
+  for src in b1_compound_cases {
+    let _ = compile_prql_err(src, UnsupportedFeature, options=gen_opts)
+    let _ = compile_prql_err(src, UnsupportedFeature, options=pg_opts)
+  }
+  // Closed schema after partitioned take or window filter STILL compiles cleanly into set operations
+  let closed_append = compile_prql_ok(
+    "from t | group dept (sort id | take 1) | select { id, dept } | append (from t | select { id, dept })",
+    options=sq_opts,
+  )
+  assert_true(closed_append.contains("UNION ALL"))
+  // Postgres DISTINCT ON `take 1` emits no extra hidden columns, so open append stays valid
+  let pg_distinct_append = compile_prql_ok(
+    "from t | group dept (sort id | take 1) | append t",
+    options=pg_opts,
+  )
+  assert_true(pg_distinct_append.contains("DISTINCT ON (dept)"))
+  assert_true(pg_distinct_append.contains("UNION ALL"))
+
+  // B2 Repro 1: unreferenced base-table column `t.x` (and `_expr_0`) cannot shadow window `x = row_number this`
+  let b2_repro1 = compile_prql_ok(
+    "from t | sort id | derive { x = row_number this } | filter x <= 2 | derive { z = x + 1 }",
+    options=sq_opts,
+  )
+  assert_eq(
+    b2_repro1,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT
+      #|    *,
+      #|    ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0
+      #|  FROM
+      #|    t
+      #|)
+      #|SELECT
+      #|  *,
+      #|  _mp_expr_0 AS x,
+      #|  _mp_expr_0 + 1 AS z
+      #|FROM
+      #|  table_0
+      #|WHERE
+      #|  _mp_expr_0 <= 2
+      #|ORDER BY
+      #|  id
+    ),
+  )
+
+  // B2 Repro 2: unreferenced base-table column `t.x` (and `_expr_0`/`_expr_1`) cannot shadow scalar `x = id + 3` across partitioned take CTE
+  let b2_repro2 = compile_prql_ok(
+    "from t | derive { x = id + 3 } | group dept (sort id | take 1) | filter x > 5",
+    options=sq_opts,
+  )
+  assert_eq(
+    b2_repro2,
+    (
+      #|WITH table_0 AS (
+      #|  SELECT
+      #|    *,
+      #|    id + 3 AS _mp_expr_0,
+      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id) AS _mp_expr_1
+      #|  FROM
+      #|    t
+      #|)
+      #|SELECT
+      #|  *,
+      #|  _mp_expr_0 AS x
+      #|FROM
+      #|  table_0
+      #|WHERE
+      #|  _mp_expr_1 <= 1
+      #|  AND _mp_expr_0 > 5
+    ),
+  )
+
+  // B2-R1: open-`*` CTEs use private `_mp_expr_*` namespace while closed CTEs still use `_expr_*`
+  let closed_ptake = compile_prql_ok(
+    "from t | group dept (sort id | take 1) | select { id, dept }",
+    options=sq_opts,
+  )
+  assert_true(closed_ptake.contains("AS _expr_0"))
+  assert_false(closed_ptake.contains("_mp_expr_"))
+  let open_ptake = compile_prql_ok(
+    "from t | group dept (sort id | take 1)",
+    options=sq_opts,
+  )
+  assert_true(open_ptake.contains("AS _mp_expr_0"))
+  assert_false(open_ptake.contains("AS _expr_0"))
 }

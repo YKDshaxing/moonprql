@@ -125,7 +125,7 @@ fn token_ident_name(kind : TokenKind) -> String? {
 fn is_statement_keyword_start(parser : Parser, offset : Int32) -> Bool {
   let tok = parser.peek(offset)
   match tok.kind {
-    Let | AnnotateStart => true
+    Let | Type | Import | AnnotateStart => true
     Ident("prql") =>
       match (parser.peek(offset + 1).kind, parser.peek(offset + 2).kind) {
         (Ident(_), Colon) | (QuotedIdent(_), Colon) => true
@@ -341,7 +341,15 @@ fn Parser::parse_stmt(
       span: start_span.merge(rhs.span),
     })
   }
-  // 3. `module name { ... }`
+  // 3. `type name = <TypeExpr>`
+  if self.current().kind == Type {
+    return self.parse_type_def(anns, start_span, in_module)
+  }
+  // 4. `import [alias =] path.to.item`
+  if self.current().kind == Import {
+    return self.parse_import_stmt(anns, start_span, in_module)
+  }
+  // 5. `module name { ... }`
   if self.current().kind == Ident("module") {
     match (self.peek(1).kind, self.peek(2).kind) {
       (Ident(mod_name), LBrace) | (QuotedIdent(mod_name), LBrace) => {
@@ -371,8 +379,353 @@ fn Parser::parse_stmt(
       _ => ()
     }
   }
-  // 4. Query pipeline (or `... | into name` variable definition)
+  // 6. Query pipeline (or `... | into name` variable definition)
   self.parse_query_stmt(anns, start_span, in_module)
+}
+
+///|
+fn Parser::make_type_expr(
+  self : Parser,
+  kind : TypeExprKind,
+  span : Span,
+) -> Result[TypeExpr, SyntaxError] {
+  self.node_count += 1
+  if self.node_count > self.limits.max_ast_nodes {
+    return Err(
+      SyntaxError::new(
+        TooManyAstNodes,
+        "AST node count exceeds limit of \{self.limits.max_ast_nodes}",
+        span,
+      ),
+    )
+  }
+  Ok({ kind, span, })
+}
+
+///|
+fn can_start_type_atom(kind : TokenKind) -> Bool {
+  match kind {
+    Ident(_) | QuotedIdent(_) | LBrace | LBracket => true
+    _ => false
+  }
+}
+
+///|
+fn Parser::parse_type_expr(self : Parser) -> Result[TypeExpr, SyntaxError] {
+  self.parse_type_expr_inner(true)
+}
+
+///|
+fn Parser::parse_type_expr_inner(
+  self : Parser,
+  allow_func_sig : Bool,
+) -> Result[TypeExpr, SyntaxError] {
+  match self.enter_depth(self.current().span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let res = self.parse_type_expr_body(allow_func_sig)
+  self.leave_depth()
+  res
+}
+
+///|
+fn Parser::parse_type_expr_body(
+  self : Parser,
+  allow_func_sig : Bool,
+) -> Result[TypeExpr, SyntaxError] {
+  let tok = self.current()
+  match tok.kind {
+    LBrace => {
+      let open_tok = self.advance()
+      let fields : Array[TypeTupleField] = []
+      let mut saw_wildcard = false
+      self.skip_newlines()
+      while self.current().kind != RBrace && self.current().kind != Eof {
+        if saw_wildcard {
+          return Err(
+            SyntaxError::new(
+              InvalidStatement,
+              "tuple type wildcard `..` must be the last field",
+              self.current().span,
+            ),
+          )
+        }
+        if self.current().kind == Range {
+          let _ = self.advance()
+          fields.push(Wildcard)
+          saw_wildcard = true
+        } else {
+          match token_ident_name(self.current().kind) {
+            Some(field_name) if self.peek(1).kind == Assign => {
+              let _ = self.advance()
+              let _ = self.advance() // '='
+              let field_ty = match self.parse_type_expr() {
+                Ok(t) => t
+                Err(e) => return Err(e)
+              }
+              fields.push(Single(Some(field_name), field_ty))
+            }
+            _ => {
+              let field_ty = match self.parse_type_expr() {
+                Ok(t) => t
+                Err(e) => return Err(e)
+              }
+              fields.push(Single(None, field_ty))
+            }
+          }
+        }
+        if self.current().kind == Comma {
+          let _ = self.advance()
+          self.skip_newlines()
+        } else if self.current().kind == Newline {
+          self.skip_newlines()
+        } else {
+          break
+        }
+      }
+      let close_tok = match self.expect(RBrace) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.make_type_expr(Tuple(fields), open_tok.span.merge(close_tok.span))
+    }
+    LBracket => {
+      let open_tok = self.advance()
+      self.skip_newlines()
+      if self.current().kind == RBracket {
+        let close_tok = self.advance()
+        return self.make_type_expr(
+          Array(None),
+          open_tok.span.merge(close_tok.span),
+        )
+      }
+      let elem_ty = match self.parse_type_expr() {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.skip_newlines()
+      let close_tok = match self.expect(RBracket) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.make_type_expr(
+        Array(Some(elem_ty)),
+        open_tok.span.merge(close_tok.span),
+      )
+    }
+    Ident("func") => {
+      let func_tok = self.advance()
+      if !allow_func_sig {
+        return self.make_type_expr(Func(None, None), func_tok.span)
+      }
+      if self.current().kind == Arrow {
+        let _ = self.advance()
+        let ret_ty = match self.parse_type_expr() {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        return self.make_type_expr(
+          Func(Some([]), Some(ret_ty)),
+          func_tok.span.merge(ret_ty.span),
+        )
+      }
+      if can_start_type_atom(self.current().kind) {
+        let params : Array[TypeExpr] = []
+        while can_start_type_atom(self.current().kind) {
+          let pty = match self.parse_type_expr_inner(false) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+          }
+          params.push(pty)
+        }
+        match self.expect(Arrow) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        let ret_ty = match self.parse_type_expr() {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        return self.make_type_expr(
+          Func(Some(params), Some(ret_ty)),
+          func_tok.span.merge(ret_ty.span),
+        )
+      }
+      self.make_type_expr(Func(None, None), func_tok.span)
+    }
+    Ident(s) | QuotedIdent(s) => {
+      let first_tok = self.advance()
+      let parts : Array[String] = [s]
+      let mut end_span = first_tok.span
+      while self.current().kind == Dot {
+        let dot_tok = self.advance()
+        let seg_tok = self.current()
+        match token_ident_name(seg_tok.kind) {
+          Some(seg) => {
+            let _ = self.advance()
+            parts.push(seg)
+            end_span = seg_tok.span
+          }
+          None =>
+            return Err(
+              SyntaxError::new(
+                ExpectedToken,
+                "expected type name segment after `.`, found \{seg_tok.kind.describe()}",
+                dot_tok.span.merge(seg_tok.span),
+              ),
+            )
+        }
+      }
+      self.make_type_expr(Named(parts), first_tok.span.merge(end_span))
+    }
+    _ =>
+      Err(
+        SyntaxError::new(
+          UnexpectedToken,
+          "expected type expression, found \{tok.kind.describe()}",
+          tok.span,
+        ),
+      )
+  }
+}
+
+///|
+fn Parser::parse_type_def(
+  self : Parser,
+  anns : Array[Annotation],
+  start_span : Span,
+  in_module : Bool,
+) -> Result[Stmt, SyntaxError] {
+  let _ = self.advance() // consume `type`
+  let name = match token_ident_name(self.current().kind) {
+    Some(n) => {
+      let _ = self.advance()
+      n
+    }
+    None => {
+      let tok = self.current()
+      return Err(
+        SyntaxError::new(
+          InvalidStatement,
+          "expected type name after `type`, found \{tok.kind.describe()}",
+          tok.span,
+        ),
+      )
+    }
+  }
+  match self.expect(Assign) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let rhs = match self.parse_type_expr() {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  if self.current().kind != Newline &&
+    self.current().kind != Eof &&
+    !(in_module && self.current().kind == RBrace) {
+    let tok = self.current()
+    return Err(
+      SyntaxError::new(
+        InvalidStatement,
+        "unexpected \{tok.kind.describe()} after type definition `\{name}`",
+        tok.span,
+      ),
+    )
+  }
+  Ok({
+    kind: TypeDef(name, rhs),
+    annotations: anns,
+    span: start_span.merge(rhs.span),
+  })
+}
+
+///|
+fn Parser::parse_import_stmt(
+  self : Parser,
+  anns : Array[Annotation],
+  start_span : Span,
+  in_module : Bool,
+) -> Result[Stmt, SyntaxError] {
+  let _ = self.advance() // consume `import`
+  let alias_opt : String? = match token_ident_name(self.current().kind) {
+    Some(a) if self.peek(1).kind == Assign => {
+      let _ = self.advance()
+      let _ = self.advance() // '='
+      Some(a)
+    }
+    _ => None
+  }
+  let first_tok = self.current()
+  let first_seg = match token_ident_name(first_tok.kind) {
+    Some(s) => {
+      let _ = self.advance()
+      s
+    }
+    None =>
+      return Err(
+        SyntaxError::new(
+          InvalidStatement,
+          "expected module or symbol path after `import`, found \{first_tok.kind.describe()}",
+          first_tok.span,
+        ),
+      )
+  }
+  let parts : Array[String] = [first_seg]
+  let mut end_span = first_tok.span
+  let mut saw_star = false
+  while self.current().kind == Dot {
+    let dot_tok = self.advance()
+    if saw_star {
+      return Err(
+        SyntaxError::new(
+          InvalidStatement,
+          "unexpected `.` after `*` in `import` path",
+          dot_tok.span,
+        ),
+      )
+    }
+    let seg_tok = self.current()
+    match seg_tok.kind {
+      Ident(s) | QuotedIdent(s) => {
+        let _ = self.advance()
+        parts.push(s)
+        end_span = seg_tok.span
+      }
+      Star => {
+        let _ = self.advance()
+        parts.push("*")
+        end_span = seg_tok.span
+        saw_star = true
+      }
+      _ =>
+        return Err(
+          SyntaxError::new(
+            ExpectedToken,
+            "expected identifier after `.` in `import` path, found \{seg_tok.kind.describe()}",
+            dot_tok.span.merge(seg_tok.span),
+          ),
+        )
+    }
+  }
+  if self.current().kind != Newline &&
+    self.current().kind != Eof &&
+    !(in_module && self.current().kind == RBrace) {
+    let tok = self.current()
+    return Err(
+      SyntaxError::new(
+        InvalidStatement,
+        "unexpected \{tok.kind.describe()} after `import` statement",
+        tok.span,
+      ),
+    )
+  }
+  Ok({
+    kind: Import(alias_opt, parts),
+    annotations: anns,
+    span: start_span.merge(end_span),
+  })
 }
 
 ///|
@@ -675,6 +1028,8 @@ fn Parser::scan_type_annotation(self : Parser, start : Int32) -> Int32? {
   }
   let mut i = start + 1
   let mut angle_depth = 1
+  let mut brace_depth = 0
+  let mut bracket_depth = 0
   while angle_depth > 0 {
     match self.peek(i).kind {
       Lt => {
@@ -685,12 +1040,43 @@ fn Parser::scan_type_annotation(self : Parser, start : Int32) -> Int32? {
         angle_depth -= 1
         i += 1
       }
-      Ident(_) | QuotedIdent(_) | Dot | Pipe | LParen | RParen | Comma | Star =>
+      LBrace => {
+        brace_depth += 1
         i += 1
+      }
+      RBrace => {
+        if brace_depth == 0 {
+          return None
+        }
+        brace_depth -= 1
+        i += 1
+      }
+      LBracket => {
+        bracket_depth += 1
+        i += 1
+      }
+      RBracket => {
+        if bracket_depth == 0 {
+          return None
+        }
+        bracket_depth -= 1
+        i += 1
+      }
+      Ident(_)
+      | QuotedIdent(_)
+      | Dot
+      | Comma
+      | Assign
+      | Range
+      | Arrow
+      | Pipe
+      | LParen
+      | RParen
+      | Star => i += 1
       _ => return None
     }
   }
-  if i == start + 2 {
+  if i == start + 2 || brace_depth != 0 || bracket_depth != 0 {
     None
   } else {
     Some(i)
@@ -787,50 +1173,37 @@ fn Parser::parse_type_annotation(self : Parser) -> Result[String, SyntaxError] {
     Ok(t) => t
     Err(e) => return Err(e)
   }
-  let sb = StringBuilder()
-  let mut angle_depth = 1
-  while angle_depth > 0 && self.current().kind != Eof {
-    let tok = self.advance()
-    match tok.kind {
-      Lt => {
-        angle_depth += 1
-        sb.write_char('<')
-      }
-      Gt => {
-        angle_depth -= 1
-        if angle_depth > 0 {
-          sb.write_char('>')
-        }
-      }
-      Ident(s) | QuotedIdent(s) => sb.write_string(s)
-      Dot => sb.write_char('.')
-      Pipe => sb.write_string(" | ")
-      Comma => sb.write_string(", ")
-      LParen => sb.write_char('(')
-      RParen => sb.write_char(')')
-      Star => sb.write_char('*')
-      _ =>
-        return Err(
-          SyntaxError::new(
-            InvalidFunctionParam,
-            "unexpected \{tok.kind.describe()} in type annotation",
-            tok.span,
-          ),
-        )
-    }
-  }
-  let ty = sb.to_string()
-  if ty.is_empty() {
-    Err(
+  if self.current().kind == Gt {
+    let end_tok = self.advance()
+    return Err(
       SyntaxError::new(
         InvalidFunctionParam,
         "empty type annotation `<>`",
-        start_tok.span.merge(self.current().span),
+        start_tok.span.merge(end_tok.span),
       ),
     )
-  } else {
-    Ok(ty)
   }
+  let ty_expr = match self.parse_type_expr() {
+    Ok(t) => t
+    Err(e) =>
+      match e.code {
+        ParseDepthExceeded | TooManyAstNodes => return Err(e)
+        _ =>
+          return Err(SyntaxError::new(InvalidFunctionParam, e.message, e.span))
+      }
+  }
+  if self.current().kind != Gt {
+    let tok = self.current()
+    return Err(
+      SyntaxError::new(
+        InvalidFunctionParam,
+        "expected `>` to close type annotation, found \{tok.kind.describe()}",
+        tok.span,
+      ),
+    )
+  }
+  let _ = self.advance() // consume '>'
+  Ok(format_type_expr(ty_expr))
 }
 
 ///|

@@ -154,6 +154,9 @@ priv struct MaterializedTable {
   /// Unmaterialized `SString` propagation state for SQLite branch-local materialization
   /// without mutating this shared CTE for ordinary consumers.
   unmat_sstring : UnmatSStringKind
+  /// True when an open-wildcard CTE (or its upstream CTE) projects extra hidden physical
+  /// columns alongside `*`, preventing unsafe open-wildcard set operations.
+  wildcard_has_extra_cols : Bool
 }
 
 ///|
@@ -201,6 +204,9 @@ priv struct StageState {
   source_cols : Map[Int32, SourceColInfo]
   /// `cid`s representing wildcards exposed by `FROM`/`JOIN` sources, mapped to their owning `TableRef.id`.
   wildcard_cids : Map[Int32, Int32]
+  /// Resolved owning `TableRef.id`s whose `*` comes from an open CTE projecting extra hidden
+  /// physical columns alongside `*` (e.g. `_expr_k` rank/window/derived columns).
+  wildcard_has_extra_cols : Map[Int32, Bool]
   /// Pre-aggregate scalar `Compute`s defined in (or deferred into) this stage.
   stage_computes : Map[Int32, @rq.Compute]
   /// Atomic window `Compute`s (`window: Some(_)`) defined in this stage.
@@ -249,6 +255,7 @@ fn StageState::new_from_cte(
   setop_wc_owners~ : Map[Int32, Int32] = Map([]),
   inlined_setop_trefs~ : Map[Int32, Array[Int32]] = Map([]),
   unmat_sstring_source~ : UnmatSStringKind = NoUnmatSString,
+  wildcard_has_extra_cols~ : Map[Int32, Bool] = Map([]),
 ) -> StageState {
   let used_aliases : Map[String, Bool] = Map([])
   used_aliases.set(ascii_to_lower(cte_name), true)
@@ -265,6 +272,7 @@ fn StageState::new_from_cte(
     unmat_sstring_source,
     source_cols,
     wildcard_cids,
+    wildcard_has_extra_cols,
     stage_computes,
     window_computes: Map([]),
     wheres: [],
@@ -821,6 +829,26 @@ fn Planner::alloc_internal_col_name(
 }
 
 ///|
+/// Allocate a fresh non-colliding MoonPRQL-private internal column alias `_mp_expr_N`
+/// for open-wildcard (`*`) CTE isolation, preventing collisions with `_expr_0`/`_expr_1`
+/// columns commonly present in upstream PRQL-generated base tables.
+fn Planner::alloc_open_cte_col_name(
+  self : Planner,
+  used_lower : Map[String, Bool],
+  reserved_lower : Map[String, Bool],
+) -> String {
+  while true {
+    let candidate = "_mp_expr_" + self.next_expr_idx.to_string()
+    self.next_expr_idx += 1
+    if !used_lower.contains(candidate) && !reserved_lower.contains(candidate) {
+      used_lower.set(candidate, true)
+      return candidate
+    }
+  }
+  "_mp_expr_0"
+}
+
+///|
 /// Allocate a fresh negative synthetic column id (`-1`, `-2`, ...) for internal CTE rank projections.
 fn Planner::alloc_synth_cid(self : Planner) -> Int32 {
   let cid = self.next_synth_cid
@@ -1113,7 +1141,7 @@ fn Planner::plan_relation(
     SString(parts) => self.build_sstring_body(parts, rel.span)
     Pipeline(transforms) =>
       match self.plan_pipeline(transforms, rel.span, is_cte, false) {
-        Ok((body, _, _, _)) => Ok(body)
+        Ok((body, _, _, _, _)) => Ok(body)
         Err(e) => Err(e)
       }
   }
@@ -2996,7 +3024,12 @@ fn Planner::materialize_table_decl(
         }),
         materialized: false,
       })
-      Ok({ cte_name, pos_cols, unmat_sstring: NoUnmatSString, })
+      Ok({
+        cte_name,
+        pos_cols,
+        unmat_sstring: NoUnmatSString,
+        wildcard_has_extra_cols: false,
+      })
     }
     Literal(col_names, rows) => {
       let (body, phys_names) = match
@@ -3046,6 +3079,7 @@ fn Planner::materialize_table_decl(
         } else {
           NoUnmatSString
         },
+        wildcard_has_extra_cols: false,
       })
     }
     SString(parts) => {
@@ -3067,7 +3101,12 @@ fn Planner::materialize_table_decl(
       // do not force full materialization; record `FlattenableUnmatSString` so consumers
       // with multi-ref, `JOIN`, or set operations materialize branch-locally.
       self.ctes.push({ name: cte_name, body, materialized: false, })
-      Ok({ cte_name, pos_cols: [None], unmat_sstring: FlattenableUnmatSString, })
+      Ok({
+        cte_name,
+        pos_cols: [None],
+        unmat_sstring: FlattenableUnmatSString,
+        wildcard_has_extra_cols: false,
+      })
     }
     Pipeline(inner_trs) =>
       match
@@ -3078,7 +3117,7 @@ fn Planner::materialize_table_decl(
           force_alias_extra_singles,
           allow_drop_trailing_sort~,
         ) {
-        Ok((body, pos_cols, needs_mat, unmat_ss)) => {
+        Ok((body, pos_cols, needs_mat, unmat_ss, wc_has_extra)) => {
           let cte_name = match self.alloc_cte_name(span) {
             Ok(n) => n
             Err(e) => {
@@ -3095,6 +3134,7 @@ fn Planner::materialize_table_decl(
             } else {
               unmat_ss
             },
+            wildcard_has_extra_cols: wc_has_extra,
           })
         }
         Err(e) => Err(e)
@@ -3184,7 +3224,10 @@ fn Planner::plan_pipeline(
   is_cte : Bool,
   force_alias_extra_singles : Bool,
   allow_drop_trailing_sort~ : Bool = false,
-) -> Result[(SqlBody, Array[CtePosCol?], Bool, UnmatSStringKind), SqlError] {
+) -> Result[
+  (SqlBody, Array[CtePosCol?], Bool, UnmatSStringKind, Bool),
+  SqlError,
+] {
   match self.validate_pipeline(raw_transforms, span) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -3368,14 +3411,15 @@ fn Planner::plan_pipeline(
             false,
             initial_decl.relation.span,
           ) {
-          Ok(body) => return Ok((body, [], false, NoUnmatSString))
+          Ok(body) => return Ok((body, [], false, NoUnmatSString, false))
           Err(e) => return Err(e)
         }
       SString(parts) if is_passthrough_sstring_pipeline(
           initial_tref, transforms,
         ) =>
         match self.build_sstring_body(parts, initial_decl.relation.span) {
-          Ok(body) => return Ok((body, [], false, FlattenableUnmatSString))
+          Ok(body) =>
+            return Ok((body, [], false, FlattenableUnmatSString, false))
           Err(e) => return Err(e)
         }
       _ => ()
@@ -3800,16 +3844,6 @@ fn Planner::plan_pipeline(
             ) &&
             !(part_range is NoOp) &&
             !(open_after && ptake_uses_sstring_sc)
-          if open_after && !can_pg_distinct_on && !can_qualify_ptake {
-            return Err(
-              SqlError::new(
-                UnsupportedFeature,
-                "partitioned `take` is not supported while wildcard `*` remains open",
-                span,
-                hint="close the schema with an explicit `select { ... }`",
-              ),
-            )
-          }
           match part_range {
             NoOp => {
               // Validate partition/sort expressions without allocating a precursor CTE
@@ -4170,7 +4204,9 @@ fn Planner::plan_pipeline(
             !cur.qualifies.is_empty() ||
             ptake_uses_sstring_sc {
             cur = match
-              self.split_stage_into_cte(cur, transforms, i, false, true, span) {
+              self.split_stage_into_cte(
+                cur, transforms, i, open_after, true, span,
+              ) {
               Ok(next) => next
               Err(e) => return Err(e)
             }
@@ -4208,6 +4244,296 @@ fn Planner::plan_pipeline(
             ) {
             Ok(s) => s
             Err(e) => return Err(e)
+          }
+          if open_after {
+            let live_wc_cids : Array[Int32] = []
+            for cid in after_live_cids {
+              if self.is_wildcard_cid(cid) {
+                live_wc_cids.push(cid)
+              }
+            }
+            if live_wc_cids.is_empty() {
+              for wc_cid, _ in cur.wildcard_cids {
+                live_wc_cids.push(wc_cid)
+              }
+            }
+            if live_wc_cids.length() >= 2 {
+              return Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "partitioned `take` cannot split a CTE projecting multiple table wildcards (`t1.*, t2.*`)",
+                  span,
+                  hint="close the schema with an explicit `select { ... }`",
+                ),
+              )
+            }
+            if live_wc_cids.is_empty() {
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "expected wildcard column in open-schema partitioned `take`",
+                  span,
+                ),
+              )
+            }
+            let wc_cid = live_wc_cids[0]
+            let wc_tref_id = match self.resolve_wildcard_tref_id(cur, wc_cid) {
+              Some(tid) => tid
+              None =>
+                return Err(
+                  SqlError::new(
+                    InvalidIr,
+                    "wildcard cid \{wc_cid} has no owning table reference",
+                    span,
+                  ),
+                )
+            }
+            let cte_proj_cids : Array[Int32] = []
+            let projected_computes : Map[Int32, Bool] = Map([])
+            let mut saw_wc = false
+            for cid in after_live_cids {
+              if cid == wc_cid {
+                if !saw_wc {
+                  saw_wc = true
+                  cte_proj_cids.push(wc_cid)
+                }
+              } else if cur.stage_computes.contains(cid) ||
+                cur.window_computes.contains(cid) {
+                if !projected_computes.contains(cid) {
+                  projected_computes.set(cid, true)
+                  cte_proj_cids.push(cid)
+                }
+              }
+            }
+            if !saw_wc {
+              cte_proj_cids.insert(0, wc_cid)
+            }
+            match
+              self.check_open_multi_table_split_safe(
+                cur, after_live_cids, wc_cid, wc_tref_id, projected_computes, span,
+              ) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let over_ctx = self.build_stage_expr_ctx(
+              cur,
+              over_cids,
+              None,
+              false,
+              !cur.joins.is_empty(),
+              false,
+              false,
+            )
+            let over_sql = match
+              render_over_clause(
+                take.partition,
+                take.sort,
+                None,
+                span,
+                over_ctx,
+              ) {
+              Ok(s) => s
+              Err(e) => return Err(e)
+            }
+            match self.budget.charge_bytes(12, span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let rn_sql = "ROW_NUMBER() " + over_sql
+            let rank_cid = self.alloc_synth_cid()
+            let cte_name = match self.alloc_cte_name(span) {
+              Ok(n) => n
+              Err(e) => return Err(e)
+            }
+            let q_cte = match self.quote_ident(cte_name, span) {
+              Ok(q) => q
+              Err(e) => return Err(e)
+            }
+            // Always isolate every projected compute in an open-`*` CTE with `_expr_k`
+            // (`force_alias_extra_singles = true`) so unreferenced same-name base-table
+            // columns can never silently shadow outer `WHERE`/`ORDER BY`/`derive` bindings.
+            let (raw_cte_select, pos_cols, rank_phys_opt) = match
+              self.render_stage_select(
+                cur,
+                cte_proj_cids,
+                cur.has_take,
+                true,
+                true,
+                false,
+                Some((rn_sql, rank_cid)),
+                span,
+              ) {
+              Ok(triple) => triple
+              Err(e) => return Err(e)
+            }
+            let cte_select = match (self.dialect, part_range) {
+              (Sqlite, AtMostParam(param_name)) => {
+                let param_sql = match
+                  validate_param_name(param_name, self.dialect, span) {
+                  Ok(p) => p
+                  Err(e) => return Err(e)
+                }
+                let guard_limit = "LIMIT CASE WHEN (SELECT 1 FROM (SELECT 1 LIMIT " +
+                  param_sql +
+                  ")) IS NOT NULL THEN -1 ELSE 0 END"
+                match
+                  self.budget.charge_bytes(utf8_byte_len(guard_limit), span) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+                { ..raw_cte_select, limit: Some(guard_limit), }
+              }
+              _ => raw_cte_select
+            }
+            let rank_phys = match rank_phys_opt {
+              Some(p) => p
+              None =>
+                return Err(
+                  SqlError::new(
+                    InvalidIr,
+                    "missing physical CTE column name for partitioned `take` rank",
+                    span,
+                  ),
+                )
+            }
+            self.ctes.push({
+              name: cte_name,
+              body: Select(cte_select),
+              materialized: false,
+            })
+            let next_source_cols : Map[Int32, SourceColInfo] = Map([])
+            for cid, info in cur.source_cols {
+              let keep = if cur.joins.is_empty() {
+                true
+              } else {
+                match info.owner_tref_id {
+                  Some(tid) =>
+                    resolve_inlined_tref_id(tid, cur.inlined_tref_map) ==
+                    wc_tref_id
+                  None => false
+                }
+              }
+              if keep {
+                next_source_cols.set(cid, { ..info, table_qualifier: q_cte, })
+              }
+            }
+            for idx in 0..<cte_proj_cids.length() {
+              let cid = cte_proj_cids[idx]
+              if cid == wc_cid {
+                continue
+              }
+              match pos_cols[idx] {
+                Some(pcol) => {
+                  let skip_wc = match self.query.column_meta(cid) {
+                    Some(meta) =>
+                      match meta.name {
+                        Some(n) if !n.is_empty() => n == pcol.phys_name
+                        _ => true
+                      }
+                    None => true
+                  }
+                  next_source_cols.set(cid, {
+                    phys_name: pcol.phys_name,
+                    table_qualifier: q_cte,
+                    skip_when_wildcard_selected: skip_wc,
+                    owner_tref_id: Some(wc_tref_id),
+                    lost_affinity: pcol.lost_affinity,
+                    affinity_prov: pcol.affinity_prov,
+                    collation_prov: pcol.collation_prov,
+                  })
+                }
+                None =>
+                  return Err(
+                    SqlError::new(
+                      InvalidIr,
+                      "missing physical CTE column name for live cid \{cid}",
+                      span,
+                    ),
+                  )
+              }
+            }
+            next_source_cols.set(rank_cid, {
+              phys_name: rank_phys,
+              table_qualifier: q_cte,
+              skip_when_wildcard_selected: false,
+              owner_tref_id: None,
+              lost_affinity: false,
+              affinity_prov: KnownNone,
+              collation_prov: NoCollation,
+            })
+            let next_active_tref_quals : Map[Int32, String] = Map([])
+            if cur.joins.is_empty() {
+              for id, _ in cur.active_tref_quals {
+                next_active_tref_quals.set(id, q_cte)
+              }
+            } else {
+              next_active_tref_quals.set(wc_tref_id, q_cte)
+            }
+            let next_inlined_map : Map[Int32, Int32] = Map([])
+            for k, v in cur.inlined_tref_map {
+              next_inlined_map.set(k, v)
+            }
+            let next_inlined_remapped : Map[Int32, Bool] = Map([])
+            for k, v in cur.inlined_remapped_cids {
+              next_inlined_remapped.set(k, v)
+            }
+            let next_wcs : Map[Int32, Int32] = Map([])
+            let next_setop_wcs : Map[Int32, Int32] = Map([])
+            if cur.joins.is_empty() {
+              for cid, tid in cur.wildcard_cids {
+                next_wcs.set(cid, tid)
+              }
+              for cid, tid in cur.setop_wc_owners {
+                next_setop_wcs.set(cid, tid)
+              }
+            } else {
+              next_wcs.set(wc_cid, wc_tref_id)
+              match cur.setop_wc_owners.get(wc_cid) {
+                Some(tid) => next_setop_wcs.set(wc_cid, tid)
+                None => ()
+              }
+            }
+            let next_wc_extra : Map[Int32, Bool] = Map([])
+            if cur.joins.is_empty() {
+              for tid, v in cur.wildcard_has_extra_cols {
+                next_wc_extra.set(tid, v)
+              }
+            } else if cur.wildcard_has_extra_cols.contains(wc_tref_id) {
+              next_wc_extra.set(wc_tref_id, true)
+            }
+            next_wc_extra.set(wc_tref_id, true)
+            let ptake_unmat_ss : UnmatSStringKind = if cur.unmat_sstring_source !=
+              NoUnmatSString ||
+              stage_projects_sstring(cur, ptake_combined_cids, span) {
+              CoroutineUnmatSString
+            } else {
+              NoUnmatSString
+            }
+            let next_stage = StageState::new_from_cte(
+              cte_name,
+              q_cte,
+              next_source_cols,
+              next_active_tref_quals,
+              next_inlined_map,
+              next_inlined_remapped,
+              next_wcs,
+              Map([]),
+              carried_sort,
+              setop_wc_owners=next_setop_wcs,
+              inlined_setop_trefs=cur.inlined_setop_trefs,
+              unmat_sstring_source=ptake_unmat_ss,
+              wildcard_has_extra_cols=next_wc_extra,
+            )
+            next_stage.wheres.push(
+              build_partition_take_pred(
+                rank_cid,
+                part_range,
+                self.dialect,
+                span,
+              ),
+            )
+            cur = next_stage
+            continue
           }
           let over_ctx = self.build_stage_expr_ctx(
             cur,
@@ -4472,7 +4798,7 @@ fn Planner::plan_pipeline(
             sspan,
           ) {
           Ok(Done(body, pos_cols, needs_mat, has_unmat_ss)) =>
-            return Ok((body, pos_cols, needs_mat, has_unmat_ss))
+            return Ok((body, pos_cols, needs_mat, has_unmat_ss, false))
           Ok(Continue(next)) => cur = next
           Err(e) => return Err(e)
         }
@@ -4713,7 +5039,7 @@ fn Planner::plan_pipeline(
     let outer_unmat_ss = classify_stage_cte_unmat_sstring(
       outer_stage, final_cids, false, span,
     )
-    return Ok((Select(outer_sel), outer_pos_cols, false, outer_unmat_ss))
+    return Ok((Select(outer_sel), outer_pos_cols, false, outer_unmat_ss, false))
   }
   let (sel, pos_cols, _) = match
     self.render_stage_select(
@@ -4737,7 +5063,20 @@ fn Planner::plan_pipeline(
   let unmat_ss = classify_stage_cte_unmat_sstring(
     cur, final_cids, needs_mat, span,
   )
-  Ok((Select(sel), pos_cols, needs_mat, unmat_ss))
+  let mut out_wc_has_extra = false
+  for cid in final_cids {
+    if self.is_wildcard_cid(cid) {
+      match self.resolve_wildcard_tref_id(cur, cid) {
+        Some(tid) if cur.wildcard_has_extra_cols.contains(tid) =>
+          out_wc_has_extra = true
+        _ => ()
+      }
+      if sel.items.length() > 1 {
+        out_wc_has_extra = true
+      }
+    }
+  }
+  Ok((Select(sel), pos_cols, needs_mat, unmat_ss, out_wc_has_extra))
 }
 
 ///|
@@ -4839,6 +5178,7 @@ fn Planner::init_stage_from_tref(
         unmat_sstring_source: NoUnmatSString,
         source_cols,
         wildcard_cids,
+        wildcard_has_extra_cols: Map([]),
         stage_computes: Map([]),
         window_computes: Map([]),
         wheres: [],
@@ -4950,6 +5290,10 @@ fn Planner::init_stage_from_tref(
           }
         }
       }
+      let wildcard_has_extra_cols : Map[Int32, Bool] = Map([])
+      if mat.wildcard_has_extra_cols {
+        wildcard_has_extra_cols.set(tref.id, true)
+      }
       Ok({
         from_sql: q_cte,
         joins: [],
@@ -4963,6 +5307,7 @@ fn Planner::init_stage_from_tref(
         unmat_sstring_source: mat.unmat_sstring,
         source_cols,
         wildcard_cids,
+        wildcard_has_extra_cols,
         stage_computes: Map([]),
         window_computes: Map([]),
         wheres: [],
@@ -5481,6 +5826,9 @@ fn Planner::apply_join_transform(
       }
       if has_wildcard {
         cur.active_tref_quals.set(right_tref.id, q_alias)
+        if mat.wildcard_has_extra_cols {
+          cur.wildcard_has_extra_cols.set(right_tref.id, true)
+        }
       }
       let pos_count = mat.pos_cols.length()
       for i in 0..<right_tref.columns.length() {
@@ -6826,11 +7174,66 @@ fn compute_closed_cte_window_split(
 }
 
 ///|
+/// Reject hand-crafted open-wildcard `Select` transforms that duplicate a wildcard
+/// or duplicate a live window-dependent `cid` alongside a wildcard.
+fn Planner::check_open_select_no_dup_window_or_wc(
+  self : Planner,
+  stage : StageState,
+  transforms : Array[@rq.Transform],
+  from_idx : Int32,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  for i in from_idx..<transforms.length() {
+    match transforms[i] {
+      Select(scids) => {
+        let mut wc_cnt : Int32 = 0
+        let seen_win : Map[Int32, Bool] = Map([])
+        for cid in scids {
+          if self.is_wildcard_cid(cid) {
+            wc_cnt += 1
+            if wc_cnt >= 2 {
+              return Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "cannot split a CTE projecting multiple table wildcards (`t1.*, t2.*`)",
+                  span,
+                  hint="close the schema with an explicit `select { ... }`",
+                ),
+              )
+            }
+          } else if depends_on_window(stage, cid) {
+            if seen_win.contains(cid) {
+              return Err(
+                SqlError::new(
+                  UnsupportedFeature,
+                  "cannot split an open-wildcard CTE with duplicate window column cid \{cid} in `Select`",
+                  span,
+                  hint="close the schema with an explicit `select { ... }`",
+                ),
+              )
+            }
+            seen_win.set(cid, true)
+          }
+        }
+        break
+      }
+      SetOp(_, _, _, _) => break
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+///|
 /// Finalize the current `StageState` as a CTE `table_k` before transform `split_idx`,
 /// and return the fresh outer `StageState` reading `FROM table_k`.
 /// - When `open_downstream` is `false` (CLOSED): projects ONLY `live_cids` (no `*`, zero shadowing!).
-/// - When `open_downstream` is `true` (OPEN `*`): projects ONLY the single live wildcard
-///   inside the CTE (`WHERE`/`ORDER BY` inline computes) and defers `stage_computes` to the outer stage!
+/// - When `open_downstream` is `true` (OPEN `*`):
+///   - Without live window computations: projects ONLY the single live wildcard
+///     inside the CTE and defers `stage_computes` to the outer stage!
+///   - With live window computations (Case C): projects the single live wildcard plus
+///     required live computes inside the CTE (downgrading base-column collisions and
+///     non-final columns to `_expr_k`) and skips duplicate outer projection under `SELECT *`.
 ///   Rejects `>= 2` live wildcards across the CTE boundary (B3b) and multi-table open splits needing
 ///   non-wildcard columns from other joined tables.
 /// - `carry_sort`: set `false` when splitting before `Aggregate` so pre-aggregate `sort` never leaks out.
@@ -6893,24 +7296,229 @@ fn Planner::split_stage_into_cte(
           ),
         )
     }
-    // Sound open-wildcard window guard: a live `TableWildcard` originates from an
-    // external/s-string table whose full runtime column set is unknown at compile time,
-    // so appending any materialized window column alongside `*` inside a CTE risks
-    // colliding with an unreferenced base column (e.g. SQLite `r` vs `r:1`) and causing
-    // outer `WHERE` / `SELECT *` to read the wrong column. Require an explicit closed schema.
+    let mut has_live_window = false
     if !stage.window_computes.is_empty() {
       for cid in live_cids {
         if !self.is_wildcard_cid(cid) && depends_on_window(stage, cid) {
-          return Err(
-            SqlError::new(
-              UnsupportedFeature,
-              "cannot split a CTE with window computations while wildcard `*` remains open on an unknown-schema table",
-              span,
-              hint="close the schema with an explicit `select { ... }`",
-            ),
-          )
+          has_live_window = true
+          break
         }
       }
+    }
+    if has_live_window {
+      match
+        self.check_open_select_no_dup_window_or_wc(
+          stage, transforms, split_idx, span,
+        ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      // Build open-CTE projection targets in `live_cids` order: the single wildcard
+      // plus all live window/stage computes (preserving column order, e.g. `g6`, `win_reorder`).
+      let open_targets : Array[Int32] = []
+      let target_seen : Map[Int32, Bool] = Map([])
+      let mut saw_wc = false
+      for cid in live_cids {
+        if cid == wc_cid {
+          if !saw_wc {
+            saw_wc = true
+            target_seen.set(wc_cid, true)
+            open_targets.push(wc_cid)
+          }
+        } else if stage.window_computes.contains(cid) ||
+          stage.stage_computes.contains(cid) {
+          if !target_seen.contains(cid) {
+            target_seen.set(cid, true)
+            open_targets.push(cid)
+          }
+        }
+      }
+      if !saw_wc {
+        open_targets.insert(0, wc_cid)
+      }
+      let (raw_proj_cids, deferred_win_computes) = compute_closed_cte_window_split(
+        stage,
+        self.dialect,
+        open_targets,
+      )
+      // Keep only `wc_cid` and materialized computes (never duplicate plain `TableColumn`s
+      // already covered by `*` when shared-window splitting unwinds compute dependencies).
+      let cte_proj_cids : Array[Int32] = []
+      let materialized_cids : Map[Int32, Bool] = Map([])
+      for cid in raw_proj_cids {
+        if cid == wc_cid {
+          cte_proj_cids.push(wc_cid)
+        } else if stage.window_computes.contains(cid) ||
+          stage.stage_computes.contains(cid) {
+          if !materialized_cids.contains(cid) {
+            materialized_cids.set(cid, true)
+            cte_proj_cids.push(cid)
+          }
+        }
+      }
+      match
+        self.check_open_multi_table_split_safe(
+          stage, live_cids, wc_cid, wc_tref_id, materialized_cids, span,
+        ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let cte_name = match self.alloc_cte_name(span) {
+        Ok(n) => n
+        Err(e) => return Err(e)
+      }
+      let q_cte = match self.quote_ident(cte_name, span) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      // Always isolate every projected compute in an open-`*` CTE with `_expr_k`
+      // (`force_alias_extra_singles = true`) so unreferenced same-name base-table
+      // columns can never silently shadow outer `WHERE`/`ORDER BY`/`derive` bindings.
+      let (cte_select, pos_cols, _) = match
+        self.render_stage_select(
+          stage,
+          cte_proj_cids,
+          stage.has_take,
+          true,
+          true,
+          false,
+          None,
+          span,
+        ) {
+        Ok(triple) => triple
+        Err(e) => return Err(e)
+      }
+      let was_mat = self.cte_needs_sqlite_materialized(
+        stage, cte_proj_cids, span,
+      )
+      self.ctes.push({
+        name: cte_name,
+        body: Select(cte_select),
+        materialized: was_mat,
+      })
+      let next_source_cols : Map[Int32, SourceColInfo] = Map([])
+      for cid, info in stage.source_cols {
+        let keep = if stage.joins.is_empty() {
+          true
+        } else {
+          match info.owner_tref_id {
+            Some(tid) =>
+              resolve_inlined_tref_id(tid, stage.inlined_tref_map) == wc_tref_id
+            None => false
+          }
+        }
+        if keep {
+          next_source_cols.set(cid, { ..info, table_qualifier: q_cte, })
+        }
+      }
+      for idx in 0..<cte_proj_cids.length() {
+        let cid = cte_proj_cids[idx]
+        if cid == wc_cid {
+          continue
+        }
+        match pos_cols[idx] {
+          Some(pcol) => {
+            let skip_wc = match self.query.column_meta(cid) {
+              Some(meta) =>
+                match meta.name {
+                  Some(n) if !n.is_empty() => n == pcol.phys_name
+                  _ => true
+                }
+              None => true
+            }
+            next_source_cols.set(cid, {
+              phys_name: pcol.phys_name,
+              table_qualifier: q_cte,
+              skip_when_wildcard_selected: skip_wc,
+              owner_tref_id: Some(wc_tref_id),
+              lost_affinity: pcol.lost_affinity,
+              affinity_prov: pcol.affinity_prov,
+              collation_prov: pcol.collation_prov,
+            })
+          }
+          None =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "missing physical CTE column name for live cid \{cid}",
+                span,
+              ),
+            )
+        }
+      }
+      let next_active_tref_quals : Map[Int32, String] = Map([])
+      if stage.joins.is_empty() {
+        for id, _ in stage.active_tref_quals {
+          next_active_tref_quals.set(id, q_cte)
+        }
+      } else {
+        next_active_tref_quals.set(wc_tref_id, q_cte)
+      }
+      let next_inlined_map : Map[Int32, Int32] = Map([])
+      for k, v in stage.inlined_tref_map {
+        next_inlined_map.set(k, v)
+      }
+      let next_inlined_remapped : Map[Int32, Bool] = Map([])
+      for k, v in stage.inlined_remapped_cids {
+        next_inlined_remapped.set(k, v)
+      }
+      let next_wcs : Map[Int32, Int32] = Map([])
+      let next_setop_wcs : Map[Int32, Int32] = Map([])
+      if stage.joins.is_empty() {
+        for cid, tid in stage.wildcard_cids {
+          next_wcs.set(cid, tid)
+        }
+        for cid, tid in stage.setop_wc_owners {
+          next_setop_wcs.set(cid, tid)
+        }
+      } else {
+        next_wcs.set(wc_cid, wc_tref_id)
+        match stage.setop_wc_owners.get(wc_cid) {
+          Some(tid) => next_setop_wcs.set(wc_cid, tid)
+          None => ()
+        }
+      }
+      let next_computes : Map[Int32, @rq.Compute] = Map([])
+      for cid, comp in deferred_win_computes {
+        next_computes.set(cid, comp)
+      }
+      for cid, comp in stage.stage_computes {
+        if !materialized_cids.contains(cid) &&
+          !next_computes.contains(cid) &&
+          !depends_on_window(stage, cid) {
+          next_computes.set(cid, comp)
+        }
+      }
+      let next_wc_extra : Map[Int32, Bool] = Map([])
+      if stage.joins.is_empty() {
+        for tid, v in stage.wildcard_has_extra_cols {
+          next_wc_extra.set(tid, v)
+        }
+      } else if stage.wildcard_has_extra_cols.contains(wc_tref_id) {
+        next_wc_extra.set(wc_tref_id, true)
+      }
+      if cte_proj_cids.length() > 1 {
+        next_wc_extra.set(wc_tref_id, true)
+      }
+      return Ok(
+        StageState::new_from_cte(
+          cte_name,
+          q_cte,
+          next_source_cols,
+          next_active_tref_quals,
+          next_inlined_map,
+          next_inlined_remapped,
+          next_wcs,
+          next_computes,
+          carried_sort,
+          setop_wc_owners=next_setop_wcs,
+          inlined_setop_trefs=stage.inlined_setop_trefs,
+          unmat_sstring_source=classify_stage_cte_unmat_sstring(
+            stage, cte_proj_cids, was_mat, span,
+          ),
+          wildcard_has_extra_cols=next_wc_extra,
+        ),
+      )
     }
     // On multi-table stages, transitively verify no non-materialized live column or deferred
     // compute chain depends on a joined table other than `wc_tref_id`.
@@ -7007,6 +7615,14 @@ fn Planner::split_stage_into_cte(
         next_computes.set(cid, comp)
       }
     }
+    let next_wc_extra : Map[Int32, Bool] = Map([])
+    if stage.joins.is_empty() {
+      for tid, v in stage.wildcard_has_extra_cols {
+        next_wc_extra.set(tid, v)
+      }
+    } else if stage.wildcard_has_extra_cols.contains(wc_tref_id) {
+      next_wc_extra.set(wc_tref_id, true)
+    }
     return Ok(
       StageState::new_from_cte(
         cte_name,
@@ -7026,6 +7642,7 @@ fn Planner::split_stage_into_cte(
           was_mat,
           span,
         ),
+        wildcard_has_extra_cols=next_wc_extra,
       ),
     )
   }
@@ -8055,10 +8672,52 @@ fn Planner::render_stage_select(
   let items : Array[SqlSelectItem] = []
   let pos_cols : Array[CtePosCol?] = []
   let used_cte_names : Map[String, Bool] = Map([])
+  // Collect known base/inherited column names belonging to selected wildcard tref(s)
+  // so open-`*` CTEs downgrade colliding derived/window aliases (e.g. `dept = amount`,
+  // `amount = sum amount`) to `_expr_k` instead of creating duplicate columns in the CTE.
+  let wc_base_col_names : Map[String, Bool] = Map([])
+  if is_cte && select_has_wildcard {
+    for _, info in stage.source_cols {
+      match info.owner_tref_id {
+        Some(tid) if selected_wc_trefs.contains(
+            resolve_inlined_tref_id(tid, stage.inlined_tref_map),
+          ) => wc_base_col_names.set(ascii_to_lower(info.phys_name), true)
+        _ => ()
+      }
+    }
+    for meta in self.query.columns {
+      match meta.origin {
+        TableColumn(_, tref_id, col_name) if !col_name.is_empty() &&
+          selected_wc_trefs.contains(
+            resolve_inlined_tref_id(tref_id, stage.inlined_tref_map),
+          ) => wc_base_col_names.set(ascii_to_lower(col_name), true)
+        SetOp(_, _, _) if !stage.setop_wc_owners.is_empty() =>
+          match meta.name {
+            Some(col_name) if !col_name.is_empty() =>
+              for wc_cid, synth_tid in stage.setop_wc_owners {
+                if selected_wc_trefs.contains(synth_tid) &&
+                  self.cid_matches_setop_wildcard(stage, meta.id, wc_cid) {
+                  wc_base_col_names.set(ascii_to_lower(col_name), true)
+                  break
+                }
+              }
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+  }
   // Pre-collect all real column names referenced in `query.columns` (case-insensitive)
-  // so synthesized internal aliases (`_expr_N`) never collide with existing base-table
-  // columns or explicit output aliases in either CTE or final SELECT stages.
+  // so synthesized internal aliases (`_expr_N` / `_mp_expr_N`) never collide with existing
+  // base-table columns or explicit output aliases in either CTE or final SELECT stages.
   let reserved_internal_names = self.collect_reserved_internal_names()
+  let alloc_cte_internal = fn() -> String {
+    if is_cte && select_has_wildcard {
+      self.alloc_open_cte_col_name(used_cte_names, reserved_internal_names)
+    } else {
+      self.alloc_internal_col_name(used_cte_names, reserved_internal_names)
+    }
+  }
   // Track `SELECT` output aliases for `ORDER BY`/`GROUP BY`/`HAVING` alias-capture detection.
   let select_alias_map : Map[String, Array[Int32]] = Map([])
   let cid_to_output_alias : Map[Int32, String] = Map([])
@@ -8145,24 +8804,17 @@ fn Planner::render_stage_select(
         }
         let target_name : String? = if is_cte {
           if force_alias_extra_singles && select_has_wildcard {
-            Some(
-              self.alloc_internal_col_name(
-                used_cte_names, reserved_internal_names,
-              ),
-            )
+            Some(alloc_cte_internal())
           } else {
             match comp.name {
               Some(n) if !n.is_empty() &&
-                !used_cte_names.contains(ascii_to_lower(n)) => {
+                !used_cte_names.contains(ascii_to_lower(n)) &&
+                !(select_has_wildcard &&
+                wc_base_col_names.contains(ascii_to_lower(n))) => {
                 used_cte_names.set(ascii_to_lower(n), true)
                 Some(n)
               }
-              _ =>
-                Some(
-                  self.alloc_internal_col_name(
-                    used_cte_names, reserved_internal_names,
-                  ),
-                )
+              _ => Some(alloc_cte_internal())
             }
           }
         } else {
@@ -8240,7 +8892,9 @@ fn Planner::render_stage_select(
           ),
         )
     }
-    // Wildcard deduplication: skip unmodified CTE column already covered by the same `tref`'s `*`.
+    // Wildcard deduplication: skip unmodified CTE column already covered by the same `tref`'s `*`
+    // (including base-column-colliding computes downgraded to `_expr_k` inside an open-`*` CTE;
+    // explicit outer renames create a fresh `Compute` cid handled in the `comp_opt` branch above).
     if (!is_cte || !force_alias_extra_singles) &&
       src_info.skip_when_wildcard_selected {
       let same_tref_wc = match src_info.owner_tref_id {
@@ -8250,11 +8904,7 @@ fn Planner::render_stage_select(
           )
         None => false
       }
-      let unrenamed = match meta.name {
-        Some(n) => n == src_info.phys_name
-        None => false
-      }
-      if same_tref_wc && unrenamed {
+      if same_tref_wc {
         pos_cols.push(
           Some({
             phys_name: src_info.phys_name,
@@ -8285,9 +8935,7 @@ fn Planner::render_stage_select(
     }
     let desired_name : String? = if is_cte {
       if force_alias_extra_singles && select_has_wildcard {
-        Some(
-          self.alloc_internal_col_name(used_cte_names, reserved_internal_names),
-        )
+        Some(alloc_cte_internal())
       } else {
         let preferred = match meta.name {
           Some(n) if !n.is_empty() => n
@@ -8298,11 +8946,7 @@ fn Planner::render_stage_select(
           used_cte_names.set(ascii_to_lower(preferred), true)
           Some(preferred)
         } else {
-          Some(
-            self.alloc_internal_col_name(
-              used_cte_names, reserved_internal_names,
-            ),
-          )
+          Some(alloc_cte_internal())
         }
       }
     } else {
@@ -8382,13 +9026,12 @@ fn Planner::render_stage_select(
       items.push(Expr("COUNT(*)", Some(q_guard)))
     }
   }
-  // Optional synthesized rank column (`ROW_NUMBER() OVER (...) AS _expr_k`) for partitioned `take`.
+  // Optional synthesized rank column (`ROW_NUMBER() OVER (...) AS _expr_k` or `_mp_expr_k`
+  // when isolated inside an open-`*` CTE) for partitioned `take`.
   let mut extra_rank_phys : String? = None
   match extra_rank_proj {
     Some((rank_sql, rank_cid)) => {
-      let rank_name = self.alloc_internal_col_name(
-        used_cte_names, reserved_internal_names,
-      )
+      let rank_name = alloc_cte_internal()
       let q_rank = match self.quote_ident(rank_name, span) {
         Ok(q) => q
         Err(e) => return Err(e)
@@ -8444,7 +9087,7 @@ fn Planner::render_stage_select(
       }
     }
     if !order_win_cids.is_empty() {
-      if is_cte && !select_has_wildcard {
+      if is_cte {
         let ow_ctx = self.build_stage_expr_ctx(
           stage,
           order_win_cids,
@@ -8464,9 +9107,7 @@ fn Planner::render_stage_select(
             Ok(r) => r
             Err(e) => return Err(e)
           }
-          let hidden_name = self.alloc_internal_col_name(
-            used_cte_names, reserved_internal_names,
-          )
+          let hidden_name = alloc_cte_internal()
           let q_hidden = match self.quote_ident(hidden_name, ow_span) {
             Ok(q) => q
             Err(e) => return Err(e)
@@ -9996,6 +10637,21 @@ fn Planner::apply_setop_transform(
         ),
       )
     }
+    let left_wc_has_extra = match
+      self.resolve_wildcard_tref_id(stage, left_cids[0]) {
+      Some(tid) => stage.wildcard_has_extra_cols.contains(tid)
+      None => false
+    }
+    if left_wc_has_extra {
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "open-wildcard `\{op_name}` cannot combine a branch whose CTE projects extra hidden columns alongside `*`",
+          sspan,
+          hint="close both inputs with an explicit `select { ... }`",
+        ),
+      )
+    }
     if (
         self.dialect == Sqlite ||
         self.dialect == Clickhouse ||
@@ -10836,7 +11492,7 @@ fn Planner::apply_window_multiset_setop(
         false,
       )
       let _ = self.active_table_decls.pop()
-      let (r_body, r_pcols, _, _) = match plan_res {
+      let (r_body, r_pcols, _, _, _) = match plan_res {
         Ok(q) => q
         Err(e) => return Err(e)
       }
@@ -11763,9 +12419,20 @@ fn Planner::apply_compound_setop(
         false,
       )
       let _ = self.active_table_decls.pop()
-      let (r_body, r_pcols, r_needs_mat, r_unmat_ss) = match plan_res {
+      let (r_body, r_pcols, r_needs_mat, r_unmat_ss, r_wc_has_extra) = match
+        plan_res {
         Ok(q) => q
         Err(e) => return Err(e)
+      }
+      if is_open_wildcard && r_wc_has_extra {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "open-wildcard `\{kind.as_str()}` cannot combine a branch whose CTE projects extra hidden columns alongside `*`",
+            sspan,
+            hint="close both inputs with an explicit `select { ... }`",
+          ),
+        )
       }
       if !is_open_wildcard {
         if r_pcols.length() < k {
@@ -11854,6 +12521,16 @@ fn Planner::apply_compound_setop(
       let mat_r = match self.materialize_table_decl(bottom_decl, false, sspan) {
         Ok(m) => m
         Err(e) => return Err(e)
+      }
+      if is_open_wildcard && mat_r.wildcard_has_extra_cols {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "open-wildcard `\{kind.as_str()}` cannot combine a branch whose CTE projects extra hidden columns alongside `*`",
+            sspan,
+            hint="close both inputs with an explicit `select { ... }`",
+          ),
+        )
       }
       right_unmat_ss = mat_r.unmat_sstring
       let q_r_cte = match self.quote_ident(mat_r.cte_name, sspan) {
@@ -12741,6 +13418,7 @@ fn Planner::materialize_loop_table_decl(
     cte_name: rec_cte_name,
     pos_cols: out_pos_cols,
     unmat_sstring: rec_unmat_ss,
+    wildcard_has_extra_cols: false,
   })
 }
 
@@ -12959,9 +13637,20 @@ fn Planner::plan_loop_base(
         allow_drop_trailing_sort=true,
       )
       let _ = self.active_table_decls.pop()
-      let (b_body, b_pcols, b_needs_mat, b_unmat_ss) = match plan_res {
+      let (b_body, b_pcols, b_needs_mat, b_unmat_ss, b_wc_has_extra) = match
+        plan_res {
         Ok(q) => q
         Err(e) => return Err(e)
+      }
+      if is_open && b_wc_has_extra {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "open-wildcard `loop` cannot use an initial branch whose CTE projects extra hidden columns alongside `*`",
+            span,
+            hint="close the schema with an explicit `select { ... }`",
+          ),
+        )
       }
       if !is_open {
         if b_pcols.length() != k {
@@ -13074,6 +13763,16 @@ fn Planner::plan_loop_base(
         ) {
         Ok(m) => m
         Err(e) => return Err(e)
+      }
+      if is_open && mat.wildcard_has_extra_cols {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "open-wildcard `loop` cannot use an initial branch whose CTE projects extra hidden columns alongside `*`",
+            span,
+            hint="close the schema with an explicit `select { ... }`",
+          ),
+        )
       }
       let q_init_cte = match self.quote_ident(mat.cte_name, span) {
         Ok(q) => q

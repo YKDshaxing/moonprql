@@ -331,6 +331,76 @@ fn write_expr_json(sb : StringBuilder, expr : Expr) -> Unit {
 }
 
 ///|
+fn write_type_expr_json(sb : StringBuilder, ty : TypeExpr) -> Unit {
+  sb.write_char('{')
+  match ty.kind {
+    Named(parts) => {
+      sb.write_string("\"kind\":\"named\",\"parts\":[")
+      for i in 0..<parts.length() {
+        if i > 0 {
+          sb.write_char(',')
+        }
+        write_json_string(sb, parts[i])
+      }
+      sb.write_char(']')
+    }
+    Tuple(fields) => {
+      sb.write_string("\"kind\":\"tuple\",\"fields\":[")
+      for i in 0..<fields.length() {
+        if i > 0 {
+          sb.write_char(',')
+        }
+        match fields[i] {
+          Single(name_opt, fty) => {
+            sb.write_string("{\"kind\":\"single\",\"name\":")
+            match name_opt {
+              Some(n) => write_json_string(sb, n)
+              None => sb.write_string("null")
+            }
+            sb.write_string(",\"ty\":")
+            write_type_expr_json(sb, fty)
+            sb.write_char('}')
+          }
+          Wildcard => sb.write_string("{\"kind\":\"wildcard\"}")
+        }
+      }
+      sb.write_char(']')
+    }
+    Array(elem_opt) => {
+      sb.write_string("\"kind\":\"array\",\"elem\":")
+      match elem_opt {
+        Some(elem) => write_type_expr_json(sb, elem)
+        None => sb.write_string("null")
+      }
+    }
+    Func(params_opt, ret_opt) => {
+      sb.write_string("\"kind\":\"func\",\"params\":")
+      match params_opt {
+        Some(params) => {
+          sb.write_char('[')
+          for i in 0..<params.length() {
+            if i > 0 {
+              sb.write_char(',')
+            }
+            write_type_expr_json(sb, params[i])
+          }
+          sb.write_char(']')
+        }
+        None => sb.write_string("null")
+      }
+      sb.write_string(",\"return_ty\":")
+      match ret_opt {
+        Some(ret) => write_type_expr_json(sb, ret)
+        None => sb.write_string("null")
+      }
+    }
+  }
+  sb.write_string(",\"span\":")
+  write_span_json(sb, ty.span)
+  sb.write_char('}')
+}
+
+///|
 fn write_stmt_json(sb : StringBuilder, stmt : Stmt) -> Unit {
   sb.write_char('{')
   match stmt.kind {
@@ -365,6 +435,27 @@ fn write_stmt_json(sb : StringBuilder, stmt : Stmt) -> Unit {
           sb.write_char(',')
         }
         write_stmt_json(sb, body[i])
+      }
+      sb.write_char(']')
+    }
+    TypeDef(name, ty) => {
+      sb.write_string("\"kind\":\"type_def\",\"name\":")
+      write_json_string(sb, name)
+      sb.write_string(",\"value\":")
+      write_type_expr_json(sb, ty)
+    }
+    Import(alias_opt, path) => {
+      sb.write_string("\"kind\":\"import\",\"alias\":")
+      match alias_opt {
+        Some(a) => write_json_string(sb, a)
+        None => sb.write_string("null")
+      }
+      sb.write_string(",\"path\":[")
+      for i in 0..<path.length() {
+        if i > 0 {
+          sb.write_char(',')
+        }
+        write_json_string(sb, path[i])
       }
       sb.write_char(']')
     }

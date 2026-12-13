@@ -802,3 +802,37 @@ test "I/O error variants and defense-in-depth max_source_bytes limit including B
     h_over.stderr_buf.to_string().contains("\"code\":\"input_too_large\""),
   )
 }
+
+///|
+test "M2A cli: parse text/json and fmt for type declarations and imports" {
+  let src =
+    #|type Score = int
+    #|type Row = {id = int, ..}
+    #|import m.x
+    #|import a = std.math.abs
+    #|from t | select { v = a id }
+    #|
+  let h_parse = MockHost::new()
+  h_parse.stdin_result = Ok(src)
+  assert_eq(@cli.run(["parse"], h_parse.io()), @cli.EXIT_OK)
+  let parse_out = h_parse.stdout_buf.to_string()
+  assert_true(parse_out.contains("- type Score"))
+  assert_true(parse_out.contains("- type Row"))
+  assert_true(parse_out.contains("- import m.x"))
+  assert_true(parse_out.contains("- import a = std.math.abs"))
+
+  let h_json = MockHost::new()
+  h_json.stdin_result = Ok(src)
+  assert_eq(@cli.run(["parse", "--json"], h_json.io()), @cli.EXIT_OK)
+  let json_out = h_json.stdout_buf.to_string()
+  assert_true(json_out.contains("\"kind\":\"type_def\""))
+  assert_true(json_out.contains("\"kind\":\"import\""))
+  assert_true(json_out.contains("\"alias\":\"a\""))
+
+  let h_fmt = MockHost::new()
+  h_fmt.stdin_result = Ok(src)
+  assert_eq(@cli.run(["fmt"], h_fmt.io()), @cli.EXIT_OK)
+  let fmt_out = h_fmt.stdout_buf.to_string()
+  assert_true(fmt_out.contains("type Score = int"))
+  assert_true(fmt_out.contains("import a = std.math.abs"))
+}

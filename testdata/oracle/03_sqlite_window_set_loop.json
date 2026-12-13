@@ -476,6 +476,71 @@
       "id": "pipe_093_open_group_key_overwrite_visible_in_next_derive",
       "ordered": false,
       "prql": "from t | group a (derive {a=\"changed\"}) | derive {a=\"outer\"} | derive {k=a} | select {a,k}\n"
+    },
+    {
+      "id": "pipe_094_case_c_group_take1_closed_dual",
+      "ordered": true,
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nselect { id, dept, amount }\nsort id\n"
+    },
+    {
+      "id": "pipe_095_case_c_group_take2_closed_dual",
+      "ordered": true,
+      "prql": "from employees\ngroup dept (sort {-salary, id} | take 2)\nselect { id, name, dept, salary }\nsort { dept, id }\n"
+    },
+    {
+      "id": "pipe_096_case_c_group_take_range_closed_dual",
+      "ordered": true,
+      "prql": "from employees\ngroup dept (sort {-salary, id} | take 2..3)\nselect { id, name, dept, salary }\nsort { dept, id }\n"
+    },
+    {
+      "id": "pipe_097_case_c_group_take1_derive_filter_closed_dual",
+      "ordered": true,
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nderive { doubled = (amount ?? 0) * 2 }\nfilter doubled >= 20\nselect { id, dept, amount, doubled }\nsort id\n"
+    },
+    {
+      "id": "pipe_098_case_c_post_window_filter_closed_dual",
+      "ordered": true,
+      "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nselect { id, dept, amount, r }\nsort id\n"
+    },
+    {
+      "id": "pipe_099_case_c_nested_window_closed_dual",
+      "ordered": true,
+      "prql": "from audit_sales\ngroup dept (sort { -amount, id } | derive { r1 = row_number this })\ngroup dept (sort { id } | derive { r2 = lag 1 r1 })\nselect { id, dept, amount, r1, r2 }\nsort id\n"
+    },
+    {
+      "id": "pipe_100_case_c_win_filter_excl_closed_dual",
+      "ordered": true,
+      "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nselect !{r}\nselect { id, dept, amount }\nsort id\n"
+    },
+    {
+      "id": "pipe_101_case_c_win_filter_rederive_closed_dual",
+      "ordered": true,
+      "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nderive { r = r + 10 }\nselect { id, dept, amount, r }\nsort id\n"
+    },
+    {
+      "id": "pipe_102_case_c_win_filter_shadow_base_closed_dual",
+      "ordered": true,
+      "prql": "from sales\nsort id\nderive { amount = row_number this }\nfilter amount <= 2\nselect { id, dept, amount }\nsort id\n"
+    },
+    {
+      "id": "pipe_103_case_c_win_reorder_closed_dual",
+      "ordered": true,
+      "prql": "from sales\nsort { -amount, id }\nderive { r = row_number this }\nfilter r <= 3\nselect { r, id, dept, amount }\nsort { id }\n"
+    },
+    {
+      "id": "pipe_104_case_c_g6_group_overwrite_filter_closed_dual",
+      "ordered": true,
+      "prql": "from sales\ngroup dept (sort amount | derive { dept = amount, r = row_number amount })\nfilter r == 1\nselect { id, dept, amount, r }\nsort id\n"
+    },
+    {
+      "id": "pipe_105_case_c_group_derive_take1_closed_dual",
+      "ordered": true,
+      "prql": "from sales\ngroup dept (derive { tag = dept } | sort {-amount, id} | take 1)\nselect { id, dept, tag, amount }\nsort id\n"
+    },
+    {
+      "id": "pipe_106_case_c_open_wildcard_group_take1_closed_append",
+      "ordered": true,
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nselect { id, dept, amount }\nappend (from sales | filter id == 2 | select { id, dept, amount })\nsort { id }\n"
     }
   ]
 }

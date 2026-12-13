@@ -224,6 +224,388 @@
       "kind": "shared_negative",
       "prql": "let f = g <func> -> 1\nfrom employees\nselect { a = f 1 }\n",
       "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_040_shared_type_union_syntax_error",
+      "kind": "shared_negative",
+      "prql": "type T = int || float\nfrom employees\n",
+      "expected_code": "syntax_error"
+    },
+    {
+      "id": "neg_041_shared_import_brace_group_syntax_error",
+      "kind": "shared_negative",
+      "prql": "import m.{x, y}\nfrom employees\n",
+      "expected_code": "syntax_error"
+    },
+    {
+      "id": "neg_042_shared_import_then_duplicate_let",
+      "kind": "shared_negative",
+      "prql": "module m { let x = 1 }\nimport m.x\nlet x = 2\nfrom employees | select { a = x }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_043_shared_import_then_duplicate_into",
+      "kind": "shared_negative",
+      "prql": "module m { let x = 1 }\nimport m.x\nfrom employees | select { id } | into x\nfrom x\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_044_shared_type_alias_param_mismatch",
+      "kind": "shared_negative",
+      "prql": "type MyInt = int\nlet f = x <MyInt> -> x + 1\nfrom employees | select { a = f \"bad\" }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_045_shared_type_tuple_param_mismatch",
+      "kind": "shared_negative",
+      "prql": "type Row = {a = int, b = text}\nlet f = r <Row> -> 1\nfrom employees | select { a = f 123 }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_046_shared_type_unknown_rhs",
+      "kind": "shared_negative",
+      "prql": "type T = UnknownTy\nfrom employees\n",
+      "expected_code": "undefined_ident"
+    },
+    {
+      "id": "neg_047_shared_type_value_as_type_rhs",
+      "kind": "shared_negative",
+      "prql": "let x = 1\ntype T = x\nfrom employees\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_048_shared_type_used_as_table",
+      "kind": "shared_negative",
+      "prql": "type MyInt = int\nfrom MyInt\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_049_shared_type_used_as_value",
+      "kind": "shared_negative",
+      "prql": "type MyInt = int\nfrom employees | select { a = MyInt }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_050_shared_import_missing_target_at_use",
+      "kind": "shared_negative",
+      "prql": "import m.nonexistent\nfrom employees | select { a = nonexistent }\n",
+      "expected_code": "undefined_ident"
+    },
+    {
+      "id": "guard_051_moonprql_import_self_cycle",
+      "kind": "moonprql_guardrail",
+      "prql": "import x\nfrom employees | select { a = x }\n",
+      "expected_code": "recursion_detected"
+    },
+    {
+      "id": "guard_052_moonprql_import_mutual_cycle",
+      "kind": "moonprql_guardrail",
+      "prql": "module a { import b.x }\nmodule b { import a.x }\nfrom employees | select { k = a.x }\n",
+      "expected_code": "recursion_detected"
+    },
+    {
+      "id": "guard_053_moonprql_type_self_cycle",
+      "kind": "moonprql_guardrail",
+      "prql": "type A = A\nfrom employees\n",
+      "expected_code": "recursion_detected"
+    },
+    {
+      "id": "guard_054_moonprql_type_mutual_cycle",
+      "kind": "moonprql_guardrail",
+      "prql": "type A = B\ntype B = A\nfrom employees\n",
+      "expected_code": "recursion_detected"
+    },
+    {
+      "id": "guard_055_moonprql_import_wildcard_rejected",
+      "kind": "moonprql_guardrail",
+      "prql": "import m.*\nfrom employees\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "guard_056_moonprql_let_then_duplicate_import",
+      "kind": "moonprql_guardrail",
+      "prql": "module m { let x = 1 }\nlet x = 2\nimport m.x\nfrom employees | select { a = x }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "guard_057_moonprql_double_wildcard_partitioned_take",
+      "kind": "moonprql_guardrail",
+      "prql": "from e=employees | join d=departments (==dept_id) | group e.dept (sort {-e.salary, e.id} | take 2)\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "neg_058_shared_b1_open_ptake_append",
+      "kind": "shared_negative",
+      "prql": "from sales | group dept (sort id | take 1) | append sales\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "neg_059_shared_b3_tuple_empty_for_closed",
+      "kind": "shared_negative",
+      "prql": "type R = {a = int, b = text}\nlet f = r <R> -> 1\nfrom employees | select { z = f {} }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_060_shared_b3_tuple_extra_elem_for_closed",
+      "kind": "shared_negative",
+      "prql": "type R = {a = int, b = text}\nlet f = r <R> -> 1\nfrom employees | select { z = f {a = 1, b = \"a\", c = 3} }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_061_shared_b3_tuple_swapped_positions",
+      "kind": "shared_negative",
+      "prql": "type R = {a = int, b = text}\nlet f = r <R> -> 1\nfrom employees | select { z = f {b = \"x\", a = 1} }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_062_shared_b3_open_tuple_missing_required",
+      "kind": "shared_negative",
+      "prql": "type R = {a = int, ..}\nlet f = r <R> -> 1\nfrom employees | select { z = f {} }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_063_shared_b4_func_arity_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nlet h = a b -> a + b\nfrom employees | select { z = f h }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_064_shared_b4_func_param_type_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nlet h = a <text> -> 1\nfrom employees | select { z = f h }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_065_shared_b4_func_return_type_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nlet h = a <int> -> <text> \"hi\"\nfrom employees | select { z = f h }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_066_shared_b4_func_builtin_arity_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nfrom employees | select { z = f std.text.replace }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_067_shared_b5_return_ty_missing_import",
+      "kind": "shared_negative",
+      "prql": "import bad = m.missing\nlet f = x -> <bad> x\nfrom employees | select { z = f 1 }\n",
+      "expected_code": "undefined_ident"
+    },
+    {
+      "id": "neg_068_shared_b5_return_ty_unknown_type",
+      "kind": "shared_negative",
+      "prql": "let f = x -> <Bad> x\nfrom employees | select { z = f 1 }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_069_shared_b5_lambda_return_ty_unknown",
+      "kind": "shared_negative",
+      "prql": "from employees | select { z = (x -> <Bad> x) 1 }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "guard_070_moonprql_b1_open_win_excl_append",
+      "kind": "moonprql_guardrail",
+      "prql": "from sales | sort id | derive { r = row_number this } | filter r <= 2 | select !{r} | append sales\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_071_moonprql_b1_open_ptake_right_append",
+      "kind": "moonprql_guardrail",
+      "prql": "from sales | append (from sales | group dept (sort id | take 1))\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_072_moonprql_b1_open_ptake_remove_generic",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.generic",
+      "prql": "from sales | group dept (sort id | take 1) | remove sales\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_073_moonprql_b1_open_ptake_intersect_right_postgres",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.postgres",
+      "prql": "from sales | intersect (from sales | group dept (sort id | take 2))\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_074_moonprql_b2_sqlite_window_shadow_unreferenced_col",
+      "kind": "moonprql_sqlite_assert",
+      "setup_sql": "CREATE TABLE t (id INTEGER, dept INTEGER, x INTEGER); INSERT INTO t VALUES (1, 1, 7), (2, 1, 9), (3, 2, 1);",
+      "prql": "from t | sort id | derive { x = row_number this } | filter x <= 2 | derive { z = x + 1 }\n",
+      "expected_columns": ["id", "dept", "x", "_mp_expr_0", "x", "z"],
+      "expected_rows": [
+        [1, 1, 7, 1, 1, 2],
+        [2, 1, 9, 2, 2, 3]
+      ]
+    },
+    {
+      "id": "guard_075_moonprql_b2_sqlite_scalar_shadow_unreferenced_col",
+      "kind": "moonprql_sqlite_assert",
+      "setup_sql": "CREATE TABLE t (id INTEGER, dept INTEGER, x INTEGER); INSERT INTO t VALUES (1, 1, 7), (2, 1, 9), (3, 2, 1);",
+      "prql": "from t | derive { x = id + 3 } | group dept (sort id | take 1) | filter x > 5\n",
+      "expected_columns": ["id", "dept", "x", "_mp_expr_0", "_mp_expr_1", "x"],
+      "expected_rows": [
+        [3, 2, 1, 6, 1, 6]
+      ]
+    },
+    {
+      "id": "guard_076_moonprql_case_c3_sqlite_open_post_window_filter",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nsort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "r"],
+      "expected_rows": [
+        [1, "A", 10, 1, 1],
+        [3, "B", 20, 1, 1],
+        [4, "C", null, 1, 1]
+      ]
+    },
+    {
+      "id": "guard_077_moonprql_b2_sqlite_sales_amount_shadow_window",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\nsort id\nderive { amount = row_number this }\nfilter amount <= 2\nsort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "amount"],
+      "expected_rows": [
+        [1, "A", 10, 1, 1],
+        [2, "A", 10, 2, 2]
+      ]
+    },
+    {
+      "id": "guard_078_moonprql_case_c_sqlite_g6_open_group_overwrite",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\ngroup dept (sort amount | derive { dept = amount, r = row_number amount })\nfilter r == 1\nsort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "_mp_expr_1", "dept", "r"],
+      "expected_rows": [
+        [1, "A", 10, 10, 1, 10, 1],
+        [3, "B", 20, 20, 1, 20, 1],
+        [4, "C", null, null, 1, null, 1]
+      ]
+    },
+    {
+      "id": "guard_079_moonprql_case_c_sqlite_g7_open_group_overwrite_take1",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\ngroup dept (derive { dept = id } | sort {-amount, id} | take 1)\nsort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "_mp_expr_1", "dept"],
+      "expected_rows": [
+        [1, "A", 10, 1, 1, 1],
+        [3, "B", 20, 3, 1, 3],
+        [4, "C", null, 4, 1, 4]
+      ]
+    },
+    {
+      "id": "guard_080_moonprql_case_c_sqlite_g7_closed_no_panic",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\ngroup dept (derive { dept = id } | sort {-amount, id} | take 1)\nselect { id, dept, amount }\nsort id\n",
+      "expected_columns": ["id", "dept", "amount"],
+      "expected_rows": [
+        [1, "A", 10],
+        [3, "B", 20],
+        [4, "C", null]
+      ]
+    },
+    {
+      "id": "neg_081_shared_b4_std_as_import_mismatch",
+      "kind": "shared_negative",
+      "prql": "import cast = std.as\ntype F = func int -> int\nlet f = g <F> -> 1\nfrom employees | select { z = f cast }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_082_shared_b4_std_filter_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nfrom employees | select { z = f std.filter }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_083_shared_b4_std_select_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nfrom employees | select { z = f std.select }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_084_shared_b4_std_take_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nfrom employees | select { z = f std.take }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_085_shared_b4_std_math_round_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nfrom employees | select { z = f std.math.round }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_086_shared_b4_std_text_lower_mismatch",
+      "kind": "shared_negative",
+      "prql": "type F = func int -> int\nlet f = g <F> -> 1\nfrom employees | select { z = f std.text.lower }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "guard_087_moonprql_b2r1_sqlite_base_expr_cols_window_filter",
+      "kind": "moonprql_sqlite_assert",
+      "setup_sql": "CREATE TABLE t (id INTEGER, dept INTEGER, x INTEGER, _expr_0 INTEGER, _expr_1 INTEGER); INSERT INTO t VALUES (1, 1, 7, 99, 99), (2, 1, 9, 99, 99), (3, 2, 1, 99, 99);",
+      "prql": "from t | sort id | derive { r = row_number this } | filter r <= 2\n",
+      "expected_columns": ["id", "dept", "x", "_expr_0", "_expr_1", "_mp_expr_0", "r"],
+      "expected_rows": [
+        [1, 1, 7, 99, 99, 1, 1],
+        [2, 1, 9, 99, 99, 2, 2]
+      ]
+    },
+    {
+      "id": "guard_088_moonprql_b2r1_sqlite_base_expr_cols_ptake",
+      "kind": "moonprql_sqlite_assert",
+      "setup_sql": "CREATE TABLE t (id INTEGER, dept INTEGER, x INTEGER, _expr_0 INTEGER, _expr_1 INTEGER); INSERT INTO t VALUES (1, 1, 7, 99, 99), (2, 1, 9, 99, 99), (3, 2, 1, 99, 99);",
+      "prql": "from t | group dept (sort id | take 1) | sort id\n",
+      "expected_columns": ["id", "dept", "x", "_expr_0", "_expr_1", "_mp_expr_0"],
+      "expected_rows": [
+        [1, 1, 7, 99, 99, 1],
+        [3, 2, 1, 99, 99, 1]
+      ]
+    },
+    {
+      "id": "guard_089_moonprql_case_c_sqlite_open_group_take1",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nsort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0"],
+      "expected_rows": [
+        [1, "A", 10, 1],
+        [3, "B", 20, 1],
+        [4, "C", null, 1]
+      ]
+    },
+    {
+      "id": "guard_090_moonprql_case_c_sqlite_open_group_take1_derive_filter",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nderive { doubled = (amount ?? 0) * 2 }\nfilter doubled >= 20\nsort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "doubled"],
+      "expected_rows": [
+        [1, "A", 10, 1, 20],
+        [3, "B", 20, 1, 40]
+      ]
+    },
+    {
+      "id": "guard_091_moonprql_case_c_sqlite_open_win_filter_excl",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nselect !{r}\nsort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0"],
+      "expected_rows": [
+        [1, "A", 10, 1],
+        [3, "B", 20, 1],
+        [4, "C", null, 1]
+      ]
+    },
+    {
+      "id": "guard_092_moonprql_case_c_sqlite_open_win_filter_rederive",
+      "kind": "moonprql_sqlite_assert",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nderive { r = r + 10 }\nsort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "r"],
+      "expected_rows": [
+        [1, "A", 10, 1, 11],
+        [3, "B", 20, 1, 11],
+        [4, "C", null, 1, 11]
+      ]
     }
   ]
 }

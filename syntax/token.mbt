@@ -46,6 +46,8 @@ pub(all) enum TokenKind {
   False
   Null
   Let
+  Type
+  Import
   Newline
   Pipe
   LParen
@@ -123,6 +125,8 @@ pub fn TokenKind::describe(self : TokenKind) -> String {
     False => "`false`"
     Null => "`null`"
     Let => "`let`"
+    Type => "`type`"
+    Import => "`import`"
     Newline => "newline"
     Pipe => "`|`"
     LParen => "`(`"

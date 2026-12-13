@@ -26,11 +26,26 @@ priv enum Binding {
     String,
     Array[@syntax.FuncParam],
     Array[@syntax.FuncParam],
+    String?,
     @syntax.Expr,
     Env,
   )
   Param(BoundExpr)
   CurrentRelation
+  TypeDef(Int32, String, @syntax.TypeExpr, Env, @syntax.Span)
+  Import(Int32, Array[String], Env, @syntax.Span)
+}
+
+///|
+/// Unified lookup result after following lexical scopes, modules, imports, and `std.*`.
+priv enum ResolvedBinding {
+  User(Binding)
+  StdBuiltin(BuiltinSpec)
+  StdTransform(String)
+  StdCast
+  StdType(ExpectedParamType)
+  StdModule(Array[String])
+  Module(Env)
 }
 
 ///|
@@ -96,6 +111,10 @@ priv struct Resolver {
   mut derive_wildcard_refs : Map[Int32, Bool]?
   // Inner projection cid -> original partition key cid for open group outputs.
   open_group_keys : Map[Int32, Int32]
+  registered_type_defs : Array[
+    (Int32, String, @syntax.TypeExpr, Env, @syntax.Span),
+  ]
+  resolved_types : Map[Int32, ExpectedParamType]
 }
 
 ///|
@@ -158,6 +177,217 @@ fn Env::lookup(self : Env, parts : Array[String]) -> Binding? {
 }
 
 ///|
+fn slice_parts_from(parts : Array[String], start : Int32) -> Array[String] {
+  let out : Array[String] = []
+  for i in start..<parts.length() {
+    out.push(parts[i])
+  }
+  out
+}
+
+///|
+fn parse_builtin_type_name(name : String) -> ExpectedParamType? {
+  match name {
+    "int" => Some(ExpInt)
+    "float" => Some(ExpFloat)
+    "text" => Some(ExpText)
+    "bool" => Some(ExpBool)
+    "date" => Some(ExpDate)
+    "time" => Some(ExpTime)
+    "timestamp" => Some(ExpTimestamp)
+    "array" => Some(ExpArray(None))
+    "range" => Some(ExpRange)
+    "func" => Some(ExpFunc(None, None))
+    "relation" => Some(ExpRelation)
+    _ => None
+  }
+}
+
+///|
+fn resolve_std_path(parts : Array[String]) -> ResolvedBinding? {
+  match parts {
+    ["std"] => Some(StdModule(["std"]))
+    ["std", "math"] => Some(StdModule(["std", "math"]))
+    ["std", "text"] => Some(StdModule(["std", "text"]))
+    ["std", "date"] => Some(StdModule(["std", "date"]))
+    ["std", "as"] => Some(StdCast)
+    ["std", tname] =>
+      match lookup_transform_name(parts) {
+        Some(tr) => Some(StdTransform(tr))
+        None =>
+          match lookup_builtin(parts) {
+            Some(spec) => Some(StdBuiltin(spec))
+            None =>
+              match parse_builtin_type_name(tname) {
+                Some(ty) => Some(StdType(ty))
+                None => None
+              }
+          }
+      }
+    _ if parts.length() >= 2 && parts[0] == "std" =>
+      match lookup_builtin(parts) {
+        Some(spec) => Some(StdBuiltin(spec))
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Resolve an identifier path through lexical scopes, modules, `import` aliases
+/// (with cycle detection via `visited_imports` and `self.step`), and `std.*` symbols.
+fn Resolver::resolve_env_lookup(
+  self : Resolver,
+  env : Env,
+  parts : Array[String],
+  span : @syntax.Span,
+) -> Result[ResolvedBinding?, SemanticError] {
+  self.resolve_env_lookup_inner(env, parts, span, [], true, false)
+}
+
+///|
+fn Resolver::resolve_env_lookup_inner(
+  self : Resolver,
+  env : Env,
+  parts : Array[String],
+  span : @syntax.Span,
+  visited_imports : Array[Int32],
+  lexical : Bool,
+  must_exist : Bool,
+) -> Result[ResolvedBinding?, SemanticError] {
+  if parts.is_empty() {
+    return Ok(None)
+  }
+  let head = parts[0]
+  let mut cur : Env? = Some(env)
+  while cur is Some(e) {
+    match e.modules.get(head) {
+      Some(sub_env) =>
+        if parts.length() == 1 {
+          return Ok(Some(Module(sub_env)))
+        } else {
+          return self.resolve_env_lookup_inner(
+            sub_env,
+            slice_parts_from(parts, 1),
+            span,
+            visited_imports,
+            false,
+            must_exist,
+          )
+        }
+      None => ()
+    }
+    match e.bindings.get(head) {
+      Some(Import(bid, target_path, import_env, ispan)) => {
+        let err_span = if span.len() > 0 { span } else { ispan }
+        if visited_imports.contains(bid) {
+          return Err(
+            SemanticError::new(
+              RecursionDetected,
+              "cyclic import detected for `\{join_parts(target_path)}`",
+              err_span,
+            ),
+          )
+        }
+        match self.step(err_span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        let next_visited = visited_imports.copy()
+        next_visited.push(bid)
+        let target = match
+          self.resolve_env_lookup_inner(
+            import_env, target_path, err_span, next_visited, true, true,
+          ) {
+          Ok(res) => res
+          Err(err) => return Err(err)
+        }
+        if parts.length() == 1 {
+          return Ok(target)
+        }
+        let rest = slice_parts_from(parts, 1)
+        match target {
+          Some(Module(sub_env)) =>
+            return self.resolve_env_lookup_inner(
+              sub_env, rest, span, next_visited, false, must_exist,
+            )
+          Some(StdModule(prefix)) => {
+            let full = prefix.copy()
+            for seg in rest {
+              full.push(seg)
+            }
+            match resolve_std_path(full) {
+              Some(resolved) => return Ok(Some(resolved))
+              None =>
+                if must_exist {
+                  return Err(
+                    SemanticError::new(
+                      UndefinedIdent,
+                      "unknown imported name `\{join_parts(full)}`",
+                      span,
+                    ),
+                  )
+                } else {
+                  return Ok(None)
+                }
+            }
+          }
+          _ =>
+            if must_exist {
+              return Err(
+                SemanticError::new(
+                  UndefinedIdent,
+                  "unknown imported name `\{join_parts(parts)}`",
+                  span,
+                ),
+              )
+            } else {
+              return Ok(None)
+            }
+        }
+      }
+      Some(other) =>
+        if parts.length() == 1 {
+          return Ok(Some(User(other)))
+        } else if must_exist {
+          return Err(
+            SemanticError::new(
+              UndefinedIdent,
+              "unknown imported name `\{join_parts(parts)}`",
+              span,
+            ),
+          )
+        } else {
+          return Ok(None)
+        }
+      None => ()
+    }
+    if lexical {
+      cur = e.parent
+    } else {
+      break
+    }
+  }
+  if lexical && head == "std" {
+    match resolve_std_path(parts) {
+      Some(resolved) => return Ok(Some(resolved))
+      None => ()
+    }
+  }
+  if must_exist {
+    Err(
+      SemanticError::new(
+        UndefinedIdent,
+        "unknown imported name `\{join_parts(parts)}`",
+        span,
+      ),
+    )
+  } else {
+    Ok(None)
+  }
+}
+
+///|
 fn Resolver::new(limits : @rq.CompileLimits) -> Resolver {
   {
     limits,
@@ -176,6 +406,8 @@ fn Resolver::new(limits : @rq.CompileLimits) -> Resolver {
     wildcard_col_cache: Map([]),
     derive_wildcard_refs: None,
     open_group_keys: Map([]),
+    registered_type_defs: [],
+    resolved_types: Map([]),
   }
 }
 
@@ -657,6 +889,16 @@ fn Resolver::resolve_program_inner(
           Ok(_) => ()
           Err(e) => return Err(e)
         }
+      TypeDef(type_name, ty_expr) =>
+        match self.register_type_def(root_env, type_name, ty_expr, stmt.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      Import(alias_opt, path) =>
+        match self.register_import(root_env, alias_opt, path, stmt.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
       Query(expr) =>
         match self.register_var_def(root_env, "main", expr, Into, stmt.span) {
           Ok(_) => ()
@@ -664,9 +906,23 @@ fn Resolver::resolve_program_inner(
         }
     }
   }
-  let (main_id, query_expr) = match root_env.bindings.get("main") {
-    Some(Var(id, _, expr, _, _, _)) => (id, expr)
-    Some(Func(_, _, _, _, _, _)) =>
+  // Pass 2: eagerly validate all declared `type` definitions (cycles, unknown types, non-type targets)
+  // with memoization by `bid` so deep acyclic alias chains resolve in O(N) steps.
+  for td in self.registered_type_defs {
+    let (bid, tname, ty_expr, def_env, _) = td
+    if self.resolved_types.contains(bid) {
+      continue
+    }
+    match self.resolve_type_expr(ty_expr, def_env, [bid]) {
+      Ok(resolved) =>
+        self.resolved_types.set(bid, ExpAlias(bid, tname, resolved))
+      Err(e) => return Err(e)
+    }
+  }
+  let (main_id, query_expr, main_env) = match
+    self.resolve_env_lookup(root_env, ["main"], program.span) {
+    Ok(Some(User(Var(id, _, expr, _, venv, _)))) => (id, expr, venv)
+    Ok(Some(_)) =>
       return Err(
         SemanticError::new(
           InvalidArgument,
@@ -674,7 +930,7 @@ fn Resolver::resolve_program_inner(
           program.span,
         ),
       )
-    Some(_) | None =>
+    Ok(None) =>
       return Err(
         SemanticError::new(
           MissingQuery,
@@ -683,9 +939,10 @@ fn Resolver::resolve_program_inner(
           hint="add a query starting with `from <table>`",
         ),
       )
+    Err(e) => return Err(e)
   }
   let ctx : EvalCtx = {
-    env: root_env,
+    env: main_env,
     active_calls: [],
     active_vars: [main_id],
   }
@@ -995,7 +1252,7 @@ fn Resolver::register_var_def(
   let bid = self.alloc_binding_id()
   let unwrapped = strip_parens(expr)
   match (var_kind, unwrapped.kind) {
-    (Let, Func(pos_params, named_params, _, body)) => {
+    (Let, Func(pos_params, named_params, return_ty, body)) => {
       // Check for duplicate parameter names inside the function declaration.
       let seen : Map[String, Bool] = Map([])
       for p in pos_params {
@@ -1024,11 +1281,67 @@ fn Resolver::register_var_def(
       }
       env.bindings.set(
         name,
-        Func(bid, name, pos_params, named_params, body, env),
+        Func(bid, name, pos_params, named_params, return_ty, body, env),
       )
     }
     _ => env.bindings.set(name, Var(bid, name, expr, var_kind, env, span))
   }
+  Ok(())
+}
+
+///|
+
+///|
+fn Resolver::register_type_def(
+  self : Resolver,
+  env : Env,
+  name : String,
+  ty_expr : @syntax.TypeExpr,
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  match check_new_binding(env, name, span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let bid = self.alloc_binding_id()
+  env.bindings.set(name, TypeDef(bid, name, ty_expr, env, span))
+  self.registered_type_defs.push((bid, name, ty_expr, env, span))
+  Ok(())
+}
+
+///|
+fn Resolver::register_import(
+  self : Resolver,
+  env : Env,
+  alias_opt : String?,
+  path : Array[String],
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  if path.is_empty() {
+    return Err(
+      SemanticError::new(InvalidArgument, "import path cannot be empty", span),
+    )
+  }
+  if path.contains("*") {
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "wildcard import `\{join_parts(path)}` is not supported",
+        span,
+        hint="import specific items explicitly, e.g. `import mod.item`",
+      ),
+    )
+  }
+  let local_name = match alias_opt {
+    Some(a) => a
+    None => path[path.length() - 1]
+  }
+  match check_new_binding(env, local_name, span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let bid = self.alloc_binding_id()
+  env.bindings.set(local_name, Import(bid, path, env, span))
   Ok(())
 }
 
@@ -1055,6 +1368,16 @@ fn Resolver::register_module(
         }
       ModuleDef(sub_name, sub_stmts) =>
         match self.register_module(mod_env, sub_name, sub_stmts, stmt.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      TypeDef(type_name, ty_expr) =>
+        match self.register_type_def(mod_env, type_name, ty_expr, stmt.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      Import(alias_opt, path) =>
+        match self.register_import(mod_env, alias_opt, path, stmt.span) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -1118,8 +1441,8 @@ fn Resolver::resolve_pipeline_state(
     Some(existing) => (existing, 0)
     None =>
       if stages.length() >= 2 {
-        match match_piped_from_text_stage(stages[0], stages[1], ctx) {
-          Some((named_args, ft_span)) =>
+        match self.match_piped_from_text_stage(stages[0], stages[1], ctx) {
+          Ok(Some((named_args, ft_span))) =>
             match
               self.resolve_from_text_pipeline(
                 [stages[0]],
@@ -1130,11 +1453,12 @@ fn Resolver::resolve_pipeline_state(
               Ok(s) => (s, 2)
               Err(e) => return Err(e)
             }
-          None =>
+          Ok(None) =>
             match self.resolve_pipeline_start(stages[0], ctx) {
               Ok(s) => (s, 1)
               Err(e) => return Err(e)
             }
+          Err(e) => return Err(e)
         }
       } else {
         match self.resolve_pipeline_start(stages[0], ctx) {
@@ -1168,14 +1492,16 @@ fn Resolver::resolve_pipeline_start(
       let callee_u = strip_parens(callee)
       match callee_u.kind {
         Ident(parts) => {
-          // User function in scope takes precedence if defined; otherwise check `from`.
-          match ctx.env.lookup(parts) {
-            Some(Func(bid, fname, pos_p, named_p, body, fenv)) =>
+          // User function or imported std transform in scope takes precedence.
+          let resolved_transform : String? = match
+            self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+            Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
               return self.call_user_func_relation(
                 bid,
                 fname,
                 pos_p,
                 named_p,
+                ret_ty,
                 body,
                 fenv,
                 args,
@@ -1184,9 +1510,20 @@ fn Resolver::resolve_pipeline_start(
                 ctx,
                 unwrapped.span,
               )
-            _ => ()
+            Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
+              return Err(
+                SemanticError::new(
+                  InvalidArgument,
+                  "type `\{join_parts(parts)}` cannot be called as a relation producer",
+                  callee_u.span,
+                ),
+              )
+            Ok(Some(StdTransform(tr))) => Some(tr)
+            Ok(Some(_)) => None
+            Ok(None) => lookup_transform_name(parts)
+            Err(e) => return Err(e)
           }
-          match lookup_transform_name(parts) {
+          match resolved_transform {
             Some("from") => {
               if !named_args.is_empty() {
                 return Err(
@@ -1238,12 +1575,13 @@ fn Resolver::resolve_pipeline_start(
               )
           }
         }
-        Func(pos_p, named_p, _, body) =>
+        Func(pos_p, named_p, ret_ty, body) =>
           self.call_user_func_relation(
             -1,
             "<lambda>",
             pos_p,
             named_p,
+            ret_ty,
             body,
             ctx.env,
             args,
@@ -1263,8 +1601,8 @@ fn Resolver::resolve_pipeline_start(
       }
     }
     Ident(parts) =>
-      match ctx.env.lookup(parts) {
-        Some(CurrentRelation) =>
+      match self.resolve_env_lookup(ctx.env, parts, unwrapped.span) {
+        Ok(Some(User(CurrentRelation))) =>
           Err(
             SemanticError::new(
               InvalidTransform,
@@ -1272,7 +1610,9 @@ fn Resolver::resolve_pipeline_start(
               unwrapped.span,
             ),
           )
-        Some(Var(bid, "main", _, _, _, _)) if ctx.active_vars.contains(bid) =>
+        Ok(Some(User(Var(bid, "main", _, _, _, _)))) if ctx.active_vars.contains(
+            bid,
+          ) =>
           Err(
             SemanticError::new(
               RecursionDetected,
@@ -1280,7 +1620,7 @@ fn Resolver::resolve_pipeline_start(
               unwrapped.span,
             ),
           )
-        Some(Var(_, _, _, _, _, _)) => {
+        Ok(Some(User(Var(_, _, _, _, _, _)))) => {
           let (tref, frame) = match
             self.resolve_relation_arg(unwrapped, ctx, false) {
             Ok(pair) => pair
@@ -1288,7 +1628,7 @@ fn Resolver::resolve_pipeline_start(
           }
           Ok({ transforms: [From(tref)], frame, })
         }
-        Some(Param(bound)) => {
+        Ok(Some(User(Param(bound)))) => {
           let bound_ctx : EvalCtx = {
             env: bound.env,
             active_calls: bound.active_calls,
@@ -1296,12 +1636,13 @@ fn Resolver::resolve_pipeline_start(
           }
           self.resolve_pipeline_state(bound.expr, bound_ctx, None)
         }
-        Some(Func(bid, fname, pos_p, named_p, body, fenv)) =>
+        Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
           self.call_user_func_relation(
             bid,
             fname,
             pos_p,
             named_p,
+            ret_ty,
             body,
             fenv,
             [],
@@ -1310,6 +1651,15 @@ fn Resolver::resolve_pipeline_start(
             ctx,
             unwrapped.span,
           )
+        Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{join_parts(parts)}` cannot be used as a relation",
+              unwrapped.span,
+            ),
+          )
+        Err(e) => Err(e)
         _ =>
           Err(
             SemanticError::new(
@@ -1360,13 +1710,14 @@ fn Resolver::apply_pipeline_stage(
       Ok(cur)
     }
     Ident(parts) =>
-      match ctx.env.lookup(parts) {
-        Some(Func(bid, fname, pos_p, named_p, body, fenv)) =>
+      match self.resolve_env_lookup(ctx.env, parts, unwrapped.span) {
+        Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
           self.call_user_func_relation(
             bid,
             fname,
             pos_p,
             named_p,
+            ret_ty,
             body,
             fenv,
             [],
@@ -1375,7 +1726,7 @@ fn Resolver::apply_pipeline_stage(
             ctx,
             unwrapped.span,
           )
-        Some(Var(bid, vname, vexpr, Let, venv, _)) => {
+        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
           if ctx.active_vars.contains(bid) {
             return Err(
               SemanticError::new(
@@ -1398,7 +1749,7 @@ fn Resolver::apply_pipeline_stage(
           }
           self.apply_pipeline_stage(state, vexpr, sub_ctx)
         }
-        Some(Param(bound)) => {
+        Ok(Some(User(Param(bound)))) => {
           match self.step(unwrapped.span) {
             Ok(_) => ()
             Err(e) => return Err(e)
@@ -1410,6 +1761,23 @@ fn Resolver::apply_pipeline_stage(
           }
           self.apply_pipeline_stage(state, bound.expr, bound_ctx)
         }
+        Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{join_parts(parts)}` cannot be used as a pipeline transform",
+              unwrapped.span,
+            ),
+          )
+        Ok(Some(StdTransform("from" | "from_text"))) =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "`\{join_parts(parts)}` is only allowed at the beginning of a pipeline",
+              unwrapped.span,
+            ),
+          )
+        Err(e) => Err(e)
         _ =>
           match lookup_transform_name(parts) {
             Some("from") | Some("from_text") =>
@@ -1434,14 +1802,16 @@ fn Resolver::apply_pipeline_stage(
       let callee_u = strip_parens(callee)
       match callee_u.kind {
         Ident(parts) => {
-          // Check user-defined function first.
-          match ctx.env.lookup(parts) {
-            Some(Func(bid, fname, pos_p, named_p, body, fenv)) =>
+          // Check user-defined function or imported std transform first.
+          let resolved_transform : String? = match
+            self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+            Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
               return self.call_user_func_relation(
                 bid,
                 fname,
                 pos_p,
                 named_p,
+                ret_ty,
                 body,
                 fenv,
                 args,
@@ -1450,9 +1820,20 @@ fn Resolver::apply_pipeline_stage(
                 ctx,
                 unwrapped.span,
               )
-            _ => ()
+            Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
+              return Err(
+                SemanticError::new(
+                  InvalidArgument,
+                  "type `\{join_parts(parts)}` cannot be called as a pipeline transform",
+                  callee_u.span,
+                ),
+              )
+            Ok(Some(StdTransform(tr))) => Some(tr)
+            Ok(Some(_)) => None
+            Ok(None) => lookup_transform_name(parts)
+            Err(e) => return Err(e)
           }
-          match lookup_transform_name(parts) {
+          match resolved_transform {
             Some("from") =>
               Err(
                 SemanticError::new(
@@ -1526,12 +1907,13 @@ fn Resolver::apply_pipeline_stage(
               )
           }
         }
-        Func(pos_p, named_p, _, body) =>
+        Func(pos_p, named_p, ret_ty, body) =>
           self.call_user_func_relation(
             -1,
             "<lambda>",
             pos_p,
             named_p,
+            ret_ty,
             body,
             ctx.env,
             args,
@@ -1571,6 +1953,7 @@ fn Resolver::call_user_func_relation(
   fname : String,
   pos_params : Array[@syntax.FuncParam],
   named_params : Array[@syntax.FuncParam],
+  return_ty : String?,
   body : @syntax.Expr,
   closure_env : Env,
   raw_args : Array[@syntax.Expr],
@@ -1597,15 +1980,18 @@ fn Resolver::call_user_func_relation(
     Err(e) => return Err(e)
   }
   let res = self.call_user_func_relation_body(
-    bid, fname, pos_params, named_params, body, closure_env, raw_args, raw_named,
-    piped_state, caller_ctx, span,
+    bid, fname, pos_params, named_params, return_ty, body, closure_env, raw_args,
+    raw_named, piped_state, caller_ctx, span,
   )
   self.leave_call()
   res
 }
 
 ///|
-/// Built-in PRQL 0.13 parameter type annotations supported by `validate_func_param_types`.
+/// Built-in and structured PRQL 0.13 parameter type annotations supported by
+/// `validate_func_param_types` and `type` declarations.
+/// `ExpAlias(bid, name, target)` preserves alias identity for O(N) diamond-DAG
+/// compatibility memoization and readable, bounded diagnostic formatting.
 priv enum ExpectedParamType {
   ExpInt
   ExpFloat
@@ -1614,15 +2000,229 @@ priv enum ExpectedParamType {
   ExpDate
   ExpTime
   ExpTimestamp
-  ExpArray
+  ExpArray(ExpectedParamType?)
   ExpRange
-  ExpFunc
+  ExpFunc(Array[ExpectedParamType]?, ExpectedParamType?)
   ExpRelation
+  ExpTuple(Array[(String?, ExpectedParamType)]?, Bool)
+  ExpAlias(Int32, String, ExpectedParamType)
+}
+
+///|
+fn unwrap_expected_alias(ty : ExpectedParamType) -> ExpectedParamType {
+  let mut cur = ty
+  while true {
+    match cur {
+      ExpAlias(_, _, inner) => cur = inner
+      _ => return cur
+    }
+  }
+  cur
+}
+
+///|
+fn utf8_byte_len(s : String) -> Int32 {
+  let mut total : Int32 = 0
+  for ch in s {
+    let code = ch.to_int()
+    if code <= 0x7F {
+      total += 1
+    } else if code <= 0x7FF {
+      total += 2
+    } else if code <= 0xFFFF {
+      total += 3
+    } else {
+      total += 4
+    }
+  }
+  total
+}
+
+///|
+priv struct BoundedTypeFmt {
+  parts : Array[(String, Int32)]
+  mut written_bytes : Int32
+  max_bytes : Int32
+  mut truncated : Bool
+}
+
+///|
+fn BoundedTypeFmt::write(self : BoundedTypeFmt, s : String) -> Unit {
+  if self.truncated {
+    return
+  }
+  let n = utf8_byte_len(s)
+  if self.written_bytes + n <= self.max_bytes {
+    self.parts.push((s, n))
+    self.written_bytes += n
+    return
+  }
+  // Truncate cleanly on a chunk boundary and strictly reserve 3 UTF-8 bytes for "...".
+  while !self.parts.is_empty() && self.written_bytes + 3 > self.max_bytes {
+    match self.parts.pop() {
+      Some((_, prev_n)) => self.written_bytes -= prev_n
+      None => break
+    }
+  }
+  if self.written_bytes + 3 <= self.max_bytes {
+    self.parts.push(("...", 3))
+    self.written_bytes += 3
+  }
+  self.truncated = true
+}
+
+///|
+fn BoundedTypeFmt::to_string(self : BoundedTypeFmt) -> String {
+  let sb = StringBuilder()
+  for part in self.parts {
+    sb.write_string(part.0)
+  }
+  sb.to_string()
+}
+
+///|
+fn write_expected_type_bounded(
+  ty : ExpectedParamType,
+  depth : Int32,
+  max_depth : Int32,
+  fmt : BoundedTypeFmt,
+) -> Unit {
+  if fmt.truncated {
+    return
+  }
+  if depth > 0 {
+    match ty {
+      ExpAlias(_, name, _) => {
+        fmt.write(name)
+        return
+      }
+      _ => ()
+    }
+  }
+  let inner = unwrap_expected_alias(ty)
+  if depth >= max_depth {
+    match inner {
+      ExpInt => fmt.write("int")
+      ExpFloat => fmt.write("float")
+      ExpText => fmt.write("text")
+      ExpBool => fmt.write("bool")
+      ExpDate => fmt.write("date")
+      ExpTime => fmt.write("time")
+      ExpTimestamp => fmt.write("timestamp")
+      ExpArray(None) => fmt.write("array")
+      ExpRange => fmt.write("range")
+      ExpFunc(None, None) => fmt.write("func")
+      ExpRelation => fmt.write("relation")
+      ExpTuple(None, _) => fmt.write("tuple")
+      _ => fmt.write("...")
+    }
+    return
+  }
+  match inner {
+    ExpInt => fmt.write("int")
+    ExpFloat => fmt.write("float")
+    ExpText => fmt.write("text")
+    ExpBool => fmt.write("bool")
+    ExpDate => fmt.write("date")
+    ExpTime => fmt.write("time")
+    ExpTimestamp => fmt.write("timestamp")
+    ExpArray(None) => fmt.write("array")
+    ExpArray(Some(elem)) => {
+      fmt.write("[")
+      write_expected_type_bounded(elem, depth + 1, max_depth, fmt)
+      if !fmt.truncated {
+        fmt.write("]")
+      }
+    }
+    ExpRange => fmt.write("range")
+    ExpFunc(None, None) => fmt.write("func")
+    ExpFunc(params_opt, ret_opt) => {
+      fmt.write("func")
+      match params_opt {
+        Some(params) =>
+          for p in params {
+            if fmt.truncated {
+              break
+            }
+            fmt.write(" ")
+            write_expected_type_bounded(p, depth + 1, max_depth, fmt)
+          }
+        None => ()
+      }
+      match ret_opt {
+        Some(ret) if !fmt.truncated => {
+          fmt.write(" -> ")
+          write_expected_type_bounded(ret, depth + 1, max_depth, fmt)
+        }
+        _ => ()
+      }
+    }
+    ExpRelation => fmt.write("relation")
+    ExpTuple(None, _) => fmt.write("tuple")
+    ExpTuple(Some(fields), has_wc) => {
+      if fields.is_empty() && !has_wc {
+        fmt.write("{}")
+        return
+      }
+      fmt.write("{")
+      for i in 0..<fields.length() {
+        if fmt.truncated {
+          break
+        }
+        if i > 0 {
+          fmt.write(", ")
+        }
+        let (fname, fty) = fields[i]
+        match fname {
+          Some(n) => {
+            fmt.write(n)
+            fmt.write(" = ")
+            write_expected_type_bounded(fty, depth + 1, max_depth, fmt)
+          }
+          None => write_expected_type_bounded(fty, depth + 1, max_depth, fmt)
+        }
+      }
+      if has_wc && !fmt.truncated {
+        if !fields.is_empty() {
+          fmt.write(", ")
+        }
+        fmt.write("..")
+      }
+      if !fmt.truncated {
+        fmt.write("}")
+      }
+    }
+    ExpAlias(_, name, _) => fmt.write(name)
+  }
+}
+
+///|
+/// Format an `ExpectedParamType` with strict depth (6) and UTF-8 byte (256) budgets,
+/// preferring nested alias names so even deep diamond type DAGs render in O(1) time/space.
+fn ExpectedParamType::as_str(self : ExpectedParamType) -> String {
+  let fmt : BoundedTypeFmt = {
+    parts: [],
+    written_bytes: 0,
+    max_bytes: 256,
+    truncated: false,
+  }
+  write_expected_type_bounded(self, 0, 6, fmt)
+  fmt.to_string()
+}
+
+///|
+/// Static signature information captured for function values (`let` functions,
+/// lambdas, `std.as`, `std.*` transforms, and `std.*` builtins) during higher-order
+/// `func` type validation.
+priv struct StaticFuncSig {
+  min_pos_params : Int32
+  max_pos_params : Int32?
+  param_types : Array[ExpectedParamType?]?
+  return_type : ExpectedParamType?
 }
 
 ///|
 /// Statically inferred expression type produced by the pure read-only AST/Env analyzer.
-#derive(Eq)
 priv enum StaticExprType {
   TyInt
   TyFloat
@@ -1636,9 +2236,33 @@ priv enum StaticExprType {
   TyInlineTable
   TyRelation
   TyRange
-  TyFunc
+  TyFunc(StaticFuncSig?)
   TyTuple
   TyUnknown
+}
+
+///|
+fn static_expr_types_equal_for_case(
+  a : StaticExprType,
+  b : StaticExprType,
+) -> Bool {
+  match (a, b) {
+    (TyInt, TyInt)
+    | (TyFloat, TyFloat)
+    | (TyText, TyText)
+    | (TyBool, TyBool)
+    | (TyDate, TyDate)
+    | (TyTime, TyTime)
+    | (TyTimestamp, TyTimestamp)
+    | (TyNull, TyNull)
+    | (TyArray, TyArray)
+    | (TyInlineTable, TyInlineTable)
+    | (TyRelation, TyRelation)
+    | (TyRange, TyRange)
+    | (TyTuple, TyTuple)
+    | (TyUnknown, TyUnknown) => true
+    _ => false
+  }
 }
 
 ///|
@@ -1656,53 +2280,659 @@ fn StaticExprType::as_str(self : StaticExprType) -> String {
     TyInlineTable => "relation"
     TyRelation => "relation"
     TyRange => "range"
-    TyFunc => "func"
+    TyFunc(_) => "func"
     TyTuple => "tuple"
     TyUnknown => "unknown"
   }
 }
 
 ///|
-fn parse_expected_param_type(ty_name : String) -> ExpectedParamType? {
-  let base : StringView = match ty_name.strip_prefix("std.") {
-    Some(rest) => rest
-    None => ty_name[:]
+/// Resolve a `@syntax.TypeExpr` in lexical `env`, expanding `type` aliases and
+/// `import`ed types with cycle detection (`active_types`) and step accounting.
+fn Resolver::resolve_type_expr(
+  self : Resolver,
+  ty : @syntax.TypeExpr,
+  env : Env,
+  active_types : Array[Int32],
+) -> Result[ExpectedParamType, SemanticError] {
+  match self.step(ty.span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
-  match base {
-    "int" => Some(ExpInt)
-    "float" => Some(ExpFloat)
-    "text" => Some(ExpText)
-    "bool" => Some(ExpBool)
-    "date" => Some(ExpDate)
-    "time" => Some(ExpTime)
-    "timestamp" => Some(ExpTimestamp)
-    "array" => Some(ExpArray)
-    "range" => Some(ExpRange)
-    "func" => Some(ExpFunc)
-    "relation" => Some(ExpRelation)
-    _ => None
+  match ty.kind {
+    Named(parts) => {
+      if parts.is_empty() {
+        return Err(
+          SemanticError::new(UndefinedIdent, "empty type name", ty.span),
+        )
+      }
+      match self.resolve_env_lookup(env, parts, ty.span) {
+        Err(e) => return Err(e)
+        Ok(Some(User(TypeDef(bid, tname, rhs, def_env, def_span)))) => {
+          let err_span = if ty.span.len() > 0 { ty.span } else { def_span }
+          if active_types.contains(bid) {
+            return Err(
+              SemanticError::new(
+                RecursionDetected,
+                "cyclic type definition detected for `\{tname}`",
+                err_span,
+              ),
+            )
+          }
+          match self.resolved_types.get(bid) {
+            Some(cached) => return Ok(cached)
+            None => ()
+          }
+          let next_active = active_types.copy()
+          next_active.push(bid)
+          match self.resolve_type_expr(rhs, def_env, next_active) {
+            Ok(resolved) => {
+              let wrapped = ExpAlias(bid, tname, resolved)
+              self.resolved_types.set(bid, wrapped)
+              return Ok(wrapped)
+            }
+            Err(e) => return Err(e)
+          }
+        }
+        Ok(Some(StdType(exp))) => return Ok(exp)
+        Ok(Some(User(Var(_, vname, _, _, _, _)))) =>
+          return Err(
+            SemanticError::new(
+              InvalidArgument,
+              "expected a type, but found value `\{vname}`",
+              ty.span,
+            ),
+          )
+        Ok(Some(User(Func(_, fname, _, _, _, _, _)))) =>
+          return Err(
+            SemanticError::new(
+              InvalidArgument,
+              "expected a type, but found function `\{fname}`",
+              ty.span,
+            ),
+          )
+        Ok(Some(User(Param(_)))) | Ok(Some(User(CurrentRelation))) =>
+          return Err(
+            SemanticError::new(
+              InvalidArgument,
+              "expected a type, but found value `\{join_parts(parts)}`",
+              ty.span,
+            ),
+          )
+        Ok(Some(StdBuiltin(_)))
+        | Ok(Some(StdTransform(_)))
+        | Ok(Some(StdCast)) =>
+          return Err(
+            SemanticError::new(
+              InvalidArgument,
+              "expected a type, but found `\{join_parts(parts)}`",
+              ty.span,
+            ),
+          )
+        Ok(Some(Module(_)))
+        | Ok(Some(StdModule(_)))
+        | Ok(Some(User(Import(_, _, _, _)))) =>
+          return Err(
+            SemanticError::new(
+              InvalidArgument,
+              "expected a type, but found `\{join_parts(parts)}`",
+              ty.span,
+            ),
+          )
+        Ok(None) => ()
+      }
+      let builtin_name : String? = match parts {
+        [name] => Some(name)
+        ["std", name] => Some(name)
+        _ => None
+      }
+      match builtin_name {
+        Some(name) =>
+          match parse_builtin_type_name(name) {
+            Some(exp) => Ok(exp)
+            None =>
+              Err(
+                SemanticError::new(
+                  UndefinedIdent,
+                  "unknown type `\{join_parts(parts)}`",
+                  ty.span,
+                ),
+              )
+          }
+        None =>
+          Err(
+            SemanticError::new(
+              UndefinedIdent,
+              "unknown type `\{join_parts(parts)}`",
+              ty.span,
+            ),
+          )
+      }
+    }
+    Tuple(fields) => {
+      let resolved : Array[(String?, ExpectedParamType)] = []
+      let mut has_wc = false
+      for field in fields {
+        match field {
+          Single(name_opt, fty) => {
+            let exp = match self.resolve_type_expr(fty, env, active_types) {
+              Ok(t) => t
+              Err(e) => return Err(e)
+            }
+            resolved.push((name_opt, exp))
+          }
+          Wildcard => has_wc = true
+        }
+      }
+      Ok(ExpTuple(Some(resolved), has_wc))
+    }
+    Array(None) => Ok(ExpArray(None))
+    Array(Some(elem)) =>
+      match self.resolve_type_expr(elem, env, active_types) {
+        Ok(exp) => Ok(ExpArray(Some(exp)))
+        Err(e) => Err(e)
+      }
+    Func(params_opt, ret_opt) => {
+      let resolved_params : Array[ExpectedParamType]? = match params_opt {
+        Some(params) => {
+          let out : Array[ExpectedParamType] = []
+          for pty in params {
+            match self.resolve_type_expr(pty, env, active_types) {
+              Ok(t) => out.push(t)
+              Err(e) => return Err(e)
+            }
+          }
+          Some(out)
+        }
+        None => None
+      }
+      let resolved_ret : ExpectedParamType? = match ret_opt {
+        Some(rty) =>
+          match self.resolve_type_expr(rty, env, active_types) {
+            Ok(t) => Some(t)
+            Err(e) => return Err(e)
+          }
+        None => None
+      }
+      Ok(ExpFunc(resolved_params, resolved_ret))
+    }
   }
 }
 
 ///|
-fn static_type_matches(
+fn Resolver::resolve_type_annotation_str(
+  self : Resolver,
+  fname : String,
+  target_label : String,
+  ty_name : String,
+  closure_env : Env,
+  err_span : @syntax.Span,
+) -> Result[ExpectedParamType, SemanticError] {
+  let wrapper_src = "type __param_ty = " + ty_name
+  let ty_expr = match
+    @syntax.parse_with_limits(wrapper_src, self.limits.parse) {
+    Ok(prog) =>
+      if prog.stmts.length() == 1 {
+        match prog.stmts[0].kind {
+          TypeDef(_, te) => te
+          _ =>
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "function `\{fname}`, \{target_label} has unknown type annotation `\{ty_name}`",
+                err_span,
+              ),
+            )
+        }
+      } else {
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "function `\{fname}`, \{target_label} has unknown type annotation `\{ty_name}`",
+            err_span,
+          ),
+        )
+      }
+    Err(_) =>
+      return Err(
+        SemanticError::new(
+          InvalidArgument,
+          "function `\{fname}`, \{target_label} has unknown type annotation `\{ty_name}`",
+          err_span,
+        ),
+      )
+  }
+  match self.resolve_type_expr(ty_expr, closure_env, []) {
+    Ok(exp) => Ok(exp)
+    Err(e) =>
+      match e.code {
+        RecursionDetected | ExpansionStepsExceeded =>
+          Err(SemanticError::new(e.code, e.message, err_span))
+        UndefinedIdent if e.message.has_prefix("unknown imported name") =>
+          Err(SemanticError::new(UndefinedIdent, e.message, err_span))
+        UndefinedIdent =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "function `\{fname}`, \{target_label} has unknown type annotation `\{ty_name}`",
+              err_span,
+            ),
+          )
+        _ => Err(SemanticError::new(e.code, e.message, err_span))
+      }
+  }
+}
+
+///|
+fn Resolver::resolve_param_expected_type(
+  self : Resolver,
+  fname : String,
+  param : @syntax.FuncParam,
+  ty_name : String,
+  closure_env : Env,
+) -> Result[ExpectedParamType, SemanticError] {
+  self.resolve_type_annotation_str(
+    fname,
+    "param `\{param.name}`",
+    ty_name,
+    closure_env,
+    param.span,
+  )
+}
+
+///|
+fn Resolver::validate_func_return_type(
+  self : Resolver,
+  fname : String,
+  return_ty : String?,
+  closure_env : Env,
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  match return_ty {
+    None => Ok(())
+    Some(ty_name) =>
+      match
+        self.resolve_type_annotation_str(
+          fname, "return type", ty_name, closure_env, span,
+        ) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+  }
+}
+
+///|
+fn Resolver::infer_func_static_sig(
+  self : Resolver,
+  fname : String,
+  pos_params : Array[@syntax.FuncParam],
+  return_ty : String?,
+  closure_env : Env,
+  span : @syntax.Span,
+) -> Result[StaticFuncSig, SemanticError] {
+  let resolved_params : Array[ExpectedParamType?] = []
+  for p in pos_params {
+    match p.ty {
+      Some(ty_name) =>
+        match self.resolve_param_expected_type(fname, p, ty_name, closure_env) {
+          Ok(exp) => resolved_params.push(Some(exp))
+          Err(e) => return Err(e)
+        }
+      None => resolved_params.push(None)
+    }
+  }
+  let resolved_ret : ExpectedParamType? = match return_ty {
+    Some(ty_name) =>
+      match
+        self.resolve_type_annotation_str(
+          fname, "return type", ty_name, closure_env, span,
+        ) {
+        Ok(exp) => Some(exp)
+        Err(e) => return Err(e)
+      }
+    None => None
+  }
+  let n : Int32 = pos_params.length()
+  Ok({
+    min_pos_params: n,
+    max_pos_params: Some(n),
+    param_types: Some(resolved_params),
+    return_type: resolved_ret,
+  })
+}
+
+///|
+
+///|
+/// Exact `prqlc 0.13.14` static signatures for `std.as`, `std.*` transforms, and `std.*` builtins.
+fn make_fixed_sig(
+  param_types : Array[ExpectedParamType?],
+  return_type : ExpectedParamType?,
+) -> StaticFuncSig {
+  let n : Int32 = param_types.length()
+  {
+    min_pos_params: n,
+    max_pos_params: Some(n),
+    param_types: Some(param_types),
+    return_type,
+  }
+}
+
+///|
+fn std_cast_static_sig() -> StaticFuncSig {
+  // std.as : func ? ? -> ?
+  make_fixed_sig([None, None], None)
+}
+
+///|
+fn std_transform_static_sig(name : String) -> StaticFuncSig {
+  let rel_transform_ty = ExpFunc(Some([ExpRelation]), Some(ExpRelation))
+  match name {
+    "from" => make_fixed_sig([Some(ExpRelation)], Some(ExpRelation))
+    "from_text" => make_fixed_sig([Some(ExpText)], Some(ExpRelation))
+    "filter" =>
+      make_fixed_sig([Some(ExpBool), Some(ExpRelation)], Some(ExpRelation))
+    "select" | "derive" | "sort" | "take" | "aggregate" =>
+      make_fixed_sig([None, Some(ExpRelation)], Some(ExpRelation))
+    "append" | "remove" | "intersect" =>
+      make_fixed_sig([Some(ExpRelation), Some(ExpRelation)], Some(ExpRelation))
+    "window" | "loop" =>
+      make_fixed_sig(
+        [Some(rel_transform_ty), Some(ExpRelation)],
+        Some(ExpRelation),
+      )
+    "group" =>
+      make_fixed_sig(
+        [None, Some(rel_transform_ty), Some(ExpRelation)],
+        Some(ExpRelation),
+      )
+    "join" =>
+      make_fixed_sig(
+        [Some(ExpRelation), Some(ExpBool), Some(ExpRelation)],
+        Some(ExpRelation),
+      )
+    _ => make_fixed_sig([None, Some(ExpRelation)], Some(ExpRelation))
+  }
+}
+
+///|
+fn std_builtin_static_sig(spec : BuiltinSpec) -> StaticFuncSig {
+  let arr_ty = ExpArray(None)
+  match spec.canonical {
+    "std.count" => make_fixed_sig([Some(arr_ty)], Some(ExpInt))
+    "std.sum"
+    | "std.average"
+    | "std.min"
+    | "std.max"
+    | "std.stddev"
+    | "std.first"
+    | "std.last"
+    | "std.rank"
+    | "std.rank_dense"
+    | "std.row_number" => make_fixed_sig([Some(arr_ty)], None)
+    "std.any" | "std.every" => make_fixed_sig([Some(arr_ty)], Some(ExpBool))
+    "std.lag" | "std.lead" => make_fixed_sig([Some(ExpInt), Some(arr_ty)], None)
+    "std.coalesce" => make_fixed_sig([None, None], None)
+    "std.in" => make_fixed_sig([None, None], Some(ExpBool))
+    "std.math.abs"
+    | "std.math.sqrt"
+    | "std.math.ln"
+    | "std.math.log10"
+    | "std.math.exp" => make_fixed_sig([None], None)
+    "std.math.floor" | "std.math.ceil" => make_fixed_sig([None], Some(ExpInt))
+    "std.math.round" | "std.math.pow" => make_fixed_sig([None, None], None)
+    "std.text.lower"
+    | "std.text.upper"
+    | "std.text.trim"
+    | "std.text.ltrim"
+    | "std.text.rtrim" => make_fixed_sig([None], Some(ExpText))
+    "std.text.length" => make_fixed_sig([None], Some(ExpInt))
+    "std.text.extract" =>
+      make_fixed_sig([Some(ExpInt), Some(ExpInt), None], Some(ExpText))
+    "std.text.replace" =>
+      make_fixed_sig([Some(ExpText), Some(ExpText), None], Some(ExpText))
+    "std.text.starts_with" | "std.text.contains" | "std.text.ends_with" =>
+      make_fixed_sig([Some(ExpText), None], Some(ExpBool))
+    "std.date.to_text" => make_fixed_sig([Some(ExpText), None], Some(ExpText))
+    "std.regex" => make_fixed_sig([Some(ExpText), Some(ExpText)], Some(ExpBool))
+    "std.concat" =>
+      {
+        min_pos_params: spec.min_args,
+        max_pos_params: spec.max_args,
+        param_types: None,
+        return_type: Some(ExpText),
+      }
+    _ =>
+      {
+        min_pos_params: spec.min_args,
+        max_pos_params: spec.max_args,
+        param_types: None,
+        return_type: None,
+      }
+  }
+}
+
+///|
+fn Resolver::expected_types_compatible_inner(
+  self : Resolver,
+  expected : ExpectedParamType,
+  actual : ExpectedParamType,
+  memo : Map[(Int32, Int32), Bool],
+  span : @syntax.Span,
+) -> Result[Bool, SemanticError] {
+  match self.step(span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match (expected, actual) {
+    (ExpAlias(b1, _, inner1), ExpAlias(b2, _, inner2)) => {
+      if b1 == b2 {
+        return Ok(true)
+      }
+      let key = (b1, b2)
+      match memo.get(key) {
+        Some(res) => return Ok(res)
+        None => ()
+      }
+      // Guard against any hypothetical cycle while computing.
+      memo.set(key, true)
+      let res = match
+        self.expected_types_compatible_inner(inner1, inner2, memo, span) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      memo.set(key, res)
+      return Ok(res)
+    }
+    (ExpAlias(_, _, inner1), _) =>
+      return self.expected_types_compatible_inner(inner1, actual, memo, span)
+    (_, ExpAlias(_, _, inner2)) =>
+      return self.expected_types_compatible_inner(expected, inner2, memo, span)
+    _ => ()
+  }
+  match (expected, actual) {
+    (ExpInt, ExpInt)
+    | (ExpFloat, ExpFloat)
+    | (ExpText, ExpText)
+    | (ExpBool, ExpBool)
+    | (ExpDate, ExpDate)
+    | (ExpTime, ExpTime)
+    | (ExpTimestamp, ExpTimestamp)
+    | (ExpRange, ExpRange)
+    | (ExpRelation, ExpRelation) => Ok(true)
+    (ExpArray(None), ExpArray(_)) | (ExpArray(_), ExpArray(None)) => Ok(true)
+    (ExpArray(None), ExpRelation) | (ExpRelation, ExpArray(None)) => Ok(true)
+    (ExpArray(Some(e1)), ExpArray(Some(e2))) =>
+      self.expected_types_compatible_inner(e1, e2, memo, span)
+    (ExpArray(Some(elem)), ExpRelation) | (ExpRelation, ExpArray(Some(elem))) =>
+      Ok(unwrap_expected_alias(elem) is ExpTuple(_, _))
+    (ExpTuple(None, _), ExpTuple(_, _)) | (ExpTuple(_, _), ExpTuple(None, _)) =>
+      Ok(true)
+    (ExpTuple(Some(f1), w1), ExpTuple(Some(f2), w2)) => {
+      if !w1 && !w2 && f1.length() != f2.length() {
+        return Ok(false)
+      }
+      if !w1 && f2.length() > f1.length() {
+        return Ok(false)
+      }
+      if !w2 && f1.length() > f2.length() {
+        return Ok(false)
+      }
+      let min_len = if f1.length() < f2.length() {
+        f1.length()
+      } else {
+        f2.length()
+      }
+      for i in 0..<min_len {
+        match
+          self.expected_types_compatible_inner(f1[i].1, f2[i].1, memo, span) {
+          Ok(true) => ()
+          Ok(false) => return Ok(false)
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(true)
+    }
+    (ExpFunc(None, None), ExpFunc(_, _))
+    | (ExpFunc(_, _), ExpFunc(None, None)) => Ok(true)
+    (ExpFunc(p1, r1), ExpFunc(p2, r2)) => {
+      let a1 : Array[ExpectedParamType] = match p1 {
+        Some(ps) => ps
+        None => []
+      }
+      let a2 : Array[ExpectedParamType] = match p2 {
+        Some(ps) => ps
+        None => []
+      }
+      if a1.length() != a2.length() {
+        return Ok(false)
+      }
+      for i in 0..<a1.length() {
+        match self.expected_types_compatible_inner(a1[i], a2[i], memo, span) {
+          Ok(true) => ()
+          Ok(false) => return Ok(false)
+          Err(e) => return Err(e)
+        }
+      }
+      match (r1, r2) {
+        (Some(rt1), Some(rt2)) =>
+          self.expected_types_compatible_inner(rt1, rt2, memo, span)
+        _ => Ok(true)
+      }
+    }
+    _ => Ok(false)
+  }
+}
+
+///|
+fn Resolver::expected_types_compatible(
+  self : Resolver,
+  expected : ExpectedParamType,
+  actual : ExpectedParamType,
+  span : @syntax.Span,
+) -> Result[Bool, SemanticError] {
+  let memo : Map[(Int32, Int32), Bool] = Map([])
+  self.expected_types_compatible_inner(expected, actual, memo, span)
+}
+
+///|
+fn format_expected_type_diag(
+  raw_ty_opt : String?,
+  expected : ExpectedParamType,
+) -> String {
+  match raw_ty_opt {
+    Some(raw_ty) => {
+      let exp_str = expected.as_str()
+      if raw_ty == exp_str || raw_ty == "std." + exp_str {
+        "`\{raw_ty}`"
+      } else {
+        "`\{raw_ty}` (expands to `\{exp_str}`)"
+      }
+    }
+    None =>
+      match expected {
+        ExpAlias(_, alias_name, _) => {
+          let exp_str = expected.as_str()
+          if alias_name == exp_str {
+            "`\{alias_name}`"
+          } else {
+            "`\{alias_name}` (expands to `\{exp_str}`)"
+          }
+        }
+        _ => "`\{expected.as_str()}`"
+      }
+  }
+}
+
+///|
+fn Resolver::static_type_matches(
+  self : Resolver,
   expected : ExpectedParamType,
   actual : StaticExprType,
-) -> Bool {
-  match (expected, actual) {
-    (_, TyUnknown) => true
-    (ExpInt, TyInt | TyNull) => true
-    (ExpFloat, TyFloat | TyNull) => true
-    (ExpText, TyText | TyNull) => true
-    (ExpBool, TyBool | TyNull) => true
-    (ExpDate, TyDate | TyNull) => true
-    (ExpTime, TyTime | TyNull) => true
-    (ExpTimestamp, TyTimestamp | TyNull) => true
-    (ExpArray, TyArray | TyInlineTable | TyNull) => true
-    (ExpRange, TyRange | TyNull) => true
-    (ExpFunc, TyFunc | TyNull) => true
-    (ExpRelation, TyRelation | TyInlineTable) => true
-    _ => false
+  span : @syntax.Span,
+) -> Result[Bool, SemanticError] {
+  let exp_u = unwrap_expected_alias(expected)
+  match (exp_u, actual) {
+    (_, TyUnknown) => Ok(true)
+    (ExpInt, TyInt | TyNull) => Ok(true)
+    (ExpFloat, TyFloat | TyNull) => Ok(true)
+    (ExpText, TyText | TyNull) => Ok(true)
+    (ExpBool, TyBool | TyNull) => Ok(true)
+    (ExpDate, TyDate | TyNull) => Ok(true)
+    (ExpTime, TyTime | TyNull) => Ok(true)
+    (ExpTimestamp, TyTimestamp | TyNull) => Ok(true)
+    (ExpArray(Some(elem)), TyRelation | TyInlineTable | TyArray | TyNull) =>
+      match actual {
+        TyRelation => Ok(unwrap_expected_alias(elem) is ExpTuple(_, _))
+        _ => Ok(true)
+      }
+    (ExpArray(None), TyArray | TyInlineTable | TyRelation | TyNull) => Ok(true)
+    (ExpTuple(_, _), TyTuple | TyNull) => Ok(true)
+    (ExpRange, TyRange | TyNull) => Ok(true)
+    (ExpFunc(_, _), TyNull) => Ok(true)
+    (ExpFunc(None, None), TyFunc(_)) => Ok(true)
+    (ExpFunc(exp_params_opt, exp_ret_opt), TyFunc(sig_opt)) =>
+      match sig_opt {
+        None => Ok(true)
+        Some(sig) => {
+          let expected_arity : Int32 = match exp_params_opt {
+            Some(ps) => ps.length()
+            None => 0
+          }
+          if expected_arity < sig.min_pos_params {
+            return Ok(false)
+          }
+          match sig.max_pos_params {
+            Some(max_p) if expected_arity > max_p => return Ok(false)
+            _ => ()
+          }
+          match (exp_params_opt, sig.param_types) {
+            (Some(exp_ps), Some(act_ps)) =>
+              for i in 0..<exp_ps.length() {
+                if i < act_ps.length() {
+                  match act_ps[i] {
+                    Some(act_p) =>
+                      match
+                        self.expected_types_compatible(exp_ps[i], act_p, span) {
+                        Ok(true) => ()
+                        Ok(false) => return Ok(false)
+                        Err(e) => return Err(e)
+                      }
+                    None => ()
+                  }
+                }
+              }
+            _ => ()
+          }
+          match (exp_ret_opt, sig.return_type) {
+            (Some(exp_r), Some(act_r)) =>
+              self.expected_types_compatible(exp_r, act_r, span)
+            _ => Ok(true)
+          }
+        }
+      }
+    (ExpRelation, TyRelation | TyInlineTable) => Ok(true)
+    _ => Ok(false)
   }
 }
 
@@ -1736,19 +2966,25 @@ fn StaticFrameShadow::shadows_single(
 }
 
 ///|
-fn is_relation_producer_call(callee : @syntax.Expr, ctx : EvalCtx) -> Bool {
+fn Resolver::is_relation_producer_call(
+  self : Resolver,
+  callee : @syntax.Expr,
+  ctx : EvalCtx,
+) -> Result[Bool, SemanticError] {
   let callee_u = strip_parens(callee)
   match callee_u.kind {
     Ident(parts) =>
-      match ctx.env.lookup(parts) {
-        Some(Func(_, _, _, _, _, _)) => false
-        _ =>
+      match self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+        Ok(Some(StdTransform("from" | "from_text"))) => Ok(true)
+        Ok(Some(_)) => Ok(false)
+        Ok(None) =>
           match lookup_transform_name(parts) {
-            Some("from") | Some("from_text") => true
-            _ => false
+            Some("from") | Some("from_text") => Ok(true)
+            _ => Ok(false)
           }
+        Err(e) => Err(e)
       }
-    _ => false
+    _ => Ok(false)
   }
 }
 
@@ -1813,15 +3049,18 @@ fn Resolver::infer_static_expr_type(
           Ok(t) => t
           Err(e) => return Err(e)
         }
-        if ty == TyNull {
+        if ty is TyNull {
           continue
         }
-        if ty == TyUnknown {
+        if ty is TyUnknown {
           return Ok(TyUnknown)
         }
         match common {
           None => common = Some(ty)
-          Some(prev) => if prev != ty { return Ok(TyUnknown) }
+          Some(prev) =>
+            if !static_expr_types_equal_for_case(prev, ty) {
+              return Ok(TyUnknown)
+            }
         }
       }
       match common {
@@ -1856,10 +3095,19 @@ fn Resolver::infer_static_expr_type(
           return Ok(TyUnknown)
         }
       }
-      match ctx.env.lookup(parts) {
-        Some(CurrentRelation) => Ok(TyRelation)
-        Some(Func(_, _, _, _, _, _)) => Ok(TyFunc)
-        Some(Var(bid, _, vexpr, vkind, venv, _)) =>
+      match self.resolve_env_lookup(ctx.env, parts, u.span) {
+        Ok(Some(User(CurrentRelation))) => Ok(TyRelation)
+        Ok(Some(User(Func(_, fname, pos_p, _, ret_ty, _, fenv)))) =>
+          match self.infer_func_static_sig(fname, pos_p, ret_ty, fenv, u.span) {
+            Ok(sig) => Ok(TyFunc(Some(sig)))
+            Err(e) => Err(e)
+          }
+        Ok(Some(StdBuiltin(spec))) =>
+          Ok(TyFunc(Some(std_builtin_static_sig(spec))))
+        Ok(Some(StdTransform(tr_name))) =>
+          Ok(TyFunc(Some(std_transform_static_sig(tr_name))))
+        Ok(Some(StdCast)) => Ok(TyFunc(Some(std_cast_static_sig())))
+        Ok(Some(User(Var(bid, _, vexpr, vkind, venv, _)))) =>
           if vkind == Into {
             Ok(TyRelation)
           } else if visited_vars.contains(bid) {
@@ -1878,21 +3126,52 @@ fn Resolver::infer_static_expr_type(
             }
             self.infer_static_expr_type(vexpr, var_ctx, shadow, next_visited)
           }
+        Ok(Some(User(TypeDef(_, tname, _, _, _)))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{tname}` cannot be used as a value",
+              u.span,
+            ),
+          )
+        Ok(Some(StdType(_))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{join_parts(parts)}` cannot be used as a value",
+              u.span,
+            ),
+          )
+        Err(e) => Err(e)
+        Ok(None) if parts.length() >= 2 =>
+          match lookup_builtin(parts) {
+            Some(spec) => Ok(TyFunc(Some(std_builtin_static_sig(spec))))
+            None => Ok(TyUnknown)
+          }
         _ => Ok(TyUnknown)
       }
     }
     FuncCall(callee, _, _) =>
-      if is_relation_producer_call(callee, ctx) {
-        Ok(TyRelation)
-      } else {
-        Ok(TyUnknown)
+      match self.is_relation_producer_call(callee, ctx) {
+        Ok(true) => Ok(TyRelation)
+        Ok(false) => Ok(TyUnknown)
+        Err(e) => Err(e)
       }
     Pipeline(stages) =>
       if stages.is_empty() {
         Ok(TyUnknown)
-      } else if stages.length() >= 2 &&
-        match_piped_from_text_stage(stages[0], stages[1], ctx) is Some(_) {
-        Ok(TyRelation)
+      } else if stages.length() >= 2 {
+        match self.match_piped_from_text_stage(stages[0], stages[1], ctx) {
+          Ok(Some(_)) => Ok(TyRelation)
+          Ok(None) =>
+            match
+              self.infer_static_expr_type(stages[0], ctx, shadow, visited_vars) {
+              Ok(TyRelation | TyInlineTable) => Ok(TyRelation)
+              Ok(_) => Ok(TyUnknown)
+              Err(e) => Err(e)
+            }
+          Err(e) => Err(e)
+        }
       } else {
         match
           self.infer_static_expr_type(stages[0], ctx, shadow, visited_vars) {
@@ -1901,8 +3180,199 @@ fn Resolver::infer_static_expr_type(
           Err(e) => Err(e)
         }
       }
-    Func(_, _, _, _) => Ok(TyFunc)
+    Func(pos_p, _, ret_ty, _) =>
+      match
+        self.infer_func_static_sig("<lambda>", pos_p, ret_ty, ctx.env, u.span) {
+        Ok(sig) => Ok(TyFunc(Some(sig)))
+        Err(e) => Err(e)
+      }
     Assign(_, _) | Paren(_) => Ok(TyUnknown)
+  }
+}
+
+///|
+/// Unwrap parentheses, parameter thunks, and scalar `let` bindings for structural
+/// literal inspection during tuple/array type validation (read-only).
+fn Resolver::unwrap_structural_expr(
+  self : Resolver,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+  shadow : StaticFrameShadow,
+  visited_vars : Array[Int32],
+) -> Result[(@syntax.Expr, EvalCtx), SemanticError] {
+  let u = strip_parens(expr)
+  match u.kind {
+    Ident(parts) => {
+      if parts.length() == 1 {
+        match ctx.env.lookup(parts) {
+          Some(Param(bound)) => {
+            match self.step(u.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let bound_ctx : EvalCtx = {
+              env: bound.env,
+              active_calls: bound.active_calls,
+              active_vars: bound.active_vars,
+            }
+            return self.unwrap_structural_expr(
+              bound.expr,
+              bound_ctx,
+              shadow,
+              visited_vars,
+            )
+          }
+          _ => ()
+        }
+        if shadow.shadows_single(parts[0]) {
+          return Ok((u, ctx))
+        }
+      }
+      match self.resolve_env_lookup(ctx.env, parts, u.span) {
+        Ok(Some(User(Var(bid, _, vexpr, Let, venv, _)))) =>
+          if visited_vars.contains(bid) {
+            Ok((u, ctx))
+          } else {
+            match self.step(u.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let next_visited = visited_vars.copy()
+            next_visited.push(bid)
+            let var_ctx : EvalCtx = {
+              env: venv,
+              active_calls: ctx.active_calls,
+              active_vars: ctx.active_vars,
+            }
+            self.unwrap_structural_expr(vexpr, var_ctx, shadow, next_visited)
+          }
+        Ok(_) => Ok((u, ctx))
+        Err(e) => Err(e)
+      }
+    }
+    _ => Ok((u, ctx))
+  }
+}
+
+///|
+/// Recursively validate literal tuple fields and array elements against structural
+/// `ExpectedParamType` annotations (`{a = int, b = text}`, `[int]`, `[{a = int}]`).
+fn Resolver::validate_expr_against_expected(
+  self : Resolver,
+  fname : String,
+  param_label : String,
+  raw_ty_label_opt : String?,
+  expected : ExpectedParamType,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+  shadow : StaticFrameShadow,
+) -> Result[Unit, SemanticError] {
+  let actual = match self.infer_static_expr_type(expr, ctx, shadow, []) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  let matches = match self.static_type_matches(expected, actual, expr.span) {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  if !matches {
+    let exp_diag = format_expected_type_diag(raw_ty_label_opt, expected)
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "function `\{fname}`, \{param_label} expected type \{exp_diag}, but found type `\{actual.as_str()}`",
+        expr.span,
+      ),
+    )
+  }
+  match unwrap_expected_alias(expected) {
+    ExpTuple(Some(expected_fields), has_wc) => {
+      let (u, u_ctx) = match
+        self.unwrap_structural_expr(expr, ctx, shadow, []) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      match u.kind {
+        Tuple(items) => {
+          let required_len = expected_fields.length()
+          if !has_wc && items.length() != required_len {
+            let exp_diag = format_expected_type_diag(raw_ty_label_opt, expected)
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "function `\{fname}`, \{param_label} expected type \{exp_diag} with \{required_len} element(s), but found tuple with \{items.length()} element(s)",
+                u.span,
+              ),
+            )
+          }
+          if has_wc && items.length() < required_len {
+            let exp_diag = format_expected_type_diag(raw_ty_label_opt, expected)
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "function `\{fname}`, \{param_label} expected type \{exp_diag} with at least \{required_len} element(s), but found tuple with \{items.length()} element(s)",
+                u.span,
+              ),
+            )
+          }
+          for idx in 0..<required_len {
+            let (fname_opt, fty) = expected_fields[idx]
+            let val = match strip_parens(items[idx]).kind {
+              Assign(_, v) => v
+              _ => items[idx]
+            }
+            let item_label = match fname_opt {
+              Some(field_name) => "\{param_label} field `\{field_name}`"
+              None => "\{param_label} element \{idx}"
+            }
+            match
+              self.validate_expr_against_expected(
+                fname,
+                item_label,
+                None,
+                fty,
+                val,
+                u_ctx,
+                shadow,
+              ) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          Ok(())
+        }
+        _ => Ok(())
+      }
+    }
+    ExpArray(Some(elem_ty)) => {
+      let (u, u_ctx) = match
+        self.unwrap_structural_expr(expr, ctx, shadow, []) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      match u.kind {
+        Array(items) => {
+          for item in items {
+            match
+              self.validate_expr_against_expected(
+                fname,
+                "\{param_label} element",
+                None,
+                elem_ty,
+                item,
+                u_ctx,
+                shadow,
+              ) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          Ok(())
+        }
+        _ => Ok(())
+      }
+    }
+    _ => Ok(())
   }
 }
 
@@ -1912,45 +3382,44 @@ fn Resolver::validate_param_static_type(
   self : Resolver,
   fname : String,
   param : @syntax.FuncParam,
+  closure_env : Env,
   actual : StaticExprType,
   arg_span : @syntax.Span,
 ) -> Result[Unit, SemanticError] {
-  let _ = self
   match param.ty {
     None => Ok(())
-    Some(ty_name) =>
-      match parse_expected_param_type(ty_name) {
-        None =>
+    Some(ty_name) => {
+      let expected = match
+        self.resolve_param_expected_type(fname, param, ty_name, closure_env) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      match self.static_type_matches(expected, actual, arg_span) {
+        Ok(true) => Ok(())
+        Ok(false) => {
+          let exp_diag = format_expected_type_diag(Some(ty_name), expected)
           Err(
             SemanticError::new(
               InvalidArgument,
-              "function `\{fname}`, param `\{param.name}` has unknown type annotation `\{ty_name}`",
-              param.span,
+              "function `\{fname}`, param `\{param.name}` expected type \{exp_diag}, but found type `\{actual.as_str()}`",
+              arg_span,
             ),
           )
-        Some(expected) =>
-          if static_type_matches(expected, actual) {
-            Ok(())
-          } else {
-            Err(
-              SemanticError::new(
-                InvalidArgument,
-                "function `\{fname}`, param `\{param.name}` expected type `\{ty_name}`, but found type `\{actual.as_str()}`",
-                arg_span,
-              ),
-            )
-          }
+        }
+        Err(e) => Err(e)
       }
+    }
   }
 }
 
 ///|
 /// Validate a single annotated function parameter against an expression thunk
-/// (validating unknown type names first, and skipping inference when unannotated).
+/// (resolving type annotations in `closure_env` first, and skipping inference when unannotated).
 fn Resolver::validate_param_expr_type(
   self : Resolver,
   fname : String,
   param : @syntax.FuncParam,
+  closure_env : Env,
   expr : @syntax.Expr,
   ctx : EvalCtx,
   shadow : StaticFrameShadow,
@@ -1958,20 +3427,20 @@ fn Resolver::validate_param_expr_type(
   match param.ty {
     None => Ok(())
     Some(ty_name) => {
-      if parse_expected_param_type(ty_name) is None {
-        return Err(
-          SemanticError::new(
-            InvalidArgument,
-            "function `\{fname}`, param `\{param.name}` has unknown type annotation `\{ty_name}`",
-            param.span,
-          ),
-        )
-      }
-      let actual = match self.infer_static_expr_type(expr, ctx, shadow, []) {
+      let expected = match
+        self.resolve_param_expected_type(fname, param, ty_name, closure_env) {
         Ok(t) => t
         Err(e) => return Err(e)
       }
-      self.validate_param_static_type(fname, param, actual, expr.span)
+      self.validate_expr_against_expected(
+        fname,
+        "param `\{param.name}`",
+        Some(ty_name),
+        expected,
+        expr,
+        ctx,
+        shadow,
+      )
     }
   }
 }
@@ -2003,6 +3472,7 @@ fn Resolver::validate_func_param_types(
       self.validate_param_expr_type(
         fname,
         pos_params[i],
+        closure_env,
         arg.expr,
         arg_ctx,
         shadow,
@@ -2014,7 +3484,13 @@ fn Resolver::validate_func_param_types(
   if has_piped_relation {
     let last_param = pos_params[pos_params.length() - 1]
     match
-      self.validate_param_static_type(fname, last_param, TyRelation, call_span) {
+      self.validate_param_static_type(
+        fname,
+        last_param,
+        closure_env,
+        TyRelation,
+        call_span,
+      ) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }
@@ -2023,7 +3499,9 @@ fn Resolver::validate_func_param_types(
     match provided_named.get(np.name) {
       Some(val_expr) =>
         match
-          self.validate_param_expr_type(fname, np, val_expr, caller_ctx, shadow) {
+          self.validate_param_expr_type(
+            fname, np, closure_env, val_expr, caller_ctx, shadow,
+          ) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -2037,7 +3515,7 @@ fn Resolver::validate_func_param_types(
             }
             match
               self.validate_param_expr_type(
-                fname, np, def_expr, def_ctx, shadow,
+                fname, np, closure_env, def_expr, def_ctx, shadow,
               ) {
               Ok(_) => ()
               Err(e) => return Err(e)
@@ -2057,6 +3535,7 @@ fn Resolver::call_user_func_relation_body(
   fname : String,
   pos_params : Array[@syntax.FuncParam],
   named_params : Array[@syntax.FuncParam],
+  return_ty : String?,
   body : @syntax.Expr,
   closure_env : Env,
   raw_args : Array[@syntax.Expr],
@@ -2176,6 +3655,10 @@ fn Resolver::call_user_func_relation_body(
     Ok(_) => ()
     Err(e) => return Err(e)
   }
+  match self.validate_func_return_type(fname, return_ty, closure_env, span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let body_ctx : EvalCtx = {
     env: child_env,
     active_calls: body_calls,
@@ -2259,15 +3742,18 @@ fn Resolver::resolve_relation_arg_with_alias(
   }
   match target_expr.kind {
     Ident(parts) => {
-      let binding = match ctx.env.lookup(parts) {
+      let resolved = match
+        self.resolve_env_lookup(ctx.env, parts, target_expr.span) {
         // A table reference to the active entry resolves to a database table.
         // This also covers sources referenced through another relation binding.
-        Some(Var(bid, "main", _, _, _, _)) if ctx.active_vars.contains(bid) =>
-          None
-        other => other
+        Ok(Some(User(Var(bid, "main", _, _, _, _)))) if ctx.active_vars.contains(
+            bid,
+          ) => None
+        Ok(other) => other
+        Err(e) => return Err(e)
       }
-      match binding {
-        Some(Var(bid, vname, vexpr, _, venv, vspan)) => {
+      match resolved {
+        Some(User(Var(bid, vname, vexpr, _, venv, vspan))) => {
           if ctx.active_vars.contains(bid) {
             return Err(
               SemanticError::new(
@@ -2312,7 +3798,7 @@ fn Resolver::resolve_relation_arg_with_alias(
           }
           self.instantiate_table_ref(tid, alias_name, target_expr.span)
         }
-        Some(Param(bound)) => {
+        Some(User(Param(bound))) => {
           match self.step(target_expr.span) {
             Ok(_) => ()
             Err(e) => return Err(e)
@@ -2329,7 +3815,7 @@ fn Resolver::resolve_relation_arg_with_alias(
             alias_name,
           )
         }
-        Some(Func(_, _, _, _, _, _)) =>
+        Some(User(Func(_, _, _, _, _, _, _))) =>
           Err(
             SemanticError::new(
               InvalidArgument,
@@ -2337,11 +3823,38 @@ fn Resolver::resolve_relation_arg_with_alias(
               target_expr.span,
             ),
           )
-        Some(CurrentRelation) =>
+        Some(User(CurrentRelation)) =>
           Err(
             SemanticError::new(
               InvalidTransform,
               "current relation cannot be used inside `from`",
+              target_expr.span,
+            ),
+          )
+        Some(User(TypeDef(_, _, _, _, _))) | Some(StdType(_)) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{join_parts(parts)}` cannot be used as a table",
+              target_expr.span,
+            ),
+          )
+        Some(Module(_)) | Some(StdModule(_)) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "module `\{join_parts(parts)}` cannot be used as a table",
+              target_expr.span,
+            ),
+          )
+        Some(StdBuiltin(_))
+        | Some(StdTransform(_))
+        | Some(StdCast)
+        | Some(User(Import(_, _, _, _))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "`\{join_parts(parts)}` cannot be used as a table",
               target_expr.span,
             ),
           )
@@ -2413,8 +3926,8 @@ fn Resolver::resolve_relation_arg_with_alias(
     }
     Pipeline(st) => {
       if st.length() == 2 {
-        match match_piped_from_text_stage(st[0], st[1], ctx) {
-          Some((named_args, ft_span)) => {
+        match self.match_piped_from_text_stage(st[0], st[1], ctx) {
+          Ok(Some((named_args, ft_span))) => {
             let rel = match
               self.resolve_from_text([st[0]], named_args, ctx, ft_span) {
               Ok(r) => r
@@ -2432,7 +3945,8 @@ fn Resolver::resolve_relation_arg_with_alias(
             }
             return self.instantiate_table_ref(tid, alias_name, target_expr.span)
           }
-          None => ()
+          Ok(None) => ()
+          Err(e) => return Err(e)
         }
       }
       let rel = match self.resolve_relation_expr(target_expr, ctx) {
@@ -2450,9 +3964,11 @@ fn Resolver::resolve_relation_arg_with_alias(
       let callee_u = strip_parens(callee)
       let is_direct_from_text = match callee_u.kind {
         Ident(parts) =>
-          match ctx.env.lookup(parts) {
-            Some(Func(_, _, _, _, _, _)) => false
-            _ => lookup_transform_name(parts) == Some("from_text")
+          match self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+            Ok(Some(StdTransform("from_text"))) => true
+            Ok(Some(_)) => false
+            Ok(None) => lookup_transform_name(parts) == Some("from_text")
+            Err(e) => return Err(e)
           }
         _ => false
       }
@@ -5656,14 +7172,14 @@ fn Resolver::lower_ident(
         return Err(SemanticError::new(AmbiguousColumn, msg, span))
       _ => ()
     }
-    // 3. Lexical scalar `let` binding (checked before `All` wildcard so `let tax = 0.1`
-    // is never misread as `employees.tax`).
-    match ctx.env.lookup([name]) {
-      Some(Var(bid, vname, vexpr, vkind, venv, _)) =>
+    // 3. Lexical scalar `let`, `import`, or `type` binding (checked before `All` wildcard
+    // so `let tax = 0.1`, `type MyInt = int`, and broken imports never fall through to `t.*`).
+    match self.resolve_env_lookup(ctx.env, [name], span) {
+      Ok(Some(User(Var(bid, vname, vexpr, vkind, venv, _)))) =>
         return self.eval_scalar_var(
           bid, vname, vexpr, vkind, venv, frame, transforms, mode, ctx, span,
         )
-      Some(Func(_, fname, _, _, _, _)) =>
+      Ok(Some(User(Func(_, fname, _, _, _, _, _)))) =>
         return Err(
           SemanticError::new(
             InvalidArity,
@@ -5671,7 +7187,7 @@ fn Resolver::lower_ident(
             span,
           ),
         )
-      Some(CurrentRelation) =>
+      Ok(Some(User(CurrentRelation))) =>
         return Err(
           SemanticError::new(
             InvalidArgument,
@@ -5679,6 +7195,51 @@ fn Resolver::lower_ident(
             span,
           ),
         )
+      Ok(Some(User(TypeDef(_, tname, _, _, _)))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "type `\{tname}` cannot be used as a value",
+            span,
+          ),
+        )
+      Ok(Some(StdType(_))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "type `\{display}` cannot be used as a value",
+            span,
+          ),
+        )
+      Ok(Some(StdBuiltin(spec))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArity,
+            "function `\{spec.canonical}` requires arguments",
+            span,
+          ),
+        )
+      Ok(Some(StdCast)) =>
+        return Err(
+          SemanticError::new(InvalidArity, "`as` requires arguments", span),
+        )
+      Ok(Some(StdTransform(tname))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "transform `\{tname}` cannot be used as a scalar value",
+            span,
+          ),
+        )
+      Ok(Some(Module(_))) | Ok(Some(StdModule(_))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "module `\{display}` cannot be used as a scalar value",
+            span,
+          ),
+        )
+      Err(e) => return Err(e)
       _ => ()
     }
     // 4. `All` wildcard materialization.
@@ -5698,14 +7259,14 @@ fn Resolver::lower_ident(
     return Ok({ expr: { kind: ColumnRef(cid), span, }, atomic_window: None, })
   }
   // Multi-segment identifier (`a.b` or `mod.sub.val`).
-  // Check `module` bindings first (unless explicitly `this.*` or `that.*`).
+  // Check `module` / `import` bindings first (unless explicitly `this.*` or `that.*`).
   if parts[0] != "this" && parts[0] != "that" {
-    match ctx.env.lookup(parts) {
-      Some(Var(bid, vname, vexpr, vkind, venv, _)) =>
+    match self.resolve_env_lookup(ctx.env, parts, span) {
+      Ok(Some(User(Var(bid, vname, vexpr, vkind, venv, _)))) =>
         return self.eval_scalar_var(
           bid, vname, vexpr, vkind, venv, frame, transforms, mode, ctx, span,
         )
-      Some(Func(_, fname, _, _, _, _)) =>
+      Ok(Some(User(Func(_, fname, _, _, _, _, _)))) =>
         return Err(
           SemanticError::new(
             InvalidArity,
@@ -5713,6 +7274,51 @@ fn Resolver::lower_ident(
             span,
           ),
         )
+      Ok(Some(User(TypeDef(_, tname, _, _, _)))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "type `\{tname}` cannot be used as a value",
+            span,
+          ),
+        )
+      Ok(Some(StdType(_))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "type `\{display}` cannot be used as a value",
+            span,
+          ),
+        )
+      Ok(Some(StdBuiltin(spec))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArity,
+            "function `\{spec.canonical}` requires arguments",
+            span,
+          ),
+        )
+      Ok(Some(StdCast)) =>
+        return Err(
+          SemanticError::new(InvalidArity, "`as` requires arguments", span),
+        )
+      Ok(Some(StdTransform(tname))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "transform `\{tname}` cannot be used as a scalar value",
+            span,
+          ),
+        )
+      Ok(Some(Module(_))) | Ok(Some(StdModule(_))) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "module `\{display}` cannot be used as a scalar value",
+            span,
+          ),
+        )
+      Err(e) => return Err(e)
       _ => ()
     }
   }
@@ -5863,12 +7469,13 @@ fn Resolver::lower_call(
     Err(e) => return Err(e)
   }
   match callee_u.kind {
-    Func(pos_p, named_p, _, body) =>
+    Func(pos_p, named_p, ret_ty, body) =>
       self.call_user_func_scalar(
         -1,
         "<lambda>",
         pos_p,
         named_p,
+        ret_ty,
         body,
         callee_ctx.env,
         args,
@@ -5880,14 +7487,55 @@ fn Resolver::lower_call(
         span,
       )
     Ident(parts) => {
-      // 1. User-defined function in lexical/module scope.
-      match callee_ctx.env.lookup(parts) {
-        Some(Func(bid, fname, pos_p, named_p, body, fenv)) =>
+      // 1. User-defined function, imported `std.*` builtin/cast, or lexical binding.
+      match self.resolve_env_lookup(callee_ctx.env, parts, callee_u.span) {
+        Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
           return self.call_user_func_scalar(
-            bid, fname, pos_p, named_p, body, fenv, args, named_args, frame, transforms,
-            mode, ctx, span,
+            bid, fname, pos_p, named_p, ret_ty, body, fenv, args, named_args, frame,
+            transforms, mode, ctx, span,
           )
-        _ => ()
+        Ok(Some(StdCast)) =>
+          return self.lower_cast_call(
+            args, named_args, frame, transforms, mode, ctx, span,
+          )
+        Ok(Some(StdBuiltin(spec))) =>
+          return self.lower_builtin_call(
+            spec, args, named_args, frame, transforms, mode, ctx, span,
+          )
+        Ok(Some(User(TypeDef(_, tname, _, _, _)))) =>
+          return Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{tname}` is not callable",
+              callee_u.span,
+            ),
+          )
+        Ok(Some(StdType(_))) =>
+          return Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{join_parts(parts)}` is not callable",
+              callee_u.span,
+            ),
+          )
+        Ok(Some(StdTransform(tname))) =>
+          return Err(
+            SemanticError::new(
+              InvalidTransform,
+              "relational transform `\{tname}` cannot be called in scalar context",
+              callee_u.span,
+            ),
+          )
+        Ok(Some(Module(_))) | Ok(Some(StdModule(_))) =>
+          return Err(
+            SemanticError::new(
+              InvalidTransform,
+              "module `\{join_parts(parts)}` is not callable",
+              callee_u.span,
+            ),
+          )
+        Err(e) => return Err(e)
+        Ok(Some(_)) | Ok(None) => ()
       }
       // 2. Type cast `as` / `std.as`.
       if is_cast_ident(parts) {
@@ -5930,6 +7578,7 @@ fn Resolver::call_user_func_scalar(
   fname : String,
   pos_params : Array[@syntax.FuncParam],
   named_params : Array[@syntax.FuncParam],
+  return_ty : String?,
   body : @syntax.Expr,
   closure_env : Env,
   args : Array[BoundExpr],
@@ -5958,8 +7607,8 @@ fn Resolver::call_user_func_scalar(
     Err(e) => return Err(e)
   }
   let res = self.call_user_func_scalar_body(
-    bid, fname, pos_params, named_params, body, closure_env, args, named_args, frame,
-    transforms, mode, caller_ctx, span,
+    bid, fname, pos_params, named_params, return_ty, body, closure_env, args, named_args,
+    frame, transforms, mode, caller_ctx, span,
   )
   self.leave_call()
   res
@@ -5972,6 +7621,7 @@ fn Resolver::call_user_func_scalar_body(
   fname : String,
   pos_params : Array[@syntax.FuncParam],
   named_params : Array[@syntax.FuncParam],
+  return_ty : String?,
   body : @syntax.Expr,
   closure_env : Env,
   args : Array[BoundExpr],
@@ -6071,6 +7721,10 @@ fn Resolver::call_user_func_scalar_body(
       fname, pos_params, args, false, named_params, provided_named, caller_ctx, closure_env,
       body_calls, shadow, span,
     ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match self.validate_func_return_type(fname, return_ty, closure_env, span) {
     Ok(_) => ()
     Err(e) => return Err(e)
   }

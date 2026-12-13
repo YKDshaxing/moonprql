@@ -344,6 +344,87 @@
         "DATETIME('2026-12-08T09:00:00+08:00') AS ts"
       ],
       "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_052_generic_open_wildcard_group_take2",
+      "dialect": "sql.generic",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
+      "moonprql_contains": [
+        "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC, id) AS _mp_expr_0",
+        "SELECT\n  *",
+        "_mp_expr_0 <= 2"
+      ],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_053_sqlite_open_wildcard_group_take1",
+      "dialect": "sql.sqlite",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\n",
+      "moonprql_contains": [
+        "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC, id) AS _mp_expr_0",
+        "_mp_expr_0 <= 1"
+      ],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_054_postgres_open_wildcard_group_take1_distinct_on",
+      "dialect": "sql.postgres",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\n",
+      "moonprql_contains": ["DISTINCT ON (dept)", "*"],
+      "moonprql_not_contains": ["_mp_expr_"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_055_postgres_open_wildcard_group_take2_cte",
+      "dialect": "sql.postgres",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
+      "moonprql_contains": ["ROW_NUMBER() OVER", "_mp_expr_0 <= 2"],
+      "moonprql_not_contains": ["DISTINCT ON"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_056_mysql_open_wildcard_post_window_filter",
+      "dialect": "sql.mysql",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r <= 2\n",
+      "moonprql_contains": ["ROW_NUMBER() OVER", "_mp_expr_0 <= 2", "_mp_expr_0 AS r"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_057_duckdb_open_wildcard_group_take2_qualify",
+      "dialect": "sql.duckdb",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
+      "moonprql_contains": ["QUALIFY", "ROW_NUMBER() OVER"],
+      "moonprql_not_contains": ["_mp_expr_"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_058_clickhouse_open_wildcard_group_take2",
+      "dialect": "sql.clickhouse",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
+      "moonprql_contains": ["ROW_NUMBER() OVER", "_mp_expr_0 <= 2"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_059_bigquery_open_wildcard_group_take2_qualify",
+      "dialect": "sql.bigquery",
+      "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
+      "moonprql_contains": ["QUALIFY", "ROW_NUMBER() OVER"],
+      "moonprql_not_contains": ["_mp_expr_"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_060_bigquery_open_wildcard_qualify_order_only",
+      "dialect": "sql.bigquery",
+      "prql": "from sales\nsort id\nderive { r = row_number this }\nfilter amount > 10\nsort r\nselect !{r}\n",
+      "moonprql_contains": ["WITH table_0 AS (", "ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0", "QUALIFY", "ORDER BY\n  _mp_expr_0"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_061_duckdb_open_wildcard_qualify_order_only",
+      "dialect": "sql.duckdb",
+      "prql": "from sales\nsort id\nderive { r = row_number this }\nfilter amount > 10\nsort r\nselect !{r}\n",
+      "moonprql_contains": ["WITH table_0 AS (", "ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0", "QUALIFY", "ORDER BY\n  _mp_expr_0"],
+      "prqlc_expect": "ok"
     }
   ]
 }

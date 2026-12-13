@@ -152,9 +152,9 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
 
   // Unsupported transforms / features remain explicitly diagnosed (never silently dropped)
   let unsupported_cases : Array[(String, String)] = [
-    ("from employees | group dept (take 2)", "unsupported_feature"),
     (
-      "from employees | group dept (sort {-salary, id} | take 2)", "unsupported_feature",
+      "from e=employees | join d=departments (==dept_id) | group e.dept (sort {-e.salary, e.id} | take 2)",
+      "unsupported_feature",
     ),
     (
       "from employees | window sort:{-salary, id} range:-10..0 (derive { s = sum salary }) | select {s}",
@@ -192,16 +192,15 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
       "unsupported_feature",
     ),
     (
-      "from employees | window sort:id (derive { r = row_number this }) | filter r <= 1",
+      "from employees | group dept (sort id | take 1) | append employees", "unsupported_feature",
+    ),
+    (
+      "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select !{r} | append employees",
       "unsupported_feature",
     ),
     (
       "from [{ id = 1, salary = 10 }] | derive { r = rank nonexistent } | select { id }",
       "undefined_ident",
-    ),
-    (
-      "let ranked = (from employees | window sort:id (derive { r = row_number this }) | filter r <= 5)\nfrom ranked | select !{r}",
-      "unsupported_feature",
     ),
   ]
   for pair in unsupported_cases {
@@ -211,6 +210,29 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
     }
     assert_eq(err.code_str(), expected_code)
     assert_true(err.render(src).contains(expected_code))
+  }
+
+  // Single-wildcard open-* partitioned take and post-window filter now compile cleanly via Case C CTE splitting
+  let open_wildcard_case_c : Array[(String, String)] = [
+    ("from employees | group dept (take 2)", "_mp_expr_0 <= 2"),
+    (
+      "from employees | group dept (sort {-salary, id} | take 2)", "_mp_expr_0 <= 2",
+    ),
+    (
+      "from employees | window sort:id (derive { r = row_number this }) | filter r <= 1",
+      "_mp_expr_0 <= 1",
+    ),
+    (
+      "let ranked = (from employees | window sort:id (derive { r = row_number this }) | filter r <= 5)\nfrom ranked | select !{r}",
+      "SELECT\n  *\nFROM",
+    ),
+  ]
+  for pair in open_wildcard_case_c {
+    let (src, expected_fragment) = pair
+    guard @moonprql.compile(src) is Ok(sql) else {
+      fail("expected Case C open-wildcard query to compile: \{src}")
+    }
+    assert_true(sql.contains(expected_fragment))
   }
 
   // Supported Commit 4 end-to-end JOIN + GROUP/AGGREGATE + HAVING compilation via root facade
@@ -721,4 +743,44 @@ test "formatter round-trips quoted named arguments in f-strings and s-strings" {
     assert_eq(@moonprql.compile(formatted), Ok(sql))
     assert_eq(@moonprql.format(formatted), Ok(formatted))
   }
+}
+
+///|
+test "M2A root facade: type declarations, imports, fmt round-trip, and Case C open-wildcard compilation" {
+  let src =
+    #|module lib {
+    #|  type Score = int
+    #|  let add_bonus = x <Score> -> x + 10
+    #|}
+    #|import lib.Score
+    #|import bump = lib.add_bonus
+    #|import std.math.abs
+    #|type Rows = [{id = int, dept = text}]
+    #|let top_per_dept = rel <Rows> -> (
+    #|  rel
+    #|  group dept (sort {-amount, id} | take 2)
+    #|)
+    #|from audit_sales
+    #|top_per_dept
+    #|derive { adj = bump (abs amount) }
+  guard @moonprql.compile(src) is Ok(sql) else {
+    fail("expected M2A end-to-end query to compile")
+  }
+  assert_true(sql.contains("_mp_expr_0 <= 2"))
+  assert_true(sql.contains("ABS(amount) + 10 AS adj"))
+  guard @moonprql.format(src) is Ok(formatted) else {
+    fail("expected M2A source to format")
+  }
+  assert_eq(@moonprql.format(formatted), Ok(formatted))
+  assert_eq(@moonprql.compile(formatted), Ok(sql))
+
+  // Backtick-quoted `type` and `import` identifiers round-trip cleanly through format + compile
+  let kw_src = "from t | select { `type`, `import` }"
+  guard @moonprql.format(kw_src) is Ok(kw_fmt) else {
+    fail("expected keyword-ident query to format")
+  }
+  assert_true(kw_fmt.contains("`type`"))
+  assert_true(kw_fmt.contains("`import`"))
+  assert_eq(@moonprql.format(kw_fmt), Ok(kw_fmt))
+  assert_eq(@moonprql.compile(kw_fmt), @moonprql.compile(kw_src))
 }

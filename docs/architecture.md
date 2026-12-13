@@ -56,6 +56,14 @@ MoonPRQL's Anchor planner splits supported pipelines into deterministic CTE stag
 - Multi-stage `group` / `aggregate` pipelines or `take` followed by `filter` / `take` / `group`
 - Subpipelines feeding `join`, `append`, `remove`, `intersect`, or recursive `loop` (`WITH RECURSIVE`)
 
+### Open-Wildcard (`*`) Cross-CTE Internal Namespace Contract
+
+When a single-wildcard open-`*` pipeline requires a CTE split that materializes helper rank, window, or derived columns alongside `*` (for example partitioned `take` on SQLite/Generic/MySQL/ClickHouse or post-window `filter`), MoonPRQL reserves the dedicated internal prefix **`_mp_expr_*`** (`_mp_expr_0`, `_mp_expr_1`, ...) exclusively for those open-`*` CTE columns:
+
+- Every computed or helper column projected alongside `*` inside an open-`*` CTE uses `_mp_expr_N` so unreferenced base-table columns (including `_expr_0` / `_expr_1` columns produced by upstream PRQL queries) can never silently shadow outer `WHERE`, `ORDER BY`, or `derive` expressions; logical aliases retained in the final open output are restored in the outer `SELECT` (e.g. `_mp_expr_0 AS r`).
+- Closed projections (`select { ... }`), PostgreSQL `DISTINCT ON` (`take 1`), and direct DuckDB/BigQuery `QUALIFY` paths (requiring no extra CTE) emit **zero** `_mp_expr_*` columns; closed CTEs and non-CTE anonymous aliases continue to use `_expr_*`. When an open-`*` DuckDB/BigQuery query references an excluded window column only in outer `ORDER BY` (for example `sort r | select !{r}`) and therefore still splits a CTE, that CTE isolates the window column under `_mp_expr_*`.
+- Open-`*` branches whose CTE carries extra hidden `_mp_expr_*` columns are explicitly rejected with `unsupported_feature` before entering open-`*` set operations (`append`, `remove`, `intersect`) or open-`*` `loop` bases, preventing SQL compound column-count mismatches.
+
 You can inspect the exact CTE breakdown programmatically via `@moonprql.inspect_sql_plan(source, options~)`.
 
 ---

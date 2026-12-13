@@ -439,6 +439,21 @@ fn render_parse_summary(program : @syntax.Program) -> String {
         sb.write_string(stmts.length().to_string())
         sb.write_string(if stmts.length() == 1 { " stmt)" } else { " stmts)" })
       }
+      TypeDef(name, _) => {
+        sb.write_string("type ")
+        sb.write_string(name)
+      }
+      Import(alias_opt, path) => {
+        sb.write_string("import ")
+        match alias_opt {
+          Some(a) => {
+            sb.write_string(a)
+            sb.write_string(" = ")
+          }
+          None => ()
+        }
+        sb.write_string(join_dot(path))
+      }
       Query(_) => sb.write_string("query")
     }
     sb.write_char('\n')
