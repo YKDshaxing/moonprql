@@ -311,6 +311,39 @@
       "prql": "from items | select {s=f\"a{v}z\"}\n",
       "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
       "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+    },
+    {
+      "id": "dia_048_mysql_from_text_empty_dual",
+      "dialect": "sql.mysql",
+      "prql": "from_text format:csv \"a,b\n\"\n",
+      "moonprql_contains": ["NULL AS a", "NULL AS b", "FROM\n  DUAL", "WHERE\n  FALSE"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_049_bigquery_from_text_empty_limit0",
+      "dialect": "sql.bigquery",
+      "prql": "from_text format:csv \"a,b\n\"\n",
+      "moonprql_contains": ["NULL AS a", "NULL AS b", "LIMIT 0"],
+      "moonprql_not_contains": ["FROM", "WHERE"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_050_postgres_from_text_empty_where_false",
+      "dialect": "sql.postgres",
+      "prql": "from_text format:csv \"a,b\n\"\n",
+      "moonprql_contains": ["NULL AS a", "NULL AS b", "WHERE\n  FALSE"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_051_sqlite_temporal_date_time_datetime",
+      "dialect": "sql.sqlite",
+      "prql": "from t | select { d = @2026-12-08, tm = @09:00+0200, ts = @2026-12-08T09:00:00+0800 }\n",
+      "moonprql_contains": [
+        "DATE('2026-12-08') AS d",
+        "TIME('09:00+02:00') AS tm",
+        "DATETIME('2026-12-08T09:00:00+08:00') AS ts"
+      ],
+      "prqlc_expect": "ok"
     }
   ]
 }

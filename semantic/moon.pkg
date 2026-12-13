@@ -1,4 +1,5 @@
 import {
   "YKDshaxing/moonprql/syntax",
   "YKDshaxing/moonprql/rq",
+  "moonbitlang/core/json",
 }

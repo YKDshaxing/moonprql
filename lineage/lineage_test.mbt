@@ -763,3 +763,57 @@ test "audit regression: Loop step relation-level calls, SetOpWildcard+Join epoch
   assert_eq(c_k.sources, [])
   assert_eq(tag_names(c_k.transforms), ["derived", "looped"])
 }
+
+///|
+test "Case E and Case F lineage: demoted duplicate aliases and from_text inline literals" {
+  // Case E: `select {z = id, z = salary}` demotes first to `None`; `column_by_name("z")` hits second
+  let lin1 = resolve_and_analyze("from employees\nselect {z = id, z = salary}")
+  assert_false(lin1.is_incomplete)
+  assert_eq(lin1.columns.length(), 2)
+  assert_eq(lin1.columns[0].name, None)
+  assert_eq(source_names(lin1.columns[0].sources), ["employees.id:direct"])
+  guard lin1.column_by_name("z") is Some(cz) else { fail("missing z") }
+  assert_eq(cz.index, 1)
+  assert_eq(source_names(cz.sources), ["employees.salary:direct"])
+
+  // Case E: direct base column demotion `select {id, id = salary}`
+  let lin2 = resolve_and_analyze("from employees\nselect {id, id = salary}")
+  assert_false(lin2.is_incomplete)
+  assert_eq(lin2.columns.length(), 2)
+  assert_eq(lin2.columns[0].name, None)
+  assert_eq(source_names(lin2.columns[0].sources), ["employees.id:direct"])
+  guard lin2.column_by_name("id") is Some(cid_col) else { fail("missing id") }
+  assert_eq(cid_col.index, 1)
+  assert_eq(source_names(cid_col.sources), ["employees.salary:direct"])
+
+  // Case E: duplicate aggregate aliases
+  let lin3 = resolve_and_analyze(
+    "from employees\naggregate {s = sum salary, s = sum bonus}",
+  )
+  assert_false(lin3.is_incomplete)
+  assert_eq(lin3.columns.length(), 2)
+  assert_eq(lin3.columns[0].name, None)
+  assert_eq(source_names(lin3.columns[0].sources), ["employees.salary:direct"])
+  guard lin3.column_by_name("s") is Some(cs) else { fail("missing s") }
+  assert_eq(cs.index, 1)
+  assert_eq(source_names(cs.sources), ["employees.bonus:direct"])
+
+  // Case F: from_text CSV and 0-row JSON produce complete InlineLiteral lineage
+  let lin_csv = resolve_and_analyze(
+    "from_text \"a,b\\n1,2\"\nselect {x = a, b}",
+  )
+  assert_false(lin_csv.is_incomplete)
+  assert_eq(lin_csv.columns.length(), 2)
+  guard lin_csv.column_by_name("x") is Some(cx) else { fail("missing x") }
+  assert_eq(source_names(cx.sources), ["<inline>.a:direct"])
+  guard lin_csv.column_by_name("b") is Some(cb) else { fail("missing b") }
+  assert_eq(source_names(cb.sources), ["<inline>.b:direct"])
+
+  let lin_empty = resolve_and_analyze(
+    "from_text format:json \"{\\\"columns\\\":[\\\"k\\\",\\\"v\\\"],\\\"data\\\":[]}\"",
+  )
+  assert_false(lin_empty.is_incomplete)
+  assert_eq(lin_empty.columns.length(), 2)
+  guard lin_empty.column_by_name("k") is Some(ck) else { fail("missing k") }
+  assert_eq(source_names(ck.sources), ["<inline>.k:direct"])
+}

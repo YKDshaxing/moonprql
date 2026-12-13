@@ -1130,11 +1130,11 @@ fn Planner::build_literal_union_all_with_names(
   in_cte : Bool,
   span : @syntax.Span,
 ) -> Result[(SqlBody, Array[String]), SqlError] {
-  if col_names.is_empty() || rows.is_empty() {
+  if col_names.is_empty() {
     return Err(
       SqlError::new(
         InvalidIr,
-        "inline table literal must have at least one column and one row",
+        "inline table literal must have at least one column",
         span,
       ),
     )
@@ -1172,6 +1172,41 @@ fn Planner::build_literal_union_all_with_names(
     } else {
       wrap_col_plus.push(false)
     }
+  }
+  if rows.is_empty() {
+    let items : Array[SqlSelectItem] = []
+    for col_idx in 0..<quoted_cols.length() {
+      match
+        self.budget.charge_bytes(utf8_byte_len(quoted_cols[col_idx]) + 10, span) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      items.push(Expr("NULL", Some(quoted_cols[col_idx])))
+    }
+    let (from_sql, wheres_sql, limit_sql) : (String?, Array[String], String?) = match
+      self.dialect {
+      Mysql => (Some("DUAL"), ["FALSE"], None)
+      Bigquery => (None, [], Some("LIMIT 0"))
+      Sqlite | Postgres | Duckdb | Clickhouse | Generic =>
+        (None, ["FALSE"], None)
+    }
+    return Ok(
+      (
+        Select({
+          distinct_on: [],
+          items,
+          from: from_sql,
+          joins: [],
+          wheres: wheres_sql,
+          group_by: [],
+          havings: [],
+          qualifies: [],
+          order_by: [],
+          limit: limit_sql,
+        }),
+        phys_names,
+      ),
+    )
   }
   let empty_ctx : ExprRenderCtx = {
     query: self.query,
@@ -8021,22 +8056,9 @@ fn Planner::render_stage_select(
   let pos_cols : Array[CtePosCol?] = []
   let used_cte_names : Map[String, Bool] = Map([])
   // Pre-collect all real column names referenced in `query.columns` (case-insensitive)
-  // so synthesized internal aliases (`_expr_N`) never collide with existing base-table columns.
-  let reserved_internal_names : Map[String, Bool] = Map([])
-  if is_cte {
-    for col_meta in self.query.columns {
-      match col_meta.name {
-        Some(n) if !n.is_empty() =>
-          reserved_internal_names.set(ascii_to_lower(n), true)
-        _ => ()
-      }
-      match col_meta.origin {
-        TableColumn(_, _, cname) if !cname.is_empty() =>
-          reserved_internal_names.set(ascii_to_lower(cname), true)
-        _ => ()
-      }
-    }
-  }
+  // so synthesized internal aliases (`_expr_N`) never collide with existing base-table
+  // columns or explicit output aliases in either CTE or final SELECT stages.
+  let reserved_internal_names = self.collect_reserved_internal_names()
   // Track `SELECT` output aliases for `ORDER BY`/`GROUP BY`/`HAVING` alias-capture detection.
   let select_alias_map : Map[String, Array[Int32]] = Map([])
   let cid_to_output_alias : Map[Int32, String] = Map([])
@@ -8144,7 +8166,25 @@ fn Planner::render_stage_select(
             }
           }
         } else {
-          comp.name
+          match comp.name {
+            Some(n) => {
+              if !n.is_empty() {
+                used_cte_names.set(ascii_to_lower(n), true)
+              }
+              Some(n)
+            }
+            None =>
+              if comp.window is None &&
+                is_bare_source_col_ref(comp.expr, select_ctx.bindings, []) {
+                Some(
+                  self.alloc_internal_col_name(
+                    used_cte_names, reserved_internal_names,
+                  ),
+                )
+              } else {
+                None
+              }
+          }
         }
         match target_name {
           Some(out_name) => {
@@ -8266,6 +8306,13 @@ fn Planner::render_stage_select(
         }
       }
     } else {
+      match meta.name {
+        Some(n) if !n.is_empty() => used_cte_names.set(ascii_to_lower(n), true)
+        _ =>
+          if !src_info.phys_name.is_empty() {
+            used_cte_names.set(ascii_to_lower(src_info.phys_name), true)
+          }
+      }
       meta.name
     }
     match desired_name {
@@ -9724,6 +9771,34 @@ fn Planner::prepare_closed_left_setop_stage(
     }
   }
   Ok(cur)
+}
+
+///|
+/// Return `true` when `expr` resolves through any inlined `ColumnRef` chain directly
+/// to a bare `Source` column (no arithmetic, function, or window wrapper).
+fn is_bare_source_col_ref(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visiting : Array[Int32],
+) -> Bool {
+  match expr.kind {
+    ColumnRef(cid) =>
+      if visiting.contains(cid) {
+        false
+      } else {
+        match bindings.get(cid) {
+          Some(Source(_, _)) => true
+          Some(Inline(inlined)) => {
+            visiting.push(cid)
+            let res = is_bare_source_col_ref(inlined, bindings, visiting)
+            let _ = visiting.pop()
+            res
+          }
+          Some(InlineWindow(_)) | None => false
+        }
+      }
+    _ => false
+  }
 }
 
 ///|

@@ -1332,7 +1332,7 @@ fn render_literal(
       }
       let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
-        Sqlite => atom_expr(q)
+        Sqlite => atom_expr("DATE(" + q + ")")
         Clickhouse => atom_expr("toDate(" + q + ")")
         Mysql if has_backslash_or_ctrl(s) =>
           atom_expr("CAST(" + q + " AS DATE)")
@@ -1351,7 +1351,14 @@ fn render_literal(
       }
       let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
-        Sqlite | Clickhouse => atom_expr(q)
+        Sqlite => {
+          let nq = quote_simple_sql_string_for_dialect(
+            normalize_sqlite_temporal(s),
+            ctx.dialect,
+          )
+          atom_expr("TIME(" + nq + ")")
+        }
+        Clickhouse => atom_expr(q)
         Mysql if has_backslash_or_ctrl(s) =>
           atom_expr("CAST(" + q + " AS TIME)")
         Generic | Postgres | Mysql | Duckdb | Bigquery => atom_expr("TIME " + q)
@@ -1369,7 +1376,13 @@ fn render_literal(
       }
       let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
-        Sqlite => atom_expr(q)
+        Sqlite => {
+          let nq = quote_simple_sql_string_for_dialect(
+            normalize_sqlite_temporal(s),
+            ctx.dialect,
+          )
+          atom_expr("DATETIME(" + nq + ")")
+        }
         Clickhouse => {
           let mut has_dot = false
           for ch in s {
@@ -1417,6 +1430,43 @@ fn render_literal(
     Ok(_) => Ok(rendered)
     Err(e) => Err(e)
   }
+}
+
+///|
+/// Normalize a PRQL time/timestamp literal for SQLite `TIME()`/`DATETIME()`:
+/// uppercase `'t'`/`'z'` and insert `':'` into trailing 4-digit timezone offsets
+/// (`+0800` -> `+08:00`) so SQLite does not silently evaluate them to `NULL`.
+fn normalize_sqlite_temporal(s : String) -> String {
+  let chars : Array[Char] = []
+  for ch in s {
+    chars.push(ch)
+  }
+  let n = chars.length()
+  if n == 0 {
+    return s
+  }
+  for i in 0..<n {
+    if chars[i] == 't' {
+      chars[i] = 'T'
+    }
+  }
+  if chars[n - 1] == 'z' {
+    chars[n - 1] = 'Z'
+  }
+  let insert_colon = n >= 5 &&
+    (chars[n - 5] == '+' || chars[n - 5] == '-') &&
+    is_ascii_digit(chars[n - 4]) &&
+    is_ascii_digit(chars[n - 3]) &&
+    is_ascii_digit(chars[n - 2]) &&
+    is_ascii_digit(chars[n - 1])
+  let sb = StringBuilder()
+  for i in 0..<n {
+    if insert_colon && i == n - 2 {
+      sb.write_char(':')
+    }
+    sb.write_char(chars[i])
+  }
+  sb.to_string()
 }
 
 ///|

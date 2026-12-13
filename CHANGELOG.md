@@ -4,6 +4,15 @@ All notable changes to `YKDshaxing/moonprql` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **E. Duplicate Output Aliases by Default**: `select` and `aggregate` accept repeated output aliases (`select { z = id, z = amount }` emits `id AS _expr_0, amount AS z`, with downstream `z` resolving to the last binding), deduplicate repeated unaliased same-source column selections (`select { id, id }`), and demote shadowed earlier aliases on wildcard expansion (`select { id = amount, * }`). Inline table duplicate columns (`from [{ a = 1, a = 2 }]`) remain rejected with `duplicate_column`.
+- **F. `from_text` (`format:csv` and `format:json`)**: Added zero-dependency RFC 4180 CSV (leading UTF-8 BOM stripping, `\r\n`/`\n`/`\r` newlines, quoted fields, skipped blank lines, header-only 0-row tables, expansion-step budget checks) and `moonbitlang/core/json`-backed JSON (`[{...}]` with standard lexicographical column order and `{"columns": [...], "data": [...]}` with empty `data` support) in `semantic/from_text.mbt`, supporting top-level, piped (`"..." | from_text`), `let`/`into`, `join`, and set-operation relations, plus 0-row literal lowering across all 7 SQL targets (`WHERE FALSE`, MySQL `FROM DUAL WHERE FALSE`, BigQuery `LIMIT 0`).
+- **I. Function Parameter Type Annotation Checking & Higher-Order Function Calls**: Enforced parameter type checking for `<int>`, `<float>`, `<text>`, `<bool>`, `<date>`, `<time>`, `<timestamp>`, `<array>`, `<relation>`, `<func>`, and `<range>` (including `std.`-prefixed built-in names) across positional, named, default, and piped arguments, with frame-column shadowing awareness, inline-table compatibility for `<relation>` and `<array>`, and higher-order function parameter invocation (`let apply = g <func> x -> g x`).
+- **J. SQLite Temporal Lowering (`DATE` / `TIME` / `DATETIME`)**: `sql.sqlite` now lowers `@date`, `@time`, and `@timestamp` literals to `DATE(...)`, `TIME(...)`, and `DATETIME(...)` with normalization of lowercase `t`/`z` and colonless offsets (`+0800` -> `+08:00`) so SQLite 3 normalizes timezone-offset timestamps to UTC (`@2026-12-08T09:00:00+08:00` -> `'2026-12-08 01:00:00'`).
+
 ## [0.1.2] - 2026-12-10
 
 ### Added

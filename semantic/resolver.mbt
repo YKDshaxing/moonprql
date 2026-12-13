@@ -1114,18 +1114,36 @@ fn Resolver::resolve_pipeline_state(
       SemanticError::new(InvalidTransform, "empty pipeline", expr.span),
     )
   }
-  let mut state = match initial {
-    Some(existing) => existing
+  let (init_state, start_idx) : (PipelineState, Int32) = match initial {
+    Some(existing) => (existing, 0)
     None =>
-      match self.resolve_pipeline_start(stages[0], ctx) {
-        Ok(s) => s
-        Err(e) => return Err(e)
+      if stages.length() >= 2 {
+        match match_piped_from_text_stage(stages[0], stages[1], ctx) {
+          Some((named_args, ft_span)) =>
+            match
+              self.resolve_from_text_pipeline(
+                [stages[0]],
+                named_args,
+                ctx,
+                ft_span,
+              ) {
+              Ok(s) => (s, 2)
+              Err(e) => return Err(e)
+            }
+          None =>
+            match self.resolve_pipeline_start(stages[0], ctx) {
+              Ok(s) => (s, 1)
+              Err(e) => return Err(e)
+            }
+        }
+      } else {
+        match self.resolve_pipeline_start(stages[0], ctx) {
+          Ok(s) => (s, 1)
+          Err(e) => return Err(e)
+        }
       }
   }
-  let start_idx = match initial {
-    Some(_) => 0
-    None => 1
-  }
+  let mut state = init_state
   for i in start_idx..<stages.length() {
     state = match self.apply_pipeline_stage(state, stages[i], ctx) {
       Ok(s) => s
@@ -1195,6 +1213,13 @@ fn Resolver::resolve_pipeline_start(
               }
               return Ok({ transforms: [From(tref)], frame, })
             }
+            Some("from_text") =>
+              return self.resolve_from_text_pipeline(
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
             Some(other) =>
               return Err(
                 SemanticError::new(
@@ -1295,6 +1320,14 @@ fn Resolver::resolve_pipeline_start(
             ),
           )
       }
+    Array(rows) if !rows.is_empty() && strip_parens(rows[0]).kind is Tuple(_) => {
+      let (tref, frame) = match
+        self.resolve_relation_arg(unwrapped, ctx, false) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      Ok({ transforms: [From(tref)], frame, })
+    }
     _ =>
       Err(
         SemanticError::new(
@@ -1378,13 +1411,24 @@ fn Resolver::apply_pipeline_stage(
           self.apply_pipeline_stage(state, bound.expr, bound_ctx)
         }
         _ =>
-          Err(
-            SemanticError::new(
-              InvalidTransform,
-              "unknown pipeline transform `\{join_parts(parts)}`",
-              unwrapped.span,
-            ),
-          )
+          match lookup_transform_name(parts) {
+            Some("from") | Some("from_text") =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "`\{join_parts(parts)}` is only allowed at the beginning of a pipeline",
+                  unwrapped.span,
+                ),
+              )
+            _ =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "unknown pipeline transform `\{join_parts(parts)}`",
+                  unwrapped.span,
+                ),
+              )
+          }
       }
     FuncCall(callee, args, named_args) => {
       let callee_u = strip_parens(callee)
@@ -1414,6 +1458,14 @@ fn Resolver::apply_pipeline_stage(
                 SemanticError::new(
                   InvalidTransform,
                   "`from` is only allowed at the beginning of a pipeline",
+                  unwrapped.span,
+                ),
+              )
+            Some("from_text") =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "`from_text` is only allowed at the beginning of a pipeline",
                   unwrapped.span,
                 ),
               )
@@ -1553,6 +1605,452 @@ fn Resolver::call_user_func_relation(
 }
 
 ///|
+/// Built-in PRQL 0.13 parameter type annotations supported by `validate_func_param_types`.
+priv enum ExpectedParamType {
+  ExpInt
+  ExpFloat
+  ExpText
+  ExpBool
+  ExpDate
+  ExpTime
+  ExpTimestamp
+  ExpArray
+  ExpRange
+  ExpFunc
+  ExpRelation
+}
+
+///|
+/// Statically inferred expression type produced by the pure read-only AST/Env analyzer.
+#derive(Eq)
+priv enum StaticExprType {
+  TyInt
+  TyFloat
+  TyText
+  TyBool
+  TyDate
+  TyTime
+  TyTimestamp
+  TyNull
+  TyArray
+  TyInlineTable
+  TyRelation
+  TyRange
+  TyFunc
+  TyTuple
+  TyUnknown
+}
+
+///|
+fn StaticExprType::as_str(self : StaticExprType) -> String {
+  match self {
+    TyInt => "int"
+    TyFloat => "float"
+    TyText => "text"
+    TyBool => "bool"
+    TyDate => "date"
+    TyTime => "time"
+    TyTimestamp => "timestamp"
+    TyNull => "null"
+    TyArray => "array"
+    TyInlineTable => "relation"
+    TyRelation => "relation"
+    TyRange => "range"
+    TyFunc => "func"
+    TyTuple => "tuple"
+    TyUnknown => "unknown"
+  }
+}
+
+///|
+fn parse_expected_param_type(ty_name : String) -> ExpectedParamType? {
+  let base : StringView = match ty_name.strip_prefix("std.") {
+    Some(rest) => rest
+    None => ty_name[:]
+  }
+  match base {
+    "int" => Some(ExpInt)
+    "float" => Some(ExpFloat)
+    "text" => Some(ExpText)
+    "bool" => Some(ExpBool)
+    "date" => Some(ExpDate)
+    "time" => Some(ExpTime)
+    "timestamp" => Some(ExpTimestamp)
+    "array" => Some(ExpArray)
+    "range" => Some(ExpRange)
+    "func" => Some(ExpFunc)
+    "relation" => Some(ExpRelation)
+    _ => None
+  }
+}
+
+///|
+fn static_type_matches(
+  expected : ExpectedParamType,
+  actual : StaticExprType,
+) -> Bool {
+  match (expected, actual) {
+    (_, TyUnknown) => true
+    (ExpInt, TyInt | TyNull) => true
+    (ExpFloat, TyFloat | TyNull) => true
+    (ExpText, TyText | TyNull) => true
+    (ExpBool, TyBool | TyNull) => true
+    (ExpDate, TyDate | TyNull) => true
+    (ExpTime, TyTime | TyNull) => true
+    (ExpTimestamp, TyTimestamp | TyNull) => true
+    (ExpArray, TyArray | TyInlineTable | TyNull) => true
+    (ExpRange, TyRange | TyNull) => true
+    (ExpFunc, TyFunc | TyNull) => true
+    (ExpRelation, TyRelation | TyInlineTable) => true
+    _ => false
+  }
+}
+
+///|
+/// Active frame-column visibility context used by `infer_static_expr_type` so
+/// explicit frame columns shadowing an outer `let` never trigger false positives.
+priv enum StaticFrameShadow {
+  NoShadow
+  SingleFrame(Frame)
+  JoinFrames(Frame, Frame)
+}
+
+///|
+fn StaticFrameShadow::shadows_single(
+  self : StaticFrameShadow,
+  name : String,
+) -> Bool {
+  match self {
+    NoShadow => false
+    SingleFrame(frame) =>
+      match frame.find_single(name) {
+        FoundSingle(_, _, _) | Ambiguous(_) => true
+        _ => false
+      }
+    JoinFrames(left, right) =>
+      match lookup_join_single(left, right, name) {
+        FoundSingle(_, _, _) | Ambiguous(_) => true
+        _ => false
+      }
+  }
+}
+
+///|
+fn is_relation_producer_call(callee : @syntax.Expr, ctx : EvalCtx) -> Bool {
+  let callee_u = strip_parens(callee)
+  match callee_u.kind {
+    Ident(parts) =>
+      match ctx.env.lookup(parts) {
+        Some(Func(_, _, _, _, _, _)) => false
+        _ =>
+          match lookup_transform_name(parts) {
+            Some("from") | Some("from_text") => true
+            _ => false
+          }
+      }
+    _ => false
+  }
+}
+
+///|
+/// Pure read-only static type inference over PRQL AST + `Env` (never calls `lower_expr`,
+/// never allocates columns/tables, and never mutates `transforms` or `Frame`).
+fn Resolver::infer_static_expr_type(
+  self : Resolver,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+  shadow : StaticFrameShadow,
+  visited_vars : Array[Int32],
+) -> Result[StaticExprType, SemanticError] {
+  let u = strip_parens(expr)
+  match u.kind {
+    Literal(lit) =>
+      match lit {
+        Int(_) => Ok(TyInt)
+        Float(_) => Ok(TyFloat)
+        String(_) | RawString(_) => Ok(TyText)
+        Bool(_) => Ok(TyBool)
+        Date(_) => Ok(TyDate)
+        Time(_) => Ok(TyTime)
+        Timestamp(_) => Ok(TyTimestamp)
+        Null => Ok(TyNull)
+        ValueAndUnit(_, _) => Ok(TyUnknown)
+      }
+    FString(_) => Ok(TyText)
+    SString(_) | Param(_) => Ok(TyUnknown)
+    Range(_, _) => Ok(TyRange)
+    Tuple(_) => Ok(TyTuple)
+    Array(items) =>
+      if !items.is_empty() && strip_parens(items[0]).kind is Tuple(_) {
+        Ok(TyInlineTable)
+      } else {
+        Ok(TyArray)
+      }
+    Unary(op, inner) =>
+      match op {
+        Neg | Pos =>
+          match self.infer_static_expr_type(inner, ctx, shadow, visited_vars) {
+            Ok(TyInt) => Ok(TyInt)
+            Ok(TyFloat) => Ok(TyFloat)
+            Ok(_) => Ok(TyUnknown)
+            Err(e) => Err(e)
+          }
+        Not | EqSelf => Ok(TyBool)
+      }
+    Binary(op, _, _) =>
+      match op {
+        Eq | Ne | Lt | Lte | Gt | Gte | And | Or | RegexSearch => Ok(TyBool)
+        _ => Ok(TyUnknown)
+      }
+    Case(branches) => {
+      if branches.is_empty() {
+        return Ok(TyUnknown)
+      }
+      let mut common : StaticExprType? = None
+      for br in branches {
+        let ty = match
+          self.infer_static_expr_type(br.value, ctx, shadow, visited_vars) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        if ty == TyNull {
+          continue
+        }
+        if ty == TyUnknown {
+          return Ok(TyUnknown)
+        }
+        match common {
+          None => common = Some(ty)
+          Some(prev) => if prev != ty { return Ok(TyUnknown) }
+        }
+      }
+      match common {
+        Some(t) => Ok(t)
+        None => Ok(TyNull)
+      }
+    }
+    Ident(parts) => {
+      if parts.length() == 1 {
+        match ctx.env.lookup(parts) {
+          Some(Param(bound)) => {
+            match self.step(u.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let bound_ctx : EvalCtx = {
+              env: bound.env,
+              active_calls: bound.active_calls,
+              active_vars: bound.active_vars,
+            }
+            return self.infer_static_expr_type(
+              bound.expr,
+              bound_ctx,
+              shadow,
+              visited_vars,
+            )
+          }
+          Some(CurrentRelation) => return Ok(TyRelation)
+          _ => ()
+        }
+        if shadow.shadows_single(parts[0]) {
+          return Ok(TyUnknown)
+        }
+      }
+      match ctx.env.lookup(parts) {
+        Some(CurrentRelation) => Ok(TyRelation)
+        Some(Func(_, _, _, _, _, _)) => Ok(TyFunc)
+        Some(Var(bid, _, vexpr, vkind, venv, _)) =>
+          if vkind == Into {
+            Ok(TyRelation)
+          } else if visited_vars.contains(bid) {
+            Ok(TyUnknown)
+          } else {
+            match self.step(u.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let next_visited = visited_vars.copy()
+            next_visited.push(bid)
+            let var_ctx : EvalCtx = {
+              env: venv,
+              active_calls: ctx.active_calls,
+              active_vars: ctx.active_vars,
+            }
+            self.infer_static_expr_type(vexpr, var_ctx, shadow, next_visited)
+          }
+        _ => Ok(TyUnknown)
+      }
+    }
+    FuncCall(callee, _, _) =>
+      if is_relation_producer_call(callee, ctx) {
+        Ok(TyRelation)
+      } else {
+        Ok(TyUnknown)
+      }
+    Pipeline(stages) =>
+      if stages.is_empty() {
+        Ok(TyUnknown)
+      } else if stages.length() >= 2 &&
+        match_piped_from_text_stage(stages[0], stages[1], ctx) is Some(_) {
+        Ok(TyRelation)
+      } else {
+        match
+          self.infer_static_expr_type(stages[0], ctx, shadow, visited_vars) {
+          Ok(TyRelation | TyInlineTable) => Ok(TyRelation)
+          Ok(_) => Ok(TyUnknown)
+          Err(e) => Err(e)
+        }
+      }
+    Func(_, _, _, _) => Ok(TyFunc)
+    Assign(_, _) | Paren(_) => Ok(TyUnknown)
+  }
+}
+
+///|
+/// Validate a single annotated function parameter against a resolved `StaticExprType`.
+fn Resolver::validate_param_static_type(
+  self : Resolver,
+  fname : String,
+  param : @syntax.FuncParam,
+  actual : StaticExprType,
+  arg_span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  let _ = self
+  match param.ty {
+    None => Ok(())
+    Some(ty_name) =>
+      match parse_expected_param_type(ty_name) {
+        None =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "function `\{fname}`, param `\{param.name}` has unknown type annotation `\{ty_name}`",
+              param.span,
+            ),
+          )
+        Some(expected) =>
+          if static_type_matches(expected, actual) {
+            Ok(())
+          } else {
+            Err(
+              SemanticError::new(
+                InvalidArgument,
+                "function `\{fname}`, param `\{param.name}` expected type `\{ty_name}`, but found type `\{actual.as_str()}`",
+                arg_span,
+              ),
+            )
+          }
+      }
+  }
+}
+
+///|
+/// Validate a single annotated function parameter against an expression thunk
+/// (validating unknown type names first, and skipping inference when unannotated).
+fn Resolver::validate_param_expr_type(
+  self : Resolver,
+  fname : String,
+  param : @syntax.FuncParam,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+  shadow : StaticFrameShadow,
+) -> Result[Unit, SemanticError] {
+  match param.ty {
+    None => Ok(())
+    Some(ty_name) => {
+      if parse_expected_param_type(ty_name) is None {
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "function `\{fname}`, param `\{param.name}` has unknown type annotation `\{ty_name}`",
+            param.span,
+          ),
+        )
+      }
+      let actual = match self.infer_static_expr_type(expr, ctx, shadow, []) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.validate_param_static_type(fname, param, actual, expr.span)
+    }
+  }
+}
+
+///|
+/// Validate all annotated positional and named parameters of a user function call.
+fn Resolver::validate_func_param_types(
+  self : Resolver,
+  fname : String,
+  pos_params : Array[@syntax.FuncParam],
+  pos_args : Array[BoundExpr],
+  has_piped_relation : Bool,
+  named_params : Array[@syntax.FuncParam],
+  provided_named : Map[String, @syntax.Expr],
+  caller_ctx : EvalCtx,
+  closure_env : Env,
+  body_calls : Array[Int32],
+  shadow : StaticFrameShadow,
+  call_span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  for i in 0..<pos_args.length() {
+    let arg = pos_args[i]
+    let arg_ctx : EvalCtx = {
+      env: arg.env,
+      active_calls: arg.active_calls,
+      active_vars: arg.active_vars,
+    }
+    match
+      self.validate_param_expr_type(
+        fname,
+        pos_params[i],
+        arg.expr,
+        arg_ctx,
+        shadow,
+      ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  if has_piped_relation {
+    let last_param = pos_params[pos_params.length() - 1]
+    match
+      self.validate_param_static_type(fname, last_param, TyRelation, call_span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  for np in named_params {
+    match provided_named.get(np.name) {
+      Some(val_expr) =>
+        match
+          self.validate_param_expr_type(fname, np, val_expr, caller_ctx, shadow) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      None =>
+        match np.default_value {
+          Some(def_expr) => {
+            let def_ctx : EvalCtx = {
+              env: closure_env,
+              active_calls: body_calls,
+              active_vars: caller_ctx.active_vars,
+            }
+            match
+              self.validate_param_expr_type(
+                fname, np, def_expr, def_ctx, shadow,
+              ) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          None => ()
+        }
+    }
+  }
+  Ok(())
+}
+
+///|
 fn Resolver::call_user_func_relation_body(
   self : Resolver,
   bid : Int32,
@@ -1580,6 +2078,7 @@ fn Resolver::call_user_func_relation_body(
   }
   let child_env = Env::new(Some(closure_env))
   // Bind explicit positional arguments as lazy call-site thunks.
+  let bound_pos : Array[BoundExpr] = []
   for i in 0..<raw_args.length() {
     let thunk : BoundExpr = {
       expr: raw_args[i],
@@ -1587,6 +2086,7 @@ fn Resolver::call_user_func_relation_body(
       active_calls: caller_ctx.active_calls,
       active_vars: caller_ctx.active_vars,
     }
+    bound_pos.push(thunk)
     child_env.bindings.set(pos_params[i].name, Param(thunk))
   }
   if has_piped {
@@ -1663,6 +2163,18 @@ fn Resolver::call_user_func_relation_body(
             )
         }
     }
+  }
+  let rel_shadow : StaticFrameShadow = match piped_state {
+    Some(st) => SingleFrame(st.frame)
+    None => NoShadow
+  }
+  match
+    self.validate_func_param_types(
+      fname, pos_params, bound_pos, has_piped, named_params, provided_named, caller_ctx,
+      closure_env, body_calls, rel_shadow, span,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   let body_ctx : EvalCtx = {
     env: child_env,
@@ -1899,7 +2411,69 @@ fn Resolver::resolve_relation_arg_with_alias(
       }
       self.instantiate_table_ref(tid, alias_name, target_expr.span)
     }
-    Pipeline(_) | FuncCall(_, _, _) => {
+    Pipeline(st) => {
+      if st.length() == 2 {
+        match match_piped_from_text_stage(st[0], st[1], ctx) {
+          Some((named_args, ft_span)) => {
+            let rel = match
+              self.resolve_from_text([st[0]], named_args, ctx, ft_span) {
+              Ok(r) => r
+              Err(e) => return Err(e)
+            }
+            let tid = match
+              self.register_table(
+                alias_name,
+                rel,
+                prefer_cte_subquery,
+                target_expr.span,
+              ) {
+              Ok(t) => t
+              Err(e) => return Err(e)
+            }
+            return self.instantiate_table_ref(tid, alias_name, target_expr.span)
+          }
+          None => ()
+        }
+      }
+      let rel = match self.resolve_relation_expr(target_expr, ctx) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      let tid = match
+        self.register_table(alias_name, rel, true, target_expr.span) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.instantiate_table_ref(tid, alias_name, target_expr.span)
+    }
+    FuncCall(callee, args, named_args) => {
+      let callee_u = strip_parens(callee)
+      let is_direct_from_text = match callee_u.kind {
+        Ident(parts) =>
+          match ctx.env.lookup(parts) {
+            Some(Func(_, _, _, _, _, _)) => false
+            _ => lookup_transform_name(parts) == Some("from_text")
+          }
+        _ => false
+      }
+      if is_direct_from_text {
+        let rel = match
+          self.resolve_from_text(args, named_args, ctx, target_expr.span) {
+          Ok(r) => r
+          Err(e) => return Err(e)
+        }
+        let tid = match
+          self.register_table(
+            alias_name,
+            rel,
+            prefer_cte_subquery,
+            target_expr.span,
+          ) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
+        return self.instantiate_table_ref(tid, alias_name, target_expr.span)
+      }
       let rel = match self.resolve_relation_expr(target_expr, ctx) {
         Ok(r) => r
         Err(e) => return Err(e)
@@ -2379,6 +2953,69 @@ fn Resolver::apply_derive(
 }
 
 ///|
+/// Demote earlier conflicting `Single` entries in `new_cols` to anonymous (`None`)
+/// when a later `select` item introduces `new_name` with `new_tbl_alias`.
+/// Conflicts occur when `old_name == new_name` and either table alias is `None` or
+/// both table aliases match (preserving distinct multi-table qualified selections
+/// such as `select { e.name, d.name }`).
+fn Resolver::demote_conflicting_select_cols(
+  self : Resolver,
+  new_cols : Array[FrameColumn],
+  local_computes : Map[Int32, Int32],
+  transforms : Array[@rq.Transform],
+  new_name : String,
+  new_tbl_alias : String?,
+  skip_cid : Int32?,
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  for i in 0..<new_cols.length() {
+    match new_cols[i] {
+      Single(Some(old_name), old_cid, old_tbl_alias) if old_name == new_name &&
+        skip_cid != Some(old_cid) &&
+        (
+          old_tbl_alias == new_tbl_alias ||
+          old_tbl_alias is None ||
+          new_tbl_alias is None
+        ) =>
+        match local_computes.get(old_cid) {
+          Some(tr_idx) => {
+            match transforms[tr_idx] {
+              Compute(c) => transforms[tr_idx] = Compute({ ..c, name: None, })
+              _ => ()
+            }
+            let prev_meta = self.columns[old_cid]
+            self.columns[old_cid] = { ..prev_meta, name: None, }
+            new_cols[i] = Single(None, old_cid, None)
+          }
+          None => {
+            let anon_expr : @rq.Expr = { kind: ColumnRef(old_cid), span, }
+            let anon_cid = match
+              self.alloc_column(None, Computed(anon_expr, Derived), span) {
+              Ok(c) => c
+              Err(e) => return Err(e)
+            }
+            let tr_idx = transforms.length()
+            transforms.push(
+              Compute({
+                id: anon_cid,
+                expr: anon_expr,
+                window: None,
+                is_aggregation: false,
+                name: None,
+                span,
+              }),
+            )
+            local_computes.set(anon_cid, tr_idx)
+            new_cols[i] = Single(None, anon_cid, None)
+          }
+        }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+///|
 /// `select { ... }`, `select col`, `select *`, `select alias.*`, and `select !{ ... }`.
 fn Resolver::apply_select(
   self : Resolver,
@@ -2426,8 +3063,7 @@ fn Resolver::apply_select(
   }
   let input_frame = state.frame
   let new_cols : Array[FrameColumn] = []
-  let seen_unqualified : Map[String, Bool] = Map([])
-  let seen_qualified : Map[String, Bool] = Map([])
+  let local_computes : Map[Int32, Int32] = Map([])
   for pair in items {
     let (item_u, item_ctx) = pair
     match item_u.kind {
@@ -2436,6 +3072,23 @@ fn Resolver::apply_select(
           match self.step(item_u.span) {
             Ok(_) => ()
             Err(e) => return Err(e)
+          }
+          match fc {
+            Single(Some(col_name), cid, tbl_alias) =>
+              match
+                self.demote_conflicting_select_cols(
+                  new_cols,
+                  local_computes,
+                  state.transforms,
+                  col_name,
+                  tbl_alias,
+                  Some(cid),
+                  item_u.span,
+                ) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            _ => ()
           }
           new_cols.push(fc)
         }
@@ -2455,20 +3108,27 @@ fn Resolver::apply_select(
             Ok(_) => ()
             Err(e) => return Err(e)
           }
+          match fc {
+            Single(Some(col_name), cid, tbl_alias) =>
+              match
+                self.demote_conflicting_select_cols(
+                  new_cols,
+                  local_computes,
+                  state.transforms,
+                  col_name,
+                  tbl_alias,
+                  Some(cid),
+                  item_u.span,
+                ) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            _ => ()
+          }
           new_cols.push(fc)
         }
       }
       Assign(alias_name, rhs) => {
-        if seen_unqualified.contains(alias_name) {
-          return Err(
-            SemanticError::new(
-              DuplicateColumn,
-              "duplicate column name `\{alias_name}` in `select`",
-              item_u.span,
-            ),
-          )
-        }
-        seen_unqualified.set(alias_name, true)
         let lowered = match
           self.lower_expr(
             rhs,
@@ -2478,6 +3138,19 @@ fn Resolver::apply_select(
             item_ctx,
           ) {
           Ok(l) => l
+          Err(e) => return Err(e)
+        }
+        match
+          self.demote_conflicting_select_cols(
+            new_cols,
+            local_computes,
+            state.transforms,
+            alias_name,
+            None,
+            None,
+            item_u.span,
+          ) {
+          Ok(_) => ()
           Err(e) => return Err(e)
         }
         let compute_kind : @rq.ComputeKind = match lowered.atomic_window {
@@ -2493,6 +3166,7 @@ fn Resolver::apply_select(
           Ok(c) => c
           Err(e) => return Err(e)
         }
+        let tr_idx = state.transforms.length()
         state.transforms.push(
           Compute({
             id: cid,
@@ -2503,6 +3177,7 @@ fn Resolver::apply_select(
             span: item_u.span,
           }),
         )
+        local_computes.set(cid, tr_idx)
         new_cols.push(Single(Some(alias_name), cid, None))
       }
       Ident(parts) => {
@@ -2521,6 +3196,21 @@ fn Resolver::apply_select(
         }
         match lowered.expr.kind {
           ColumnRef(cid) => {
+            // Same-source dedup for unaliased `Ident` resolving directly to an
+            // already-selected `cid` (e.g. `select {id, id}`, `select {e.id, id}`).
+            let mut already_selected = false
+            for existing in new_cols {
+              match existing {
+                Single(_, existing_cid, _) if existing_cid == cid => {
+                  already_selected = true
+                  break
+                }
+                _ => ()
+              }
+            }
+            if already_selected {
+              continue
+            }
             let meta = self.columns[cid]
             let col_name = meta.name
             let is_explicit_qual = parts.length() == 2 && parts[0] != "this"
@@ -2546,40 +3236,22 @@ fn Resolver::apply_select(
                   }
               }
             }
-            // Deduplicate by `(tbl_alias, col_name)` across both `e.id` and `id`
-            // (so `select {e.id, id}` errors while `select {e.name, d.name}` is allowed).
-            match (tbl_alias, col_name) {
-              (Some(a), Some(n)) => {
-                let qkey = "\{a}.\{n}"
-                if seen_qualified.contains(qkey) {
-                  return Err(
-                    SemanticError::new(
-                      DuplicateColumn,
-                      "duplicate column `\{qkey}` in `select`",
-                      item_u.span,
-                    ),
-                  )
+            match col_name {
+              Some(n) =>
+                match
+                  self.demote_conflicting_select_cols(
+                    new_cols,
+                    local_computes,
+                    state.transforms,
+                    n,
+                    tbl_alias,
+                    None,
+                    item_u.span,
+                  ) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
                 }
-                seen_qualified.set(qkey, true)
-              }
-              _ => ()
-            }
-            if !is_explicit_qual {
-              match col_name {
-                Some(n) => {
-                  if seen_unqualified.contains(n) {
-                    return Err(
-                      SemanticError::new(
-                        DuplicateColumn,
-                        "duplicate column name `\{n}` in `select`",
-                        item_u.span,
-                      ),
-                    )
-                  }
-                  seen_unqualified.set(n, true)
-                }
-                None => ()
-              }
+              None => ()
             }
             new_cols.push(Single(col_name, cid, tbl_alias))
           }
@@ -2590,18 +3262,20 @@ fn Resolver::apply_select(
               None
             }
             match inferred_name {
-              Some(n) => {
-                if seen_unqualified.contains(n) {
-                  return Err(
-                    SemanticError::new(
-                      DuplicateColumn,
-                      "duplicate column name `\{n}` in `select`",
-                      item_u.span,
-                    ),
-                  )
+              Some(n) =>
+                match
+                  self.demote_conflicting_select_cols(
+                    new_cols,
+                    local_computes,
+                    state.transforms,
+                    n,
+                    None,
+                    None,
+                    item_u.span,
+                  ) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
                 }
-                seen_unqualified.set(n, true)
-              }
               None => ()
             }
             let compute_kind : @rq.ComputeKind = match lowered.atomic_window {
@@ -2617,6 +3291,7 @@ fn Resolver::apply_select(
               Ok(c) => c
               Err(e) => return Err(e)
             }
+            let tr_idx = state.transforms.length()
             state.transforms.push(
               Compute({
                 id: cid,
@@ -2627,6 +3302,7 @@ fn Resolver::apply_select(
                 span: item_u.span,
               }),
             )
+            local_computes.set(cid, tr_idx)
             new_cols.push(Single(inferred_name, cid, None))
           }
         }
@@ -2656,6 +3332,7 @@ fn Resolver::apply_select(
           Ok(c) => c
           Err(e) => return Err(e)
         }
+        let tr_idx = state.transforms.length()
         state.transforms.push(
           Compute({
             id: cid,
@@ -2666,6 +3343,7 @@ fn Resolver::apply_select(
             span: item_u.span,
           }),
         )
+        local_computes.set(cid, tr_idx)
         new_cols.push(Single(None, cid, None))
       }
     }
@@ -3400,7 +4078,7 @@ fn Resolver::apply_aggregate(
   }
   let partition_cids = state.frame.partition.copy()
   let out_cols : Array[FrameColumn] = []
-  let seen_names : Map[String, Bool] = Map([])
+  let group_key_names : Map[String, Bool] = Map([])
   for pcid in partition_cids {
     let (frame_name, frame_alias) = state.frame.lookup_cid_info(pcid)
     let col_name = match frame_name {
@@ -3409,7 +4087,7 @@ fn Resolver::apply_aggregate(
     }
     match col_name {
       Some(n) => {
-        if seen_names.contains(n) {
+        if group_key_names.contains(n) {
           return Err(
             SemanticError::new(
               DuplicateColumn,
@@ -3418,12 +4096,14 @@ fn Resolver::apply_aggregate(
             ),
           )
         }
-        seen_names.set(n, true)
+        group_key_names.set(n, true)
       }
       None => ()
     }
     out_cols.push(Single(col_name, pcid, frame_alias))
   }
+  let agg_start_idx = out_cols.length()
+  let local_agg_computes : Map[Int32, Int32] = Map([])
   let agg_cids : Array[Int32] = []
   for pair in items {
     let (item_u, item_ctx) = pair
@@ -3433,7 +4113,7 @@ fn Resolver::apply_aggregate(
     }
     match col_name {
       Some(n) => {
-        if seen_names.contains(n) {
+        if group_key_names.contains(n) {
           return Err(
             SemanticError::new(
               DuplicateColumn,
@@ -3442,7 +4122,26 @@ fn Resolver::apply_aggregate(
             ),
           )
         }
-        seen_names.set(n, true)
+        // Demote any earlier aggregate item with the same alias to anonymous (`None`).
+        for i in agg_start_idx..<out_cols.length() {
+          match out_cols[i] {
+            Single(Some(prev_n), prev_cid, _) if prev_n == n => {
+              match local_agg_computes.get(prev_cid) {
+                Some(tr_idx) =>
+                  match state.transforms[tr_idx] {
+                    Compute(c) =>
+                      state.transforms[tr_idx] = Compute({ ..c, name: None, })
+                    _ => ()
+                  }
+                None => ()
+              }
+              let prev_meta = self.columns[prev_cid]
+              self.columns[prev_cid] = { ..prev_meta, name: None, }
+              out_cols[i] = Single(None, prev_cid, None)
+            }
+            _ => ()
+          }
+        }
       }
       None => ()
     }
@@ -3466,6 +4165,7 @@ fn Resolver::apply_aggregate(
       Ok(c) => c
       Err(e) => return Err(e)
     }
+    let tr_idx = state.transforms.length()
     state.transforms.push(
       Compute({
         id: cid,
@@ -3476,6 +4176,7 @@ fn Resolver::apply_aggregate(
         span: item_u.span,
       }),
     )
+    local_agg_computes.set(cid, tr_idx)
     agg_cids.push(cid)
     out_cols.push(Single(col_name, cid, None))
   }
@@ -5157,7 +5858,10 @@ fn Resolver::lower_call(
   ctx : EvalCtx,
   span : @syntax.Span,
 ) -> Result[LoweredExpr, SemanticError] {
-  let callee_u = strip_parens(callee)
+  let (callee_u, callee_ctx) = match self.unwrap_syntax_arg(callee, ctx) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
   match callee_u.kind {
     Func(pos_p, named_p, _, body) =>
       self.call_user_func_scalar(
@@ -5166,7 +5870,7 @@ fn Resolver::lower_call(
         pos_p,
         named_p,
         body,
-        ctx.env,
+        callee_ctx.env,
         args,
         named_args,
         frame,
@@ -5177,7 +5881,7 @@ fn Resolver::lower_call(
       )
     Ident(parts) => {
       // 1. User-defined function in lexical/module scope.
-      match ctx.env.lookup(parts) {
+      match callee_ctx.env.lookup(parts) {
         Some(Func(bid, fname, pos_p, named_p, body, fenv)) =>
           return self.call_user_func_scalar(
             bid, fname, pos_p, named_p, body, fenv, args, named_args, frame, transforms,
@@ -5356,6 +6060,19 @@ fn Resolver::call_user_func_scalar_body(
             )
         }
     }
+  }
+  let shadow : StaticFrameShadow = match mode {
+    PureScalar => NoShadow
+    Join(left, right) => JoinFrames(left, right)
+    _ => SingleFrame(frame)
+  }
+  match
+    self.validate_func_param_types(
+      fname, pos_params, args, false, named_params, provided_named, caller_ctx, closure_env,
+      body_calls, shadow, span,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   let body_ctx : EvalCtx = {
     env: child_env,

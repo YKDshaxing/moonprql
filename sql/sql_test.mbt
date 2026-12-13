@@ -764,10 +764,10 @@ test "Expressions, NULL comparisons, double-minus guard, division, dates, f-stri
   )
   assert_true(sq.contains("CAST(amount AS REAL) / (qty + 1) AS fdiv"))
   assert_true(sq.contains("CAST((amount + 1) / qty AS INTEGER) AS idiv"))
-  assert_true(sq.contains("'2026-12-01' AS d"))
+  assert_true(sq.contains("DATE('2026-12-01') AS d"))
   assert_true(!sq.contains("DATE '2026-12-01'"))
-  assert_true(sq.contains("'08:30:00' AS t"))
-  assert_true(sq.contains("'2026-12-01T08:30:00Z' AS ts"))
+  assert_true(sq.contains("TIME('08:30:00') AS t"))
+  assert_true(sq.contains("DATETIME('2026-12-01T08:30:00Z') AS ts"))
   assert_true(sq.contains("CAST(amount AS REAL) AS c1"))
   assert_true(sq.contains("'total: ' || (amount + 2) AS lbl"))
 
@@ -9514,4 +9514,164 @@ test "inspect_query_plan: CTE stages, recursion, ClickHouse CTE-only outer join,
   assert_eq(comp_err.code, OutputTooLarge)
   assert_eq(insp_err.code, comp_err.code)
   assert_eq(insp_err.span, comp_err.span)
+}
+
+///|
+test "Case E: duplicate output alias SQL emission and _expr_N collision avoidance" {
+  let opts = @sql.CompileOptions::for_dialect(Sqlite)
+  let compact : @sql.CompileOptions = { ..opts, format: false, }
+
+  // Demoted bare column ref emits `AS _expr_0` in non-CTE final SELECT
+  let s1 = compile_prql_ok(
+    "from t | select {z = id, z = amount}",
+    options=compact,
+  )
+  assert_eq(s1, "SELECT id AS _expr_0, amount AS z FROM t")
+
+  let s2 = compile_prql_ok("from t | select {id, id = amount}", options=compact)
+  assert_eq(s2, "SELECT id AS _expr_0, amount AS id FROM t")
+
+  // Demoted non-ColumnRef expression keeps no AS in final SELECT, adds AS _expr_0 in CTE
+  let s3 = compile_prql_ok(
+    "from t | select {z = id + 1, z = amount}",
+    options=compact,
+  )
+  assert_eq(s3, "SELECT id + 1, amount AS z FROM t")
+
+  let s4 = compile_prql_ok(
+    "from t | select {z = id + 1, z = amount} | filter z > 0",
+    options=compact,
+  )
+  assert_true(s4.contains("id + 1 AS _expr_0"))
+
+  // Explicit `_expr_0` alias does not collide with synthesized internal alias
+  let s5 = compile_prql_ok(
+    "from t | select {_expr_0 = id, z = amount, z = b}",
+    options=compact,
+  )
+  assert_eq(s5, "SELECT id AS _expr_0, amount AS _expr_1, b AS z FROM t")
+
+  // Same-source dedup emits single column
+  let s6 = compile_prql_ok("from t | select {id, id}", options=compact)
+  assert_eq(s6, "SELECT id FROM t")
+
+  // Aggregate duplicate aliases keep no AS on demoted aggregate in final SELECT
+  let s7 = compile_prql_ok(
+    "from t | group {k} (aggregate {s = sum a, s = sum b}) | filter s > 0",
+    options=compact,
+  )
+  assert_true(
+    s7.contains("SELECT k, COALESCE(SUM(a), 0), COALESCE(SUM(b), 0) AS s"),
+  )
+  assert_true(s7.contains("HAVING COALESCE(SUM(b), 0) > 0"))
+
+  // `select {id = amount, *}` demotes earlier `id = amount` to `_expr_0`
+  let s8 = compile_prql_ok(
+    "from [{id = 1, amount = 100}] | select {id = amount, *} | sort {id}",
+    options=compact,
+  )
+  assert_true(s8.contains("amount AS _expr_0, id, amount"))
+  assert_true(s8.contains("ORDER BY id"))
+}
+
+///|
+test "Case F: from_text 7-dialect 0-row SQL and JSON negative numbers" {
+  let empty_csv = "from_text \"a,b\\n\""
+  let sq = compile_prql_ok(empty_csv, options={
+    ..@sql.CompileOptions::for_dialect(Sqlite),
+    format: false,
+  })
+  assert_eq(sq, "SELECT NULL AS a, NULL AS b WHERE FALSE")
+
+  let pg = compile_prql_ok(empty_csv, options={
+    ..@sql.CompileOptions::for_dialect(Postgres),
+    format: false,
+  })
+  assert_eq(pg, "SELECT NULL AS a, NULL AS b WHERE FALSE")
+
+  let dk = compile_prql_ok(empty_csv, options={
+    ..@sql.CompileOptions::for_dialect(Duckdb),
+    format: false,
+  })
+  assert_eq(dk, "SELECT NULL AS a, NULL AS b WHERE FALSE")
+
+  let ch = compile_prql_ok(empty_csv, options={
+    ..@sql.CompileOptions::for_dialect(Clickhouse),
+    format: false,
+  })
+  assert_eq(ch, "SELECT NULL AS a, NULL AS b WHERE FALSE")
+
+  let gn = compile_prql_ok(empty_csv, options={
+    ..@sql.CompileOptions::for_dialect(Generic),
+    format: false,
+  })
+  assert_eq(gn, "SELECT NULL AS a, NULL AS b WHERE FALSE")
+
+  let my = compile_prql_ok(empty_csv, options={
+    ..@sql.CompileOptions::for_dialect(Mysql),
+    format: false,
+  })
+  assert_eq(my, "SELECT NULL AS a, NULL AS b FROM DUAL WHERE FALSE")
+
+  let bq = compile_prql_ok(empty_csv, options={
+    ..@sql.CompileOptions::for_dialect(Bigquery),
+    format: false,
+  })
+  assert_eq(bq, "SELECT NULL AS a, NULL AS b LIMIT 0")
+
+  // JSON negatives render cleanly without InvalidIr
+  let json_neg = compile_prql_ok(
+    "from_text format:json \"[{\\\"a\\\":-7,\\\"b\\\":-1.5,\\\"c\\\":-0}]\"",
+    options={ ..@sql.CompileOptions::for_dialect(Sqlite), format: false, },
+  )
+  assert_eq(json_neg, "SELECT -7 AS a, -1.5 AS b, -0.0 AS c")
+}
+
+///|
+test "Case J: sql.sqlite temporal normalization and dialect isolation" {
+  let prql =
+    #|from t
+    #|select {
+    #|  d = @2026-12-08,
+    #|  t1 = @09:30:00,
+    #|  t2 = @09:00+0200,
+    #|  ts1 = @2026-12-08T09:00:00+08:00,
+    #|  ts2 = @2026-12-08T09:00:00+0800,
+    #|  ts3 = @2026-12-08t09:00:00z,
+    #|  ts4 = @2026-12-08T09:00:00.123+0800,
+    #|  fmt = std.date.to_text "%Y-%m-%d" @2026-12-08,
+    #|}
+  let sq = compile_prql_ok(prql, options={
+    ..@sql.CompileOptions::for_dialect(Sqlite),
+    format: false,
+  })
+  assert_true(sq.contains("DATE('2026-12-08') AS d"))
+  assert_true(sq.contains("TIME('09:30:00') AS t1"))
+  assert_true(sq.contains("TIME('09:00+02:00') AS t2"))
+  assert_true(sq.contains("DATETIME('2026-12-08T09:00:00+08:00') AS ts1"))
+  assert_true(sq.contains("DATETIME('2026-12-08T09:00:00+08:00') AS ts2"))
+  assert_true(sq.contains("DATETIME('2026-12-08T09:00:00Z') AS ts3"))
+  assert_true(sq.contains("DATETIME('2026-12-08T09:00:00.123+08:00') AS ts4"))
+  assert_true(sq.contains("STRFTIME('%Y-%m-%d', DATE('2026-12-08')) AS fmt"))
+
+  // Verify other dialects are unaffected
+  let pg = compile_prql_ok(
+    "from t | select {d = @2026-12-08, t = @09:30:00, ts = @2026-12-08T09:00:00+08:00}",
+    options={ ..@sql.CompileOptions::for_dialect(Postgres), format: false, },
+  )
+  assert_true(pg.contains("DATE '2026-12-08' AS d"))
+  assert_true(pg.contains("TIME '09:30:00' AS t"))
+  assert_true(
+    pg.contains("TIMESTAMP WITH TIME ZONE '2026-12-08T09:00:00+08:00' AS ts"),
+  )
+
+  let ch = compile_prql_ok(
+    "from t | select {d = @2026-12-08, t = @09:30:00, ts = @2026-12-08T09:00:00Z}",
+    options={ ..@sql.CompileOptions::for_dialect(Clickhouse), format: false, },
+  )
+  assert_true(ch.contains("toDate('2026-12-08') AS d"))
+  assert_true(ch.contains("'09:30:00' AS t"))
+  assert_true(
+    ch.contains("parseDateTimeBestEffort('2026-12-08T09:00:00Z') AS ts"),
+  )
 }

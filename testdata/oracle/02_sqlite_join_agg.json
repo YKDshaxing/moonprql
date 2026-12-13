@@ -361,6 +361,16 @@
       "id": "agg_072_sum_all_null_returns_zero",
       "ordered": false,
       "prql": "from events\nfilter amount == null\naggregate { total = sum amount }\n"
+    },
+    {
+      "id": "agg_073_duplicate_aggregate_alias",
+      "ordered": false,
+      "prql": "from employees\naggregate { s = sum salary, s = sum bonus }\n"
+    },
+    {
+      "id": "agg_074_group_duplicate_aggregate_alias_having",
+      "ordered": true,
+      "prql": "from employees\ngroup { dept } (\n  aggregate { s = sum salary, s = sum bonus }\n)\nfilter s > 5000\nsort { dept }\n"
     }
   ]
 }

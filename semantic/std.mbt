@@ -161,6 +161,7 @@ fn lookup_transform_name(parts : Array[String]) -> String? {
   }
   match name {
     "from"
+    | "from_text"
     | "filter"
     | "derive"
     | "select"

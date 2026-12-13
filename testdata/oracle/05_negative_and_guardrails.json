@@ -55,7 +55,7 @@
     {
       "id": "guard_011_moonprql_strict_duplicate_column",
       "kind": "moonprql_guardrail",
-      "prql": "from employees\nselect { z = id, z = id }\n",
+      "prql": "from [{ a = 1, a = 2 }]\n",
       "expected_code": "duplicate_column"
     },
     {
@@ -164,6 +164,66 @@
       "kind": "shared_negative",
       "prql": "from t | join u (t.id==u.id) | select {t.x,u.*} | derive {x=100,k=u.x,m=x} | select {x,k,m}\n",
       "expected_code": "ambiguous_column"
+    },
+    {
+      "id": "neg_030_shared_func_param_type_mismatch_text_for_int",
+      "kind": "shared_negative",
+      "prql": "let inc = x <int> -> x + 1\nfrom employees\nselect { a = inc \"bad\" }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_031_shared_func_param_type_mismatch_float_for_int",
+      "kind": "shared_negative",
+      "prql": "let f = x <int> -> 1\nfrom employees\nselect { a = f 1.5 }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_032_shared_func_param_default_type_mismatch",
+      "kind": "shared_negative",
+      "prql": "let f = x <int> y <text>:1 -> x\nfrom employees\nselect { a = f 1 }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_033_shared_func_param_piped_relation_for_int",
+      "kind": "shared_negative",
+      "prql": "let f = x <int> -> x\nfrom employees\nf\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_034_shared_func_param_unknown_type",
+      "kind": "shared_negative",
+      "prql": "let f = x <foo> -> x\nfrom employees\nselect { a = f id }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_035_shared_from_text_invalid_json",
+      "kind": "shared_negative",
+      "prql": "from_text format:json \"{invalid\"\n",
+      "expected_code": "invalid_inline_table"
+    },
+    {
+      "id": "neg_036_shared_from_text_unsupported_format",
+      "kind": "shared_negative",
+      "prql": "from_text format:yaml \"a: 1\"\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_037_shared_func_param_func_for_int",
+      "kind": "shared_negative",
+      "prql": "let dbl = n -> n * 2\nlet f = x <int> -> 1\nfrom employees\nselect { a = f dbl }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_038_shared_func_param_int_for_range",
+      "kind": "shared_negative",
+      "prql": "let f = r <range> -> 1\nfrom employees\nselect { a = f 1 }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_039_shared_func_param_int_for_func",
+      "kind": "shared_negative",
+      "prql": "let f = g <func> -> 1\nfrom employees\nselect { a = f 1 }\n",
+      "expected_code": "invalid_argument"
     }
   ]
 }

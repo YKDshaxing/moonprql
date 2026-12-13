@@ -474,15 +474,13 @@ test "select exclusion !{...} and duplicate column enforcement" {
   // Invalid: excluding all columns leaves empty frame
   let _ = assert_err_resolve("from [{id = 1}]\nselect !{id}", InvalidArgument)
   let _ = assert_err_resolve("from employees\nselect !{*}", InvalidArgument)
-  // Duplicate columns in select
-  let _ = assert_err_resolve(
+  // Duplicate aliases in select demote earlier conflicting items to anonymous
+  let q_dup_assign = assert_ok_resolve(
     "from employees\nselect {a = id, a = name}",
-    DuplicateColumn,
   )
-  let _ = assert_err_resolve(
-    "from employees\nselect {id, id = id + 1}",
-    DuplicateColumn,
-  )
+  assert_eq(q_dup_assign.relation.columns, [Single(None), Single(Some("a"))])
+  let q_dup_col = assert_ok_resolve("from employees\nselect {id, id = id + 1}")
+  assert_eq(q_dup_col.relation.columns, [Single(None), Single(Some("id"))])
   // Distinct qualified names `e.name, d.name` are allowed
   let q4 = assert_ok_resolve(
     "from e=employees\njoin d=departments (==dept_id)\nselect {e.name, d.name}",
@@ -1625,13 +1623,513 @@ test "regression: Int64 overflow guard, dual-wildcard SetOp lineage, Param alias
     Single(Some("name")),
   ])
 
-  // Duplicate column checks: `select {e.id, id}` and `group {dept, dept}`
-  let _ = assert_err_resolve(
-    "from e=employees\nselect {e.id, id}",
-    DuplicateColumn,
-  )
+  // Same-source select dedup (`select {e.id, id}`) and duplicate group key check (`group {dept, dept}`)
+  let q_dedup_qual = assert_ok_resolve("from e=employees\nselect {e.id, id}")
+  assert_eq(q_dedup_qual.relation.columns, [Single(Some("id"))])
   let _ = assert_err_resolve(
     "from employees\ngroup {dept, dept} (aggregate {n = count this})",
     DuplicateColumn,
   )
+}
+
+///|
+test "Case E: duplicate output alias demotion, same-source dedup, and aggregate aliases" {
+  // Same-source unaliased dedup keeps first position
+  let q1 = assert_ok_resolve("from employees\nselect {id, id}")
+  assert_eq(q1.relation.columns, [Single(Some("id"))])
+
+  let q2 = assert_ok_resolve("from employees\nselect {id, amount, id}")
+  assert_eq(q2.relation.columns, [Single(Some("id")), Single(Some("amount"))])
+
+  let q3 = assert_ok_resolve("from t=employees\nselect {t.id, t.id}")
+  assert_eq(q3.relation.columns, [Single(Some("id"))])
+
+  let q4 = assert_ok_resolve("from employees\nselect {id, z = id, id}")
+  assert_eq(q4.relation.columns, [Single(Some("id")), Single(Some("z"))])
+
+  // Explicit Assign always allocates a new Compute and demotes earlier duplicate
+  let q5 = assert_ok_resolve("from employees\nselect {a = id, a = id}")
+  assert_eq(q5.relation.columns, [Single(None), Single(Some("a"))])
+
+  // Direct base column demotion wraps in anonymous Compute without mutating shared TableColumn meta
+  let q6 = assert_ok_resolve(
+    "from employees\nselect {id, id = amount, orig_id = id}",
+  )
+  assert_eq(q6.relation.columns, [
+    Single(None),
+    Single(Some("id")),
+    Single(Some("orig_id")),
+  ])
+  guard q6.relation.kind is Pipeline(trs6) else { fail("expected Pipeline") }
+  guard trs6[trs6.length() - 1] is Select(cids6) else {
+    fail("expected final Select")
+  }
+  assert_eq(cids6.length(), 3)
+  assert_eq(q6.columns[cids6[0]].name, None)
+  assert_eq(q6.columns[cids6[1]].name, Some("id"))
+  // Downstream `filter` / `select` binds to the last surviving alias
+  let q7 = assert_ok_resolve(
+    "from employees\nselect {z = id, z = amount}\nfilter z > 10\nselect {z}",
+  )
+  assert_eq(q7.relation.columns, [Single(Some("z"))])
+
+  // Aggregate allows duplicate aggregate aliases and demotes earlier ones
+  let q8 = assert_ok_resolve(
+    "from employees\naggregate {s = sum salary, s = sum bonus}",
+  )
+  assert_eq(q8.relation.columns, [Single(None), Single(Some("s"))])
+
+  let q9 = assert_ok_resolve(
+    "from employees\ngroup {dept} (aggregate {s = sum salary, s = sum bonus})\nfilter s > 0",
+  )
+  assert_eq(q9.relation.columns, [
+    Single(Some("dept")),
+    Single(None),
+    Single(Some("s")),
+  ])
+
+  // Aggregate alias colliding with group key still rejects with DuplicateColumn
+  let _ = assert_err_resolve(
+    "from employees\ngroup {k} (aggregate {k = sum a})",
+    DuplicateColumn,
+  )
+  // Inline table duplicate column still rejects with DuplicateColumn
+  let _ = assert_err_resolve("from [{a = 1, a = 2}]", DuplicateColumn)
+}
+
+///|
+test "Case F: from_text CSV and JSON parsing, entry points, and validation" {
+  // Default CSV with triple-quoted leading/trailing blank lines, CRLF, quotes, commas, newlines, empty cell
+  let csv_src =
+    #|from_text '''
+    #|a,b,c
+    #|1,"hello, world","say ""hi"""
+    #|"line1
+    #|line2","",
+    #|'''
+  let q_csv = assert_ok_resolve(csv_src)
+  assert_eq(q_csv.relation.columns, [
+    Single(Some("a")),
+    Single(Some("b")),
+    Single(Some("c")),
+  ])
+  guard q_csv.tables[0].relation.kind is Literal(cols_csv, rows_csv) else {
+    fail("expected Literal table")
+  }
+  assert_eq(cols_csv, ["a", "b", "c"])
+  assert_eq(rows_csv.length(), 2)
+  assert_eq(rows_csv[0][1].kind, Literal(String("hello, world")))
+  assert_eq(rows_csv[0][2].kind, Literal(String("say \"hi\"")))
+  assert_eq(rows_csv[1][0].kind, Literal(String("line1\nline2")))
+  assert_eq(rows_csv[1][1].kind, Literal(String("")))
+  assert_eq(rows_csv[1][2].kind, Literal(String("")))
+
+  // Header-only CSV (0 rows) and std.from_text
+  let q_empty_csv = assert_ok_resolve("std.from_text format:csv \"a,b\\r\\n\"")
+  guard q_empty_csv.tables[0].relation.kind is Literal(ecols, erows) else {
+    fail("expected Literal table")
+  }
+  assert_eq(ecols, ["a", "b"])
+  assert_eq(erows.length(), 0)
+
+  // Piped start and `let` string variable + RawString
+  let q_pipe = assert_ok_resolve(
+    "\"x,y\\n1,2\" | from_text | filter x == \"1\"",
+  )
+  assert_eq(q_pipe.relation.columns, [Single(Some("x")), Single(Some("y"))])
+
+  let q_let_str = assert_ok_resolve(
+    "let raw = r'{\"columns\":[\"k\",\"v\"],\"data\":[[1,\"a\\nb\"]]}'\nfrom_text format:json raw",
+  )
+  assert_eq(q_let_str.relation.columns, [Single(Some("k")), Single(Some("v"))])
+
+  // Direct join against from_text avoids redundant wrapper Pipeline TableDecl
+  let q_join_ft = assert_ok_resolve(
+    "from employees\njoin rhs=(from_text \"id,tag\\n1,vip\") (==id)\nselect {employees.id, rhs.tag}",
+  )
+  assert_eq(q_join_ft.relation.columns, [
+    Single(Some("id")),
+    Single(Some("tag")),
+  ])
+  let mut literal_decl_count : Int32 = 0
+  for tbl in q_join_ft.tables {
+    if tbl.relation.kind is Literal(_, _) {
+      literal_decl_count += 1
+    }
+  }
+  assert_eq(literal_decl_count, 1)
+
+  // JSON Shape 1: lexicographical column order (`B`, `_`, `aa`, `b`), missing keys, negatives, -0, overflow, nested -> Null
+  let json1 =
+    #|from_text format:json """
+    #|[
+    #|  {"b": 1, "aa": -7, "B": -1.5, "_": -0, "big": 9223372036854775808, "min": -9223372036854775808, "nest": [1, 2], "obj": {"k": 1}},
+    #|  {"b": 2, "extra": 99}
+    #|]
+    #|"""
+  let q_j1 = assert_ok_resolve(json1)
+  guard q_j1.tables[0].relation.kind is Literal(j1_cols, j1_rows) else {
+    fail("expected JSON Literal table")
+  }
+  assert_eq(j1_cols, ["B", "_", "aa", "b", "big", "min", "nest", "obj"])
+  assert_eq(j1_rows.length(), 2)
+  // Row 0: B = -1.5 (Unary Neg Float), _ = -0.0 (Unary Neg Float), aa = -7 (Unary Neg Int), b = 1, big = Null, min = -9223372036854775808, nest = Null, obj = Null
+  guard j1_rows[0][0].kind is Unary(Neg, { kind: Literal(Float("1.5")), .. }) else {
+    fail("expected Unary(Neg, Float(\"1.5\"))")
+  }
+  guard j1_rows[0][1].kind is Unary(Neg, { kind: Literal(Float("0.0")), .. }) else {
+    fail("expected Unary(Neg, Float(\"0.0\"))")
+  }
+  guard j1_rows[0][2].kind is Unary(Neg, { kind: Literal(Int("7")), .. }) else {
+    fail("expected Unary(Neg, Int(\"7\"))")
+  }
+  assert_eq(j1_rows[0][3].kind, Literal(Int("1")))
+  assert_eq(j1_rows[0][4].kind, Literal(Null))
+  guard j1_rows[0][5].kind
+    is Unary(Neg, { kind: Literal(Int("9223372036854775808")), .. }) else {
+    fail("expected Int64::MIN via Unary(Neg, Int)")
+  }
+  assert_eq(j1_rows[0][6].kind, Literal(Null))
+  assert_eq(j1_rows[0][7].kind, Literal(Null))
+  // Row 1: missing keys filled with Null, extra key ignored
+  assert_eq(j1_rows[1][0].kind, Literal(Null))
+  assert_eq(j1_rows[1][3].kind, Literal(Int("2")))
+
+  // JSON Shape 2 with empty data
+  let q_j2 = assert_ok_resolve(
+    "from_text format:json \"{\\\"columns\\\":[\\\"c1\\\",\\\"c2\\\"],\\\"data\\\":[]}\"",
+  )
+  guard q_j2.tables[0].relation.kind is Literal(j2_cols, j2_rows) else {
+    fail("expected JSON Shape 2 Literal")
+  }
+  assert_eq(j2_cols, ["c1", "c2"])
+  assert_eq(j2_rows.length(), 0)
+
+  // Negative validations
+  let _ = assert_err_resolve(
+    "from employees\nfrom_text \"a\\n1\"",
+    InvalidTransform,
+  )
+  let _ = assert_err_resolve("from employees\nfrom_text", InvalidTransform)
+  let _ = assert_err_resolve(
+    "from employees\nfrom_text format:json",
+    InvalidTransform,
+  )
+  let _ = assert_err_resolve("from_text unknown:1 \"a\\n1\"", UnknownNamedArg)
+  let _ = assert_err_resolve(
+    "from_text format:csv format:json \"a\\n1\"",
+    DuplicateNamedArg,
+  )
+  let _ = assert_err_resolve(
+    "from_text format:\"json\" \"[]\"",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve("from_text format:yaml \"a: 1\"", InvalidArgument)
+  let _ = assert_err_resolve("from_text \"\"", InvalidInlineTable)
+  let _ = assert_err_resolve("from_text \",b\\n1,2\"", InvalidInlineTable)
+  let _ = assert_err_resolve("from_text \"a,a\\n1,2\"", DuplicateColumn)
+  let _ = assert_err_resolve("from_text \"a,b\\n1\"", InvalidInlineTable)
+  let _ = assert_err_resolve(
+    "from_text \"a,b\\n1,\\\"unclosed\"",
+    InvalidInlineTable,
+  )
+  let _ = assert_err_resolve(
+    "from_text \"a,b\\n\\\"x\\\"y,2\"",
+    InvalidInlineTable,
+  )
+  let _ = assert_err_resolve("from_text \"a,b\\n1,x\\\"y\"", InvalidInlineTable)
+  let _ = assert_err_resolve("from_text format:json \"[]\"", InvalidInlineTable)
+  let _ = assert_err_resolve(
+    "from_text format:json \"[{}]\"",
+    InvalidInlineTable,
+  )
+  let _ = assert_err_resolve(
+    "from_text format:json \"[{\\\"a\\\":1}, 3]\"",
+    InvalidInlineTable,
+  )
+  let _ = assert_err_resolve(
+    "from_text format:json \"[{\\\"\\\":1}]\"",
+    InvalidInlineTable,
+  )
+  let _ = assert_err_resolve(
+    "from_text format:json \"{\\\"columns\\\":[\\\"a\\\",\\\"a\\\"],\\\"data\\\":[]}\"",
+    DuplicateColumn,
+  )
+  let _ = assert_err_resolve(
+    "from_text format:json \"{\\\"columns\\\":[\\\"a\\\",\\\"b\\\"],\\\"data\\\":[[1]]}\"",
+    InvalidInlineTable,
+  )
+  let _ = assert_err_resolve(
+    "from_text format:json \"{bad\"",
+    InvalidInlineTable,
+  )
+  // Cyclic `let` string arg detected
+  let _ = assert_err_resolve(
+    "let a = b\nlet b = a\nfrom_text a",
+    RecursionDetected,
+  )
+  // Step budget DoS guard on CSV
+  let tight_limits : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 5,
+  }
+  guard @semantic.resolve_with_limits(
+      "from_text \"a,b\\n1,2\\n3,4\\n5,6\\n7,8\"", tight_limits,
+    )
+    is Err(dos_err) else {
+    fail("expected ExpansionStepsExceeded for large CSV under tight limit")
+  }
+  assert_eq(dos_err.code, ExpansionStepsExceeded)
+}
+
+///|
+test "Case I: static function parameter type annotation checking" {
+  // Positive cases across all 9 built-in types + null compatibility + unary + case + inline table relation
+  let ok_src =
+    #|let f_int = x <int> -> x + 1
+    #|let f_flt = x <float> -> x + 1.0
+    #|let f_txt = x <text> -> x
+    #|let f_bol = x <bool> -> x
+    #|let f_dt = x <date> -> x
+    #|let f_tm = x <time> -> x
+    #|let f_ts = x <timestamp> -> x
+    #|let f_arr = x <array> -> 1
+    #|let f_rel = r <relation> -> (r | take 1)
+    #|let c_int = 42
+    #|f_rel [{id = 1}]
+    #|select {
+    #|  a = f_int 1,
+    #|  b = f_int (-5),
+    #|  c = f_int null,
+    #|  d = f_int c_int,
+    #|  e = f_int id,
+    #|  f = f_flt (-1.5),
+    #|  g = f_txt f"hi-{id}",
+    #|  h = f_bol (id > 0),
+    #|  i = f_bol (!false),
+    #|  j = f_dt @2026-12-08,
+    #|  k = f_tm @09:30:00,
+    #|  l = f_ts @2026-12-08T09:00:00Z,
+    #|  m = f_arr [1, 2, 3],
+    #|  n = f_arr null,
+    #|  o = f_int (case [id > 0 => 1, true => null]),
+    #|  p = f_int (case [id > 0 => 1, true => "mixed"]),
+    #|}
+  let _ = assert_ok_resolve(ok_src)
+
+  // Uncalled function with mismatched default does NOT fail
+  let _ = assert_ok_resolve(
+    "let unused = x <int> y <text>:1 -> x\nfrom employees\nselect {id}",
+  )
+
+  // Frame column shadowing outer `let` avoids false positive
+  let _ = assert_ok_resolve(
+    "let c = 1.5\nlet f = x <int> -> x + 1\nfrom employees\nderive {c = 1}\nselect {a = f c}",
+  )
+
+  // Strict int vs float rejection and diagnostic message format
+  let err_f = assert_err_resolve(
+    "let inc = x <int> -> x + 1\nfrom employees\nselect {a = inc \"bad\"}",
+    InvalidArgument,
+  )
+  assert_true(
+    err_f.message.contains(
+      "function `inc`, param `x` expected type `int`, but found type `text`",
+    ),
+  )
+
+  let _ = assert_err_resolve(
+    "let f = x <int> -> 1\nfrom employees\nselect {a = f 1.5}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = x <float> -> 1\nfrom employees\nselect {a = f 1}",
+    InvalidArgument,
+  )
+  // Named param default checked when omitted, and overridden arg checked when supplied
+  let _ = assert_err_resolve(
+    "let f = x <int> y <text>:1 -> x\nfrom employees\nselect {a = f 1}",
+    InvalidArgument,
+  )
+  let _ = assert_ok_resolve(
+    "let f = x <int> y <text>:1 -> x\nfrom employees\nselect {a = f y:\"ok\" 1}",
+  )
+  let _ = assert_err_resolve(
+    "let f = x <int> y <text>:\"ok\" -> x\nfrom employees\nselect {a = f y:99 1}",
+    InvalidArgument,
+  )
+  // Piped CurrentRelation checked against non-relation param
+  let err_rel = assert_err_resolve(
+    "let f = x <int> -> x\nfrom employees\nf",
+    InvalidArgument,
+  )
+  assert_true(
+    err_rel.message.contains("expected type `int`, but found type `relation`"),
+  )
+  // Scalar passed to <relation> and null passed to <relation> rejected
+  let _ = assert_err_resolve(
+    "let f = r <relation> -> (r | take 1)\nfrom employees\nselect {a = f 1}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = r <relation> -> (r | take 1)\nf null",
+    InvalidArgument,
+  )
+  // Range, Tuple, Bool, homogeneous Case mismatch rejected
+  let _ = assert_err_resolve(
+    "let f = x <int> -> 1\nfrom employees\nselect {a = f (1..3)}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = x <int> -> 1\nfrom employees\nselect {a = f {1, 2}}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = x <int> -> 1\nfrom employees\nselect {a = f (id == 1)}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = x <int> -> 1\nfrom employees\nselect {a = f (case [id > 0 => \"a\", true => \"b\"])}",
+    InvalidArgument,
+  )
+  // Unknown type names immediately rejected even on unknown column argument
+  let _ = assert_err_resolve(
+    "let f = x <foo> -> x\nfrom employees\nselect {a = f id}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = x <scalar> -> x\nfrom employees\nselect {a = f id}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = x <int32> -> x\nfrom employees\nselect {a = f id}",
+    InvalidArgument,
+  )
+}
+
+///|
+test "M1 review regressions: CSV BOM/CR/blank-lines, relation frame shadow, func/range/std types, select wildcard demotion" {
+  // 1. CSV UTF-8 BOM stripping (plain and quoted headers, BOM-only rejected)
+  let q_bom1 = assert_ok_resolve(
+    "from_text \"\u{FEFF}a,b\\n1,2\\n\" | select {a}",
+  )
+  assert_eq(q_bom1.relation.columns, [Single(Some("a"))])
+  let q_bom2 = assert_ok_resolve("from_text \"\u{FEFF}\\\"a\\\",b\\n1,2\\n\"")
+  guard q_bom2.tables[0].relation.kind is Literal(b2_cols, b2_rows) else {
+    fail("expected Literal")
+  }
+  assert_eq(b2_cols, ["a", "b"])
+  assert_eq(b2_rows.length(), 1)
+  let _ = assert_err_resolve("from_text \"\u{FEFF}\"", InvalidInlineTable)
+
+  // 2. CSV CR-only, blank lines between rows, explicit empty quoted row, quoted CR preserved
+  let q_cr = assert_ok_resolve("from_text \"a,b\\r1,2\\r\"")
+  guard q_cr.tables[0].relation.kind is Literal(cr_cols, cr_rows) else {
+    fail("expected Literal")
+  }
+  assert_eq(cr_cols, ["a", "b"])
+  assert_eq(cr_rows.length(), 1)
+  assert_eq(cr_rows[0][0].kind, Literal(String("1")))
+  assert_eq(cr_rows[0][1].kind, Literal(String("2")))
+
+  let q_blank_multi = assert_ok_resolve("from_text \"a,b\\n1,2\\n\\n3,4\\n\"")
+  guard q_blank_multi.tables[0].relation.kind is Literal(_, bm_rows) else {
+    fail("expected Literal")
+  }
+  assert_eq(bm_rows.length(), 2)
+
+  let q_blank_crlf = assert_ok_resolve(
+    "from_text \"a,b\\r\\n1,2\\r\\n\\r\\n3,4\\r\\n\"",
+  )
+  guard q_blank_crlf.tables[0].relation.kind is Literal(_, bc_rows) else {
+    fail("expected Literal")
+  }
+  assert_eq(bc_rows.length(), 2)
+
+  let q_blank_single = assert_ok_resolve("from_text \"a\\n1\\n\\n2\\n\"")
+  guard q_blank_single.tables[0].relation.kind is Literal(_, bs_rows) else {
+    fail("expected Literal")
+  }
+  assert_eq(bs_rows.length(), 2)
+
+  let q_quoted_empty = assert_ok_resolve(
+    "from_text \"a\\n1\\n\\\"\\\"\\n2\\n\"",
+  )
+  guard q_quoted_empty.tables[0].relation.kind is Literal(_, qe_rows) else {
+    fail("expected Literal")
+  }
+  assert_eq(qe_rows.length(), 3)
+  assert_eq(qe_rows[1][0].kind, Literal(String("")))
+
+  let q_quoted_cr = assert_ok_resolve("from_text \"a\\n\\\"x\\ry\\\"\\n\"")
+  guard q_quoted_cr.tables[0].relation.kind is Literal(_, qcr_rows) else {
+    fail("expected Literal")
+  }
+  assert_eq(qcr_rows[0][0].kind, Literal(String("x\ry")))
+
+  // 3. Relation-level function call passes piped frame for shadow detection
+  let _ = assert_ok_resolve(
+    "let c = \"str\"\nlet f = col <int> r <relation> -> (r | filter col > 0)\nfrom t | derive {c = 1} | f c",
+  )
+  let _ = assert_ok_resolve(
+    "let c = \"str\"\nlet f = col <int> r <relation> -> (r | filter col > 0)\nfrom [{c = 1}] | f c",
+  )
+  let _ = assert_ok_resolve(
+    "let a = \"str\"\nlet f = x <int>:a r <relation> -> (r | filter x > 0)\nfrom [{a = 2}] | f",
+  )
+  // Unshadowed `let a = "str"` in default still rejected
+  let _ = assert_err_resolve(
+    "let a = \"str\"\nlet f = x <int>:a r <relation> -> (r | filter x > 0)\nfrom [{b = 2}] | f",
+    InvalidArgument,
+  )
+
+  // 4. <func>, <range>, std.* prefixed types, inline table matching <array>, and relation-var Pipeline
+  let _ = assert_ok_resolve(
+    "let apply = g <func> x -> g x\nlet dbl = n <std.int> -> n * 2\nfrom t | select {a = apply dbl id, b = apply (k -> k + 1) id}",
+  )
+  let _ = assert_ok_resolve(
+    "let in_r = r <range> -> (id | in r)\nfrom t | filter (in_r 1..10)",
+  )
+  let _ = assert_ok_resolve(
+    "let in_r = r <std.range> -> (id | in r)\nfrom t | filter (in_r 1..10)",
+  )
+  let _ = assert_ok_resolve(
+    "let f = xs <std.array> -> 1\nfrom t | select {a = f [{a = 1}]}",
+  )
+  let _ = assert_ok_resolve(
+    "let f = g <std.func> -> 1\nfrom t | select {a = f null}",
+  )
+  let _ = assert_ok_resolve(
+    "let f = r <range> -> 1\nfrom t | select {a = f null}",
+  )
+  let _ = assert_err_resolve(
+    "let dbl = n -> n * 2\nlet f = x <int> -> 1\nfrom t | select {a = f dbl}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = x <int> -> 1\nfrom t | select {a = f (n -> n * 2)}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = g <func> -> 1\nfrom t | select {a = f 123}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "let f = r <range> -> 1\nfrom t | select {a = f 123}",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "from employees | into r1\nlet r2 = (r1 | take 1)\nlet f = x <int> -> 1\nfrom t | select {a = f r2}",
+    InvalidArgument,
+  )
+
+  // 5. `select {id = amount, *}` demotes earlier `id = amount` so `sort {id}` is unambiguous
+  let q_star = assert_ok_resolve(
+    "from [{id = 1, amount = 100}]\nselect {id = amount, *}\nsort {id}",
+  )
+  assert_eq(q_star.relation.columns, [
+    Single(None),
+    Single(Some("id")),
+    Single(Some("amount")),
+  ])
 }
