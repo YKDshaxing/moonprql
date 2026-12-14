@@ -38,17 +38,23 @@ test "root facade respects ParseLimits" {
 test "root facade resolves PRQL to RQ IR, JSON, and distinguishes semantic vs sql targets" {
   let sem_targets = @moonprql.semantic_targets()
   assert_eq(sem_targets, @moonprql.supported_targets())
-  assert_eq(sem_targets.length(), 7)
+  assert_eq(sem_targets.length(), 14)
   assert_true(sem_targets.contains("sql.sqlite"))
   assert_true(sem_targets.contains("sql.postgres"))
   assert_true(sem_targets.contains("sql.duckdb"))
+  assert_true(sem_targets.contains("sql.oracle"))
+  assert_true(sem_targets.contains("sql.any"))
 
   let backend_targets = @moonprql.sql_targets()
   assert_eq(backend_targets, [
     "sql.generic", "sql.sqlite", "sql.postgres", "sql.mysql", "sql.duckdb", "sql.clickhouse",
-    "sql.bigquery",
+    "sql.bigquery", "sql.ansi", "sql.mssql", "sql.snowflake", "sql.redshift", "sql.glaredb",
+    "sql.oracle",
   ])
-  assert_eq(backend_targets, sem_targets)
+  assert_eq(backend_targets.length(), 13)
+  let expected_sem = backend_targets.copy()
+  expected_sem.push("sql.any")
+  assert_eq(sem_targets, expected_sem)
 
   let src =
     #|prql target:sql.sqlite version:"0.13"
@@ -139,16 +145,16 @@ test "root facade returns explicit diagnostics for unsupported dialects, transfo
   guard @moonprql.resolve("from employees | select {name}") is Ok(base_q) else {
     fail("resolve failed")
   }
-  let oracle_q : @rq.Query = {
+  let unknown_q : @rq.Query = {
     ..base_q,
-    def: { ..base_q.def, target: Some("sql.oracle"), },
+    def: { ..base_q.def, target: Some("sql.unknown"), },
   }
-  guard @moonprql.compile_query(oracle_q) is Err(err_ora) else {
-    fail("expected UnsupportedDialect for sql.oracle")
+  guard @moonprql.compile_query(unknown_q) is Err(err_unk) else {
+    fail("expected UnsupportedDialect for sql.unknown")
   }
-  assert_eq(err_ora.code.as_str(), "unsupported_dialect")
-  assert_true(err_ora.message.contains("sql.oracle"))
-  assert_true(err_ora.to_json().contains("\"code\":\"unsupported_dialect\""))
+  assert_eq(err_unk.code.as_str(), "unsupported_dialect")
+  assert_true(err_unk.message.contains("sql.unknown"))
+  assert_true(err_unk.to_json().contains("\"code\":\"unsupported_dialect\""))
 
   // Unsupported transforms / features remain explicitly diagnosed (never silently dropped)
   let unsupported_cases : Array[(String, String)] = [

@@ -1,38 +1,65 @@
 # SQL Dialects Reference
 
-MoonPRQL (`v0.1.1` / `v0.1.2` stage) implements **7 SQL targets** for its supported PRQL 0.13 subset, selectable via `prql target:sql.<name>` in PRQL source, `-t sql.<name>` in the CLI, or `CompileOptions::for_dialect(...)` in MoonBit. The table below records SQL lowering and compile-time boundaries for this release; engine execution evidence is listed separately in [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md).
+MoonPRQL implements all **13 concrete `prqlc 0.13.14` SQL targets** (`sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`, `sql.ansi`, `sql.mssql`, `sql.snowflake`, `sql.redshift`, `sql.glaredb`, `sql.oracle`) plus the **`sql.any`** target-selection wildcard (`prql target:sql.any`, CLI `-t sql.any`, or `@sql.parse_target_option("sql.any")`), selectable via `prql target:sql.<name>` in PRQL source, `-t sql.<name>` in the CLI, or `CompileOptions::for_dialect(...)` in MoonBit.
 
-Unknown or not-yet-implemented targets are explicitly rejected according to the entrypoint:
+The tables below record SQL lowering rules and compile-time boundaries; live engine execution evidence is tracked separately in [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md).
 
-- PRQL header (`prql target:sql.unknown`): rejected by the semantic resolver (`semantic/resolver.mbt`) with `unknown_target`.
-- SQL library API (`@sql.Dialect::from_target(...)`): rejected by the SQL backend (`sql/dialect.mbt`) with `unsupported_dialect`.
-- CLI flag (`moonprql compile -t ...`): rejected by the argument parser (`cli/args.mbt`) with exit code `2` and error code `invalid_argument`.
+## Target Selection & `sql.any` Precedence
 
-The remaining enumerated targets in `prqlc 0.13.14` are `sql.ansi`, `sql.mssql`, `sql.snowflake`, `sql.redshift`, `sql.glaredb`, and `sql.oracle` (plus the `sql.any` target-selection setting). All six targets and `sql.any` are in MoonPRQL's final PRQL 0.13 compatibility scope (see `docs/upstream.md`).
+- **`sql.any` is a target-selection setting, not a 14th concrete dialect**:
+  - In PRQL source (`prql target:sql.any`), it defers to any explicit CLI/API override, and falls back to `sql.generic` when no override is supplied.
+  - On the CLI (`-t sql.any` / `--target=sql.any` / `-t=any`) or Studio (`target: "" | "sql.any" | "any"`), it represents "no override" so the query header's concrete `prql target:...` is preserved (or falls back to `sql.generic` if the header is omitted or `sql.any`).
+  - `@sql.Dialect::from_target("sql.any")` rejects `sql.any` with `unsupported_dialect` (use `@sql.parse_target_option` for optional target flags); `moonprql targets` enumerates the 13 concrete dialects.
+- **Unknown targets** are explicitly rejected per entrypoint:
+  - PRQL header (`prql target:sql.unknown`): semantic resolver (`semantic/resolver.mbt`) -> `unknown_target`.
+  - SQL library API (`@sql.Dialect::from_target` / `@sql.parse_target_option`): SQL backend (`sql/dialect.mbt`) -> `unsupported_dialect`.
+  - CLI flag (`moonprql compile -t ...`): argument parser (`cli/args.mbt`) -> exit code `2` and `invalid_argument`.
 
 ---
 
-## Dialect Capability Matrix
+## Core 7 Dialects Capability Matrix
 
 | Feature | `sql.generic` | `sql.sqlite` | `sql.postgres` | `sql.mysql` | `sql.duckdb` | `sql.clickhouse` | `sql.bigquery` |
 |---|---|---|---|---|---|---|---|
 | Identifier quotes | `"..."` (`""`) | `"..."` (`""`) | `"..."` (`""`) | `` `...` `` (```` `` ````) | `"..."` (`""`) | `` `...` `` (`\`-escaped) | `` `...` `` (`\`-escaped) |
 | String literal `\` / ctrl escaping | `'...'` | `'...'` (`CHAR(0)` for NUL) | `E'...'` when `\`/ctrl present | `CONVERT(X'...' USING utf8mb4)` when `\`/ctrl present | `'...'` | `'...'` (`\`-escaped) | `'...'` (`\`-escaped) |
+| Pagination (`take`) | `LIMIT` / `OFFSET` | `LIMIT` / `LIMIT -1 OFFSET` | `LIMIT` / `OFFSET` | `LIMIT` / `LIMIT 18446744073709551615 OFFSET` | `LIMIT` / `OFFSET` | `LIMIT` / `LIMIT 18446744073709551615 OFFSET` | `LIMIT` / `LIMIT..OFFSET` (open `OFFSET` rejected) |
 | Regex `~=` | `~` | **Rejected** (`unsupported_feature`) | `~` | `REGEXP_LIKE(a, b)` | `REGEXP_MATCHES(a, b)` | `match(a, b)` | `REGEXP_CONTAINS(a, b)` |
-| `group` + `take 1` | Window `ROW_NUMBER` CTE | Window `ROW_NUMBER` CTE | `DISTINCT ON` (when eligible) | Window `ROW_NUMBER` CTE | `QUALIFY` | Window `ROW_NUMBER` CTE | `QUALIFY` |
-| Post-window `filter` | CTE split | CTE split | CTE split | CTE split | `QUALIFY` | CTE split | `QUALIFY` |
-| `$param` placeholders | `$name` | `$name` | 1-based `$1`..`$65535` only | **Rejected** (`unsupported_feature`) | `$name` | **Rejected** (`unsupported_feature`) | `@name` (letter/`_` prefix) |
-| Multi-piece `f"..."` interpolation without format specifiers | `CONCAT(...)` | `\|\|` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` |
+| `group` + `take` / post-window `filter` | Window CTE | Window CTE | `DISTINCT ON` (`take 1`) / CTE | Window CTE | `QUALIFY` | Window CTE | `QUALIFY` |
+| `$param` placeholders | `$name` | `$name` | 1-based `$1`..`$65535` | **Rejected** (`unsupported_feature`) | `$name` | **Rejected** (`unsupported_feature`) | `@name` (letter/`_` prefix) |
+| Multi-piece `f"..."` / `std.concat` | `CONCAT(...)` | `\|\|` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` |
+| `std.any` / `std.every` | `BOOL_OR` / `BOOL_AND` | `MAX(x <> 0)` / `MIN(x <> 0)` | `BOOL_OR` / `BOOL_AND` | `MAX(x <> 0)` / `MIN(x <> 0)` | `BOOL_OR` / `BOOL_AND` | `MAX(x <> 0)` / `MIN(x <> 0)` | `LOGICAL_OR` / `LOGICAL_AND` |
 | `std.stddev` | `STDDEV(x)` | **Rejected** (`unsupported_feature`) | `STDDEV(x)` | `STDDEV_SAMP(x)` | `STDDEV(x)` | `stddevSamp(x)` | `STDDEV(x)` |
-| Math extensions (`floor`/`ceil`/`pow`/`sqrt`/`ln`/`log10`/`exp`) | Lowered (`FLOOR`, `CEIL`, `POW`/`POWER`, `SQRT`, `LN`, `LOG10`, `EXP`) | **Rejected** (`unsupported_feature`) | Lowered (`POWER`, etc.) | Lowered | Lowered | Lowered | Lowered |
-| Interval literals (`3days`, integer units) | `INTERVAL` | **Rejected** (`unsupported_feature`) | `INTERVAL` | `INTERVAL` (date `+`/`-` only) | `INTERVAL` | `INTERVAL` | `INTERVAL` |
-| Outer join NULL semantics | Standard SQL | Standard SQL (`SQLite >= 3.39` for RIGHT/FULL) | Standard SQL | LEFT/RIGHT supported; **`join side:full` rejected (`unsupported_feature`)** | Standard SQL | Appends `SETTINGS join_use_nulls = 1` (subject to join-condition restrictions) | Standard SQL |
+| Interval literals | `INTERVAL N UNIT` | **Rejected** (`unsupported_feature`) | `INTERVAL 'N UNIT'` | `DATE_ADD`/`DATE_SUB` only | `INTERVAL N UNIT` | `INTERVAL N UNIT` | `INTERVAL N UNIT` |
+| `remove` / `intersect` | `EXCEPT ALL` / `INTERSECT ALL` | Closed `_lid` CTE (open rejected) | `EXCEPT ALL` / `INTERSECT ALL` | `EXCEPT ALL` / `INTERSECT ALL` | `EXCEPT ALL` / `INTERSECT ALL` | Closed window CTE (open rejected) | Closed `GROUP BY` + `UNNEST` CTE (open rejected) |
+| Recursive `loop` | `WITH RECURSIVE` | `WITH RECURSIVE` | `WITH RECURSIVE` | `WITH RECURSIVE` | `WITH RECURSIVE` | `WITH RECURSIVE` | `WITH RECURSIVE` |
 
-> **Applicability Notes (`v0.1.1` / `v0.1.2` stage)**:
-> - The window, `group` + `take 1`, and CTE rows apply to eligible query shapes. A live open wildcard (`*`) can prevent a CTE split in this release. PostgreSQL `DISTINCT ON` and DuckDB/BigQuery `QUALIFY` apply only where the planner can preserve semantics.
-> - `f"..."` and `s"..."` format specifiers (`:fmt`) are rejected during SQL lowering in this release.
-> - DuckDB `CONCAT` skips `NULL` arguments. For inputs `NULL` and `"x"`, `f"a{v}z"` returns `az` and `axz`, respectively. SQLite uses `||`, which returns `NULL` when an operand is `NULL`.
-> - On `sql.clickhouse`, queries requiring `SETTINGS join_use_nulls = 1` for an outer join currently reject cross-table non-equality `JOIN ON` conditions in the same query (`unsupported_feature`).
+---
+
+## Added 6 Dialects Capability Matrix (M2B)
+
+| Feature | `sql.ansi` | `sql.mssql` (SQL Server 2017+) | `sql.snowflake` | `sql.redshift` | `sql.glaredb` | `sql.oracle` (Oracle 19c/21c) |
+|---|---|---|---|---|---|---|
+| Identifier quotes | `"..."` on demand | `"..."` on demand (`QUOTED_IDENTIFIER ON`) | Always `"..."` (incl. CTEs) | `"..."` on demand | `"..."` on demand | Always `"..."` (incl. CTEs) |
+| Table alias syntax | `t AS a` | `t AS a` | `"t" AS "a"` | `t AS a` | `t AS a` | `"t" "a"` (no `AS`; column aliases keep `AS`) |
+| String literals | `'...'` | `N'...'` (Unicode-safe) | `'...'` (`\`-escaped) | `'...'` (`\|\| CHR(...)` for `\`/ctrl) | `'...'` (`E'...'` when `\`/ctrl) | `'...'` |
+| Pagination (`take`) | `OFFSET ... ROWS FETCH FIRST/NEXT ... ROWS ONLY` | `TOP (N)` / `TOP (@n)`; `OFFSET..FETCH` (adds `ORDER BY (SELECT NULL)` if unsorted; wraps compound `TOP` and unsorted compound `OFFSET..FETCH` in CTE) | `LIMIT` / `LIMIT NULL OFFSET M` | `LIMIT` / `OFFSET` | `LIMIT` / `OFFSET` | `FETCH FIRST N ROWS ONLY` / `OFFSET..FETCH NEXT` (unsorted allowed) |
+| Booleans (`SELECT` vs `WHERE`) | Native `TRUE`/`FALSE` | 3-valued separation (`1`/`0` + `CASE` in `Scalar`, `1 = 1`/`1 = 0` + `x <> 0` in `Predicate`; rejects `SString` in 2-eval scalarization; enforces 10-level `CASE` nesting limit) | Native `TRUE`/`FALSE` | Native `TRUE`/`FALSE` | Native `TRUE`/`FALSE` | 3-valued separation (same as `sql.mssql`; `as bool` normalizes numeric input via `ABS(SIGN(x))` and rejects non-numeric inputs) |
+| `/` and `//` | `CAST(l AS DOUBLE PRECISION) / r`; exact `CAST((l - MOD(l, r)) / r AS BIGINT)` for integers, `CEIL`/`FLOOR` for floats | `CAST(l AS FLOAT) / r`; `CAST(l / r AS BIGINT)` | `l / r`; `CAST(TRUNC(l / r) AS BIGINT)` | `CAST(l AS DOUBLE PRECISION) / r`; `CAST(TRUNC(l / r) AS BIGINT)` | `CAST(l AS DOUBLE PRECISION) / r`; `CAST(TRUNC(l / r) AS BIGINT)` | `l / r`; `TRUNC(l / r)` |
+| `%` | `MOD(l, r)` | `l % r` | `l % r` | `l % r` | `l % r` | `MOD(l, r)` |
+| Regex `~=` | `REGEXP(a, b)` (`prqlc` compat) | **Rejected** (`unsupported_feature`) | `REGEXP_INSTR(s, p) > 0` (empty/NULL guarded) | `a ~ b` | `a ~ b` (`prqlc` compat) | `REGEXP_LIKE(a, b)` |
+| `std.text.*` | `LENGTH`, `SUBSTRING`, `POSITION` | `LEN(CAST(x AS NVARCHAR(MAX)) + N'#') - 1`, `SUBSTRING`, `CHARINDEX` (empty-safe), trailing-space-safe `LEFT`/`RIGHT` | `LENGTH`, `SUBSTR`, `CONTAINS`, `STARTSWITH`, `ENDSWITH` | `LENGTH`, `SUBSTRING`, `POSITION`, `LEFT`/`RIGHT` | `LENGTH`, `SUBSTRING`, `POSITION`, `STARTS_WITH`/`RIGHT` | `LENGTH`, `SUBSTR`, `INSTR`, `SUBSTR`-based `starts_with`/`ends_with` |
+| Multi-piece `f"..."` / `std.concat` | `CONCAT(...)` | `CONCAT(...)` | `CONCAT(...)` | `\|\|` | `CONCAT(...)` | `\|\|` |
+| `std.date.to_text` | **Rejected** (`unsupported_feature`) | Restricted Chrono -> `.NET FORMAT(col, N'...')` | **Rejected** (`unsupported_feature`) | Chrono -> `TO_CHAR` | **Rejected** (`unsupported_feature`) | Oracle whitelist Chrono -> `TO_CHAR` |
+| `std.any` / `std.every` | `BOOL_OR` / `BOOL_AND` | 3-valued `MAX`/`MIN(CASE ...)` | `BOOLOR_AGG` / `BOOLAND_AGG` (unordered/unframed in windows) | `BOOL_OR` / `BOOL_AND` | `BOOL_OR` / `BOOL_AND` | 3-valued `MAX`/`MIN(CASE ...)` |
+| `std.stddev` | `STDDEV(x)` | `STDEV(x)` | `STDDEV(x)` | `STDDEV_SAMP(x)` | `STDDEV(x)` | `STDDEV_SAMP(x)` |
+| `std.math` specifics | Standard (`ROUND`, `CEIL`, `LN`, `LOG10`) | `ROUND(x, 0)`, `CEILING`, `LOG` (ln), `LOG10` | `LOG(10, x)` | Native `ROUND(x, d)` (no `NUMERIC` cast), `LOG(x)` (log10) | `ROUND(CAST(x AS NUMERIC), d)` | `LOG(10, x)` |
+| `QUALIFY` / Windows | CTE split | CTE split; unsorted `ROW_NUMBER` uses `ORDER BY (SELECT NULL)`; `lag`/`lead`/`first`/`last` require `ORDER BY`; rejects constant window `ORDER BY`, omits constant `PARTITION BY` | `QUALIFY`; unsorted ranking uses `ORDER BY 1`; `lag`/`lead`/`first`/`last` require `ORDER BY` | CTE split; `rank`/`lag`/`lead`/`first`/`last` require `ORDER BY`; rejects constant window `ORDER BY`, omits constant `PARTITION BY` | CTE split | CTE split; unsorted ranking uses `ORDER BY 1`; `lag`/`lead` require `ORDER BY` |
+| Interval literals | `INTERVAL 'N' UNIT` (`quarter`->`month`, `week`->`day`) | `DATEADD(unit, ±N, dt)` in `+`/`-` only (standalone rejected) | `INTERVAL 'N UNIT'` | `INTERVAL 'N' UNIT` | `INTERVAL 'N UNIT'` (`quarter`->`month`) | `INTERVAL 'N' UNIT` (`quarter`->`month`, `week`->`day`) |
+| `$param` placeholders | `$name` (`prqlc` compat) | `@name` (numeric rejected) | **Rejected** (`unsupported_feature`) | 1-based `$1`..`$65535` (compiler limit) | **Rejected** (`unsupported_feature`) | `:name` |
+| `remove` / `intersect` | `EXCEPT ALL` / `INTERSECT ALL` | Closed window CTE (`SUM(CAST(_side AS BIGINT))`); open rejected | Closed window CTE; open rejected | Closed window CTE; open rejected | **Rejected** (`unsupported_feature`) | Closed window CTE; open rejected |
+| Recursive `loop` | `WITH RECURSIVE t(cols)` (closed) | `WITH t(cols)` (no `RECURSIVE`; default server recursion limit applies) | `WITH RECURSIVE "t"("cols")` (open rejected) | `WITH RECURSIVE t(cols)` (open rejected) | **Rejected** (`unsupported_feature`) | `WITH "t"("cols")` (no `RECURSIVE`; open rejected) |
+| Tableless / 0-row `from_text` | `WHERE FALSE` | `WHERE 1 = 0` | `WHERE FALSE` | `WHERE FALSE` | `WHERE FALSE` | `FROM DUAL` on every arm; `FROM DUAL WHERE 1 = 0` for 0-row |
 
 ---
 
@@ -40,30 +67,45 @@ The remaining enumerated targets in `prqlc 0.13.14` are `sql.ansi`, `sql.mssql`,
 
 `map_cast_type` (`sql/dialect.mbt`) validates cast targets against an explicit whitelist and parameterized numeric/string grammar (`VARCHAR(N)`, `DECIMAL(P, S)`, etc.), rejecting arbitrary SQL payloads with `invalid_identifier`.
 
-| PRQL Type | `generic` | `sqlite` | `postgres` | `mysql` | `duckdb` | `clickhouse` | `bigquery` |
-|---|---|---|---|---|---|---|---|
-| `int` / `int32` | `INT` | `INTEGER` | `INTEGER` | `SIGNED` | `INTEGER` | `Int32` | `INT64` |
-| `int64` / `bigint` | `BIGINT` | `INTEGER` | `BIGINT` | `SIGNED` | `BIGINT` | `Int64` | `INT64` |
-| `float` / `float32` | `FLOAT` | `REAL` | `REAL` | `FLOAT` | `FLOAT` | `Float32` | `FLOAT64` |
-| `float64` / `double` | `DOUBLE PRECISION` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` | `DOUBLE` | `Float64` | `FLOAT64` |
-| `text` / `string` | `TEXT` | `TEXT` | `TEXT` | `CHAR` | `VARCHAR` | `String` | `STRING` |
-| `bool` / `boolean` | `BOOLEAN` | `INTEGER` | `BOOLEAN` | `SIGNED` | `BOOLEAN` | `Bool` | `BOOL` |
-| `numeric` / `decimal` | `NUMERIC`/`DECIMAL` | `NUMERIC` | `NUMERIC`/`DECIMAL` | `DECIMAL` | `DECIMAL` | `Decimal(38, 9)` | `NUMERIC` |
-| `date` | `DATE` | `TEXT` | `DATE` | `DATE` | `DATE` | `Date` | `DATE` |
-| `timestamp` | `TIMESTAMP` | `TEXT` | `TIMESTAMP` | `DATETIME` | `TIMESTAMP` | `DateTime` | `TIMESTAMP` |
+| PRQL Type | `generic` / `ansi` | `sqlite` | `postgres` / `redshift` / `glaredb` | `mysql` | `duckdb` | `clickhouse` | `bigquery` | `mssql` | `snowflake` | `oracle` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `int` / `int32` | `INT` / `INTEGER` | `INTEGER` | `INTEGER` | `SIGNED` | `INTEGER` | `Int32` | `INT64` | `INT` | `INTEGER` | `NUMBER(10)` |
+| `int64` / `bigint` | `BIGINT` | `INTEGER` | `BIGINT` | `SIGNED` | `BIGINT` | `Int64` | `INT64` | `BIGINT` | `BIGINT` | `NUMBER(19)` |
+| `float` / `float32` | `FLOAT` / `REAL` | `REAL` | `REAL` | `FLOAT` | `FLOAT` | `Float32` | `FLOAT64` | `REAL` | `FLOAT` | `BINARY_FLOAT` |
+| `float64` / `double` | `DOUBLE PRECISION` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` | `DOUBLE` | `Float64` | `FLOAT64` | `FLOAT` | `DOUBLE` | `BINARY_DOUBLE` |
+| `text` / `string` | `TEXT` / `VARCHAR` | `TEXT` | `TEXT` / `VARCHAR` (`redshift`) | `CHAR` | `VARCHAR` | `String` | `STRING` | `NVARCHAR(MAX)` | `VARCHAR` | `VARCHAR2(4000)` |
+| `bool` / `boolean` | `BOOLEAN` | `INTEGER` | `BOOLEAN` | `SIGNED` | `BOOLEAN` | `Bool` | `BOOL` | `BIT` | `BOOLEAN` | `ABS(SIGN(x))` (`NUMBER(1)` for `NULL`) |
+| `numeric` / `decimal` | `NUMERIC` / `DECIMAL` | `NUMERIC` | `NUMERIC` / `DECIMAL` | `DECIMAL` | `DECIMAL` | `Decimal(38, 9)` | `NUMERIC` | `DECIMAL` | `DECIMAL` | `NUMBER` |
+| `date` | `DATE` | `TEXT` | `DATE` | `DATE` | `DATE` | `Date` | `DATE` | `DATE` | `DATE` | `DATE` |
+| `time` | `TIME` | `TEXT` | `TIME` | `TIME` | `TIME` | `String` | `TIME` | `TIME` | `TIME` | **Rejected** (`unsupported_feature`) |
+| `timestamp` | `TIMESTAMP` | `TEXT` | `TIMESTAMP` | `DATETIME` | `TIMESTAMP` | `DateTime` | `TIMESTAMP` | `DATETIME2` | `TIMESTAMP_NTZ` | `TIMESTAMP` |
 
 ---
 
-## `v0.1.1` / `v0.1.2` Dialect Boundaries
+## Dialect Notes & Engine Boundaries
 
 1. **Session-Mode-Independent String Escaping**:
-   - **PostgreSQL**: strings containing `\`, `\n`, `\r`, or `\t` use explicit `E'...'` syntax so meaning does not change under `standard_conforming_strings = off`.
+   - **PostgreSQL / GlareDB**: strings containing `\`, `\n`, `\r`, or `\t` use explicit `E'...'` syntax so behavior does not change under `standard_conforming_strings = off`.
    - **MySQL**: strings containing `\`, `\n`, `\r`, or `\t` use `CONVERT(X'...' USING utf8mb4)` so meaning does not change under `NO_BACKSLASH_ESCAPES`.
+   - **Redshift**: strings containing `\`, `\n`, `\r`, or `\t` split via `|| CHR(...) ||` so behavior does not depend on `standard_conforming_strings`.
+   - **Snowflake**: strings escape `\`, `'`, `\n`, `\r`, and `\t` with Snowflake's backslash escapes.
+   - **MSSQL**: string literals use `N'...'` so Unicode text does not depend on database collation/code page.
    - **NUL byte (`\u{0000}`)**: rejected with `unsupported_expression` in every dialect except `sql.sqlite` (which splits into `'...' || CHAR(0) || '...'`); rejected unconditionally in SQL identifiers (`invalid_identifier`).
-2. **Dialect-Specific Reserved Keywords**:
-   - Every dialect quotes identifiers listed in MoonPRQL's shared ANSI/SQLite keyword table and its dialect-specific extra keyword table in `sql/dialect.mbt` (e.g., `ilike` in Postgres/DuckDB, `rank`/`row_number` in MySQL, `format`/`settings` in ClickHouse, `struct`/`unnest` in BigQuery).
-3. **ClickHouse Outer-Join NULL Safety**:
-   - ClickHouse defaults unmatched outer-join columns to type defaults (`0` / `""`) unless `join_use_nulls = 1` is set. MoonPRQL appends `SETTINGS join_use_nulls = 1` whenever a `sql.clickhouse` query contains a supported `LEFT`, `RIGHT`, or `FULL` outer join (and omits it for `INNER` joins). In this release, combining an outer join requiring `join_use_nulls = 1` with a cross-table non-equality `JOIN ON` condition in the same query is rejected with `unsupported_feature`.
-4. **Current SQLite 3 & MySQL Conservative Boundaries**:
-   - **SQLite (`sql.sqlite`)**: standard SQLite builds do not include `REGEXP`, `STDDEV`, SQL `INTERVAL` arithmetic, or optional `-DSQLITE_ENABLE_MATH_FUNCTIONS` (`FLOOR`/`CEIL`/`POW`/`SQRT`/`LN`/`LOG10`/`EXP`). In this stage, `sql.sqlite` conservatively rejects these at compile time with `unsupported_feature` (core `std.math.abs` and `std.math.round` are supported); future releases will introduce capability profiles and an opt-in strict policy alongside PRQL 0.13 standard defaults.
-   - **MySQL (`sql.mysql`)**: MySQL does not support native `FULL OUTER JOIN`; `join side:full` is currently rejected at compile time with `unsupported_feature`. A manual emulation must combine the left-join rows with only unmatched right rows, preserving multiplicities.
+2. **Oracle 19c/21c Specifics**:
+   - Oracle treats empty strings `''` as `NULL` in `VARCHAR2` comparisons, `from_text`, and string functions (`INSTR`, `SUBSTR`, `||`).
+   - Oracle forbids unqualified `*` alongside additional select expressions (`SELECT *, 1`), so MoonPRQL always emits qualified `TableWildcard` (`"employees".*, ...` / `"table_0".*, ...`) whenever `*` coexists with any other projected item.
+   - Oracle 19c/21c has no standalone SQL `TIME` type; `@time` literals and `as time` casts are rejected with `unsupported_feature`.
+3. **Snowflake & Oracle Case-Sensitive Quoted Identifiers & Timestamps**:
+   - Matching `prqlc 0.13.14`, both `sql.snowflake` and `sql.oracle` always double-quote identifiers (including CTEs), preserving exact case. When querying unquoted uppercase database objects in Snowflake/Oracle, specify the actual object casing in PRQL (e.g. `EMPLOYEES`).
+   - Snowflake timestamp literals always emit explicit `TIMESTAMP_TZ '...'` (when an explicit `Z`/`±HH:MM` offset is present) or `TIMESTAMP_NTZ '...'` (when naive) so semantics never depend on session `TIMESTAMP_TYPE_MAPPING`.
+4. **MSSQL Recursion & `QUOTED_IDENTIFIER` Assumptions**:
+   - `sql.mssql` assumes standard `SET QUOTED_IDENTIFIER ON` (default in ODBC/OLE DB/JDBC/ADO.NET).
+   - Recursive CTEs omit `OPTION (MAXRECURSION 0)` by default so SQL Server's built-in recursion guard remains active; anchor and recursive branches must produce compatible SQL types.
+5. **ANSI & GlareDB Compatibility Boundaries**:
+   - `sql.ansi` emits ISO SQL pagination (`OFFSET..FETCH`), `MOD`, `INTERVAL 'N' UNIT`, and explicit truncating `//`, while preserving `REGEXP(a, b)` and `$name` as `prqlc 0.13.14` compatibility extensions (not all ANSI engines implement `REGEXP` or `$name` natively).
+   - `sql.glaredb` uses a conservative verified subset (`~`, `INTERVAL 'N UNIT'`, `CAST(TRUNC(l / r) AS BIGINT)` integer-type strengthening over `prqlc`'s `TRUNC(l / r)`, `ROUND(CAST(x AS NUMERIC), d)`, `CONCAT`) and explicitly rejects `date.to_text`, `$param`, `remove`/`intersect`, and `loop` until live execution evidence is pinned against a fixed GlareDB engine release.
+6. **ClickHouse Outer-Join NULL Safety**:
+   - MoonPRQL appends `SETTINGS join_use_nulls = 1` whenever a `sql.clickhouse` query contains a `LEFT`, `RIGHT`, or `FULL` outer join, and rejects combining an outer join with a cross-table non-equality `JOIN ON` in the same query (`unsupported_feature`).
+7. **SQLite 3 & MySQL Conservative Boundaries**:
+   - **SQLite (`sql.sqlite`)**: conservatively rejects `REGEXP`, `STDDEV`, SQL `INTERVAL` literals, and optional `-DSQLITE_ENABLE_MATH_FUNCTIONS` (`FLOOR`/`CEIL`/`POW`/`SQRT`/`LN`/`LOG10`/`EXP`) with `unsupported_feature` (core `std.math.abs` and `std.math.round` are supported).
+   - **MySQL (`sql.mysql`)**: `join side:full` is rejected with `unsupported_feature` because MySQL lacks native `FULL OUTER JOIN`.

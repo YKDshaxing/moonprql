@@ -279,6 +279,12 @@ assert.deepEqual(info.dialects, [
   "sql.duckdb",
   "sql.clickhouse",
   "sql.bigquery",
+  "sql.ansi",
+  "sql.mssql",
+  "sql.snowflake",
+  "sql.redshift",
+  "sql.glaredb",
+  "sql.oracle",
 ]);
 assert.equal(info.presets.length, 6);
 const presetById = Object.fromEntries(info.presets.map((p) => [p.id, p]));
@@ -397,12 +403,12 @@ const rlRqGraph = extractRqGraph(rl.rq_ir);
 assert.ok(rlRqGraph.edges.some((e) => e.isLoopBack && e.label === "loop self_ref"), "RQ graph missing loop back-edge");
 assert.ok(rl.lineage.columns.some((c) => c.transforms.includes("looped")));
 
-// 3e. identifier_escaping across all 7 dialects
+// 3e. identifier_escaping across all 13 dialects
 const escBatch = JSON.parse(
   mod.studio_compile_all_dialects(presetById.identifier_escaping.source, false, false, 0, 0, 0)
 );
 assert.equal(escBatch.ok, true);
-assert.equal(escBatch.results.length, 7);
+assert.equal(escBatch.results.length, 13);
 for (const item of escBatch.results) {
   assert.equal(item.ok, true, `identifier_escaping failed on ${item.dialect}: ${JSON.stringify(item.error)}`);
   if (item.dialect === "sql.mysql" || item.dialect === "sql.clickhouse" || item.dialect === "sql.bigquery") {
@@ -412,6 +418,39 @@ for (const item of escBatch.results) {
     assert.ok(item.sql.includes('"' + '""quoted"" col"'), `expected doubled double-quote escaping on ${item.dialect}`);
   }
 }
+
+// 3f. sql.any target normalization in Studio & share links
+const anyEnc = share.encodeShareState({
+  source: "from t | select { id }",
+  target: "sql.any",
+  compact: false,
+  signatureComment: false,
+  tab: "compiler",
+  lang: "en",
+});
+assert.equal(anyEnc.ok, true);
+assert.equal(share.decodeShareHash(anyEnc.hash).target, "");
+const mssqlEnc = share.encodeShareState({
+  source: "from t | take 3",
+  target: "sql.mssql",
+  compact: false,
+  signatureComment: false,
+  tab: "compiler",
+  lang: "en",
+});
+assert.equal(mssqlEnc.ok, true);
+assert.equal(share.decodeShareHash(mssqlEnc.hash).target, "sql.mssql");
+const anyRes = JSON.parse(
+  mod.studio_analyze("prql target:sql.mssql\nfrom t | take 3", "sql.any", false, false, 0, 0, 0)
+);
+assert.equal(anyRes.ok, true);
+assert.equal(anyRes.dialect, "sql.mssql");
+assert.ok(anyRes.sql.includes("TOP (3)"));
+const anyErrRes = JSON.parse(
+  mod.studio_analyze("prql target:sql.any\nfrom t | derive { x = s\"\" }", "", false, false, 0, 0, 0)
+);
+assert.equal(anyErrRes.ok, false);
+assert.equal(anyErrRes.dialect, "sql.generic");
 
 // 4. Direct recursion error code + engine recovery on next query
 const recRes = JSON.parse(

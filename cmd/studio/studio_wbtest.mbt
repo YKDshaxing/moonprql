@@ -1,5 +1,5 @@
 ///|
-test "studio_info returns version, 7 dialects, ceilings, and 6 canonical presets" {
+test "studio_info returns version, 13 dialects, ceilings, and 6 canonical presets" {
   let info = studio_info()
   assert_true(info.contains("\"ok\":true"))
   assert_true(info.contains("\"version\":\"0.1.2\""))
@@ -10,6 +10,12 @@ test "studio_info returns version, 7 dialects, ceilings, and 6 canonical presets
   assert_true(info.contains("\"sql.duckdb\""))
   assert_true(info.contains("\"sql.clickhouse\""))
   assert_true(info.contains("\"sql.bigquery\""))
+  assert_true(info.contains("\"sql.ansi\""))
+  assert_true(info.contains("\"sql.mssql\""))
+  assert_true(info.contains("\"sql.snowflake\""))
+  assert_true(info.contains("\"sql.redshift\""))
+  assert_true(info.contains("\"sql.glaredb\""))
+  assert_true(info.contains("\"sql.oracle\""))
   assert_eq(studio_presets().length(), 6)
   for p in studio_presets() {
     assert_true(info.contains("\"id\":\"" + p.id + "\""))
@@ -78,12 +84,25 @@ test "unified limits, partial X-Ray on SQL failure, and option errors with span=
 
   // Unknown target dialect -> stage=options, span=null
   let bad_dialect = studio_analyze(
-    "from t", "sql.oracle", false, false, 0, 0, 0,
+    "from t", "sql.unknown", false, false, 0, 0, 0,
   )
   assert_true(bad_dialect.contains("\"ok\":false"))
   assert_true(bad_dialect.contains("\"stage\":\"options\""))
   assert_true(bad_dialect.contains("\"code\":\"unsupported_dialect\""))
   assert_true(bad_dialect.contains("\"span\":null"))
+  // sql.any defers to header target and normalizes SQL-stage failure dialect to sql.generic
+  let any_hdr = studio_analyze(
+    "prql target:sql.mssql\nfrom t | take 2", "sql.any", false, false, 0, 0, 0,
+  )
+  assert_true(any_hdr.contains("\"ok\":true"))
+  assert_true(any_hdr.contains("\"dialect\":\"sql.mssql\""))
+  assert_true(any_hdr.contains("TOP (2)"))
+  let any_err = studio_analyze(
+    "prql target:sql.any\nfrom t | derive { x = s\"\" }", "", false, false, 0, 0,
+    0,
+  )
+  assert_true(any_err.contains("\"ok\":false"))
+  assert_true(any_err.contains("\"dialect\":\"sql.generic\""))
 
   // Tight max_cte_count fails SQL stage while preserving pl_ast, rq_ir, lineage in X-Ray
   let multi_cte =

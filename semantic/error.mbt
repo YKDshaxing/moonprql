@@ -225,10 +225,11 @@ pub fn SemanticError::to_json(self : SemanticError) -> String {
 }
 
 ///|
-/// Return the list of supported SQL dialect targets for `prql target:...`.
+/// Return the list of SQL targets accepted in `prql target:...` headers (all 13 concrete dialects plus `sql.any`).
 pub fn supported_targets() -> Array[String] {
   [
     "sql.generic", "sql.sqlite", "sql.postgres", "sql.mysql", "sql.duckdb", "sql.clickhouse",
-    "sql.bigquery",
+    "sql.bigquery", "sql.ansi", "sql.mssql", "sql.snowflake", "sql.redshift", "sql.glaredb",
+    "sql.oracle", "sql.any",
   ]
 }

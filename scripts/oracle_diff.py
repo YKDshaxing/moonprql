@@ -52,6 +52,12 @@ REQUIRED_DIALECTS = (
     "sql.duckdb",
     "sql.clickhouse",
     "sql.bigquery",
+    "sql.ansi",
+    "sql.mssql",
+    "sql.snowflake",
+    "sql.redshift",
+    "sql.glaredb",
+    "sql.oracle",
 )
 REQUIRED_GUARDRAIL_IDS = (
     "guard_011_moonprql_strict_duplicate_column",
@@ -690,7 +696,7 @@ def main() -> int:
         )
     if dialect_matrix_passed < args.min_dialect_matrix:
         failures.append(
-            f"7-dialect matrix passed count ({dialect_matrix_passed}) < required minimum ({args.min_dialect_matrix})"
+            f"13-dialect matrix passed count ({dialect_matrix_passed}) < required minimum ({args.min_dialect_matrix})"
         )
     if shared_negative_passed < args.min_shared_negatives:
         failures.append(
@@ -703,7 +709,7 @@ def main() -> int:
 
     print("=== Oracle Differential Summary ===")
     print(f"  SQLite 3 dual-execution equivalence : {sqlite_dual_passed} passed (threshold >= {args.min_sqlite_dual})")
-    print(f"  7-Dialect compile matrix            : {dialect_matrix_passed} passed (threshold >= {args.min_dialect_matrix})")
+    print(f"  13-Dialect compile matrix           : {dialect_matrix_passed} passed (threshold >= {args.min_dialect_matrix})")
     print(f"  Shared compile-time negatives       : {shared_negative_passed} passed (threshold >= {args.min_shared_negatives})")
     print(f"  MoonPRQL defensive guardrails       : {guardrail_passed} passed (threshold >= {args.min_guardrails})")
     print(f"  Failures                            : {len(failures)}")

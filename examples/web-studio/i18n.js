@@ -70,7 +70,7 @@ export const MESSAGES = {
     "sql.cteCount": "{count} 个 CTE",
     "sql.cteCountSingle": "1 个 CTE",
     "sql.recursive": "WITH RECURSIVE",
-    "sql.compareBtn": "7 方言对照",
+    "sql.compareBtn": "13 方言对照",
     "sql.compareBtnActive": "收起方言对照",
     "sql.copyBtn": "复制完整 SQL",
     "sql.exportBtn": "导出 .sql",
@@ -79,7 +79,7 @@ export const MESSAGES = {
     "sql.truncatedNotice": "\n\n-- [预览已截断：仅显示前 {preview} / {total} 字符，语法高亮已暂停以保持流畅。请点击“复制完整 SQL”获取完整语句。]",
     "sql.plainNotice": "\n\n-- [纯文本预览（共 {total} 字符）：超过 {limit} 字符时自动暂停语法高亮以保持流畅。]",
 
-    "compare.heading": "7 种 SQL 方言并排对照",
+    "compare.heading": "13 种 SQL 方言并排对照",
     "compare.close": "关闭",
     "compare.failed": "无法跨方言编译当前查询。",
     "compare.compileError": "编译失败",
@@ -235,7 +235,7 @@ export const MESSAGES = {
     "sql.cteCount": "{count} CTEs",
     "sql.cteCountSingle": "1 CTE",
     "sql.recursive": "WITH RECURSIVE",
-    "sql.compareBtn": "Compare 7 Dialects",
+    "sql.compareBtn": "Compare 13 Dialects",
     "sql.compareBtnActive": "Hide Dialect Matrix",
     "sql.copyBtn": "Copy Full SQL",
     "sql.exportBtn": "Export .sql",
@@ -244,7 +244,7 @@ export const MESSAGES = {
     "sql.truncatedNotice": "\n\n-- [Preview truncated at {preview} of {total} chars; syntax highlighting paused for responsiveness. Use \"Copy Full SQL\" for the complete statement.]",
     "sql.plainNotice": "\n\n-- [Plain-text preview ({total} chars); syntax highlighting paused above {limit} chars for responsiveness.]",
 
-    "compare.heading": "7-Dialect Comparison",
+    "compare.heading": "13-Dialect Comparison",
     "compare.close": "Close",
     "compare.failed": "Failed to compile across dialects.",
     "compare.compileError": "Compilation failed",
@@ -352,12 +352,12 @@ export const PRESET_COPY = {
     zh: {
       title: "留存窗口分析（QUALIFY 与 CTE）",
       description:
-        "分区滚动求和窗口（rows:-2..0）搭配 lag/rank 与窗口后筛选：DuckDB 与 BigQuery 输出 QUALIFY，SQLite 与 Postgres 自动拆分锚点 CTE。",
+        "分区滚动求和窗口（rows:-2..0）搭配 lag/rank 与窗口后筛选：DuckDB、BigQuery 与 Snowflake 输出 QUALIFY，SQLite 与 Postgres 自动拆分锚点 CTE。",
     },
     en: {
       title: "Retention Window (QUALIFY vs CTE)",
       description:
-        "Partitioned rolling sum frame (rows:-2..0) with lag/rank and post-window filter: emits QUALIFY on DuckDB/BigQuery and an Anchor CTE on SQLite/Postgres.",
+        "Partitioned rolling sum frame (rows:-2..0) with lag/rank and post-window filter: emits QUALIFY on DuckDB/BigQuery/Snowflake and an Anchor CTE on SQLite/Postgres.",
     },
   },
   multi_table_join: {
@@ -388,12 +388,12 @@ export const PRESET_COPY = {
     zh: {
       title: "对抗标识符注入转义",
       description:
-        "包含双引号、单引号、分号、SQL 注释与保留字的对抗性表名与列名，在 7 种 SQL 方言下均安全转义。",
+        "包含双引号、单引号、分号、SQL 注释与保留字的对抗性表名与列名，在 13 种 SQL 方言下均安全转义。",
     },
     en: {
       title: "Identifier Injection Escaping",
       description:
-        "Adversarial table and column identifiers containing quotes, semicolons, SQL comments, and reserved keywords safely quoted across all 7 SQL dialects.",
+        "Adversarial table and column identifiers containing quotes, semicolons, SQL comments, and reserved keywords safely quoted across all 13 SQL dialects.",
     },
   },
   macro_bomb_defense: {

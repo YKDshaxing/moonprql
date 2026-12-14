@@ -297,15 +297,29 @@ fn parse_optional_dialect(
   if target.is_empty() {
     return Ok(None)
   }
-  match @sql.Dialect::from_target(target) {
-    Ok(d) => Ok(Some(d))
+  match @sql.parse_target_option(target) {
+    Ok(d) => Ok(d)
     Err(e) => Err({ code: e.code.as_str(), message: e.message, hint: e.hint, })
   }
 }
 
 ///|
 fn all_sql_dialects() -> Array[@sql.Dialect] {
-  [Generic, Sqlite, Postgres, Mysql, Duckdb, Clickhouse, Bigquery]
+  [
+    Generic,
+    Sqlite,
+    Postgres,
+    Mysql,
+    Duckdb,
+    Clickhouse,
+    Bigquery,
+    Ansi,
+    Mssql,
+    Snowflake,
+    Redshift,
+    Glaredb,
+    Oracle,
+  ]
 }
 
 ///|
@@ -630,7 +644,11 @@ fn studio_analyze_impl(
       )
       let eff_dialect = match target_opt {
         Some(d) => Some(d.as_str())
-        None => query.def.target
+        None =>
+          match query.def.target {
+            Some("sql.any") | Some("any") | None => Some("sql.generic")
+            other => other
+          }
       }
       make_analyze_envelope(
         false,

@@ -14,6 +14,8 @@ pub fn implemented_dialects() -> Array[String]
 
 pub fn inspect_query_plan(@rq.Query, options? : CompileOptions) -> Result[SqlPlanSummary, SqlError]
 
+pub fn parse_target_option(String) -> Result[Dialect?, SqlError]
+
 // Errors
 
 // Types and methods
@@ -44,6 +46,12 @@ pub(all) enum Dialect {
   Duckdb
   Clickhouse
   Bigquery
+  Ansi
+  Mssql
+  Snowflake
+  Redshift
+  Glaredb
+  Oracle
 }
 pub fn Dialect::as_str(Self) -> String
 pub fn Dialect::from_target(String) -> Result[Self, SqlError]

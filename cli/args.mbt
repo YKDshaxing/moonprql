@@ -244,13 +244,13 @@ fn parse_compile_args(
           return make_arg_err(
             "missing value for `\{arg}`",
             Some(
-              "expected one of: sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery",
+              "expected one of: sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery, sql.ansi, sql.mssql, sql.snowflake, sql.redshift, sql.glaredb, sql.oracle, sql.any",
             ),
             fallback_ef,
           )
       }
-      match @sql.Dialect::from_target(raw_target) {
-        Ok(d) => target = Some(d)
+      match @sql.parse_target_option(raw_target) {
+        Ok(d) => target = d
         Err(e) => return make_arg_err(e.message, e.hint, fallback_ef)
       }
       i += 2
@@ -258,8 +258,8 @@ fn parse_compile_args(
     }
     match strip_ascii_prefix(arg, "--target=") {
       Some(raw_target) => {
-        match @sql.Dialect::from_target(raw_target) {
-          Ok(d) => target = Some(d)
+        match @sql.parse_target_option(raw_target) {
+          Ok(d) => target = d
           Err(e) => return make_arg_err(e.message, e.hint, fallback_ef)
         }
         i += 1
@@ -269,8 +269,8 @@ fn parse_compile_args(
     }
     match strip_ascii_prefix(arg, "-t=") {
       Some(raw_target) => {
-        match @sql.Dialect::from_target(raw_target) {
-          Ok(d) => target = Some(d)
+        match @sql.parse_target_option(raw_target) {
+          Ok(d) => target = d
           Err(e) => return make_arg_err(e.message, e.hint, fallback_ef)
         }
         i += 1

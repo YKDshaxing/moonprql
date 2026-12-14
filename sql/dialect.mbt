@@ -14,6 +14,12 @@ pub(all) enum Dialect {
   Duckdb
   Clickhouse
   Bigquery
+  Ansi
+  Mssql
+  Snowflake
+  Redshift
+  Glaredb
+  Oracle
 }
 
 ///|
@@ -27,22 +33,29 @@ pub fn Dialect::as_str(self : Dialect) -> String {
     Duckdb => "sql.duckdb"
     Clickhouse => "sql.clickhouse"
     Bigquery => "sql.bigquery"
+    Ansi => "sql.ansi"
+    Mssql => "sql.mssql"
+    Snowflake => "sql.snowflake"
+    Redshift => "sql.redshift"
+    Glaredb => "sql.glaredb"
+    Oracle => "sql.oracle"
   }
 }
 
 ///|
-/// Return the list of SQL dialect targets implemented by the SQL backend.
+/// Return the list of concrete SQL dialect targets implemented by the SQL backend.
 pub fn implemented_dialects() -> Array[String] {
   [
     "sql.generic", "sql.sqlite", "sql.postgres", "sql.mysql", "sql.duckdb", "sql.clickhouse",
-    "sql.bigquery",
+    "sql.bigquery", "sql.ansi", "sql.mssql", "sql.snowflake", "sql.redshift", "sql.glaredb",
+    "sql.oracle",
   ]
 }
 
 ///|
-/// Parse a PRQL target string into an implemented `Dialect`.
-/// Accepts canonical `"sql.<name>"` and shorthand `"<name>"` for all 7 supported dialects.
-/// Explicitly rejects unknown or unsupported targets with `UnsupportedDialect`.
+/// Parse a PRQL target string into a concrete implemented `Dialect`.
+/// Accepts canonical `"sql.<name>"` and shorthand `"<name>"` for all 13 supported dialects.
+/// Explicitly rejects `"sql.any"`, `"any"`, empty strings, and unknown targets with `UnsupportedDialect`.
 pub fn Dialect::from_target(target : String) -> Result[Dialect, SqlError] {
   match target {
     "sql.generic" | "generic" => Ok(Generic)
@@ -52,15 +65,154 @@ pub fn Dialect::from_target(target : String) -> Result[Dialect, SqlError] {
     "sql.duckdb" | "duckdb" => Ok(Duckdb)
     "sql.clickhouse" | "clickhouse" => Ok(Clickhouse)
     "sql.bigquery" | "bigquery" => Ok(Bigquery)
+    "sql.ansi" | "ansi" => Ok(Ansi)
+    "sql.mssql" | "mssql" => Ok(Mssql)
+    "sql.snowflake" | "snowflake" => Ok(Snowflake)
+    "sql.redshift" | "redshift" => Ok(Redshift)
+    "sql.glaredb" | "glaredb" => Ok(Glaredb)
+    "sql.oracle" | "oracle" => Ok(Oracle)
     _ =>
       Err(
         SqlError::new(
           UnsupportedDialect,
-          "unknown or unsupported SQL target dialect `\{target}`; supported dialects are `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, and `sql.bigquery`",
+          "unknown or unsupported SQL target dialect `\{target}`; supported dialects are `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`, `sql.ansi`, `sql.mssql`, `sql.snowflake`, `sql.redshift`, `sql.glaredb`, and `sql.oracle`",
           @syntax.Span::empty(0),
-          hint="use one of: sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery",
+          hint="use one of: sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery, sql.ansi, sql.mssql, sql.snowflake, sql.redshift, sql.glaredb, sql.oracle",
         ),
       )
+  }
+}
+
+///|
+/// Parse a CLI/UI target override string where `"sql.any"` / `"any"` mean
+/// "inherit from the query's `prql target:...` header (falling back to `sql.generic`)",
+/// returning `Ok(None)`, while all 13 concrete dialects return `Ok(Some(dialect))`.
+pub fn parse_target_option(target : String) -> Result[Dialect?, SqlError] {
+  match target {
+    "sql.any" | "any" => Ok(None)
+    _ =>
+      match Dialect::from_target(target) {
+        Ok(d) => Ok(Some(d))
+        Err(e) =>
+          Err({
+            ..e,
+            hint: Some(
+              "use `sql.any` or one of: sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery, sql.ansi, sql.mssql, sql.snowflake, sql.redshift, sql.glaredb, sql.oracle",
+            ),
+          })
+      }
+  }
+}
+
+///|
+fn always_quote_ident(dialect : Dialect) -> Bool {
+  dialect == Snowflake || dialect == Oracle
+}
+
+///|
+fn supports_qualify(dialect : Dialect) -> Bool {
+  dialect == Duckdb || dialect == Bigquery || dialect == Snowflake
+}
+
+///|
+fn dialect_lacks_bool_expr(dialect : Dialect) -> Bool {
+  dialect == Mssql || dialect == Oracle
+}
+
+///|
+fn requires_window_order(dialect : Dialect, fn_name : String) -> Bool {
+  match dialect {
+    Bigquery =>
+      match fn_name {
+        "std.rank"
+        | "std.rank_dense"
+        | "std.lag"
+        | "std.lead"
+        | "std.first"
+        | "std.last" => true
+        _ => false
+      }
+    Mssql | Snowflake =>
+      match fn_name {
+        "std.lag" | "std.lead" | "std.first" | "std.last" => true
+        _ => false
+      }
+    Redshift =>
+      match fn_name {
+        "std.rank"
+        | "std.rank_dense"
+        | "std.lag"
+        | "std.lead"
+        | "std.first"
+        | "std.last" => true
+        _ => false
+      }
+    Oracle =>
+      match fn_name {
+        "std.lag" | "std.lead" => true
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn unsorted_ranking_placeholder_order(
+  dialect : Dialect,
+  fn_name : String,
+) -> String? {
+  match fn_name {
+    "std.row_number" | "std.rank" | "std.rank_dense" =>
+      match dialect {
+        Mssql => Some("(SELECT NULL)")
+        Snowflake | Oracle => Some("1")
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn supports_ordered_boolean_window(dialect : Dialect) -> Bool {
+  dialect != Snowflake
+}
+
+///|
+fn dialect_supports_recursive_cte(dialect : Dialect) -> Bool {
+  dialect != Glaredb
+}
+
+///|
+fn dialect_supports_recursive_keyword(dialect : Dialect) -> Bool {
+  match dialect {
+    Mssql | Oracle => false
+    _ => true
+  }
+}
+
+///|
+fn requires_recursive_column_list(dialect : Dialect) -> Bool {
+  dialect == Oracle || dialect == Snowflake || dialect == Redshift
+}
+
+///|
+fn recommends_recursive_column_list(dialect : Dialect) -> Bool {
+  dialect == Oracle ||
+  dialect == Snowflake ||
+  dialect == Redshift ||
+  dialect == Mssql ||
+  dialect == Ansi
+}
+
+///|
+fn format_table_alias(
+  table_sql : String,
+  q_alias : String,
+  dialect : Dialect,
+) -> String {
+  match dialect {
+    Oracle => table_sql + " " + q_alias
+    _ => table_sql + " AS " + q_alias
   }
 }
 
@@ -396,8 +548,8 @@ fn is_reserved_sql_keyword(lower : String) -> Bool {
 /// (leaving `Generic` and `Sqlite` bare-identifier behavior 100% unchanged).
 fn is_dialect_extra_reserved_keyword(lower : String, dialect : Dialect) -> Bool {
   match dialect {
-    Generic | Sqlite => false
-    Postgres =>
+    Generic | Sqlite | Ansi | Snowflake | Oracle => false
+    Postgres | Glaredb =>
       match lower {
         "analyse"
         | "asymmetric"
@@ -417,6 +569,184 @@ fn is_dialect_extra_reserved_keyword(lower : String, dialect : Dialect) -> Bool 
         | "tablesample"
         | "variadic"
         | "verbose" => true
+        _ => false
+      }
+    Mssql =>
+      match lower {
+        "authorization"
+        | "backup"
+        | "break"
+        | "browse"
+        | "bulk"
+        | "checkpoint"
+        | "close"
+        | "clustered"
+        | "coalesce"
+        | "compute"
+        | "contains"
+        | "containstable"
+        | "continue"
+        | "convert"
+        | "current_user"
+        | "cursor"
+        | "database"
+        | "dbcc"
+        | "deallocate"
+        | "declare"
+        | "deny"
+        | "disk"
+        | "distributed"
+        | "dump"
+        | "errlvl"
+        | "exec"
+        | "execute"
+        | "exit"
+        | "external"
+        | "file"
+        | "fillfactor"
+        | "freetext"
+        | "freetexttable"
+        | "function"
+        | "goto"
+        | "holdlock"
+        | "identity"
+        | "identity_insert"
+        | "identitycol"
+        | "kill"
+        | "lineno"
+        | "load"
+        | "national"
+        | "nocheck"
+        | "nonclustered"
+        | "nullif"
+        | "off"
+        | "offsets"
+        | "open"
+        | "opendatasource"
+        | "openquery"
+        | "openrowset"
+        | "openxml"
+        | "option"
+        | "over"
+        | "percent"
+        | "pivot"
+        | "plan"
+        | "precision"
+        | "print"
+        | "proc"
+        | "procedure"
+        | "public"
+        | "raiserror"
+        | "read"
+        | "readtext"
+        | "reconfigure"
+        | "replication"
+        | "restore"
+        | "return"
+        | "revert"
+        | "rowcount"
+        | "rowguidcol"
+        | "rule"
+        | "schema"
+        | "securityaudit"
+        | "semantickeyphrasetable"
+        | "semanticsimilaritydetailstable"
+        | "semanticsimilaritytable"
+        | "setuser"
+        | "shutdown"
+        | "statistics"
+        | "system_user"
+        | "tablesample"
+        | "textsize"
+        | "top"
+        | "tran"
+        | "truncate"
+        | "try_convert"
+        | "tsequal"
+        | "unpivot"
+        | "updatetext"
+        | "use"
+        | "varying"
+        | "waitfor"
+        | "while"
+        | "writetext" => true
+        _ => false
+      }
+    Redshift =>
+      match lower {
+        "aes128"
+        | "aes256"
+        | "allowoverwrite"
+        | "analyse"
+        | "asymmetric"
+        | "authorization"
+        | "backup"
+        | "blanksasnull"
+        | "bytedict"
+        | "collation"
+        | "compression"
+        | "concurrently"
+        | "credentials"
+        | "current_catalog"
+        | "current_role"
+        | "current_schema"
+        | "current_user_id"
+        | "deflate"
+        | "delta"
+        | "delta32k"
+        | "disable"
+        | "distkey"
+        | "diststyle"
+        | "emptyasnull"
+        | "enable"
+        | "encode"
+        | "encrypt"
+        | "encryption"
+        | "explicit"
+        | "freeze"
+        | "globaldict256"
+        | "globaldict64k"
+        | "gzip"
+        | "ilike"
+        | "interleaved"
+        | "like"
+        | "lzop"
+        | "minus"
+        | "mostly13"
+        | "mostly32"
+        | "mostly8"
+        | "new"
+        | "offline"
+        | "oid"
+        | "old"
+        | "open"
+        | "overlaps"
+        | "parallel"
+        | "percent"
+        | "permissions"
+        | "placing"
+        | "raw"
+        | "readratio"
+        | "recover"
+        | "rejectlog"
+        | "resort"
+        | "restore"
+        | "similar"
+        | "sortkey"
+        | "symmetric"
+        | "sysdate"
+        | "system_user"
+        | "tablesample"
+        | "tag"
+        | "tdes"
+        | "text255"
+        | "text32k"
+        | "timestamp"
+        | "top"
+        | "truncatecolumns"
+        | "variadic"
+        | "verbose"
+        | "wallet" => true
         _ => false
       }
     Mysql =>
@@ -683,12 +1013,21 @@ fn quote_ident(
       )
     }
   }
-  if is_bare_safe_ident(name, dialect) {
+  if !always_quote_ident(dialect) && is_bare_safe_ident(name, dialect) {
     return Ok(name)
   }
   let sb = StringBuilder()
   match dialect {
-    Generic | Sqlite | Postgres | Duckdb => {
+    Generic
+    | Sqlite
+    | Postgres
+    | Duckdb
+    | Ansi
+    | Mssql
+    | Snowflake
+    | Redshift
+    | Glaredb
+    | Oracle => {
       sb.write_char('"')
       for ch in name {
         if ch == '"' {
@@ -812,9 +1151,22 @@ fn utf8_to_upper_hex(s : String) -> String {
 /// - `Clickhouse | Bigquery`: `'...'` with `\` -> `\\`, `'` -> `\'`, and `\n`/`\r`/`\t` escaped
 fn quote_simple_sql_string_for_dialect(s : String, dialect : Dialect) -> String {
   match dialect {
-    Generic | Sqlite | Duckdb => {
+    Generic | Sqlite | Duckdb | Ansi | Redshift | Glaredb | Oracle => {
       let sb = StringBuilder()
       sb.write_char('\'')
+      for ch in s {
+        if ch == '\'' {
+          sb.write_string("''")
+        } else {
+          sb.write_char(ch)
+        }
+      }
+      sb.write_char('\'')
+      sb.to_string()
+    }
+    Mssql => {
+      let sb = StringBuilder()
+      sb.write_string("N'")
       for ch in s {
         if ch == '\'' {
           sb.write_string("''")
@@ -875,6 +1227,27 @@ fn quote_simple_sql_string_for_dialect(s : String, dialect : Dialect) -> String 
       } else {
         "CONVERT(X'" + utf8_to_upper_hex(s) + "' USING utf8mb4)"
       }
+    Snowflake => {
+      let sb = StringBuilder()
+      sb.write_char('\'')
+      for ch in s {
+        if ch == '\\' {
+          sb.write_string("\\\\")
+        } else if ch == '\'' {
+          sb.write_string("''")
+        } else if ch == '\n' {
+          sb.write_string("\\n")
+        } else if ch == '\r' {
+          sb.write_string("\\r")
+        } else if ch == '\t' {
+          sb.write_string("\\t")
+        } else {
+          sb.write_char(ch)
+        }
+      }
+      sb.write_char('\'')
+      sb.to_string()
+    }
     Clickhouse | Bigquery => {
       let sb = StringBuilder()
       sb.write_char('\'')
@@ -926,6 +1299,46 @@ fn quote_string_literal(
   span : @syntax.Span,
 ) -> Result[(String, Bool), SqlError] {
   if !contains_nul(s) {
+    if dialect == Redshift && has_backslash_or_ctrl(s) {
+      let pieces : Array[String] = []
+      let cur = StringBuilder()
+      let mut has_cur = false
+      for ch in s {
+        if ch == '\\' || ch == '\n' || ch == '\r' || ch == '\t' {
+          if has_cur {
+            pieces.push(quote_simple_sql_string(cur.to_string()))
+            cur.reset()
+            has_cur = false
+          }
+          if ch == '\\' {
+            pieces.push("CHR(92)")
+          } else if ch == '\n' {
+            pieces.push("CHR(10)")
+          } else if ch == '\r' {
+            pieces.push("CHR(13)")
+          } else {
+            pieces.push("CHR(9)")
+          }
+        } else {
+          cur.write_char(ch)
+          has_cur = true
+        }
+      }
+      if has_cur {
+        pieces.push(quote_simple_sql_string(cur.to_string()))
+      }
+      if pieces.length() == 1 {
+        return Ok((pieces[0], false))
+      }
+      let out = StringBuilder()
+      for i in 0..<pieces.length() {
+        if i > 0 {
+          out.write_string(" || ")
+        }
+        out.write_string(pieces[i])
+      }
+      return Ok((out.to_string(), true))
+    }
     return Ok((quote_simple_sql_string_for_dialect(s, dialect), false))
   }
   match dialect {
@@ -1024,7 +1437,33 @@ fn validate_param_name(
     }
   }
   match dialect {
-    Generic | Sqlite | Duckdb => Ok("$" + name)
+    Generic | Sqlite | Duckdb | Ansi => Ok("$" + name)
+    Mssql =>
+      if first_is_digit {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "numeric/positional parameter `$\{name}` is not supported in `sql.mssql` (T-SQL `@name` parameters must start with a letter or `_`)",
+            span,
+            hint="use a named parameter such as `$min_val` (rendered as `@min_val`)",
+          ),
+        )
+      } else {
+        Ok("@" + name)
+      }
+    Oracle =>
+      if first_is_digit {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "numeric/positional parameter `$\{name}` is not supported in `sql.oracle` (Oracle `:name` bind variables must start with a letter or `_`)",
+            span,
+            hint="use a named parameter such as `$min_val` (rendered as `:min_val`)",
+          ),
+        )
+      } else {
+        Ok(":" + name)
+      }
     Bigquery =>
       if first_is_digit {
         Err(
@@ -1038,12 +1477,12 @@ fn validate_param_name(
       } else {
         Ok("@" + name)
       }
-    Postgres => {
+    Postgres | Redshift => {
       if !all_digits || first_is_zero || name.length() > 5 {
         return Err(
           SqlError::new(
             UnsupportedFeature,
-            "parameter `$\{name}` is not supported in `sql.postgres` (PostgreSQL SQL placeholders must be 1-based positional `$1`..`$65535`)",
+            "parameter `$\{name}` is not supported in `\{dialect.as_str()}` (positional SQL placeholders must be 1-based `$1`..`$65535`)",
             span,
             hint="use positional parameters in range `$1`..`$65535`",
           ),
@@ -1057,7 +1496,7 @@ fn validate_param_name(
         Err(
           SqlError::new(
             UnsupportedFeature,
-            "positional parameter `$\{name}` exceeds PostgreSQL maximum of 65535 bind parameters",
+            "positional parameter `$\{name}` exceeds maximum of 65535 bind parameters in `\{dialect.as_str()}`",
             span,
             hint="use positional parameters in range `$1`..`$65535`",
           ),
@@ -1066,6 +1505,24 @@ fn validate_param_name(
         Ok("$" + name)
       }
     }
+    Snowflake =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "parameter `$\{name}` is not supported in `sql.snowflake` (Snowflake SQL API uses positional `?` placeholders and treats `$name` as a session variable)",
+          span,
+          hint="substitute literal values or bind positional `?` placeholders at the driver level",
+        ),
+      )
+    Glaredb =>
+      Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "parameter `$\{name}` is not supported in `sql.glaredb`",
+          span,
+          hint="substitute literal values directly in the query",
+        ),
+      )
     Mysql =>
       Err(
         SqlError::new(
@@ -1100,7 +1557,7 @@ fn map_decimal_cast(
   span : @syntax.Span,
 ) -> Result[String, SqlError] {
   match dialect {
-    Generic | Sqlite =>
+    Generic | Sqlite | Ansi =>
       if has_scale {
         Ok("\{ascii_to_upper(base)}(\{precision}, \{scale})")
       } else {
@@ -1134,17 +1591,31 @@ fn map_decimal_cast(
       } else {
         Ok("DECIMAL(\{precision})")
       }
-    Duckdb =>
+    Duckdb | Mssql | Snowflake | Redshift | Glaredb =>
       if precision > 38 {
         Err(
           SqlError::new(
             UnsupportedFeature,
-            "`\{raw_ty}` precision (\{precision}) exceeds DuckDB DECIMAL maximum of 38",
+            "`\{raw_ty}` precision (\{precision}) exceeds \{dialect.as_str()} DECIMAL maximum of 38",
             span,
           ),
         )
       } else {
         Ok("DECIMAL(\{precision}, \{scale})")
+      }
+    Oracle =>
+      if precision > 38 {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`\{raw_ty}` precision (\{precision}) exceeds Oracle NUMBER maximum of 38",
+            span,
+          ),
+        )
+      } else if has_scale {
+        Ok("NUMBER(\{precision}, \{scale})")
+      } else {
+        Ok("NUMBER(\{precision})")
       }
     Clickhouse =>
       if precision > 76 {
@@ -1219,79 +1690,118 @@ fn map_cast_type(
     "int" | "int32" =>
       Some(
         match dialect {
-          Generic => "INT"
-          Sqlite | Postgres | Duckdb => "INTEGER"
+          Generic | Mssql => "INT"
+          Sqlite | Postgres | Duckdb | Ansi | Snowflake | Redshift | Glaredb =>
+            "INTEGER"
           Mysql => "SIGNED"
           Clickhouse => "Int32"
           Bigquery => "INT64"
+          Oracle => "NUMBER(10)"
         },
       )
     "integer" =>
       Some(
         match dialect {
-          Generic | Sqlite | Postgres | Duckdb => "INTEGER"
+          Generic
+          | Sqlite
+          | Postgres
+          | Duckdb
+          | Ansi
+          | Snowflake
+          | Redshift
+          | Glaredb => "INTEGER"
+          Mssql => "INT"
           Mysql => "SIGNED"
           Clickhouse => "Int32"
           Bigquery => "INT64"
+          Oracle => "NUMBER(10)"
         },
       )
     "int64" | "bigint" =>
       Some(
         match dialect {
-          Generic | Postgres | Duckdb => "BIGINT"
+          Generic
+          | Postgres
+          | Duckdb
+          | Ansi
+          | Mssql
+          | Snowflake
+          | Redshift
+          | Glaredb => "BIGINT"
           Sqlite => "INTEGER"
           Mysql => "SIGNED"
           Clickhouse => "Int64"
           Bigquery => "INT64"
+          Oracle => "NUMBER(19)"
         },
       )
     "int16" | "smallint" =>
       Some(
         match dialect {
-          Generic | Postgres | Duckdb => "SMALLINT"
+          Generic
+          | Postgres
+          | Duckdb
+          | Ansi
+          | Mssql
+          | Snowflake
+          | Redshift
+          | Glaredb => "SMALLINT"
           Sqlite => "INTEGER"
           Mysql => "SIGNED"
           Clickhouse => "Int16"
           Bigquery => "INT64"
+          Oracle => "NUMBER(5)"
         },
       )
     "int8" | "tinyint" =>
       Some(
         match dialect {
-          Generic | Postgres => "SMALLINT"
+          Generic | Postgres | Ansi | Redshift | Glaredb => "SMALLINT"
           Sqlite => "INTEGER"
           Mysql => "SIGNED"
-          Duckdb => "TINYINT"
+          Duckdb | Mssql | Snowflake => "TINYINT"
           Clickhouse => "Int8"
           Bigquery => "INT64"
+          Oracle => "NUMBER(3)"
         },
       )
     "float" | "float32" =>
       Some(
         match dialect {
-          Generic | Mysql | Duckdb => "FLOAT"
-          Sqlite | Postgres => "REAL"
+          Generic | Mysql | Duckdb | Snowflake => "FLOAT"
+          Sqlite | Postgres | Ansi | Mssql | Redshift | Glaredb => "REAL"
           Clickhouse => "Float32"
           Bigquery => "FLOAT64"
+          Oracle => "BINARY_FLOAT"
         },
       )
     "float64" | "double" | "double precision" =>
       Some(
         match dialect {
-          Generic | Postgres => "DOUBLE PRECISION"
+          Generic | Postgres | Ansi | Redshift | Glaredb => "DOUBLE PRECISION"
           Sqlite => "REAL"
-          Mysql | Duckdb => "DOUBLE"
+          Mysql | Duckdb | Snowflake => "DOUBLE"
+          Mssql => "FLOAT"
           Clickhouse => "Float64"
           Bigquery => "FLOAT64"
+          Oracle => "BINARY_DOUBLE"
         },
       )
     "real" =>
       Some(
         match dialect {
-          Generic | Sqlite | Postgres | Duckdb => "REAL"
-          Mysql => "FLOAT"
+          Generic
+          | Sqlite
+          | Postgres
+          | Duckdb
+          | Ansi
+          | Mssql
+          | Redshift
+          | Glaredb => "REAL"
+          Mysql | Snowflake => "FLOAT"
           Clickhouse => "Float32"
           Bigquery => "FLOAT64"
+          Oracle => "BINARY_FLOAT"
         },
       )
     "text" | "string" =>
@@ -1299,89 +1809,143 @@ fn map_cast_type(
         match dialect {
           Generic | Sqlite | Postgres => "TEXT"
           Mysql => "CHAR"
-          Duckdb => "VARCHAR"
+          Duckdb | Ansi | Snowflake | Redshift | Glaredb => "VARCHAR"
+          Mssql => "NVARCHAR(MAX)"
           Clickhouse => "String"
           Bigquery => "STRING"
+          Oracle => "VARCHAR2(4000)"
         },
       )
     "varchar" =>
       Some(
         match dialect {
-          Generic | Postgres | Duckdb => "VARCHAR"
+          Generic | Postgres | Duckdb | Ansi | Snowflake | Redshift | Glaredb =>
+            "VARCHAR"
           Sqlite => "TEXT"
           Mysql => "CHAR"
+          Mssql => "NVARCHAR(MAX)"
           Clickhouse => "String"
           Bigquery => "STRING"
+          Oracle => "VARCHAR2(4000)"
         },
       )
     "char" | "character" =>
       Some(
         match dialect {
-          Generic | Postgres | Mysql => "CHAR"
+          Generic | Postgres | Mysql | Ansi | Snowflake | Redshift | Glaredb =>
+            "CHAR"
+          Mssql => "NCHAR(1)"
           Sqlite => "TEXT"
           Duckdb => "VARCHAR"
           Clickhouse => "String"
           Bigquery => "STRING"
+          Oracle => "CHAR(1)"
         },
       )
     "bool" | "boolean" =>
       Some(
         match dialect {
-          Generic | Postgres | Duckdb => "BOOLEAN"
+          Generic | Postgres | Duckdb | Ansi | Snowflake | Redshift | Glaredb =>
+            "BOOLEAN"
+          Mssql => "BIT"
           Sqlite => "INTEGER"
           Mysql => "SIGNED"
           Clickhouse => "Bool"
           Bigquery => "BOOL"
+          Oracle => "NUMBER(1)"
         },
       )
     "numeric" =>
       Some(
         match dialect {
-          Generic | Sqlite | Postgres | Bigquery => "NUMERIC"
-          Mysql | Duckdb => "DECIMAL"
+          Generic | Sqlite | Postgres | Bigquery | Ansi | Mssql => "NUMERIC"
+          Mysql | Duckdb | Glaredb => "DECIMAL"
+          Redshift => "DECIMAL(38, 9)"
+          Snowflake | Oracle => "NUMBER"
           Clickhouse => "Decimal(38, 9)"
         },
       )
     "decimal" =>
       Some(
         match dialect {
-          Generic | Postgres | Mysql | Duckdb => "DECIMAL"
+          Generic | Postgres | Mysql | Duckdb | Ansi | Mssql | Glaredb =>
+            "DECIMAL"
           Sqlite | Bigquery => "NUMERIC"
+          Redshift => "DECIMAL(38, 9)"
+          Snowflake | Oracle => "NUMBER"
           Clickhouse => "Decimal(38, 9)"
         },
       )
     "blob" | "bytes" =>
       Some(
         match dialect {
-          Generic | Sqlite | Duckdb => "BLOB"
-          Postgres => "BYTEA"
-          Mysql => "BINARY"
+          Generic | Sqlite | Duckdb | Ansi => "BLOB"
+          Postgres | Glaredb => "BYTEA"
+          Mysql | Snowflake => "BINARY"
+          Mssql => "VARBINARY(MAX)"
+          Redshift => "VARBYTE"
           Clickhouse => "String"
           Bigquery => "BYTES"
+          Oracle => "RAW(2000)"
         },
       )
     "date" =>
       Some(
         match dialect {
-          Generic | Postgres | Mysql | Duckdb | Bigquery => "DATE"
+          Generic
+          | Postgres
+          | Mysql
+          | Duckdb
+          | Bigquery
+          | Ansi
+          | Mssql
+          | Snowflake
+          | Redshift
+          | Glaredb
+          | Oracle => "DATE"
           Sqlite => "TEXT"
           Clickhouse => "Date"
         },
       )
     "time" =>
-      Some(
-        match dialect {
-          Generic | Postgres | Mysql | Duckdb | Bigquery => "TIME"
-          Sqlite => "TEXT"
-          Clickhouse => "String"
-        },
-      )
+      match dialect {
+        Oracle =>
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "`time` cast target is not supported in `sql.oracle` (Oracle SQL does not provide a standalone `TIME` data type)",
+              span,
+              hint="cast to `timestamp` or `text` instead",
+            ),
+          )
+        Generic
+        | Postgres
+        | Mysql
+        | Duckdb
+        | Bigquery
+        | Ansi
+        | Mssql
+        | Snowflake
+        | Redshift
+        | Glaredb => Some("TIME")
+        Sqlite => Some("TEXT")
+        Clickhouse => Some("String")
+      }
     "timestamp" =>
       Some(
         match dialect {
-          Generic | Postgres | Duckdb | Bigquery => "TIMESTAMP"
+          Generic
+          | Postgres
+          | Duckdb
+          | Bigquery
+          | Ansi
+          | Redshift
+          | Glaredb
+          | Oracle => "TIMESTAMP"
+          Snowflake => "TIMESTAMP_NTZ"
           Sqlite => "TEXT"
           Mysql => "DATETIME"
+          Mssql => "DATETIME2"
           Clickhouse => "DateTime"
         },
       )
@@ -1486,17 +2050,18 @@ fn map_cast_type(
             return map_decimal_cast(raw_ty, base, n, 0, false, dialect, span)
           }
           match dialect {
-            Generic | Sqlite => Ok("\{ascii_to_upper(base)}(\{n})")
-            Postgres =>
+            Generic | Sqlite | Ansi => Ok("\{ascii_to_upper(base)}(\{n})")
+            Postgres | Redshift | Glaredb =>
               match base {
                 "nvarchar" => Ok("VARCHAR(\{n})")
                 "nchar" => Ok("CHAR(\{n})")
-                "varbinary" | "binary" => Ok("BYTEA")
+                "varbinary" | "binary" =>
+                  Ok(if dialect == Redshift { "VARBYTE" } else { "BYTEA" })
                 "float" if n > 53 =>
                   Err(
                     SqlError::new(
                       UnsupportedFeature,
-                      "`\{raw_ty}` float precision must be <= 53 in `sql.postgres`",
+                      "`\{raw_ty}` float precision must be <= 53 in `\{dialect.as_str()}`",
                       span,
                     ),
                   )
@@ -1504,7 +2069,86 @@ fn map_cast_type(
                   Err(
                     SqlError::new(
                       UnsupportedFeature,
-                      "`\{raw_ty}` fractional seconds precision must be <= 6 in `sql.postgres`",
+                      "`\{raw_ty}` fractional seconds precision must be <= 6 in `\{dialect.as_str()}`",
+                      span,
+                    ),
+                  )
+                _ => Ok("\{ascii_to_upper(base)}(\{n})")
+              }
+            Mssql =>
+              match base {
+                "time" =>
+                  if n <= 7 {
+                    Ok("TIME(\{n})")
+                  } else {
+                    Err(
+                      SqlError::new(
+                        UnsupportedFeature,
+                        "`\{raw_ty}` fractional seconds precision must be <= 7 in `sql.mssql`",
+                        span,
+                      ),
+                    )
+                  }
+                "timestamp" =>
+                  if n <= 7 {
+                    Ok("DATETIME2(\{n})")
+                  } else {
+                    Err(
+                      SqlError::new(
+                        UnsupportedFeature,
+                        "`\{raw_ty}` fractional seconds precision must be <= 7 in `sql.mssql`",
+                        span,
+                      ),
+                    )
+                  }
+                "bit" =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` is not supported in `sql.mssql`",
+                      span,
+                    ),
+                  )
+                _ => Ok("\{ascii_to_upper(base)}(\{n})")
+              }
+            Snowflake =>
+              match base {
+                "nvarchar" => Ok("VARCHAR(\{n})")
+                "nchar" => Ok("CHAR(\{n})")
+                "varbinary" => Ok("BINARY(\{n})")
+                "timestamp" => Ok("TIMESTAMP_NTZ(\{n})")
+                "bit" =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` is not supported in `sql.snowflake`",
+                      span,
+                    ),
+                  )
+                _ => Ok("\{ascii_to_upper(base)}(\{n})")
+              }
+            Oracle =>
+              match base {
+                "varchar" => Ok("VARCHAR2(\{n})")
+                "nvarchar" => Ok("NVARCHAR2(\{n})")
+                "char" | "character" => Ok("CHAR(\{n})")
+                "nchar" => Ok("NCHAR(\{n})")
+                "varbinary" | "binary" => Ok("RAW(\{n})")
+                "time" =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` is not supported in `sql.oracle` (Oracle SQL has no standalone `TIME` type)",
+                      span,
+                    ),
+                  )
+                "timestamp" => Ok("TIMESTAMP(\{n})")
+                "float" => Ok("FLOAT(\{n})")
+                "bit" =>
+                  Err(
+                    SqlError::new(
+                      UnsupportedFeature,
+                      "`\{raw_ty}` is not supported in `sql.oracle`",
                       span,
                     ),
                   )

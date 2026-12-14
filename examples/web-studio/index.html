@@ -135,6 +135,12 @@
             <option value="sql.duckdb">sql.duckdb</option>
             <option value="sql.clickhouse">sql.clickhouse</option>
             <option value="sql.bigquery">sql.bigquery</option>
+            <option value="sql.ansi">sql.ansi</option>
+            <option value="sql.mssql">sql.mssql</option>
+            <option value="sql.snowflake">sql.snowflake</option>
+            <option value="sql.redshift">sql.redshift</option>
+            <option value="sql.glaredb">sql.glaredb</option>
+            <option value="sql.oracle">sql.oracle</option>
           </select>
         </label>
 
@@ -301,7 +307,7 @@ python -m http.server -d examples/web-studio 8080</pre>
                 aria-expanded="false"
                 data-i18n="sql.compareBtn"
               >
-                7 方言对照
+                13 方言对照
               </button>
               <button
                 id="copy-sql-btn"
@@ -328,7 +334,7 @@ python -m http.server -d examples/web-studio 8080</pre>
 
           <section id="compare-drawer" class="compare-drawer hidden">
             <div class="section-bar">
-              <h3 class="section-title" data-i18n="compare.heading">7 种 SQL 方言并排对照</h3>
+              <h3 class="section-title" data-i18n="compare.heading">13 种 SQL 方言并排对照</h3>
               <button
                 id="close-compare-btn"
                 class="action-link"

@@ -11,7 +11,24 @@ const ALLOWED_DIALECTS = new Set([
   "sql.duckdb",
   "sql.clickhouse",
   "sql.bigquery",
+  "sql.ansi",
+  "sql.mssql",
+  "sql.snowflake",
+  "sql.redshift",
+  "sql.glaredb",
+  "sql.oracle",
 ]);
+
+function normalizeSharedTarget(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "" || trimmed === "sql.any" || trimmed === "any") {
+    return "";
+  }
+  return ALLOWED_DIALECTS.has(trimmed) ? trimmed : "";
+}
 
 const ALLOWED_TABS = new Set(["compiler", "xray", "lineage", "lab"]);
 const ALLOWED_LANGS = new Set(["zh", "en"]);
@@ -49,7 +66,7 @@ export function encodeShareState(input) {
   const payload = {
     v: 1,
     q: input.source,
-    d: ALLOWED_DIALECTS.has(input.target) ? input.target : "",
+    d: normalizeSharedTarget(input.target),
     c: input.compact ? 1 : 0,
     s: input.signatureComment ? 1 : 0,
     t: ALLOWED_TABS.has(input.tab) ? input.tab : "compiler",
@@ -95,7 +112,7 @@ export function decodeShareHash(rawHash) {
     const source = parsed.q.startsWith("\uFEFF") ? parsed.q.slice(1) : parsed.q;
     return {
       source,
-      target: typeof parsed.d === "string" && ALLOWED_DIALECTS.has(parsed.d) ? parsed.d : "",
+      target: normalizeSharedTarget(parsed.d),
       compact: Boolean(parsed.c),
       signatureComment: Boolean(parsed.s),
       tab: typeof parsed.t === "string" && ALLOWED_TABS.has(parsed.t) ? parsed.t : "compiler",

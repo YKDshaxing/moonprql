@@ -995,12 +995,20 @@ fn parse_prql_header(
             )
         }
         if !targets.contains(target_str) {
+          let sb = StringBuilder()
+          sb.write_string("supported targets: ")
+          for idx in 0..<targets.length() {
+            if idx > 0 {
+              sb.write_string(", ")
+            }
+            sb.write_string(targets[idx])
+          }
           return Err(
             SemanticError::new(
               UnknownTarget,
               "unknown target dialect `\{target_str}`",
               arg.value.span,
-              hint="supported targets: sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery",
+              hint=sb.to_string(),
             ),
           )
         }

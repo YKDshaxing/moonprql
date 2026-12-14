@@ -13,8 +13,8 @@ fn resolve_dialect(
     Some(d) => Ok(d)
     None =>
       match query.def.target {
+        Some("sql.any") | Some("any") | None => Ok(Generic)
         Some(target_str) => Dialect::from_target(target_str)
-        None => Ok(Generic)
       }
   }
 }
@@ -132,7 +132,7 @@ fn plan_has_outer_join(plan : SqlPlan) -> Bool {
 fn format_sql_plan(plan : SqlPlan, pretty : Bool, dialect : Dialect) -> String {
   let sb = StringBuilder()
   if !plan.ctes.is_empty() {
-    if plan.is_recursive {
+    if plan.is_recursive && dialect_supports_recursive_keyword(dialect) {
       sb.write_string("WITH RECURSIVE ")
     } else {
       sb.write_string("WITH ")
@@ -146,7 +146,20 @@ fn format_sql_plan(plan : SqlPlan, pretty : Bool, dialect : Dialect) -> String {
           sb.write_string(", ")
         }
       }
-      sb.write_string(cte.name)
+      sb.write_string(cte.quoted_name)
+      match cte.column_aliases {
+        Some(cols) if !cols.is_empty() => {
+          sb.write_char('(')
+          for j in 0..<cols.length() {
+            if j > 0 {
+              sb.write_string(", ")
+            }
+            sb.write_string(cols[j])
+          }
+          sb.write_char(')')
+        }
+        _ => ()
+      }
       if cte.materialized {
         sb.write_string(" AS MATERIALIZED (")
       } else {
@@ -219,10 +232,21 @@ fn match_pg_dollar_tag(chars : Array[Char], start : Int32) -> Int32? {
 }
 
 ///|
+fn oracle_q_closing_delim(open_ch : Char) -> Char {
+  match open_ch {
+    '[' => ']'
+    '{' => '}'
+    '(' => ')'
+    '<' => '>'
+    _ => open_ch
+  }
+}
+
+///|
 /// Indent raw s-string SQL strictly outside comments (`--`, `#`, `/* ... */` with PG/DuckDB nesting)
-/// and dialect-exact quoted literals/identifiers (`'...'`, `"..."`, `` `...` ``, SQLite `[...]`,
-/// BigQuery `'''...'''`/`"""..."""`, PostgreSQL/DuckDB `$tag$...$tag$` and `E'...'`) so pretty
-/// formatting never alters string literal contents compared to compact mode.
+/// and dialect-exact quoted literals/identifiers (`'...'`, `"..."`, `` `...` ``, SQLite/MSSQL `[...]`,
+/// Oracle `q'[...]'`, BigQuery `'''...'''`/`"""..."""`, PG/DuckDB/Snowflake/GlareDB `$tag$...$tag$`)
+/// so pretty formatting never alters string literal contents compared to compact mode.
 fn indent_raw_sql_quote_aware(
   raw : String,
   indent : String,
@@ -232,7 +256,7 @@ fn indent_raw_sql_quote_aware(
     return raw
   }
   let sq_backslash_default = match dialect {
-    Mysql | Clickhouse | Bigquery => true
+    Mysql | Clickhouse | Bigquery | Snowflake => true
     _ => false
   }
   let dq_backslash = match dialect {
@@ -248,23 +272,25 @@ fn indent_raw_sql_quote_aware(
     _ => false
   }
   let supports_dollar_quotes = match dialect {
-    Postgres | Duckdb | Clickhouse => true
+    Postgres | Duckdb | Clickhouse | Snowflake | Glaredb => true
     _ => false
   }
   let supports_nested_block_comments = match dialect {
-    Postgres | Duckdb | Clickhouse => true
+    Postgres | Duckdb | Clickhouse | Glaredb => true
     _ => false
   }
   let supports_e_strings = match dialect {
-    Postgres | Duckdb => true
+    Postgres | Duckdb | Glaredb => true
     _ => false
   }
   let supports_hash_comment = match dialect {
     Mysql | Bigquery => true
     _ => false
   }
+  let supports_slash_comment = dialect == Snowflake
+  let supports_oracle_q_quote = dialect == Oracle
   let supports_triple_quotes = dialect == Bigquery
-  let supports_brackets = dialect == Sqlite
+  let supports_brackets = dialect == Sqlite || dialect == Mssql
   let chars : Array[Char] = []
   for ch in raw {
     chars.push(ch)
@@ -279,6 +305,7 @@ fn indent_raw_sql_quote_aware(
   let mut in_triple_double = false
   let mut in_backtick = false
   let mut in_bracket = false
+  let mut oracle_q_close : Char? = None
   let mut in_line_comment = false
   let mut block_comment_depth : Int32 = 0
   let mut dollar_tag : Array[Char]? = None
@@ -314,6 +341,21 @@ fn indent_raw_sql_quote_aware(
       sb.write_char(ch)
       i += 1
       continue
+    }
+    match oracle_q_close {
+      Some(close_ch) => {
+        if ch == close_ch && i + 1 < n && chars[i + 1] == '\'' {
+          sb.write_char(close_ch)
+          sb.write_char('\'')
+          oracle_q_close = None
+          i += 2
+          continue
+        }
+        sb.write_char(ch)
+        i += 1
+        continue
+      }
+      None => ()
     }
     match dollar_tag {
       Some(tag) => {
@@ -469,10 +511,28 @@ fn indent_raw_sql_quote_aware(
       i += 1
       continue
     }
+    if supports_slash_comment && ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+      sb.write_string("//")
+      in_line_comment = true
+      i += 2
+      continue
+    }
     if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
       sb.write_string("/*")
       block_comment_depth = 1
       i += 2
+      continue
+    }
+    if supports_oracle_q_quote &&
+      (ch == 'q' || ch == 'Q') &&
+      i + 2 < n &&
+      chars[i + 1] == '\'' &&
+      (i == 0 || (!is_pg_dollar_tag_cont(chars[i - 1]) && chars[i - 1] != '$')) {
+      sb.write_char(ch)
+      sb.write_char('\'')
+      sb.write_char(chars[i + 2])
+      oracle_q_close = Some(oracle_q_closing_delim(chars[i + 2]))
+      i += 3
       continue
     }
     if supports_dollar_quotes &&
@@ -547,6 +607,45 @@ fn format_set_op_keyword(op : SqlSetOp) -> String {
 }
 
 ///|
+fn format_trailing_pagination(
+  sb : StringBuilder,
+  pagination : SqlPagination,
+  pretty : Bool,
+  indent : String,
+) -> Unit {
+  match pagination {
+    NoPagination | Top(_) => ()
+    Trailing(lim) =>
+      if pretty {
+        sb.write_char('\n')
+        sb.write_string(indent)
+        sb.write_string(lim)
+      } else {
+        sb.write_char(' ')
+        sb.write_string(lim)
+      }
+    OffsetFetch(off_opt, fetch_opt, _) => {
+      let clause = match (off_opt, fetch_opt) {
+        (Some(off_sql), Some(fetch_sql)) => off_sql + " " + fetch_sql
+        (Some(off_sql), None) => off_sql
+        (None, Some(fetch_sql)) => fetch_sql
+        (None, None) => ""
+      }
+      if !clause.is_empty() {
+        if pretty {
+          sb.write_char('\n')
+          sb.write_string(indent)
+          sb.write_string(clause)
+        } else {
+          sb.write_char(' ')
+          sb.write_string(clause)
+        }
+      }
+    }
+  }
+}
+
+///|
 fn format_sql_body(
   body : SqlBody,
   pretty : Bool,
@@ -571,7 +670,7 @@ fn format_sql_body(
       }
       sb.to_string()
     }
-    Compound(first, rest, order_by, limit) => {
+    Compound(first, rest, order_by, pagination) => {
       let sb = StringBuilder()
       sb.write_string(format_sql_select(first, pretty, indent))
       for pair in rest {
@@ -589,42 +688,41 @@ fn format_sql_body(
         }
         sb.write_string(format_sql_select(sel, pretty, indent))
       }
-      if !order_by.is_empty() {
+      let need_placeholder_order = order_by.is_empty() &&
+        pagination is OffsetFetch(_, _, true)
+      if !order_by.is_empty() || need_placeholder_order {
         if pretty {
           let inner = indent + "  "
           sb.write_char('\n')
           sb.write_string(indent)
           sb.write_string("ORDER BY\n")
           sb.write_string(inner)
-          for i in 0..<order_by.length() {
-            if i > 0 {
-              sb.write_string(",\n")
-              sb.write_string(inner)
+          if need_placeholder_order {
+            sb.write_string("(SELECT NULL)")
+          } else {
+            for i in 0..<order_by.length() {
+              if i > 0 {
+                sb.write_string(",\n")
+                sb.write_string(inner)
+              }
+              sb.write_string(format_order_item(order_by[i]))
             }
-            sb.write_string(format_order_item(order_by[i]))
           }
         } else {
           sb.write_string(" ORDER BY ")
-          for i in 0..<order_by.length() {
-            if i > 0 {
-              sb.write_string(", ")
+          if need_placeholder_order {
+            sb.write_string("(SELECT NULL)")
+          } else {
+            for i in 0..<order_by.length() {
+              if i > 0 {
+                sb.write_string(", ")
+              }
+              sb.write_string(format_order_item(order_by[i]))
             }
-            sb.write_string(format_order_item(order_by[i]))
           }
         }
       }
-      match limit {
-        Some(lim) =>
-          if pretty {
-            sb.write_char('\n')
-            sb.write_string(indent)
-            sb.write_string(lim)
-          } else {
-            sb.write_char(' ')
-            sb.write_string(lim)
-          }
-        None => ()
-      }
+      format_trailing_pagination(sb, pagination, pretty, indent)
       sb.to_string()
     }
     RawSql(raw) =>
@@ -667,13 +765,19 @@ fn format_order_item(item : SqlOrderItem) -> String {
 ///|
 fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String {
   let sb = StringBuilder()
+  let top_clause = match sel.pagination {
+    Top(expr) => " TOP (" + expr + ")"
+    _ => ""
+  }
+  let need_placeholder_order = sel.order_by.is_empty() &&
+    sel.pagination is OffsetFetch(_, _, true)
   if pretty {
     let inner = indent + "  "
     sb.write_string(indent)
     if sel.distinct_on.is_empty() {
-      sb.write_string("SELECT\n")
+      sb.write_string("SELECT" + top_clause + "\n")
     } else {
-      sb.write_string("SELECT DISTINCT ON (")
+      sb.write_string("SELECT" + top_clause + " DISTINCT ON (")
       for i in 0..<sel.distinct_on.length() {
         if i > 0 {
           sb.write_string(", ")
@@ -768,32 +872,29 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
         sb.write_string(sel.qualifies[i])
       }
     }
-    if !sel.order_by.is_empty() {
+    if !sel.order_by.is_empty() || need_placeholder_order {
       sb.write_char('\n')
       sb.write_string(indent)
       sb.write_string("ORDER BY\n")
       sb.write_string(inner)
-      for i in 0..<sel.order_by.length() {
-        if i > 0 {
-          sb.write_string(",\n")
-          sb.write_string(inner)
+      if need_placeholder_order {
+        sb.write_string("(SELECT NULL)")
+      } else {
+        for i in 0..<sel.order_by.length() {
+          if i > 0 {
+            sb.write_string(",\n")
+            sb.write_string(inner)
+          }
+          sb.write_string(format_order_item(sel.order_by[i]))
         }
-        sb.write_string(format_order_item(sel.order_by[i]))
       }
     }
-    match sel.limit {
-      Some(lim) => {
-        sb.write_char('\n')
-        sb.write_string(indent)
-        sb.write_string(lim)
-      }
-      None => ()
-    }
+    format_trailing_pagination(sb, sel.pagination, true, indent)
   } else {
     if sel.distinct_on.is_empty() {
-      sb.write_string("SELECT ")
+      sb.write_string("SELECT" + top_clause + " ")
     } else {
-      sb.write_string("SELECT DISTINCT ON (")
+      sb.write_string("SELECT" + top_clause + " DISTINCT ON (")
       for i in 0..<sel.distinct_on.length() {
         if i > 0 {
           sb.write_string(", ")
@@ -864,22 +965,20 @@ fn format_sql_select(sel : SqlSelect, pretty : Bool, indent : String) -> String 
         sb.write_string(sel.qualifies[i])
       }
     }
-    if !sel.order_by.is_empty() {
+    if !sel.order_by.is_empty() || need_placeholder_order {
       sb.write_string(" ORDER BY ")
-      for i in 0..<sel.order_by.length() {
-        if i > 0 {
-          sb.write_string(", ")
+      if need_placeholder_order {
+        sb.write_string("(SELECT NULL)")
+      } else {
+        for i in 0..<sel.order_by.length() {
+          if i > 0 {
+            sb.write_string(", ")
+          }
+          sb.write_string(format_order_item(sel.order_by[i]))
         }
-        sb.write_string(format_order_item(sel.order_by[i]))
       }
     }
-    match sel.limit {
-      Some(lim) => {
-        sb.write_char(' ')
-        sb.write_string(lim)
-      }
-      None => ()
-    }
+    format_trailing_pagination(sb, sel.pagination, false, indent)
   }
   sb.to_string()
 }

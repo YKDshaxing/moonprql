@@ -184,7 +184,7 @@ test "compile -o - writes to stdout without calling write_file" {
 }
 
 ///|
-test "compile -t overrides valid source target header across all 7 dialects" {
+test "compile -t overrides valid source target header across all 13 dialects and sql.any" {
   let dialects : Array[(String, String)] = [
     ("generic", "SELECT id FROM employees\n"),
     ("sql.sqlite", "SELECT id FROM employees\n"),
@@ -193,6 +193,12 @@ test "compile -t overrides valid source target header across all 7 dialects" {
     ("duckdb", "SELECT id FROM employees\n"),
     ("sql.clickhouse", "SELECT id FROM employees\n"),
     ("bigquery", "SELECT id FROM employees\n"),
+    ("sql.ansi", "SELECT id FROM employees\n"),
+    ("mssql", "SELECT id FROM employees\n"),
+    ("sql.snowflake", "SELECT \"id\" FROM \"employees\"\n"),
+    ("redshift", "SELECT id FROM employees\n"),
+    ("sql.glaredb", "SELECT id FROM employees\n"),
+    ("oracle", "SELECT \"id\" FROM \"employees\"\n"),
   ]
   for pair in dialects {
     let host = MockHost::new()
@@ -216,6 +222,31 @@ test "compile -t overrides valid source target header across all 7 dialects" {
   )
   assert_eq(code, @cli.EXIT_OK)
   assert_eq(host.stdout_buf.to_string(), "SELECT `from` FROM `select`\n")
+  // `-t sql.any` / `--target=sql.any` / `-t=any` defers to source header target (or sql.generic if none/sql.any).
+  for
+    flag_args in [
+      ["-t", "sql.any"],
+      ["--target", "any"],
+      ["--target=sql.any"],
+      ["-t=any"],
+      ["-t", "sql.postgres", "-t", "sql.any"],
+    ] {
+    let h_keep = MockHost::new()
+    h_keep.stdin_result = Ok("prql target:sql.mssql\nfrom t | take 3")
+    let argv : Array[String] = ["compile"]
+    for a in flag_args {
+      argv.push(a)
+    }
+    argv.push("--compact")
+    argv.push("--no-signature")
+    assert_eq(@cli.run(argv, h_keep.io()), @cli.EXIT_OK)
+    assert_eq(h_keep.stdout_buf.to_string(), "SELECT TOP (3) * FROM t\n")
+
+    let h_def = MockHost::new()
+    h_def.stdin_result = Ok("prql target:sql.any\nfrom t | take 3")
+    assert_eq(@cli.run(argv, h_def.io()), @cli.EXIT_OK)
+    assert_eq(h_def.stdout_buf.to_string(), "SELECT * FROM t LIMIT 3\n")
+  }
 }
 
 ///|
@@ -233,7 +264,7 @@ test "compile without -t preserves source header target" {
 test "compile -t invalid value exits 2 before I/O, while valid -t with invalid source header exits 1" {
   let host1 = MockHost::new()
   host1.stdin_result = Ok("from employees")
-  let code1 = @cli.run(["compile", "-t", "sql.oracle"], host1.io())
+  let code1 = @cli.run(["compile", "-t", "sql.unknown"], host1.io())
   assert_eq(code1, @cli.EXIT_USAGE)
   assert_eq(host1.read_calls, 0)
   assert_true(host1.stderr_buf.to_string().contains("invalid_argument"))
@@ -328,7 +359,7 @@ test "targets version and help subcommands" {
   assert_eq(@cli.run(["targets", "--json"], host_tj.io()), @cli.EXIT_OK)
   assert_eq(
     host_tj.stdout_buf.to_string(),
-    "[\"sql.generic\",\"sql.sqlite\",\"sql.postgres\",\"sql.mysql\",\"sql.duckdb\",\"sql.clickhouse\",\"sql.bigquery\"]\n",
+    "[\"sql.generic\",\"sql.sqlite\",\"sql.postgres\",\"sql.mysql\",\"sql.duckdb\",\"sql.clickhouse\",\"sql.bigquery\",\"sql.ansi\",\"sql.mssql\",\"sql.snowflake\",\"sql.redshift\",\"sql.glaredb\",\"sql.oracle\"]\n",
   )
 
   let host_v = MockHost::new()

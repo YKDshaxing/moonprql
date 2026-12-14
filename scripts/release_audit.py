@@ -95,6 +95,12 @@ fn main {
     @sql.Dialect::Duckdb,
     @sql.Dialect::Clickhouse,
     @sql.Dialect::Bigquery,
+    @sql.Dialect::Ansi,
+    @sql.Dialect::Mssql,
+    @sql.Dialect::Snowflake,
+    @sql.Dialect::Redshift,
+    @sql.Dialect::Glaredb,
+    @sql.Dialect::Oracle,
   ]
   for d in dialects {
     let opts = @sql.CompileOptions::for_dialect(d)
@@ -402,7 +408,7 @@ def audit_examples(repo_root: Path, skip_web_studio: bool) -> None:
                 raise RuntimeError("examples/lineage-audit output missing query_lineage JSON")
         print(f"[audit] Example `{ex_name}` passed moon fmt --check + 3-target run determinism.")
 
-    # 3: analytics-suite (.prql files): fmt --check + 7-dialect compile + bounded SQLite 3 execution
+    # 3: analytics-suite (.prql files): fmt --check + 13-dialect compile + bounded SQLite 3 execution
     suite_dir = repo_root / "examples" / "analytics-suite"
     prql_files = sorted(suite_dir.glob("*.prql"))
     if len(prql_files) < 5:
@@ -413,11 +419,21 @@ def audit_examples(repo_root: Path, skip_web_studio: bool) -> None:
     if fmt_chk.returncode != 0:
         raise RuntimeError(f"analytics-suite failed `moonprql fmt --check`:\n{fmt_chk.stdout}\n{fmt_chk.stderr}")
 
+    expected_unsupported = {
+        ("04_hierarchy_loop.prql", "sql.glaredb"),
+        ("05_set_reconciliation.prql", "sql.glaredb"),
+    }
     schema_sql = (repo_root / "testdata" / "sqlite_datasets" / "schema.sql").read_text(encoding="utf-8")
     for p in prql_files:
         is_recursive = "loop" in p.name
         for dialect in EXPECTED_TARGETS:
             c_res = run_cmd([str(cli_bin), "compile", "--no-signature", "-t", dialect, str(p)], repo_root)
+            if (p.name, dialect) in expected_unsupported:
+                if c_res.returncode == 0 or "unsupported_feature" not in c_res.stderr:
+                    raise RuntimeError(
+                        f"analytics-suite {p.name} on {dialect} expected unsupported_feature, got rc={c_res.returncode}:\n{c_res.stdout}\n{c_res.stderr}"
+                    )
+                continue
             if c_res.returncode != 0 or "SELECT" not in c_res.stdout:
                 raise RuntimeError(f"analytics-suite {p.name} compile failed on {dialect}:\n{c_res.stderr}")
             if dialect == "sql.sqlite":
@@ -435,7 +451,7 @@ def audit_examples(repo_root: Path, skip_web_studio: bool) -> None:
         parsed = json.loads(lin_res.stdout)
         if parsed.get("kind") != "query_lineage":
             raise RuntimeError(f"analytics-suite {p.name} lineage JSON invalid")
-    print(f"[audit] Example `analytics-suite` ({len(prql_files)} queries) passed fmt --check, 7-dialect compile, lineage JSON, and bounded SQLite 3 execution.")
+    print(f"[audit] Example `analytics-suite` ({len(prql_files)} queries) passed fmt --check, 13-dialect compile, lineage JSON, and bounded SQLite 3 execution.")
 
     # 4: web-studio
     if not skip_web_studio:

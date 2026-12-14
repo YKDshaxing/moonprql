@@ -113,9 +113,16 @@ fn assert_rq_invariants(q : @rq.Query) -> Unit raise {
 }
 
 ///|
-test "prql header directive validates all 7 targets and rejects invalid headers" {
+test "prql header directive validates all 14 targets (13 concrete + sql.any) and rejects invalid headers" {
   let targets = @semantic.supported_targets()
-  assert_eq(targets.length(), 7)
+  assert_eq(targets.length(), 14)
+  assert_true(targets.contains("sql.any"))
+  assert_true(targets.contains("sql.oracle"))
+  assert_true(targets.contains("sql.mssql"))
+  assert_true(targets.contains("sql.snowflake"))
+  assert_true(targets.contains("sql.redshift"))
+  assert_true(targets.contains("sql.glaredb"))
+  assert_true(targets.contains("sql.ansi"))
   for t in targets {
     let q = assert_ok_resolve(
       "prql target:\{t} version:\"0.13\"\nfrom employees\nselect {id}",
@@ -124,7 +131,7 @@ test "prql header directive validates all 7 targets and rejects invalid headers"
     assert_eq(q.def.version, Some("0.13"))
   }
   let _ = assert_err_resolve(
-    "prql target:sql.oracle\nfrom employees",
+    "prql target:sql.unknown\nfrom employees",
     UnknownTarget,
   )
   let _ = assert_err_resolve("prql foo:bar\nfrom employees", InvalidHeader)

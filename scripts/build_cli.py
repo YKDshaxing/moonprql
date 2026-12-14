@@ -24,6 +24,12 @@ EXPECTED_TARGETS = [
     "sql.duckdb",
     "sql.clickhouse",
     "sql.bigquery",
+    "sql.ansi",
+    "sql.mssql",
+    "sql.snowflake",
+    "sql.redshift",
+    "sql.glaredb",
+    "sql.oracle",
 ]
 
 

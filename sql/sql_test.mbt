@@ -83,7 +83,8 @@ test "a take over inherited ordering leaves a new anonymous projection inline" {
 test "Dialect API, implemented_dialects, target resolution priority, and unsupported dialects" {
   assert_eq(@sql.implemented_dialects(), [
     "sql.generic", "sql.sqlite", "sql.postgres", "sql.mysql", "sql.duckdb", "sql.clickhouse",
-    "sql.bigquery",
+    "sql.bigquery", "sql.ansi", "sql.mssql", "sql.snowflake", "sql.redshift", "sql.glaredb",
+    "sql.oracle",
   ])
   assert_eq(@sql.Dialect::Generic.as_str(), "sql.generic")
   assert_eq(@sql.Dialect::Sqlite.as_str(), "sql.sqlite")
@@ -92,6 +93,12 @@ test "Dialect API, implemented_dialects, target resolution priority, and unsuppo
   assert_eq(@sql.Dialect::Duckdb.as_str(), "sql.duckdb")
   assert_eq(@sql.Dialect::Clickhouse.as_str(), "sql.clickhouse")
   assert_eq(@sql.Dialect::Bigquery.as_str(), "sql.bigquery")
+  assert_eq(@sql.Dialect::Ansi.as_str(), "sql.ansi")
+  assert_eq(@sql.Dialect::Mssql.as_str(), "sql.mssql")
+  assert_eq(@sql.Dialect::Snowflake.as_str(), "sql.snowflake")
+  assert_eq(@sql.Dialect::Redshift.as_str(), "sql.redshift")
+  assert_eq(@sql.Dialect::Glaredb.as_str(), "sql.glaredb")
+  assert_eq(@sql.Dialect::Oracle.as_str(), "sql.oracle")
   assert_eq(@sql.Dialect::from_target("sql.generic"), Ok(@sql.Dialect::Generic))
   assert_eq(@sql.Dialect::from_target("generic"), Ok(@sql.Dialect::Generic))
   assert_eq(@sql.Dialect::from_target("sql.sqlite"), Ok(@sql.Dialect::Sqlite))
@@ -118,15 +125,40 @@ test "Dialect API, implemented_dialects, target resolution priority, and unsuppo
     Ok(@sql.Dialect::Bigquery),
   )
   assert_eq(@sql.Dialect::from_target("bigquery"), Ok(@sql.Dialect::Bigquery))
+  assert_eq(@sql.Dialect::from_target("sql.ansi"), Ok(@sql.Dialect::Ansi))
+  assert_eq(@sql.Dialect::from_target("ansi"), Ok(@sql.Dialect::Ansi))
+  assert_eq(@sql.Dialect::from_target("sql.mssql"), Ok(@sql.Dialect::Mssql))
+  assert_eq(@sql.Dialect::from_target("mssql"), Ok(@sql.Dialect::Mssql))
+  assert_eq(
+    @sql.Dialect::from_target("sql.snowflake"),
+    Ok(@sql.Dialect::Snowflake),
+  )
+  assert_eq(@sql.Dialect::from_target("snowflake"), Ok(@sql.Dialect::Snowflake))
+  assert_eq(
+    @sql.Dialect::from_target("sql.redshift"),
+    Ok(@sql.Dialect::Redshift),
+  )
+  assert_eq(@sql.Dialect::from_target("redshift"), Ok(@sql.Dialect::Redshift))
+  assert_eq(@sql.Dialect::from_target("sql.glaredb"), Ok(@sql.Dialect::Glaredb))
+  assert_eq(@sql.Dialect::from_target("glaredb"), Ok(@sql.Dialect::Glaredb))
+  assert_eq(@sql.Dialect::from_target("sql.oracle"), Ok(@sql.Dialect::Oracle))
+  assert_eq(@sql.Dialect::from_target("oracle"), Ok(@sql.Dialect::Oracle))
 
-  let unsupported = ["sql.oracle", "oracle", "sql.mssql", "sql.snowflake", ""]
+  assert_eq(@sql.parse_target_option("sql.any"), Ok(None))
+  assert_eq(@sql.parse_target_option("any"), Ok(None))
+  assert_eq(
+    @sql.parse_target_option("sql.oracle"),
+    Ok(Some(@sql.Dialect::Oracle)),
+  )
+
+  let unsupported = ["sql.unknown", "sql.any", "any", "sql.trino", ""]
   for t in unsupported {
     guard @sql.Dialect::from_target(t) is Err(err) else {
       fail("expected UnsupportedDialect for `\{t}`")
     }
     assert_eq(err.code, @sql.SqlErrorCode::UnsupportedDialect)
     assert_true(err.message.contains("sql.generic"))
-    assert_true(err.message.contains("sql.bigquery"))
+    assert_true(err.message.contains("sql.oracle"))
   }
 
   // `prql target:sql.postgres` works directly when options.target is None
@@ -10012,4 +10044,1002 @@ test "M2A review fixes: B1 open-wildcard set-op extra columns and B2 unreference
   )
   assert_true(open_ptake.contains("AS _mp_expr_0"))
   assert_false(open_ptake.contains("AS _expr_0"))
+}
+
+///|
+test "M2B Case G: sql.any precedence matrix across compile and inspect_sql_plan" {
+  // Distinguish dialects via pagination (`TOP (3)` vs `LIMIT 3` vs `FETCH FIRST 3 ROWS ONLY`)
+  // and quoting (`"t"` on Snowflake/Oracle vs `t` on Generic/MSSQL).
+  let no_hdr = "from t | take 3"
+  let any_hdr = "prql target:sql.any\nfrom t | take 3"
+  let mssql_hdr = "prql target:sql.mssql\nfrom t | take 3"
+  let ora_hdr = "prql target:sql.oracle\nfrom t | take 3"
+
+  // No override: no header / sql.any -> Generic; concrete header -> that dialect.
+  assert_true(compile_prql_ok(no_hdr).contains("LIMIT 3"))
+  assert_true(compile_prql_ok(any_hdr).contains("LIMIT 3"))
+  assert_true(compile_prql_ok(mssql_hdr).contains("TOP (3)"))
+  assert_true(compile_prql_ok(ora_hdr).contains("FETCH FIRST 3 ROWS ONLY"))
+
+  // Explicit override wins over both `sql.any` and concrete headers.
+  let ora_opts = @sql.CompileOptions::for_dialect(Oracle)
+  let sf_opts = @sql.CompileOptions::for_dialect(Snowflake)
+  let ms_opts = @sql.CompileOptions::for_dialect(Mssql)
+  assert_true(
+    compile_prql_ok(any_hdr, options=ms_opts).contains("SELECT\n  TOP (3)") ||
+    compile_prql_ok(any_hdr, options=ms_opts).contains("SELECT TOP (3)"),
+  )
+  assert_true(
+    compile_prql_ok(mssql_hdr, options=ora_opts).contains(
+      "FETCH FIRST 3 ROWS ONLY",
+    ),
+  )
+  assert_true(
+    compile_prql_ok(ora_hdr, options=sf_opts).contains("FROM\n  \"t\"\nLIMIT 3"),
+  )
+
+  // inspect_query_plan normalizes `sql.any` to `Generic` and respects overrides.
+  guard @semantic.resolve(any_hdr) is Ok(q_any) else { fail("resolve failed") }
+  guard @sql.inspect_query_plan(q_any) is Ok(plan_any) else {
+    fail("inspect failed")
+  }
+  assert_eq(plan_any.dialect, @sql.Dialect::Generic)
+  guard @sql.inspect_query_plan(q_any, options=ms_opts) is Ok(plan_ms) else {
+    fail("inspect override failed")
+  }
+  assert_eq(plan_ms.dialect, @sql.Dialect::Mssql)
+  assert_true(plan_ms.main_sql.contains("TOP (3)"))
+}
+
+///|
+test "M2B Case G: ANSI, MSSQL, Snowflake, Redshift, GlareDB, and Oracle lowering & A1-A5 invariants" {
+  let ansi = @sql.CompileOptions::for_dialect(Ansi)
+  let mssql = @sql.CompileOptions::for_dialect(Mssql)
+  let sf = @sql.CompileOptions::for_dialect(Snowflake)
+  let rs = @sql.CompileOptions::for_dialect(Redshift)
+  let gl = @sql.CompileOptions::for_dialect(Glaredb)
+  let ora = @sql.CompileOptions::for_dialect(Oracle)
+
+  // --- 1. ANSI ---
+  let ansi_q = compile_prql_ok(
+    "from t | filter name ~= \"abc\" && id > $min_id | derive { q = a / b, iq = a // b, m = a % b, s = f\"{x}-{y}\", iv = 3days, any_ok = true } | select { id, q, iq, m, s, iv } | sort id | take 5..15",
+    options=ansi,
+  )
+  assert_true(ansi_q.contains("REGEXP(name, 'abc')"))
+  assert_true(ansi_q.contains("$min_id"))
+  assert_true(ansi_q.contains("CAST(a AS DOUBLE PRECISION) / b"))
+  assert_true(ansi_q.contains("CAST((a - MOD(a, b)) / b AS BIGINT) AS iq"))
+  assert_true(ansi_q.contains("MOD(a, b)"))
+  assert_true(ansi_q.contains("CONCAT(x, '-', y)"))
+  assert_true(ansi_q.contains("INTERVAL '3' DAY"))
+  assert_true(ansi_q.contains("OFFSET 4 ROWS FETCH NEXT 11 ROWS ONLY"))
+  let _ = compile_prql_err(
+    "from t | derive { d = (dt | std.date.to_text \"%Y-%m-%d\") } | select { d }",
+    UnsupportedFeature,
+    options=ansi,
+  )
+  let ansi_rm = compile_prql_ok(
+    "from a | select { id } | remove (from b | select { id })",
+    options=ansi,
+  )
+  assert_true(ansi_rm.contains("EXCEPT ALL"))
+  let ansi_loop = compile_prql_ok(
+    "from [{n = 1}] | loop (filter n < 4 | select { n = n + 1 })",
+    options=ansi,
+  )
+  assert_true(ansi_loop.contains("WITH RECURSIVE table_0(n) AS ("))
+
+  // --- 2. MSSQL (A1 pagination, A2 3-valued booleans, A3 loop, A4 windows, unicode/trailing spaces, DATEADD, FORMAT, STDEV, GROUP BY const, multiset BIGINT) ---
+  let ms_top0 = compile_prql_ok(
+    "from t | select { id } | take 0",
+    options=mssql,
+  )
+  assert_true(ms_top0.contains("SELECT TOP (0)"))
+  let ms_top_p = compile_prql_ok(
+    "from t | select { id } | take $n",
+    options=mssql,
+  )
+  assert_true(ms_top_p.contains("SELECT TOP (@n)"))
+  // Unsorted OFFSET/FETCH adds ORDER BY (SELECT NULL)
+  let ms_off_unsorted = compile_prql_ok(
+    "from t | select { id } | take 5..10",
+    options=mssql,
+  )
+  assert_true(ms_off_unsorted.contains("ORDER BY\n  (SELECT NULL)"))
+  assert_true(ms_off_unsorted.contains("OFFSET 4 ROWS FETCH NEXT 6 ROWS ONLY"))
+  // Compound append + take 5 wraps UNION ALL in CTE so TOP (5) applies to the union!
+  let ms_union_top = compile_prql_ok(
+    "from a | select { id } | append (from b | select { id }) | take 5",
+    options=mssql,
+  )
+  assert_true(ms_union_top.contains("WITH table_0 AS ("))
+  assert_true(ms_union_top.contains("SELECT TOP (5)"))
+  // A2: 3-valued boolean separation in SELECT vs WHERE vs HAVING vs CASE vs SString
+  let ms_bool = compile_prql_ok(
+    "from t | filter active && flag == null && s\"raw_check(x) = 1\" | derive { t_lit = true, f_lit = false, cmp = (a > 0 && b > 0), is_n = (c == null), c_val = case [a > 0 => 1, true => 0] } | select { t_lit, f_lit, cmp, is_n, c_val }",
+    options=mssql,
+  )
+  assert_true(ms_bool.contains("1 AS t_lit"))
+  assert_true(ms_bool.contains("0 AS f_lit"))
+  assert_true(
+    ms_bool.contains(
+      "CASE WHEN a > 0 AND b > 0 THEN 1 WHEN NOT (a > 0 AND b > 0) THEN 0 ELSE NULL END AS cmp",
+    ),
+  )
+  assert_true(ms_bool.contains("CASE WHEN c IS NULL THEN 1 ELSE 0 END AS is_n"))
+  assert_true(ms_bool.contains("active <> 0"))
+  assert_true(ms_bool.contains("flag IS NULL"))
+  assert_true(ms_bool.contains("(raw_check(x) = 1)"))
+  assert_false(ms_bool.contains("raw_check(x) = 1 <> 0"))
+  // A2: std.any / std.every preserve 3-valued NULL semantics & HAVING wraps scalar MAX with <> 0
+  let ms_any_every = compile_prql_ok(
+    "from t | group dept (aggregate { a = any ok, e = every (x > 0) }) | filter a",
+    options=mssql,
+  )
+  assert_true(
+    ms_any_every.contains(
+      "MAX(CASE WHEN ok <> 0 THEN 1 WHEN NOT (ok <> 0) THEN 0 ELSE NULL END) AS a",
+    ),
+  )
+  assert_true(
+    ms_any_every.contains(
+      "MIN(CASE WHEN x > 0 THEN 1 WHEN NOT (x > 0) THEN 0 ELSE NULL END) AS e",
+    ),
+  )
+  assert_true(ms_any_every.contains("HAVING"))
+  assert_true(ms_any_every.contains("<> 0"))
+  // A2/B2: volatile SString inside 3-valued scalar comparison is rejected (plain CTEs are not materialized in MSSQL)
+  let _ = compile_prql_err(
+    "from t | derive { v = s\"NEWID()\" } | select { flag = v > 0 }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  // MSSQL unicode strings, trailing-space-safe text ops, DATEADD, FORMAT, STDEV, CEILING, LOG, ROUND(x, 0), GROUP BY (SELECT NULL)
+  let ms_exprs = compile_prql_ok(
+    "from t | filter (name | std.text.starts_with \"ab \") && (name | std.text.contains \"xy\") | derive { ln_s = (name | std.text.length), d1 = dt + 3days, d2 = dt - 2hours, fmt = (dt | std.date.to_text \"%Y-%m-%d\"), c = (v | std.math.ceil), l = (v | std.math.ln), r = (v | std.math.round), q = a / b, iq = a // b, dt_lit = @2024-01-15, tm_lit = @12:30:00, ts_lit = @2024-01-15T12:30:00Z } | select { ln_s, d1, d2, fmt, c, l, r, q, iq, dt_lit, tm_lit, ts_lit }",
+    options=mssql,
+  )
+  assert_true(ms_exprs.contains("LEN(CAST(name AS NVARCHAR(MAX)) + N'#') - 1"))
+  assert_true(ms_exprs.contains("CHARINDEX(N'xy', name) > 0"))
+  assert_true(ms_exprs.contains("DATEADD(DAY, 3, dt)"))
+  assert_true(ms_exprs.contains("DATEADD(HOUR, -2, dt)"))
+  assert_true(ms_exprs.contains("FORMAT(dt, N'yyyy-MM-dd')"))
+  assert_true(ms_exprs.contains("CEILING(v)"))
+  assert_true(ms_exprs.contains("LOG(v)"))
+  assert_true(ms_exprs.contains("ROUND(v, 0)"))
+  assert_true(ms_exprs.contains("CAST(a AS FLOAT) / b"))
+  assert_true(ms_exprs.contains("CAST(a / b AS BIGINT)"))
+  assert_true(ms_exprs.contains("CAST(N'2024-01-15' AS DATE)"))
+  assert_true(ms_exprs.contains("CAST(N'12:30:00' AS TIME)"))
+  assert_true(
+    ms_exprs.contains("CAST(N'2024-01-15T12:30:00Z' AS DATETIMEOFFSET)"),
+  )
+  let ms_gb_const = compile_prql_ok(
+    "from t | derive { k = 1 } | group k (aggregate { s = stddev amount })",
+    options=mssql,
+  )
+  assert_true(ms_gb_const.contains("STDEV(amount)"))
+  assert_true(ms_gb_const.contains("WITH table_0 AS ("))
+  assert_true(ms_gb_const.contains("GROUP BY\n  k"))
+  // MSSQL closed remove uses BIGINT cast for SUM(_side), omits RECURSIVE on loop, unsorted ROW_NUMBER uses ORDER BY (SELECT NULL)
+  let ms_rm = compile_prql_ok(
+    "from a | select { id } | remove (from b | select { id })",
+    options=mssql,
+  )
+  assert_true(
+    ms_rm.contains("SUM(CAST(_expr_0 AS BIGINT)) OVER (PARTITION BY id)"),
+  )
+  let ms_loop = compile_prql_ok(
+    "from [{n = 1}] | loop (filter n < 4 | select { n = n + 1 })",
+    options=mssql,
+  )
+  assert_true(ms_loop.contains("WITH table_0(n) AS ("))
+  assert_false(ms_loop.contains("WITH RECURSIVE"))
+  guard @semantic.resolve(
+      "from [{n = 1}] | loop (filter n < 4 | select { n = n + 1 })",
+    )
+    is Ok(q_loop) else {
+    fail("resolve loop failed")
+  }
+  guard @sql.inspect_query_plan(q_loop, options=mssql) is Ok(ms_loop_plan) else {
+    fail("inspect loop failed")
+  }
+  assert_true(ms_loop_plan.is_recursive)
+  let ms_unsorted_rn = compile_prql_ok(
+    "from t | group dept (take 2) | select { id }",
+    options=mssql,
+  )
+  assert_true(
+    ms_unsorted_rn.contains(
+      "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY (SELECT NULL))",
+    ),
+  )
+  let ms_zero = compile_prql_ok("from_text \"a,b\\n\"", options=mssql)
+  assert_true(ms_zero.contains("WHERE\n  1 = 0"))
+  // MSSQL rejections: regex, standalone interval, numeric param, unsorted lag, open remove
+  let _ = compile_prql_err(
+    "from t | filter name ~= \"a\"",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | select { iv = 3days }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | filter id > $1",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | window (derive { p = lag 1 x }) | select { p }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from a | remove b",
+    UnsupportedFeature,
+    options=mssql,
+  )
+
+  // --- 3. Snowflake (always-quoted idents, QUALIFY, REGEXP_INSTR, BOOLOR_AGG/BOOLAND_AGG, LIMIT NULL OFFSET, RECURSIVE col list) ---
+  let sf_qual = compile_prql_ok(
+    "from sales | group dept (sort {-amount, id} | take 2)",
+    options=sf,
+  )
+  assert_true(sf_qual.contains("FROM\n  \"sales\""))
+  assert_true(sf_qual.contains("QUALIFY"))
+  assert_true(
+    sf_qual.contains(
+      "ROW_NUMBER() OVER (PARTITION BY \"dept\" ORDER BY \"amount\" DESC, \"id\") <= 2",
+    ),
+  )
+  assert_false(sf_qual.contains("WITH "))
+  let sf_exprs = compile_prql_ok(
+    "from t | filter (name ~= \"abc\") && (name ~= pat) && (name | std.text.starts_with \"a\") | derive { lg = (v | std.math.log10), iv = 2days, iq = a // b, s = \"a\\nb\" } | select { lg, iv, iq, s } | take 5..",
+    options=sf,
+  )
+  assert_true(sf_exprs.contains("REGEXP_INSTR(\"name\", 'abc') > 0"))
+  assert_true(
+    sf_exprs.contains("WHEN \"pat\" = '' THEN TRUE ELSE REGEXP_INSTR("),
+  )
+  assert_true(sf_exprs.contains("STARTSWITH(\"name\", 'a')"))
+  assert_true(sf_exprs.contains("LOG(10, \"v\")"))
+  assert_true(sf_exprs.contains("INTERVAL '2 DAY'"))
+  assert_true(sf_exprs.contains("CAST(TRUNC(\"a\" / \"b\") AS BIGINT)"))
+  assert_true(sf_exprs.contains("'a\\nb'"))
+  assert_true(sf_exprs.contains("LIMIT NULL OFFSET 4"))
+  let sf_bool_agg = compile_prql_ok(
+    "from t | group dept (aggregate { a = any ok, e = every ok })",
+    options=sf,
+  )
+  assert_true(sf_bool_agg.contains("BOOLOR_AGG(\"ok\") AS \"a\""))
+  assert_true(sf_bool_agg.contains("BOOLAND_AGG(\"ok\") AS \"e\""))
+  // Snowflake rejects ordered/framed boolean window, date.to_text, $param, open loop, open remove
+  let _ = compile_prql_err(
+    "from t | window sort:id (derive { a = any ok }) | select { a }",
+    UnsupportedFeature,
+    options=sf,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { d = (dt | std.date.to_text \"%Y\") } | select { d }",
+    UnsupportedFeature,
+    options=sf,
+  )
+  let _ = compile_prql_err(
+    "from t | filter id > $x",
+    UnsupportedFeature,
+    options=sf,
+  )
+  let _ = compile_prql_err(
+    "from t | loop (filter id < 5)",
+    UnsupportedFeature,
+    options=sf,
+  )
+  let sf_loop = compile_prql_ok(
+    "from [{n = 1}] | loop (filter n < 4 | select { n = n + 1 })",
+    options=sf,
+  )
+  assert_true(sf_loop.contains("WITH RECURSIVE \"table_0\"(\"n\") AS ("))
+
+  // --- 4. Oracle (A5 no AS on table alias, mixed TableWildcard, FROM DUAL, A2 booleans, A3 WITH(cols), TRUNC/MOD/REGEXP_LIKE/||/STDDEV_SAMP/TO_CHAR/:param) ---
+  let ora_join = compile_prql_ok(
+    "from e=employees | join d=departments (==dept_id) | filter e.active && e.name ~= \"^A\" && e.id > $min_id | derive { pay = e.salary / 2, iq = e.salary // 2, m = e.salary % 2, full = f\"{e.first}-{e.last}\", fmt = (e.hired | std.date.to_text \"%Y-%m-%d\"), lg = (e.salary | std.math.log10), ts = @2024-01-15T12:30:00Z } | select { e.id, pay, iq, m, full, fmt, lg, ts } | take 3",
+    options=ora,
+  )
+  assert_true(ora_join.contains("\"employees\" \"e\""))
+  assert_false(ora_join.contains("\"employees\" AS \"e\""))
+  assert_true(ora_join.contains("\"departments\" \"d\""))
+  assert_false(ora_join.contains("\"departments\" AS \"d\""))
+  assert_true(ora_join.contains("\"e\".\"active\" <> 0"))
+  assert_true(ora_join.contains("REGEXP_LIKE(\"e\".\"name\", '^A')"))
+  assert_true(ora_join.contains(":min_id"))
+  assert_true(ora_join.contains("TRUNC(\"e\".\"salary\" / 2) AS \"iq\""))
+  assert_true(ora_join.contains("MOD(\"e\".\"salary\", 2) AS \"m\""))
+  assert_true(
+    ora_join.contains("\"e\".\"first\" || '-' || \"e\".\"last\" AS \"full\""),
+  )
+  assert_true(
+    ora_join.contains("TO_CHAR(\"e\".\"hired\", 'YYYY-MM-DD') AS \"fmt\""),
+  )
+  assert_true(ora_join.contains("LOG(10, \"e\".\"salary\") AS \"lg\""))
+  assert_true(
+    ora_join.contains("TIMESTAMP '2024-01-15 12:30:00+00:00' AS \"ts\""),
+  )
+  assert_true(ora_join.contains("FETCH FIRST 3 ROWS ONLY"))
+  // Oracle mixed wildcard ALWAYS qualifies `table.*` (both single table and open-`*` CTE)
+  let ora_mix = compile_prql_ok(
+    "from employees | derive { x = 1 }",
+    options=ora,
+  )
+  assert_true(ora_mix.contains("\"employees\".*,"))
+  assert_false(ora_mix.contains("SELECT\n  *,"))
+  let ora_ptake = compile_prql_ok(
+    "from employees | group dept (take 2)",
+    options=ora,
+  )
+  assert_true(ora_ptake.contains("\"employees\".*,"))
+  assert_true(
+    ora_ptake.contains("ROW_NUMBER() OVER (PARTITION BY \"dept\" ORDER BY 1)"),
+  )
+  // Oracle FROM DUAL on literal UNION ALL & 0-row from_text & recursive loop base arm
+  let ora_lit = compile_prql_ok("from [{a = 1}, {a = 2}]", options=ora)
+  assert_true(
+    ora_lit.contains(
+      "SELECT\n  1 AS \"a\"\nFROM\n  DUAL\nUNION ALL\nSELECT\n  2\nFROM\n  DUAL",
+    ),
+  )
+  let ora_zero = compile_prql_ok("from_text \"a,b\\n\"", options=ora)
+  assert_true(ora_zero.contains("FROM\n  DUAL\nWHERE\n  1 = 0"))
+  let ora_loop = compile_prql_ok(
+    "from [{n = 1}] | loop (filter n < 4 | select { n = n + 1 })",
+    options=ora,
+  )
+  assert_true(ora_loop.contains("WITH \"table_0\"(\"n\") AS ("))
+  assert_false(ora_loop.contains("WITH RECURSIVE"))
+  assert_true(ora_loop.contains("FROM\n    DUAL"))
+  let ora_std = compile_prql_ok(
+    "from t | derive { k = 1 } | group k (aggregate { s = stddev x })",
+    options=ora,
+  )
+  assert_true(ora_std.contains("STDDEV_SAMP(\"x\") AS \"s\""))
+  assert_true(ora_std.contains("WITH \"table_0\" AS ("))
+  assert_true(ora_std.contains("GROUP BY\n  \"k\""))
+  // Oracle rejects TIME literal, TIME cast, open-wildcard loop, double-quote in TO_CHAR format
+  let _ = compile_prql_err(
+    "from t | select { tm = @12:30:00 }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { tm = (x | as time) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | loop (filter id < 5)",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { d = (dt | std.date.to_text \"\\\"%Y\") } | select { d }",
+    UnsupportedFeature,
+    options=ora,
+  )
+
+  // --- 5. Redshift (||, ~, INTERVAL 'N' UNIT, TO_CHAR, native ROUND, LOG, BOOL_OR/BOOL_AND, STDDEV_SAMP, $1, window remove, RECURSIVE(cols), reject constant window sort) ---
+  let rs_q = compile_prql_ok(
+    "from t | filter name ~= \"foo\" && id > $1 | derive { q = a / b, r = (1.2345 | std.math.round 2), lg = (v | std.math.log10), s = f\"{a}-{b}\", esc = \"a\\nb\", iv = 2weeks, fmt = (dt | std.date.to_text \"%Y-%m-%d\") } | select { q, r, lg, s, esc, iv, fmt } | take 3..",
+    options=rs,
+  )
+  assert_true(rs_q.contains("name ~ 'foo'"))
+  assert_true(rs_q.contains("id > $1"))
+  assert_true(rs_q.contains("CAST(a AS DOUBLE PRECISION) / b"))
+  assert_true(rs_q.contains("ROUND(1.2345, 2) AS r"))
+  assert_false(rs_q.contains("AS NUMERIC"))
+  assert_true(rs_q.contains("LOG(v) AS lg"))
+  assert_true(rs_q.contains("a || '-' || b AS s"))
+  assert_true(rs_q.contains("'a' || CHR(10) || 'b' AS esc"))
+  assert_true(rs_q.contains("INTERVAL '14' DAY AS iv"))
+  assert_true(rs_q.contains("TO_CHAR(dt, 'YYYY-MM-DD') AS fmt"))
+  assert_true(rs_q.contains("OFFSET 2"))
+  let rs_agg = compile_prql_ok(
+    "from t | group dept (aggregate { s = stddev x, a = any ok, e = every ok })",
+    options=rs,
+  )
+  assert_true(rs_agg.contains("STDDEV_SAMP(x) AS s"))
+  assert_true(rs_agg.contains("BOOL_OR(ok) AS a"))
+  assert_true(rs_agg.contains("BOOL_AND(ok) AS e"))
+  let rs_rm = compile_prql_ok(
+    "from a | select { id } | remove (from b | select { id })",
+    options=rs,
+  )
+  assert_true(rs_rm.contains("SUM(_expr_0) OVER (PARTITION BY id)"))
+  let rs_loop = compile_prql_ok(
+    "from [{n = 1}] | loop (filter n < 4 | select { n = n + 1 })",
+    options=rs,
+  )
+  assert_true(rs_loop.contains("WITH RECURSIVE table_0(n) AS ("))
+  // Redshift rejects named param, constant window sort, open loop, open remove
+  let _ = compile_prql_err(
+    "from t | filter id > $min_id",
+    UnsupportedFeature,
+    options=rs,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { k = 1 } | window sort:k (derive { r = row_number this }) | select { r }",
+    UnsupportedFeature,
+    options=rs,
+  )
+  let _ = compile_prql_err(
+    "from t | loop (filter id < 5)",
+    UnsupportedFeature,
+    options=rs,
+  )
+  let _ = compile_prql_err("from a | remove b", UnsupportedFeature, options=rs)
+
+  // --- 6. GlareDB (~, INTERVAL 'N UNIT', /, //, ROUND NUMERIC, CONCAT, conservative rejections) ---
+  let gl_q = compile_prql_ok(
+    "from t | filter name ~= \"foo\" | derive { q = a / b, iq = a // b, r = (v | std.math.round 2), s = f\"{a}-{b}\", iv = 2weeks } | select { q, iq, r, s, iv } | take 4..",
+    options=gl,
+  )
+  assert_true(gl_q.contains("name ~ 'foo'"))
+  assert_true(gl_q.contains("CAST(a AS DOUBLE PRECISION) / b"))
+  assert_true(gl_q.contains("CAST(TRUNC(a / b) AS BIGINT) AS iq"))
+  assert_true(gl_q.contains("ROUND(CAST(v AS NUMERIC), 2) AS r"))
+  assert_true(gl_q.contains("CONCAT(a, '-', b) AS s"))
+  assert_true(gl_q.contains("INTERVAL '2 WEEK' AS iv"))
+  assert_true(gl_q.contains("OFFSET 3"))
+  // GlareDB conservative rejections: date.to_text, $param, remove, intersect, loop
+  let _ = compile_prql_err(
+    "from t | derive { d = (dt | std.date.to_text \"%Y\") } | select { d }",
+    UnsupportedFeature,
+    options=gl,
+  )
+  let _ = compile_prql_err(
+    "from t | filter id > $1",
+    UnsupportedFeature,
+    options=gl,
+  )
+  let _ = compile_prql_err(
+    "from a | select { id } | remove (from b | select { id })",
+    UnsupportedFeature,
+    options=gl,
+  )
+  let _ = compile_prql_err(
+    "from a | select { id } | intersect (from b | select { id })",
+    UnsupportedFeature,
+    options=gl,
+  )
+  let _ = compile_prql_err(
+    "from [{n = 1}] | loop (filter n < 4 | select { n = n + 1 })",
+    UnsupportedFeature,
+    options=gl,
+  )
+}
+
+///|
+test "M2B Codex Stage 2 regressions: B1-B7 & N1" {
+  let ansi = @sql.CompileOptions::for_dialect(Ansi)
+  let mssql = @sql.CompileOptions::for_dialect(Mssql)
+  let sf = @sql.CompileOptions::for_dialect(Snowflake)
+  let rs = @sql.CompileOptions::for_dialect(Redshift)
+  let ora = @sql.CompileOptions::for_dialect(Oracle)
+
+  // --- B1: MSSQL unsorted compound OFFSET..FETCH wraps in CTE; sorted folds cleanly ---
+  let b1_range = compile_prql_ok(
+    "from a | select { id } | append (from b | select { id }) | take 2..4",
+    options=mssql,
+  )
+  assert_true(b1_range.contains("WITH table_0 AS ("))
+  assert_true(b1_range.contains("ORDER BY\n  (SELECT NULL)"))
+  assert_true(b1_range.contains("OFFSET 1 ROWS FETCH NEXT 3 ROWS ONLY"))
+  let b1_open = compile_prql_ok(
+    "from a | select { id } | append (from b | select { id }) | take 2..",
+    options=mssql,
+  )
+  assert_true(b1_open.contains("WITH table_0 AS ("))
+  assert_true(b1_open.contains("ORDER BY\n  (SELECT NULL)"))
+  assert_true(b1_open.contains("OFFSET 1 ROWS"))
+  let b1_sorted = compile_prql_ok(
+    "from a | select { id } | append (from b | select { id }) | sort id | take 2..4",
+    options=mssql,
+  )
+  assert_false(b1_sorted.contains("WITH "))
+  assert_true(b1_sorted.contains("UNION ALL"))
+  assert_true(
+    b1_sorted.contains("ORDER BY\n  id\nOFFSET 1 ROWS FETCH NEXT 3 ROWS ONLY"),
+  )
+
+  // --- B2: MSSQL & Oracle reject opaque SString inside 2-eval 3-valued scalar booleans ---
+  let _ = compile_prql_err(
+    "from t | select { p = s\"CHECKSUM(NEWID())\" > 0 }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = s\"DBMS_RANDOM.VALUE\" > 0.5 }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (s\"CHECKSUM(NEWID())\" > 0) && active }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (x > 0) && (s\"NEWID()\" == null) }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { v = s\"DBMS_RANDOM.VALUE\" } | select { p = v > 0.5 }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | group dept (aggregate { a = any (s\"CHECKSUM(NEWID())\" > 0) })",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | group dept (aggregate { e = every (s\"DBMS_RANDOM.VALUE\" > 0.5) })",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | window partition:dept (derive { a = any (s\"DBMS_RANDOM.VALUE\" > 0.5) }) | select { a }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  // validate_only parity (discarded std.count argument) also catches volatile scalarized SString
+  let _ = compile_prql_err(
+    "from t | aggregate { c = count (s\"CHECKSUM(NEWID())\" > 0) }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  // Single-eval contexts (WHERE filter, IS NULL scalarization, IS NULL any) remain allowed
+  let b2_ok_filter = compile_prql_ok(
+    "from t | filter s\"CHECKSUM(NEWID())\" > 0 | select { id }",
+    options=mssql,
+  )
+  assert_true(b2_ok_filter.contains("WHERE\n  (CHECKSUM(NEWID())) > 0"))
+  let b2_ok_null = compile_prql_ok(
+    "from t | select { is_n = s\"NEWID()\" == null }",
+    options=mssql,
+  )
+  assert_true(
+    b2_ok_null.contains("CASE WHEN (NEWID()) IS NULL THEN 1 ELSE 0 END AS is_n"),
+  )
+  let b2_ok_any_null = compile_prql_ok(
+    "from t | group dept (aggregate { a = any (s\"NEWID()\" == null) })",
+    options=mssql,
+  )
+  assert_true(
+    b2_ok_any_null.contains(
+      "MAX(CASE WHEN (NEWID()) IS NULL THEN 1 ELSE 0 END) AS a",
+    ),
+  )
+
+  // --- B3: MSSQL rejects explicit constant window ORDER BY (while keeping unsorted placeholder) ---
+  let _ = compile_prql_err(
+    "from t | group dept (sort 1 | take 2)",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | sort 1 | derive { r = rank this }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { k = \"a\" } | window sort:k (derive { r = row_number this }) | select { r }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let b3_unsorted = compile_prql_ok(
+    "from t | group dept (take 2) | select { id }",
+    options=mssql,
+  )
+  assert_true(
+    b3_unsorted.contains(
+      "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY (SELECT NULL))",
+    ),
+  )
+
+  // --- B4: Redshift & MSSQL omit pure-constant window PARTITION BY keys ---
+  let b4_str = compile_prql_ok(
+    "from t | group \"foo\" (sort id | take 2)",
+    options=rs,
+  )
+  assert_true(b4_str.contains("ROW_NUMBER() OVER (ORDER BY id)"))
+  assert_false(b4_str.contains("PARTITION BY"))
+  let b4_mix = compile_prql_ok(
+    "from t | group { dept, \"foo\" } (sort id | take 2)",
+    options=rs,
+  )
+  assert_true(
+    b4_mix.contains("ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id)"),
+  )
+  assert_false(b4_mix.contains("PARTITION BY dept, 'foo'"))
+  assert_false(b4_mix.contains("PARTITION BY 'foo'"))
+  let b4_all_const = compile_prql_ok(
+    "from t | group { 1, \"foo\" } (sort id | take 2)",
+    options=rs,
+  )
+  assert_true(b4_all_const.contains("ROW_NUMBER() OVER (ORDER BY id)"))
+  assert_false(b4_all_const.contains("PARTITION BY"))
+  // Redshift does NOT inherit BigQuery's float partition key restriction
+  let b4_rs_float = compile_prql_ok(
+    "from t | derive { f = (x | as float) } | group f (sort id | take 2)",
+    options=rs,
+  )
+  assert_true(b4_rs_float.contains("PARTITION BY CAST(x AS REAL)"))
+  // MSSQL also omits pure-constant window PARTITION BY keys
+  let b4_ms_const = compile_prql_ok(
+    "from t | group \"foo\" (take 2)",
+    options=mssql,
+  )
+  assert_true(
+    b4_ms_const.contains("ROW_NUMBER() OVER (ORDER BY (SELECT NULL))"),
+  )
+  assert_false(b4_ms_const.contains("PARTITION BY"))
+
+  // --- B5: Snowflake TIMESTAMP_TZ vs TIMESTAMP_NTZ ---
+  let b5_same_instant = compile_prql_ok(
+    "from t | select { eq_instant = @2024-01-01T12:00:00Z == @2024-01-01T17:00:00+05:00 }",
+    options=sf,
+  )
+  assert_true(
+    b5_same_instant.contains(
+      "TIMESTAMP_TZ '2024-01-01T12:00:00Z' = TIMESTAMP_TZ '2024-01-01T17:00:00+05:00'",
+    ),
+  )
+  let b5_diff_instant = compile_prql_ok(
+    "from t | select { diff_instant = @2024-01-01T12:00:00Z == @2024-01-01T12:00:00+05:00, naive = @2024-01-01T12:00:00 }",
+    options=sf,
+  )
+  assert_true(
+    b5_diff_instant.contains(
+      "TIMESTAMP_TZ '2024-01-01T12:00:00Z' = TIMESTAMP_TZ '2024-01-01T12:00:00+05:00'",
+    ),
+  )
+  assert_true(
+    b5_diff_instant.contains("TIMESTAMP_NTZ '2024-01-01T12:00:00' AS \"naive\""),
+  )
+  assert_false(b5_diff_instant.contains("TIMESTAMP '"))
+
+  // --- B6: Oracle as bool 3-valued normalization (0/1/2/-1/12/NULL) across proj/cmp/filter/agg ---
+  let b6_proj = compile_prql_ok(
+    "from t | select { b0 = (0 | as bool), b1 = (1 | as bool), b2 = (2 | as bool), bn = (-1 | as bool), b12 = (12 | as bool), bnull = (null | as bool), cmp2 = ((2 | as bool) == true), cmp0 = ((0 | as bool) == true) }",
+    options=ora,
+  )
+  assert_true(b6_proj.contains("ABS(SIGN(0)) AS \"b0\""))
+  assert_true(b6_proj.contains("ABS(SIGN(1)) AS \"b1\""))
+  assert_true(b6_proj.contains("ABS(SIGN(2)) AS \"b2\""))
+  assert_true(b6_proj.contains("ABS(SIGN(-1)) AS \"bn\""))
+  assert_true(b6_proj.contains("ABS(SIGN(12)) AS \"b12\""))
+  assert_true(b6_proj.contains("CAST(NULL AS NUMBER(1)) AS \"bnull\""))
+  assert_true(b6_proj.contains("ABS(SIGN(2)) AS \"cmp2\""))
+  assert_true(b6_proj.contains("ABS(SIGN(0)) AS \"cmp0\""))
+  assert_false(b6_proj.contains("CAST(12 AS NUMBER(1))"))
+  assert_false(b6_proj.contains("CAST(2 AS NUMBER(1))"))
+  let b6_filter = compile_prql_ok(
+    "from t | filter (2 | as bool) && (x | as bool) | select { id }",
+    options=ora,
+  )
+  assert_true(b6_filter.contains("ABS(SIGN(2)) <> 0 AND ABS(SIGN(\"x\")) <> 0"))
+  let b6_agg = compile_prql_ok(
+    "from t | group dept (aggregate { a = any (x | as bool), e = every (x | as bool) })",
+    options=ora,
+  )
+  assert_true(b6_agg.contains("MAX(ABS(SIGN(\"x\"))) AS \"a\""))
+  assert_true(b6_agg.contains("MIN(ABS(SIGN(\"x\"))) AS \"e\""))
+  // Non-numeric Oracle `as bool` inputs rejected
+  let _ = compile_prql_err(
+    "from t | select { a = (\"abc\" | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { a = (@2024-01-01 | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { a = (f\"{x}\" | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+
+  // --- B7: ANSI exact integer DivInt (no DOUBLE PRECISION) + float path + budget ---
+  let b7_int = compile_prql_ok(
+    "from t | select { big = 9007199254740993 // 1, neg = -9 // 4, half = 9223372036854775807 // 2 }",
+    options=ansi,
+  )
+  assert_true(
+    b7_int.contains(
+      "CAST((9007199254740993 - MOD(9007199254740993, 1)) / 1 AS BIGINT) AS big",
+    ),
+  )
+  assert_true(b7_int.contains("CAST((-9 - MOD(-9, 4)) / 4 AS BIGINT) AS neg"))
+  assert_true(
+    b7_int.contains(
+      "CAST((9223372036854775807 - MOD(9223372036854775807, 2)) / 2 AS BIGINT) AS half",
+    ),
+  )
+  assert_false(b7_int.contains("DOUBLE PRECISION"))
+  let b7_flt = compile_prql_ok(
+    "from t | select { f = 5.5 // 2.0 }",
+    options=ansi,
+  )
+  assert_true(
+    b7_flt.contains(
+      "CAST(CASE WHEN CAST(5.5 AS DOUBLE PRECISION) / 2.0 < 0 THEN CEIL(CAST(5.5 AS DOUBLE PRECISION) / 2.0) ELSE FLOOR(CAST(5.5 AS DOUBLE PRECISION) / 2.0) END AS BIGINT) AS f",
+    ),
+  )
+
+  // --- N1: Boolean-literal simplification prevents 2^N blowup & MSSQL enforces 10-level CASE limit ---
+  let n1_14 = compile_prql_ok(
+    "from t | select { p = ((((((((((((((x == true) == true) == true) == true) == true) == true) == true) == true) == true) == true) == true) == true) == true) == true) }",
+    options=mssql,
+  )
+  assert_true(
+    n1_14.contains(
+      "CASE WHEN x = 1 THEN 1 WHEN NOT (x = 1) THEN 0 ELSE NULL END AS p",
+    ),
+  )
+  assert_true(n1_14.length() < 120)
+  // 11-deep non-literal boolean comparison chain hits MSSQL's 10-level CASE limit cleanly
+  let _ = compile_prql_err(
+    "from t | select { p = (((((((((((a > 0) == (b > 0)) == (c > 0)) == (d > 0)) == (e > 0)) == (f > 0)) == (g > 0)) == (h > 0)) == (i > 0)) == (j > 0)) == (k > 0)) }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  // Explicit nested `case [...]`: depth 10 passes on MSSQL, depth 11 rejects
+  let mut case10 = "0"
+  for _ in 0..<10 {
+    case10 = "case [x > 0 => " + case10 + ", true => 1]"
+  }
+  let _ = compile_prql_ok(
+    "from t | select { c = " + case10 + " }",
+    options=mssql,
+  )
+  let case11 = "case [x > 0 => " + case10 + ", true => 1]"
+  let _ = compile_prql_err(
+    "from t | select { c = " + case11 + " }",
+    UnsupportedFeature,
+    options=mssql,
+  )
+
+  // --- B2-R1: Multi-expansion text predicates & Snowflake dynamic regex reject opaque SString ---
+  let _ = compile_prql_err(
+    "from t | filter (x | std.text.starts_with s\"CASE WHEN CHECKSUM(NEWID()) > 0 THEN N'a' ELSE N'bb' END\")",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { p = s\"NEWID()\" } | take 2 | filter (x | std.text.starts_with p)",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | filter (x | std.text.ends_with s\"DBMS_RANDOM.STRING('A', 2)\")",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | filter (s\"DBMS_RANDOM.STRING('A', 2)\" | std.text.ends_with \"ab\")",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | filter (x | std.text.contains s\"RAND_SUB()\")",
+    UnsupportedFeature,
+    options=mssql,
+  )
+  let _ = compile_prql_err(
+    "from t | filter (x ~= s\"RAND_PAT()\")",
+    UnsupportedFeature,
+    options=sf,
+  )
+  // Single-eval text predicates with SString remain allowed in Predicate context
+  let b2r1_ok_col = compile_prql_ok(
+    "from t | filter (s\"LOWER(x)\" | std.text.starts_with \"a\") | select { id }",
+    options=mssql,
+  )
+  assert_true(b2r1_ok_col.contains("LEFT(CAST(LOWER(x) AS NVARCHAR(MAX))"))
+  let b2r1_ok_lit_contains = compile_prql_ok(
+    "from t | filter (s\"LOWER(x)\" | std.text.contains \"a\") | select { id }",
+    options=mssql,
+  )
+  assert_true(b2r1_ok_lit_contains.contains("CHARINDEX(N'a', LOWER(x)) > 0"))
+
+  // --- B6-R1: Oracle as bool rejects Case, Coalesce, and cross-CTE non-numeric values (while preserving unknown external columns) ---
+  let _ = compile_prql_err(
+    "from t | select { p = (case [x > 0 => \"abc\", true => \"def\"] | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = ((\"abc\" ?? \"x\") | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = ((x ?? \"abc\") | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { a = \"abc\" } | take 2 | select { p = (a | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from [{ a = \"abc\" }] | select { p = (a | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | aggregate { c = count ((\"abc\" ?? \"x\") | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  // Unknown external table columns and numeric Case/Coalesce remain allowed on Oracle
+  let b6r1_ok = compile_prql_ok(
+    "from t | select { p1 = (x | as bool), p2 = ((x ?? 0) | as bool), p3 = (case [x > 0 => 1, true => 0] | as bool) }",
+    options=ora,
+  )
+  assert_true(b6r1_ok.contains("ABS(SIGN(\"x\")) AS \"p1\""))
+  assert_true(b6r1_ok.contains("ABS(SIGN(COALESCE(\"x\", 0))) AS \"p2\""))
+  assert_true(b6r1_ok.contains("ABS(SIGN(CASE WHEN \"x\" > 0 THEN 1"))
+
+  // --- B7-R1: ANSI DivInt rejects opaque SString in LHS, RHS, float path, cross-CTE, and validate_only ---
+  let _ = compile_prql_err(
+    "from t | select { q = s\"next_val()\" // 2 }",
+    UnsupportedFeature,
+    options=ansi,
+  )
+  let _ = compile_prql_err(
+    "from t | select { q = 10 // s\"next_val()\" }",
+    UnsupportedFeature,
+    options=ansi,
+  )
+  let _ = compile_prql_err(
+    "from t | select { q = s\"next_val()\" // 2.0 }",
+    UnsupportedFeature,
+    options=ansi,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { v = s\"next_val()\" } | take 2 | select { q = v // 2 }",
+    UnsupportedFeature,
+    options=ansi,
+  )
+  let _ = compile_prql_err(
+    "from t | aggregate { c = count (s\"next_val()\" // 2) }",
+    UnsupportedFeature,
+    options=ansi,
+  )
+
+  // --- B6-R2: Oracle temporal/interval arithmetic type inference into `as bool` ---
+  // Rejected non-numeric temporal/interval results (direct, cross-CTE, and validate_only)
+  let _ = compile_prql_err(
+    "from t | select { p = (@2024-01-01 + 1days) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (@2024-01-01 + 1) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (@2024-01-01 - 1) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (1days + 2days) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (2 * 1days) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (-(1days)) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (@2024-01-02T00:00:00Z - @2024-01-01T00:00:00Z) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { d = @2024-01-01 + 1days } | take 2 | select { p = (d | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | derive { iv = 1days + 2days } | take 2 | select { p = (iv | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | aggregate { c = count ((@2024-01-01 + 1days) | as bool) }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  // Preserved numeric results: DATE - DATE (direct & cross-CTE), (DATE + INTERVAL) - DATE, ordinary numeric arithmetic, unknown external columns
+  let b6r2_ok = compile_prql_ok(
+    "from t | derive { d1 = @2024-01-01, d2 = @2024-01-02 } | take 2 | select { p1 = ((d2 - d1) | as bool), p2 = (((d1 + 1days) - d1) | as bool), p3 = ((x + 1) | as bool) }",
+    options=ora,
+  )
+  assert_true(b6r2_ok.contains("ABS(SIGN(\"d2\" - \"d1\")) AS \"p1\""))
+  assert_true(
+    b6r2_ok.contains("ABS(SIGN(\"d1\" + INTERVAL '1' DAY - \"d1\")) AS \"p2\""),
+  )
+  assert_true(b6r2_ok.contains("ABS(SIGN(\"x\" + 1)) AS \"p3\""))
+
+  // --- B6-R3-1: Monotonic Bottom vs Numeric vs Unknown across literal tables & multi-CTE date diffs ---
+  let b6r3_lit_minus_col = compile_prql_ok(
+    "from [{d=@2024-01-01}] | derive { n = @2024-01-02 - d } | take 2 | select { p = n | as bool }",
+    options=ora,
+  )
+  assert_true(b6r3_lit_minus_col.contains("ABS(SIGN(\"n\")) AS \"p\""))
+  let b6r3_col_minus_lit = compile_prql_ok(
+    "from [{d=@2024-01-02}] | derive { n = d - @2024-01-01 } | take 2 | select { p = n | as bool }",
+    options=ora,
+  )
+  assert_true(b6r3_col_minus_lit.contains("ABS(SIGN(\"n\")) AS \"p\""))
+  let b6r3_col_plus_iv_minus_col = compile_prql_ok(
+    "from [{d=@2024-01-01}] | derive { n = (d + 1days) - d } | take 2 | select { p = n | as bool }",
+    options=ora,
+  )
+  assert_true(b6r3_col_plus_iv_minus_col.contains("ABS(SIGN(\"n\")) AS \"p\""))
+  let b6r3_multi_stage = compile_prql_ok(
+    "from [{d=@2024-01-01}] | derive { d1 = d + 1days } | take 5 | derive { d2 = d1 + 2days } | take 3 | derive { n = d2 - d1 } | take 2 | select { p = n | as bool }",
+    options=ora,
+  )
+  assert_true(b6r3_multi_stage.contains("ABS(SIGN(\"n\")) AS \"p\""))
+  // Unknown external column subtracted from DATE literal may be DATE - DATE = NUMBER -> allowed
+  let b6r3_ext_date_sub = compile_prql_ok(
+    "from t | select { p = (@2024-01-02 - order_date) | as bool }",
+    options=ora,
+  )
+  assert_true(
+    b6r3_ext_date_sub.contains(
+      "ABS(SIGN(DATE '2024-01-02' - \"order_date\")) AS \"p\"",
+    ),
+  )
+
+  // --- B6-R3-2: Oracle Table 2-5 `TIMESTAMP ± NUMBER` / `NUMBER + TIMESTAMP` -> `DATE` ---
+  let b6r3_ts_num = compile_prql_ok(
+    "from t | select { p1 = ((@2024-01-01T00:00:00 + 1) - @2024-01-01) | as bool, p2 = ((1 + @2024-01-01T00:00:00) - @2024-01-01) | as bool, p3 = ((@2024-01-01T00:00:00 - 1) - @2024-01-01) | as bool }",
+    options=ora,
+  )
+  assert_true(b6r3_ts_num.contains("AS \"p1\""))
+  assert_true(b6r3_ts_num.contains("AS \"p2\""))
+  assert_true(b6r3_ts_num.contains("AS \"p3\""))
+  // Bare TIMESTAMP ± NUMBER is DATE (still rejected by `as bool`), and (TIMESTAMP + INTERVAL) - DATE is INTERVAL (still rejected)
+  let _ = compile_prql_err(
+    "from t | select { p = (@2024-01-01T00:00:00 + 1) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = (@2024-01-01T00:00:00 - 1) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
+  let _ = compile_prql_err(
+    "from t | select { p = ((@2024-01-01T00:00:00 + 1days) - @2024-01-01) | as bool }",
+    UnsupportedFeature,
+    options=ora,
+  )
 }

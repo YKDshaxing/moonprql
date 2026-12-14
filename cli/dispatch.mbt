@@ -622,7 +622,7 @@ fn render_help(topic : String?) -> String {
       "Usage: moonprql compile [OPTIONS] [FILE|-]\n\n" +
       "Compile a PRQL query into SQL.\n\n" +
       "Options:\n" +
-      "  -t, --target <DIALECT>         Override SQL target dialect (e.g. sqlite, sql.postgres)\n" +
+      "  -t, --target <DIALECT>         Override SQL target dialect (e.g. sqlite, sql.postgres, sql.mssql, sql.any)\n" +
       "      --compact                  Emit compact SQL\n" +
       "      --no-signature             Omit the trailing MoonPRQL signature comment\n" +
       "  -o, --output <FILE>            Write SQL to FILE (or `-` for stdout; use `-o=--` for `--`)\n" +

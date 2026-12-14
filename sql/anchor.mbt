@@ -25,6 +25,15 @@ priv struct SqlOrderItem {
 }
 
 ///|
+/// Dialect-aware SQL pagination specification (`LIMIT`, MSSQL `TOP (N)`, or `OFFSET ... FETCH ...`).
+priv enum SqlPagination {
+  NoPagination
+  Trailing(String)
+  Top(String)
+  OffsetFetch(String?, String?, Bool)
+}
+
+///|
 /// A planned single-layer SQL `SELECT` statement.
 priv struct SqlSelect {
   distinct_on : Array[String]
@@ -36,7 +45,7 @@ priv struct SqlSelect {
   havings : Array[String]
   qualifies : Array[String]
   order_by : Array[SqlOrderItem]
-  limit : String?
+  pagination : SqlPagination
 }
 
 ///|
@@ -58,7 +67,7 @@ priv enum SqlBody {
     SqlSelect,
     Array[(SqlSetOp, SqlSelect)],
     Array[SqlOrderItem],
-    String?,
+    SqlPagination,
   )
   RawSql(String)
 }
@@ -93,6 +102,8 @@ priv enum SqliteCollationProv {
 /// A planned CTE definition (`<name> AS [MATERIALIZED] (<body>)`).
 priv struct SqlCte {
   name : String
+  quoted_name : String
+  column_aliases : Array[String]?
   body : SqlBody
   materialized : Bool
 }
@@ -480,6 +491,11 @@ priv struct Planner {
   /// Statically known floating-point column IDs computed once across the entire `@rq.Query`
   /// (covering literals, casts, float builtins/ops, CTEs, `Literal` tables, `let`s, joins, set-ops, and loops).
   known_float_cids : Map[Int32, Bool]
+  /// Column IDs whose origin transitively depends on an opaque raw `SString` expression
+  /// (used on `Mssql`/`Oracle` to forbid 2-eval 3-valued scalarization even across unmaterialized CTEs).
+  sstring_source_cids : Map[Int32, Bool]
+  /// Column IDs statically classified for Oracle `as bool` validation (propagated across CTEs, `Literal` tables, `let`s, joins, set-ops, windows, and loops).
+  non_numeric_cids : Map[Int32, OracleStaticType]
   /// Track ClickHouse query-level `SETTINGS join_use_nulls = 1` vs cross-table non-equi `INNER JOIN` conflicts.
   mut has_ch_outer_join : Bool
   mut ch_non_equi_join_span : @syntax.Span?
@@ -723,6 +739,570 @@ fn compute_known_float_cids(query : @rq.Query) -> Map[Int32, Bool] {
 }
 
 ///|
+/// Bounded fixed-point analysis computing every `cid` in `query` whose value transitively
+/// depends on a raw `SString` expression (including across unmaterialized CTEs, `Literal`
+/// tables, `let`s, joins, set-ops, windows, and loops).
+fn compute_sstring_cids(query : @rq.Query) -> Map[Int32, Bool] {
+  let tainted : Map[Int32, Bool] = Map([])
+  let empty_bindings : Map[Int32, ColBinding] = Map([])
+  let trefs : Array[@rq.TableRef] = []
+  let computes : Array[@rq.Compute] = []
+  collect_relation_float_sources(query.relation, trefs, computes)
+  for decl in query.tables {
+    collect_relation_float_sources(decl.relation, trefs, computes)
+  }
+  let max_iters : Int32 = query.columns.length() + trefs.length() + 16
+  for _ in 0..<max_iters {
+    let mut changed = false
+    let mark = fn(cid : Int32) -> Unit {
+      if !tainted.contains(cid) {
+        tainted.set(cid, true)
+        changed = true
+      }
+    }
+    for comp in computes {
+      if tainted.contains(comp.id) {
+        continue
+      }
+      let mut has_ss = expr_contains_opaque_sstring(
+        comp.expr,
+        empty_bindings,
+        tainted,
+        [],
+      )
+      if !has_ss {
+        match comp.window {
+          Some(win) => {
+            for pcid in win.partition {
+              if tainted.contains(pcid) {
+                has_ss = true
+                break
+              }
+            }
+            if !has_ss {
+              for cs in win.sort {
+                if tainted.contains(cs.column) {
+                  has_ss = true
+                  break
+                }
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      if has_ss {
+        mark(comp.id)
+      }
+    }
+    for meta in query.columns {
+      if tainted.contains(meta.id) {
+        continue
+      }
+      match meta.origin {
+        Computed(expr, _) =>
+          if expr_contains_opaque_sstring(expr, empty_bindings, tainted, []) {
+            mark(meta.id)
+          }
+        SetOp(_, l_cid, r_cid) =>
+          if tainted.contains(l_cid) || tainted.contains(r_cid) {
+            mark(meta.id)
+          }
+        LoopCol(base_cid, step_cid) =>
+          if tainted.contains(base_cid) || tainted.contains(step_cid) {
+            mark(meta.id)
+          }
+        TableColumn(decl_id, _, col_name) if !col_name.is_empty() =>
+          match query.table_decl(decl_id) {
+            Some(decl) =>
+              match decl.relation.kind {
+                Literal(col_names, rows) => {
+                  let lower_cn = ascii_to_lower(col_name)
+                  let mut found = false
+                  for j in 0..<col_names.length() {
+                    if ascii_to_lower(col_names[j]) == lower_cn {
+                      for row in rows {
+                        if j < row.length() &&
+                          expr_contains_opaque_sstring(
+                            row[j],
+                            empty_bindings,
+                            tainted,
+                            [],
+                          ) {
+                          found = true
+                          break
+                        }
+                      }
+                    }
+                    if found {
+                      break
+                    }
+                  }
+                  if found {
+                    mark(meta.id)
+                  }
+                }
+                Pipeline(trs) if !trs.is_empty() =>
+                  match trs[trs.length() - 1] {
+                    Select(sel_cids) => {
+                      let lower_cn = ascii_to_lower(col_name)
+                      for scid in sel_cids {
+                        match query.column_meta(scid) {
+                          Some(sm) =>
+                            match sm.name {
+                              Some(sn) if ascii_to_lower(sn) == lower_cn =>
+                                if tainted.contains(scid) {
+                                  mark(meta.id)
+                                  break
+                                }
+                              _ => ()
+                            }
+                          None => ()
+                        }
+                      }
+                    }
+                    _ => ()
+                  }
+                _ => ()
+              }
+            None => ()
+          }
+        _ => ()
+      }
+    }
+    for tref in trefs {
+      match query.table_decl(tref.source) {
+        Some(decl) =>
+          match decl.relation.kind {
+            Literal(col_names, rows) => {
+              let limit = if col_names.length() < tref.columns.length() {
+                col_names.length()
+              } else {
+                tref.columns.length()
+              }
+              for j in 0..<limit {
+                let (_, cid) = tref.columns[j]
+                if !tainted.contains(cid) {
+                  for row in rows {
+                    if j < row.length() &&
+                      expr_contains_opaque_sstring(
+                        row[j],
+                        empty_bindings,
+                        tainted,
+                        [],
+                      ) {
+                      mark(cid)
+                      break
+                    }
+                  }
+                }
+              }
+            }
+            Pipeline(trs) if !trs.is_empty() =>
+              match trs[trs.length() - 1] {
+                Select(sel_cids) => {
+                  let limit = if sel_cids.length() < tref.columns.length() {
+                    sel_cids.length()
+                  } else {
+                    tref.columns.length()
+                  }
+                  for j in 0..<limit {
+                    let (_, cid) = tref.columns[j]
+                    if tainted.contains(sel_cids[j]) {
+                      mark(cid)
+                    }
+                  }
+                }
+                _ => ()
+              }
+            Loop(init_tref, self_ref, step_trs) => {
+              let step_sel : Array[Int32] = if !step_trs.is_empty() {
+                match step_trs[step_trs.length() - 1] {
+                  Select(cids) => cids
+                  _ => []
+                }
+              } else {
+                []
+              }
+              for j in 0..<tref.columns.length() {
+                let (_, out_cid) = tref.columns[j]
+                let base_t = j < init_tref.columns.length() &&
+                  tainted.contains(init_tref.columns[j].1)
+                let step_t = j < step_sel.length() &&
+                  tainted.contains(step_sel[j])
+                if base_t || step_t {
+                  mark(out_cid)
+                  if j < self_ref.columns.length() {
+                    mark(self_ref.columns[j].1)
+                  }
+                }
+              }
+            }
+            _ => ()
+          }
+        None => ()
+      }
+    }
+    match query.relation.kind {
+      Loop(init_tref, self_ref, step_trs) => {
+        let step_sel : Array[Int32] = if !step_trs.is_empty() {
+          match step_trs[step_trs.length() - 1] {
+            Select(cids) => cids
+            _ => []
+          }
+        } else {
+          []
+        }
+        for j in 0..<self_ref.columns.length() {
+          let base_t = j < init_tref.columns.length() &&
+            tainted.contains(init_tref.columns[j].1)
+          let step_t = j < step_sel.length() && tainted.contains(step_sel[j])
+          if base_t || step_t {
+            mark(self_ref.columns[j].1)
+          }
+        }
+      }
+      _ => ()
+    }
+    if !changed {
+      break
+    }
+  }
+  tainted
+}
+
+///|
+/// Bounded fixed-point analysis classifying every `cid` in `query` over `OracleStaticType`.
+/// Unresolved `cid`s remain absent (`None` = `Bottom`) until all dependencies resolve, while
+/// external table columns (`ExternRef` / `RawSql` / empty `Literal`) are pre-seeded as `Unknown`,
+/// preventing premature non-monotonic classification on `DATE - date_col` across CTEs/tables.
+fn compute_non_numeric_cids(query : @rq.Query) -> Map[Int32, OracleStaticType] {
+  let col_types : Map[Int32, OracleStaticType] = Map([])
+  let empty_bindings : Map[Int32, ColBinding] = Map([])
+  let trefs : Array[@rq.TableRef] = []
+  let computes : Array[@rq.Compute] = []
+  collect_relation_float_sources(query.relation, trefs, computes)
+  for decl in query.tables {
+    collect_relation_float_sources(decl.relation, trefs, computes)
+  }
+  // Pre-seed columns from external tables, raw SQL relations, or empty literal tables as `Unknown`
+  // so expressions referencing external columns resolve immediately without waiting for `Bottom`.
+  for tref in trefs {
+    let is_external_or_empty = match query.table_decl(tref.source) {
+      Some(decl) =>
+        match decl.relation.kind {
+          ExternRef(_) | SString(_) => true
+          Literal(_, rows) => rows.is_empty()
+          _ => false
+        }
+      None => true
+    }
+    if is_external_or_empty {
+      for pair in tref.columns {
+        col_types.set(pair.1, Unknown)
+      }
+    }
+  }
+  for meta in query.columns {
+    match meta.origin {
+      TableColumn(decl_id, _, _) | TableWildcard(decl_id, _) => {
+        let is_external_or_empty = match query.table_decl(decl_id) {
+          Some(decl) =>
+            match decl.relation.kind {
+              ExternRef(_) | SString(_) => true
+              Literal(_, rows) => rows.is_empty()
+              _ => false
+            }
+          None => true
+        }
+        if is_external_or_empty {
+          col_types.set(meta.id, Unknown)
+        }
+      }
+      _ => ()
+    }
+  }
+  let max_iters : Int32 = query.columns.length() * 2 + trefs.length() * 2 + 16
+  for _ in 0..<max_iters {
+    let mut changed = false
+    let mark = fn(cid : Int32, kind : OracleStaticType) -> Unit {
+      let merged = match col_types.get(cid) {
+        None => kind
+        Some(prev) => join_oracle_static_type(prev, kind)
+      }
+      if col_types.get(cid) != Some(merged) {
+        col_types.set(cid, merged)
+        changed = true
+      }
+    }
+    for comp in computes {
+      match
+        classify_oracle_static_type(
+          comp.expr,
+          empty_bindings,
+          col_types,
+          [],
+          false,
+        ) {
+        Some(k) => mark(comp.id, k)
+        None => ()
+      }
+    }
+    for meta in query.columns {
+      match meta.origin {
+        Computed(expr, _) =>
+          match
+            classify_oracle_static_type(
+              expr,
+              empty_bindings,
+              col_types,
+              [],
+              false,
+            ) {
+            Some(k) => mark(meta.id, k)
+            None => ()
+          }
+        SetOp(_, l_cid, r_cid) =>
+          match (col_types.get(l_cid), col_types.get(r_cid)) {
+            (Some(lk), Some(rk)) =>
+              mark(meta.id, join_oracle_static_type(lk, rk))
+            _ => ()
+          }
+        LoopCol(base_cid, step_cid) =>
+          match (col_types.get(base_cid), col_types.get(step_cid)) {
+            (Some(bk), Some(sk)) =>
+              mark(meta.id, join_oracle_static_type(bk, sk))
+            (Some(bk), None) => mark(meta.id, bk)
+            _ => ()
+          }
+        TableColumn(decl_id, _, col_name) if !col_name.is_empty() =>
+          match query.table_decl(decl_id) {
+            Some(decl) =>
+              match decl.relation.kind {
+                Literal(col_names, rows) if !rows.is_empty() => {
+                  let lower_cn = ascii_to_lower(col_name)
+                  let mut acc : OracleStaticType? = None
+                  let mut all_resolved = true
+                  let mut matched = false
+                  for j in 0..<col_names.length() {
+                    if ascii_to_lower(col_names[j]) == lower_cn {
+                      matched = true
+                      for row in rows {
+                        if j < row.length() {
+                          match
+                            classify_oracle_static_type(
+                              row[j],
+                              empty_bindings,
+                              col_types,
+                              [],
+                              false,
+                            ) {
+                            Some(rk) =>
+                              acc = match acc {
+                                None => Some(rk)
+                                Some(prev) =>
+                                  Some(join_oracle_static_type(prev, rk))
+                              }
+                            None => all_resolved = false
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if matched && all_resolved {
+                    match acc {
+                      Some(k) => mark(meta.id, k)
+                      None => ()
+                    }
+                  }
+                }
+                Pipeline(trs) if !trs.is_empty() =>
+                  match trs[trs.length() - 1] {
+                    Select(sel_cids) => {
+                      let lower_cn = ascii_to_lower(col_name)
+                      let mut acc : OracleStaticType? = None
+                      let mut all_resolved = true
+                      let mut matched = false
+                      for scid in sel_cids {
+                        match query.column_meta(scid) {
+                          Some(sm) =>
+                            match sm.name {
+                              Some(sn) if ascii_to_lower(sn) == lower_cn => {
+                                matched = true
+                                match col_types.get(scid) {
+                                  Some(sk) =>
+                                    acc = match acc {
+                                      None => Some(sk)
+                                      Some(prev) =>
+                                        Some(join_oracle_static_type(prev, sk))
+                                    }
+                                  None => all_resolved = false
+                                }
+                              }
+                              _ => ()
+                            }
+                          None => ()
+                        }
+                      }
+                      if matched && all_resolved {
+                        match acc {
+                          Some(k) => mark(meta.id, k)
+                          None => ()
+                        }
+                      }
+                    }
+                    _ => ()
+                  }
+                _ => ()
+              }
+            None => ()
+          }
+        _ => ()
+      }
+    }
+    for tref in trefs {
+      match query.table_decl(tref.source) {
+        Some(decl) =>
+          match decl.relation.kind {
+            Literal(col_names, rows) if !rows.is_empty() => {
+              let limit = if col_names.length() < tref.columns.length() {
+                col_names.length()
+              } else {
+                tref.columns.length()
+              }
+              for j in 0..<limit {
+                let (_, cid) = tref.columns[j]
+                let mut acc : OracleStaticType? = None
+                let mut all_resolved = true
+                for row in rows {
+                  if j < row.length() {
+                    match
+                      classify_oracle_static_type(
+                        row[j],
+                        empty_bindings,
+                        col_types,
+                        [],
+                        false,
+                      ) {
+                      Some(rk) =>
+                        acc = match acc {
+                          None => Some(rk)
+                          Some(prev) => Some(join_oracle_static_type(prev, rk))
+                        }
+                      None => all_resolved = false
+                    }
+                  }
+                }
+                if all_resolved {
+                  match acc {
+                    Some(k) => mark(cid, k)
+                    None => ()
+                  }
+                }
+              }
+            }
+            Pipeline(trs) if !trs.is_empty() =>
+              match trs[trs.length() - 1] {
+                Select(sel_cids) => {
+                  let limit = if sel_cids.length() < tref.columns.length() {
+                    sel_cids.length()
+                  } else {
+                    tref.columns.length()
+                  }
+                  for j in 0..<limit {
+                    let (_, cid) = tref.columns[j]
+                    match col_types.get(sel_cids[j]) {
+                      Some(k) => mark(cid, k)
+                      None => ()
+                    }
+                  }
+                }
+                _ => ()
+              }
+            Loop(init_tref, self_ref, step_trs) => {
+              let step_sel : Array[Int32] = if !step_trs.is_empty() {
+                match step_trs[step_trs.length() - 1] {
+                  Select(cids) => cids
+                  _ => []
+                }
+              } else {
+                []
+              }
+              for j in 0..<tref.columns.length() {
+                let (_, out_cid) = tref.columns[j]
+                let base_k = if j < init_tref.columns.length() {
+                  col_types.get(init_tref.columns[j].1)
+                } else {
+                  None
+                }
+                let step_k = if j < step_sel.length() {
+                  col_types.get(step_sel[j])
+                } else {
+                  None
+                }
+                let combined = match (base_k, step_k) {
+                  (Some(bk), Some(sk)) => Some(join_oracle_static_type(bk, sk))
+                  (Some(bk), None) => Some(bk)
+                  _ => None
+                }
+                match combined {
+                  Some(k) => {
+                    mark(out_cid, k)
+                    if j < self_ref.columns.length() {
+                      mark(self_ref.columns[j].1, k)
+                    }
+                  }
+                  None => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        None => ()
+      }
+    }
+    match query.relation.kind {
+      Loop(init_tref, self_ref, step_trs) => {
+        let step_sel : Array[Int32] = if !step_trs.is_empty() {
+          match step_trs[step_trs.length() - 1] {
+            Select(cids) => cids
+            _ => []
+          }
+        } else {
+          []
+        }
+        for j in 0..<self_ref.columns.length() {
+          let base_k = if j < init_tref.columns.length() {
+            col_types.get(init_tref.columns[j].1)
+          } else {
+            None
+          }
+          let step_k = if j < step_sel.length() {
+            col_types.get(step_sel[j])
+          } else {
+            None
+          }
+          let combined = match (base_k, step_k) {
+            (Some(bk), Some(sk)) => Some(join_oracle_static_type(bk, sk))
+            (Some(bk), None) => Some(bk)
+            _ => None
+          }
+          match combined {
+            Some(k) => mark(self_ref.columns[j].1, k)
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if !changed {
+      break
+    }
+  }
+  col_types
+}
+
+///|
 fn Planner::new(
   query : @rq.Query,
   dialect : Dialect,
@@ -757,6 +1337,8 @@ fn Planner::new(
     materialized_closed: Map([]),
     active_table_decls: [],
     known_float_cids: compute_known_float_cids(query),
+    sstring_source_cids: compute_sstring_cids(query),
+    non_numeric_cids: compute_non_numeric_cids(query),
     has_ch_outer_join: false,
     ch_non_equi_join_span: None,
   }
@@ -808,6 +1390,24 @@ fn Planner::alloc_cte_name(
     }
   }
   Ok("table_0")
+}
+
+///|
+/// Quote a CTE name for the planner's target dialect and append a `SqlCte`.
+fn Planner::push_cte(
+  self : Planner,
+  name : String,
+  body : SqlBody,
+  materialized : Bool,
+  span : @syntax.Span,
+  column_aliases~ : Array[String]? = None,
+) -> Result[Unit, SqlError] {
+  let quoted_name = match self.quote_ident(name, span) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  self.ctes.push({ name, quoted_name, column_aliases, body, materialized, })
+  Ok(())
 }
 
 ///|
@@ -1112,7 +1712,7 @@ fn Planner::plan_relation(
           havings: [],
           qualifies: [],
           order_by: [],
-          limit: None,
+          pagination: NoPagination,
         }),
       )
     }
@@ -1132,7 +1732,7 @@ fn Planner::plan_relation(
           havings: [],
           qualifies: [],
           order_by: [],
-          limit: None,
+          pagination: NoPagination,
         }),
       )
     }
@@ -1211,12 +1811,24 @@ fn Planner::build_literal_union_all_with_names(
       }
       items.push(Expr("NULL", Some(quoted_cols[col_idx])))
     }
-    let (from_sql, wheres_sql, limit_sql) : (String?, Array[String], String?) = match
-      self.dialect {
-      Mysql => (Some("DUAL"), ["FALSE"], None)
-      Bigquery => (None, [], Some("LIMIT 0"))
-      Sqlite | Postgres | Duckdb | Clickhouse | Generic =>
-        (None, ["FALSE"], None)
+    let (from_sql, wheres_sql, pagination) : (
+      String?,
+      Array[String],
+      SqlPagination,
+    ) = match self.dialect {
+      Mysql => (Some("DUAL"), ["FALSE"], NoPagination)
+      Oracle => (Some("DUAL"), ["1 = 0"], NoPagination)
+      Mssql => (None, ["1 = 0"], NoPagination)
+      Bigquery => (None, [], Trailing("LIMIT 0"))
+      Sqlite
+      | Postgres
+      | Duckdb
+      | Clickhouse
+      | Generic
+      | Ansi
+      | Snowflake
+      | Redshift
+      | Glaredb => (None, ["FALSE"], NoPagination)
     }
     return Ok(
       (
@@ -1230,7 +1842,7 @@ fn Planner::build_literal_union_all_with_names(
           havings: [],
           qualifies: [],
           order_by: [],
-          limit: limit_sql,
+          pagination,
         }),
         phys_names,
       ),
@@ -1247,6 +1859,10 @@ fn Planner::build_literal_union_all_with_names(
     order_by_has_wildcard: false,
     expanding_cids: [],
     known_float_cids: self.known_float_cids,
+    sstring_source_cids: self.sstring_source_cids,
+    non_numeric_cids: self.non_numeric_cids,
+    case_depth: 0,
+    context: Scalar,
     validate_only: false,
     budget: self.budget,
   }
@@ -1287,14 +1903,18 @@ fn Planner::build_literal_union_all_with_names(
     selects.push({
       distinct_on: [],
       items,
-      from: None,
+      from: if self.dialect == Oracle {
+        Some("DUAL")
+      } else {
+        None
+      },
       joins: [],
       wheres: [],
       group_by: [],
       havings: [],
       qualifies: [],
       order_by: [],
-      limit: None,
+      pagination: NoPagination,
     })
   }
   let body : SqlBody = if selects.length() == 1 {
@@ -1338,6 +1958,10 @@ fn Planner::build_sstring_body(
     order_by_has_wildcard: false,
     expanding_cids: [],
     known_float_cids: self.known_float_cids,
+    sstring_source_cids: self.sstring_source_cids,
+    non_numeric_cids: self.non_numeric_cids,
+    case_depth: 0,
+    context: Scalar,
     validate_only: false,
     budget: self.budget,
   }
@@ -1874,6 +2498,10 @@ fn Planner::rank_validation_ctx(
     order_by_has_wildcard: false,
     expanding_cids: [],
     known_float_cids: self.known_float_cids,
+    sstring_source_cids: self.sstring_source_cids,
+    non_numeric_cids: self.non_numeric_cids,
+    case_depth: 0,
+    context: Scalar,
     validate_only: true,
     budget: self.budget,
   }
@@ -3008,22 +3636,30 @@ fn Planner::materialize_table_decl(
           return Err(e)
         }
       }
-      self.ctes.push({
-        name: cte_name,
-        body: Select({
-          distinct_on: [],
-          items,
-          from: Some(from_sql),
-          joins: [],
-          wheres: [],
-          group_by: [],
-          havings: [],
-          qualifies: [],
-          order_by: [],
-          limit: None,
-        }),
-        materialized: false,
-      })
+      match
+        self.push_cte(
+          cte_name,
+          Select({
+            distinct_on: [],
+            items,
+            from: Some(from_sql),
+            joins: [],
+            wheres: [],
+            group_by: [],
+            havings: [],
+            qualifies: [],
+            order_by: [],
+            pagination: NoPagination,
+          }),
+          false,
+          span,
+        ) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = self.active_table_decls.pop()
+          return Err(e)
+        }
+      }
       Ok({
         cte_name,
         pos_cols,
@@ -3052,7 +3688,13 @@ fn Planner::materialize_table_decl(
           return Err(e)
         }
       }
-      self.ctes.push({ name: cte_name, body, materialized: false, })
+      match self.push_cte(cte_name, body, false, span) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = self.active_table_decls.pop()
+          return Err(e)
+        }
+      }
       let pos_cols : Array[CtePosCol?] = []
       let mut any_sstring = false
       for i in 0..<col_names.length() {
@@ -3100,7 +3742,13 @@ fn Planner::materialize_table_decl(
       // Keep `materialized: false` here so ordinary consumers (e.g. `from raw | take 1`)
       // do not force full materialization; record `FlattenableUnmatSString` so consumers
       // with multi-ref, `JOIN`, or set operations materialize branch-locally.
-      self.ctes.push({ name: cte_name, body, materialized: false, })
+      match self.push_cte(cte_name, body, false, span) {
+        Ok(_) => ()
+        Err(e) => {
+          let _ = self.active_table_decls.pop()
+          return Err(e)
+        }
+      }
       Ok({
         cte_name,
         pos_cols: [None],
@@ -3125,7 +3773,13 @@ fn Planner::materialize_table_decl(
               return Err(e)
             }
           }
-          self.ctes.push({ name: cte_name, body, materialized: needs_mat, })
+          match self.push_cte(cte_name, body, needs_mat, span) {
+            Ok(_) => ()
+            Err(e) => {
+              let _ = self.active_table_decls.pop()
+              return Err(e)
+            }
+          }
           Ok({
             cte_name,
             pos_cols,
@@ -3714,7 +4368,7 @@ fn Planner::plan_pipeline(
               Err(e) => return Err(e)
             }
             cur.wheres.push(pred)
-          } else if (self.dialect == Duckdb || self.dialect == Bigquery) &&
+          } else if supports_qualify(self.dialect) &&
             (!cur.window_computes.is_empty() || !cur.qualifies.is_empty()) &&
             !stage_expr_contains_any_sstring(cur, pred, Map([])) {
             cur.qualifies.push(pred)
@@ -3839,9 +4493,7 @@ fn Planner::plan_pipeline(
             part_range is AtMost(1L) &&
             !ptake_has_pure_const &&
             !(open_after && ptake_uses_sstring_sc)
-          let can_qualify_ptake = (
-              self.dialect == Duckdb || self.dialect == Bigquery
-            ) &&
+          let can_qualify_ptake = supports_qualify(self.dialect) &&
             !(part_range is NoOp) &&
             !(open_after && ptake_uses_sstring_sc)
           match part_range {
@@ -3957,6 +4609,14 @@ fn Planner::plan_pipeline(
                 ..base_ctx,
                 validate_only: true,
               }
+              let ph_order = if take.sort.is_empty() {
+                unsorted_ranking_placeholder_order(
+                  self.dialect,
+                  "std.row_number",
+                )
+              } else {
+                None
+              }
               match
                 render_over_clause(
                   take.partition,
@@ -3964,6 +4624,7 @@ fn Planner::plan_pipeline(
                   None,
                   span,
                   noop_ctx,
+                  placeholder_order=ph_order,
                 ) {
                 Ok(_) => continue
                 Err(e) => return Err(e)
@@ -4324,6 +4985,11 @@ fn Planner::plan_pipeline(
               false,
               false,
             )
+            let ph_order = if take.sort.is_empty() {
+              unsorted_ranking_placeholder_order(self.dialect, "std.row_number")
+            } else {
+              None
+            }
             let over_sql = match
               render_over_clause(
                 take.partition,
@@ -4331,6 +4997,7 @@ fn Planner::plan_pipeline(
                 None,
                 span,
                 over_ctx,
+                placeholder_order=ph_order,
               ) {
               Ok(s) => s
               Err(e) => return Err(e)
@@ -4381,7 +5048,7 @@ fn Planner::plan_pipeline(
                   Ok(_) => ()
                   Err(e) => return Err(e)
                 }
-                { ..raw_cte_select, limit: Some(guard_limit), }
+                { ..raw_cte_select, pagination: Trailing(guard_limit), }
               }
               _ => raw_cte_select
             }
@@ -4396,11 +5063,10 @@ fn Planner::plan_pipeline(
                   ),
                 )
             }
-            self.ctes.push({
-              name: cte_name,
-              body: Select(cte_select),
-              materialized: false,
-            })
+            match self.push_cte(cte_name, Select(cte_select), false, span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
             let next_source_cols : Map[Int32, SourceColInfo] = Map([])
             for cid, info in cur.source_cols {
               let keep = if cur.joins.is_empty() {
@@ -4544,8 +5210,20 @@ fn Planner::plan_pipeline(
             false,
             false,
           )
+          let ph_order = if take.sort.is_empty() {
+            unsorted_ranking_placeholder_order(self.dialect, "std.row_number")
+          } else {
+            None
+          }
           let over_sql = match
-            render_over_clause(take.partition, take.sort, None, span, over_ctx) {
+            render_over_clause(
+              take.partition,
+              take.sort,
+              None,
+              span,
+              over_ctx,
+              placeholder_order=ph_order,
+            ) {
             Ok(s) => s
             Err(e) => return Err(e)
           }
@@ -4591,7 +5269,7 @@ fn Planner::plan_pipeline(
                 Ok(_) => ()
                 Err(e) => return Err(e)
               }
-              { ..raw_cte_select, limit: Some(guard_limit), }
+              { ..raw_cte_select, pagination: Trailing(guard_limit), }
             }
             _ => raw_cte_select
           }
@@ -4606,11 +5284,10 @@ fn Planner::plan_pipeline(
                 ),
               )
           }
-          self.ctes.push({
-            name: cte_name,
-            body: Select(cte_select),
-            materialized: false,
-          })
+          match self.push_cte(cte_name, Select(cte_select), false, span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
           let next_source_cols : Map[Int32, SourceColInfo] = Map([])
           for idx in 0..<after_live_cids.length() {
             let cid = after_live_cids[idx]
@@ -4973,11 +5650,10 @@ fn Planner::plan_pipeline(
       Ok(triple) => triple
       Err(e) => return Err(e)
     }
-    self.ctes.push({
-      name: cte_name,
-      body: Select(inner_sel),
-      materialized: false,
-    })
+    match self.push_cte(cte_name, Select(inner_sel), false, span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let outer_source_cols : Map[Int32, SourceColInfo] = Map([])
     for i in 0..<inner_cids.length() {
       let cid = inner_cids[i]
@@ -5139,7 +5815,7 @@ fn Planner::init_stage_from_tref(
       let from_sql = if parts.length() == 1 && raw_alias == last_seg {
         q_path
       } else {
-        q_path + " AS " + q_alias
+        format_table_alias(q_path, q_alias, self.dialect)
       }
       active_tref_quals.set(tref.id, q_alias)
       for pair in tref.columns {
@@ -5672,7 +6348,7 @@ fn Planner::apply_join_transform(
       let table_sql = if parts.length() == 1 && raw_alias == last_seg {
         q_path
       } else {
-        q_path + " AS " + q_alias
+        format_table_alias(q_path, q_alias, self.dialect)
       }
       cur.active_tref_quals.set(right_tref.id, q_alias)
       for pair in right_tref.columns {
@@ -5771,22 +6447,27 @@ fn Planner::apply_join_transform(
           Ok(n) => n
           Err(e) => return Err(e)
         }
-        self.ctes.push({
-          name: r_mat_cte,
-          body: Select({
-            distinct_on: [],
-            items: [Wildcard],
-            from: Some(q_orig),
-            joins: [],
-            wheres: [],
-            group_by: [],
-            havings: [],
-            qualifies: [],
-            order_by: [],
-            limit: None,
-          }),
-          materialized: true,
-        })
+        match
+          self.push_cte(
+            r_mat_cte,
+            Select({
+              distinct_on: [],
+              items: [Wildcard],
+              from: Some(q_orig),
+              joins: [],
+              wheres: [],
+              group_by: [],
+              havings: [],
+              qualifies: [],
+              order_by: [],
+              pagination: NoPagination,
+            }),
+            true,
+            jspan,
+          ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
         join_cte_name = r_mat_cte
       } else if mat.unmat_sstring != NoUnmatSString {
         cur.unmat_sstring_source = merge_unmat_sstring(
@@ -5815,7 +6496,7 @@ fn Planner::apply_join_transform(
       let table_sql = if raw_alias == join_cte_name {
         q_cte
       } else {
-        q_cte + " AS " + q_alias
+        format_table_alias(q_cte, q_alias, self.dialect)
       }
       let mut has_wildcard = false
       for rel_col in right_decl.relation.columns {
@@ -5917,6 +6598,7 @@ fn Planner::apply_join_transform(
     true,
     false,
     false,
+    context=Predicate,
   )
   let on_r = match render_expr(cond, on_ctx) {
     Ok(r) => r
@@ -6822,6 +7504,7 @@ fn Planner::build_stage_expr_ctx(
   qualify_source_cols : Bool,
   allow_aggregates : Bool,
   allow_windows : Bool,
+  context~ : ExprContext = Scalar,
 ) -> ExprRenderCtx {
   let bindings : Map[Int32, ColBinding] = Map([])
   for cid, info in stage.source_cols {
@@ -6900,6 +7583,10 @@ fn Planner::build_stage_expr_ctx(
     order_by_has_wildcard,
     expanding_cids: [],
     known_float_cids: self.known_float_cids,
+    sstring_source_cids: self.sstring_source_cids,
+    non_numeric_cids: self.non_numeric_cids,
+    case_depth: 0,
+    context,
     validate_only: false,
     budget: self.budget,
   }
@@ -7391,11 +8078,10 @@ fn Planner::split_stage_into_cte(
       let was_mat = self.cte_needs_sqlite_materialized(
         stage, cte_proj_cids, span,
       )
-      self.ctes.push({
-        name: cte_name,
-        body: Select(cte_select),
-        materialized: was_mat,
-      })
+      match self.push_cte(cte_name, Select(cte_select), was_mat, span) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
       let next_source_cols : Map[Int32, SourceColInfo] = Map([])
       for cid, info in stage.source_cols {
         let keep = if stage.joins.is_empty() {
@@ -7557,11 +8243,10 @@ fn Planner::split_stage_into_cte(
       Err(e) => return Err(e)
     }
     let was_mat = self.cte_needs_sqlite_materialized(stage, [wc_cid], span)
-    self.ctes.push({
-      name: cte_name,
-      body: Select(cte_select),
-      materialized: was_mat,
-    })
+    match self.push_cte(cte_name, Select(cte_select), was_mat, span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let next_source_cols : Map[Int32, SourceColInfo] = Map([])
     for cid, info in stage.source_cols {
       let keep = if stage.joins.is_empty() {
@@ -7676,11 +8361,10 @@ fn Planner::split_stage_into_cte(
     Err(e) => return Err(e)
   }
   let was_mat = self.cte_needs_sqlite_materialized(stage, cte_proj_cids, span)
-  self.ctes.push({
-    name: cte_name,
-    body: Select(cte_select),
-    materialized: was_mat,
-  })
+  match self.push_cte(cte_name, Select(cte_select), was_mat, span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let next_source_cols : Map[Int32, SourceColInfo] = Map([])
   for i in 0..<cte_proj_cids.length() {
     let cid = cte_proj_cids[i]
@@ -7822,11 +8506,10 @@ fn Planner::split_intermediate_select(
       Err(e) => return Err(e)
     }
     let was_mat = self.cte_needs_sqlite_materialized(stage, [wc_cid], span)
-    self.ctes.push({
-      name: cte_name,
-      body: Select(cte_select),
-      materialized: was_mat,
-    })
+    match self.push_cte(cte_name, Select(cte_select), was_mat, span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let next_computes : Map[Int32, @rq.Compute] = Map([])
     for cid, comp in stage.stage_computes {
       next_computes.set(cid, comp)
@@ -8018,11 +8701,10 @@ fn Planner::split_intermediate_select(
     Err(e) => return Err(e)
   }
   let was_mat = self.cte_needs_sqlite_materialized(stage, cte_proj_cids, span)
-  self.ctes.push({
-    name: cte_name,
-    body: Select(cte_select),
-    materialized: was_mat,
-  })
+  match self.push_cte(cte_name, Select(cte_select), was_mat, span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let next_source_cols : Map[Int32, SourceColInfo] = Map([])
   for i in 0..<cte_proj_cids.length() {
     let cid = cte_proj_cids[i]
@@ -8170,22 +8852,141 @@ fn count_stage_source_refs_in_expr(
       }
       true
     }
+    Unary(Not, inner) => {
+      let eff_w = if dialect_lacks_bool_expr(dialect) {
+        sat_mul_pos(weight, 2)
+      } else {
+        weight
+      }
+      count_stage_source_refs_in_expr(
+        stage, dialect, inner, eff_w, counts, visiting,
+      )
+    }
     Unary(_, inner) | Cast(inner, _) =>
       count_stage_source_refs_in_expr(
         stage, dialect, inner, weight, counts, visiting,
       )
-    Binary(_, l, r) => {
-      let a = count_stage_source_refs_in_expr(
-        stage, dialect, l, weight, counts, visiting,
-      )
-      let b = count_stage_source_refs_in_expr(
-        stage, dialect, r, weight, counts, visiting,
-      )
-      a || b
-    }
+    Binary(op, l, r) =>
+      match op {
+        DivInt if dialect == Ansi => {
+          let w3 = sat_mul_pos(weight, 3)
+          let a = count_stage_source_refs_in_expr(
+            stage, dialect, l, w3, counts, visiting,
+          )
+          let b = count_stage_source_refs_in_expr(
+            stage, dialect, r, w3, counts, visiting,
+          )
+          a || b
+        }
+        RegexSearch if dialect == Snowflake =>
+          match r.kind {
+            Literal(String(_)) | Literal(RawString(_)) =>
+              count_stage_source_refs_in_expr(
+                stage, dialect, l, weight, counts, visiting,
+              )
+            _ => {
+              let a = count_stage_source_refs_in_expr(
+                stage,
+                dialect,
+                l,
+                sat_mul_pos(weight, 2),
+                counts,
+                visiting,
+              )
+              let b = count_stage_source_refs_in_expr(
+                stage,
+                dialect,
+                r,
+                sat_mul_pos(weight, 3),
+                counts,
+                visiting,
+              )
+              a || b
+            }
+          }
+        _ => {
+          let a = count_stage_source_refs_in_expr(
+            stage, dialect, l, weight, counts, visiting,
+          )
+          let b = count_stage_source_refs_in_expr(
+            stage, dialect, r, weight, counts, visiting,
+          )
+          a || b
+        }
+      }
     BuiltinCall(name, args) =>
       match (name, dialect, args) {
-        ("std.text.starts_with", Generic | Mysql, [prefix, col]) => {
+        ("std.any" | "std.every", Mssql | Oracle, [x]) =>
+          count_stage_source_refs_in_expr(
+            stage,
+            dialect,
+            x,
+            sat_mul_pos(weight, 2),
+            counts,
+            visiting,
+          )
+        ("std.regex", Snowflake, [text, pat]) =>
+          match pat.kind {
+            Literal(String(_)) | Literal(RawString(_)) =>
+              count_stage_source_refs_in_expr(
+                stage, dialect, text, weight, counts, visiting,
+              )
+            _ => {
+              let a = count_stage_source_refs_in_expr(
+                stage,
+                dialect,
+                text,
+                sat_mul_pos(weight, 2),
+                counts,
+                visiting,
+              )
+              let b = count_stage_source_refs_in_expr(
+                stage,
+                dialect,
+                pat,
+                sat_mul_pos(weight, 3),
+                counts,
+                visiting,
+              )
+              a || b
+            }
+          }
+        ("std.text.contains", Mssql, [sub, col]) =>
+          match sub.kind {
+            Literal(String(_)) | Literal(RawString(_)) =>
+              count_stage_source_refs_in_expr(
+                stage, dialect, col, weight, counts, visiting,
+              )
+            _ => {
+              let a = count_stage_source_refs_in_expr(
+                stage,
+                dialect,
+                sub,
+                sat_mul_pos(weight, 2),
+                counts,
+                visiting,
+              )
+              let b = count_stage_source_refs_in_expr(
+                stage,
+                dialect,
+                col,
+                sat_mul_pos(weight, 2),
+                counts,
+                visiting,
+              )
+              a || b
+            }
+          }
+        (
+          "std.text.starts_with",
+          Generic
+          | Ansi
+          | Mysql
+          | Mssql
+          | Oracle
+          | Redshift,
+          [prefix, col],
+        ) => {
           let a = count_stage_source_refs_in_expr(
             stage,
             dialect,
@@ -8205,7 +9006,9 @@ fn count_stage_source_refs_in_expr(
           | Postgres
           | Duckdb
           | Clickhouse
-          | Bigquery,
+          | Bigquery
+          | Snowflake
+          | Glaredb,
           [prefix, col],
         ) => {
           let a = count_stage_source_refs_in_expr(
@@ -8216,7 +9019,7 @@ fn count_stage_source_refs_in_expr(
           )
           a || b
         }
-        ("std.text.ends_with", Generic, [suffix, col]) => {
+        ("std.text.ends_with", Generic | Ansi | Oracle, [suffix, col]) => {
           let a = count_stage_source_refs_in_expr(
             stage,
             dialect,
@@ -8235,7 +9038,15 @@ fn count_stage_source_refs_in_expr(
           )
           a || b
         }
-        ("std.text.ends_with", Postgres | Mysql, [suffix, col]) => {
+        (
+          "std.text.ends_with",
+          Postgres
+          | Mysql
+          | Mssql
+          | Redshift
+          | Glaredb,
+          [suffix, col],
+        ) => {
           let a = count_stage_source_refs_in_expr(
             stage,
             dialect,
@@ -8249,7 +9060,14 @@ fn count_stage_source_refs_in_expr(
           )
           a || b
         }
-        ("std.text.ends_with", Duckdb | Clickhouse | Bigquery, [suffix, col]) => {
+        (
+          "std.text.ends_with",
+          Duckdb
+          | Clickhouse
+          | Bigquery
+          | Snowflake,
+          [suffix, col],
+        ) => {
           let a = count_stage_source_refs_in_expr(
             stage, dialect, suffix, weight, counts, visiting,
           )
@@ -8498,22 +9316,27 @@ fn Planner::pin_unmat_sstring_source(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  self.ctes.push({
-    name: mat_cte,
-    body: Select({
-      distinct_on: [],
-      items: [Wildcard],
-      from: Some(old_from),
-      joins: [],
-      wheres: [],
-      group_by: [],
-      havings: [],
-      qualifies: [],
-      order_by: [],
-      limit: None,
-    }),
-    materialized: true,
-  })
+  match
+    self.push_cte(
+      mat_cte,
+      Select({
+        distinct_on: [],
+        items: [Wildcard],
+        from: Some(old_from),
+        joins: [],
+        wheres: [],
+        group_by: [],
+        havings: [],
+        qualifies: [],
+        order_by: [],
+        pagination: NoPagination,
+      }),
+      true,
+      span,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let next_used : Map[String, Bool] = Map([])
   for k_name, v_bool in stage.used_stage_aliases {
     next_used.set(k_name, v_bool)
@@ -8766,7 +9589,12 @@ fn Planner::render_stage_select(
             ),
           )
         Some(q_alias) =>
-          if is_multi_table {
+          // Oracle forbids unqualified `*` when combined with any additional projected item.
+          if is_multi_table ||
+            (
+              self.dialect == Oracle &&
+              (select_cids.length() > 1 || extra_rank_proj is Some(_))
+            ) {
             items.push(TableWildcard(q_alias))
           } else {
             items.push(Wildcard)
@@ -9115,6 +9943,25 @@ fn Planner::render_stage_select(
           items.push(Expr(rendered.sql, Some(q_hidden)))
           record_output_alias(hidden_name, ow_cid)
         }
+        if self.dialect == Oracle && items.length() > 1 {
+          for idx in 0..<items.length() {
+            if items[idx] is Wildcard {
+              for cid in select_cids {
+                if self.is_wildcard_cid(cid) {
+                  match self.resolve_wildcard_tref_id(stage, cid) {
+                    Some(tid) =>
+                      match stage.active_tref_quals.get(tid) {
+                        Some(q_alias) => items[idx] = TableWildcard(q_alias)
+                        None => ()
+                      }
+                    None => ()
+                  }
+                  break
+                }
+              }
+            }
+          }
+        }
         has_live_window_in_stage = true
       } else {
         return Err(
@@ -9156,6 +10003,7 @@ fn Planner::render_stage_select(
       is_multi_table,
       false,
       false,
+      context=Predicate,
     )
     let multiple_wheres = eff_wheres.length() > 1
     for pred in eff_wheres {
@@ -9186,10 +10034,12 @@ fn Planner::render_stage_select(
     let cast_int_ty = match self.dialect {
       Generic => "INT"
       Sqlite => "INTEGER"
-      Postgres | Duckdb => "BIGINT"
+      Postgres | Duckdb | Ansi | Snowflake | Redshift | Glaredb => "BIGINT"
       Mysql => "SIGNED"
       Clickhouse => "Int64"
       Bigquery => "INT64"
+      Mssql => "BIGINT"
+      Oracle => "NUMBER(19)"
     }
     for pcid in stage.group_by {
       let meta = match self.require_column_meta(pcid, span) {
@@ -9204,7 +10054,11 @@ fn Planner::render_stage_select(
       let is_const_int = resolve_inline_const_int64(pcid, group_ctx.bindings, [])
         is Some(_) ||
         is_bare_signed_int_sql(r.sql)
-      let gb_sql = if is_const_int {
+      let gb_sql = if self.dialect == Mssql &&
+        (is_const_int || stage_cid_is_pure_constant(stage, pcid, meta.span)) {
+        // SQL Server rejects constant expressions in `GROUP BY` (Error 164); `(SELECT NULL)` is valid.
+        "(SELECT NULL)"
+      } else if is_const_int {
         "CAST(" + r.sql + " AS " + cast_int_ty + ")"
       } else {
         r.sql
@@ -9228,6 +10082,7 @@ fn Planner::render_stage_select(
       is_multi_table,
       true,
       false,
+      context=Predicate,
     )
     let multiple_havings = stage.havings.length() > 1
     for pred in stage.havings {
@@ -9243,7 +10098,7 @@ fn Planner::render_stage_select(
       having_sqls.push(h_sql)
     }
   }
-  // Render `QUALIFY` predicates (DuckDB & BigQuery post-window filters, Alias Capture protected).
+  // Render `QUALIFY` predicates (DuckDB, BigQuery & Snowflake post-window filters, Alias Capture protected).
   let qualify_sqls : Array[String] = []
   if !stage.qualifies.is_empty() && !fold_qualifies_to_where {
     let qualify_cids : Array[Int32] = []
@@ -9259,6 +10114,7 @@ fn Planner::render_stage_select(
       is_multi_table,
       stage.has_aggregate,
       true,
+      context=Predicate,
     )
     let multiple_qualifies = stage.qualifies.length() > 1
     for pred in stage.qualifies {
@@ -9395,9 +10251,9 @@ fn Planner::render_stage_select(
       order_items.push({ sql: sort_sql, direction: cs.direction, })
     }
   }
-  let limit_sql : String? = match stage.take {
-    Some(clause) => render_limit_clause(clause, self.dialect)
-    None => None
+  let pagination : SqlPagination = match stage.take {
+    Some(clause) => plan_pagination(clause, self.dialect)
+    None => NoPagination
   }
   Ok(
     (
@@ -9411,7 +10267,7 @@ fn Planner::render_stage_select(
         havings: having_sqls,
         qualifies: qualify_sqls,
         order_by: order_items,
-        limit: limit_sql,
+        pagination,
       },
       pos_cols,
       extra_rank_phys,
@@ -10234,11 +11090,10 @@ fn Planner::prepare_closed_left_setop_stage(
       Err(e) => return Err(e)
     }
     let was_mat = self.cte_needs_sqlite_materialized(cur, base_cids, sspan)
-    self.ctes.push({
-      name: cte_name,
-      body: Select(base_sel),
-      materialized: was_mat,
-    })
+    match self.push_cte(cte_name, Select(base_sel), was_mat, sspan) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let next_src : Map[Int32, SourceColInfo] = Map([])
     for idx in 0..<base_cids.length() {
       match base_pcols[idx] {
@@ -10366,11 +11221,10 @@ fn Planner::prepare_closed_left_setop_stage(
         Err(e) => return Err(e)
       }
       let was_mat = self.dialect == Sqlite
-      self.ctes.push({
-        name: cte_name,
-        body: Select(base_sel),
-        materialized: was_mat,
-      })
+      match self.push_cte(cte_name, Select(base_sel), was_mat, sspan) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
       let next_src : Map[Int32, SourceColInfo] = Map([])
       for idx in 0..<base_cids.length() {
         match base_pcols[idx] {
@@ -10591,6 +11445,16 @@ fn Planner::apply_setop_transform(
   }
   let left_is_closed = left_wc_count == 0 && left_single_count >= 1
   let left_is_pure_wc = left_wc_count == 1 && left_single_count == 0
+  if self.dialect == Glaredb && (kind == Remove || kind == Intersect) {
+    return Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "`sql.glaredb` does not support multiset `\{op_name}` yet",
+        sspan,
+        hint="use a dialect with verified multiset support such as `sql.postgres`, `sql.duckdb`, or `sql.sqlite`",
+      ),
+    )
+  }
   let mut right_wc_count : Int32 = 0
   let mut right_single_count : Int32 = 0
   for rel_col in bottom_decl.relation.columns {
@@ -10655,7 +11519,11 @@ fn Planner::apply_setop_transform(
     if (
         self.dialect == Sqlite ||
         self.dialect == Clickhouse ||
-        self.dialect == Bigquery
+        self.dialect == Bigquery ||
+        self.dialect == Mssql ||
+        self.dialect == Snowflake ||
+        self.dialect == Oracle ||
+        self.dialect == Redshift
       ) &&
       (kind == Remove || kind == Intersect) {
       let msg = if self.dialect == Sqlite {
@@ -10702,7 +11570,14 @@ fn Planner::apply_setop_transform(
       setop_idx, last_idx, is_cte, sspan,
     )
   }
-  if (self.dialect == Clickhouse || self.dialect == Bigquery) &&
+  if (
+      self.dialect == Clickhouse ||
+      self.dialect == Bigquery ||
+      self.dialect == Mssql ||
+      self.dialect == Snowflake ||
+      self.dialect == Oracle ||
+      self.dialect == Redshift
+    ) &&
     (kind == Remove || kind == Intersect) {
     return self.apply_window_multiset_setop(
       stage, kind, bottom_tref, bottom_decl, out_cids, left_cids, right_cids, transforms,
@@ -10823,11 +11698,10 @@ fn Planner::apply_sqlite_multiset_setop(
       Err(e) => return Err(e)
     }
     let base_mat = self.cte_needs_sqlite_materialized(stage, left_cids, sspan)
-    self.ctes.push({
-      name: base_cte_name,
-      body: Select(base_sel),
-      materialized: base_mat,
-    })
+    match self.push_cte(base_cte_name, Select(base_sel), base_mat, sspan) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let next_src : Map[Int32, SourceColInfo] = Map([])
     for idx in 0..<k {
       match base_pcols[idx] {
@@ -10901,11 +11775,10 @@ fn Planner::apply_sqlite_multiset_setop(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  self.ctes.push({
-    name: l_num_cte,
-    body: Select(l_num_sel),
-    materialized: true,
-  })
+  match self.push_cte(l_num_cte, Select(l_num_sel), true, sspan) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let l_phys_names : Array[String] = []
   let l_q_names : Array[String] = []
   let used_internal : Map[String, Bool] = Map([])
@@ -10972,22 +11845,27 @@ fn Planner::apply_sqlite_multiset_setop(
       Ok(n) => n
       Err(e) => return Err(e)
     }
-    self.ctes.push({
-      name: r_mat_cte,
-      body: Select({
-        distinct_on: [],
-        items: r_proj_items,
-        from: Some(q_mat_r),
-        joins: [],
-        wheres: [],
-        group_by: [],
-        havings: [],
-        qualifies: [],
-        order_by: [],
-        limit: None,
-      }),
-      materialized: true,
-    })
+    match
+      self.push_cte(
+        r_mat_cte,
+        Select({
+          distinct_on: [],
+          items: r_proj_items,
+          from: Some(q_mat_r),
+          joins: [],
+          wheres: [],
+          group_by: [],
+          havings: [],
+          qualifies: [],
+          order_by: [],
+          pagination: NoPagination,
+        }),
+        true,
+        sspan,
+      ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     r_cte_name = r_mat_cte
   } else {
     for idx in 0..<k {
@@ -11047,7 +11925,7 @@ fn Planner::apply_sqlite_multiset_setop(
     havings: [],
     qualifies: [],
     order_by: [],
-    limit: None,
+    pagination: NoPagination,
   }
   let right_arm : SqlSelect = {
     distinct_on: [],
@@ -11059,7 +11937,7 @@ fn Planner::apply_sqlite_multiset_setop(
     havings: [],
     qualifies: [],
     order_by: [],
-    limit: None,
+    pagination: NoPagination,
   }
   let tagged_body : SqlBody = if any_header_from_right {
     let mut need_left_hdr = false
@@ -11095,11 +11973,16 @@ fn Planner::apply_sqlite_multiset_setop(
       havings: [],
       qualifies: [],
       order_by: [],
-      limit: None,
+      pagination: NoPagination,
     }
-    Compound(hdr_arm, [(UnionAll, left_arm), (UnionAll, right_arm)], [], None)
+    Compound(
+      hdr_arm,
+      [(UnionAll, left_arm), (UnionAll, right_arm)],
+      [],
+      NoPagination,
+    )
   } else {
-    Compound(left_arm, [(UnionAll, right_arm)], [], None)
+    Compound(left_arm, [(UnionAll, right_arm)], [], NoPagination)
   }
   let tagged_cte = match self.alloc_cte_name(sspan) {
     Ok(n) => n
@@ -11109,7 +11992,10 @@ fn Planner::apply_sqlite_multiset_setop(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  self.ctes.push({ name: tagged_cte, body: tagged_body, materialized: false, })
+  match self.push_cte(tagged_cte, tagged_body, false, sspan) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   // Step 4: Emit `table_counted` computing `SUM(_side) OVER (PARTITION BY keys)` and
   //         `ROW_NUMBER() OVER (PARTITION BY keys, _side)`.
   let part_sb = StringBuilder()
@@ -11140,22 +12026,27 @@ fn Planner::apply_sqlite_multiset_setop(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  self.ctes.push({
-    name: counted_cte,
-    body: Select({
-      distinct_on: [],
-      items: counted_items,
-      from: Some(q_tagged),
-      joins: [],
-      wheres: [],
-      group_by: [],
-      havings: [],
-      qualifies: [],
-      order_by: [],
-      limit: None,
-    }),
-    materialized: false,
-  })
+  match
+    self.push_cte(
+      counted_cte,
+      Select({
+        distinct_on: [],
+        items: counted_items,
+        from: Some(q_tagged),
+        joins: [],
+        wheres: [],
+        group_by: [],
+        havings: [],
+        qualifies: [],
+        order_by: [],
+        pagination: NoPagination,
+      }),
+      false,
+      sspan,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   // Step 5: Join back to `table_l_num` on `_lid` recovering original left columns, affinities, and collations.
   let cmp_op = match kind {
     Remove => " > "
@@ -11246,7 +12137,7 @@ fn Planner::apply_sqlite_multiset_setop(
     havings: [],
     qualifies: [],
     order_by: [],
-    limit: None,
+    pagination: NoPagination,
   }
   if is_terminal_identity {
     return Ok(Done(Select(join_back_sel), out_pos_cols, false, NoUnmatSString))
@@ -11259,11 +12150,10 @@ fn Planner::apply_sqlite_multiset_setop(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  self.ctes.push({
-    name: res_cte,
-    body: Select(join_back_sel),
-    materialized: false,
-  })
+  match self.push_cte(res_cte, Select(join_back_sel), false, sspan) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let next_src : Map[Int32, SourceColInfo] = Map([])
   for idx in 0..<k {
     match out_pos_cols[idx] {
@@ -11357,11 +12247,10 @@ fn Planner::apply_window_multiset_setop(
       Ok(q) => q
       Err(e) => return Err(e)
     }
-    self.ctes.push({
-      name: l_cte_name,
-      body: Select(l_cte_sel),
-      materialized: false,
-    })
+    match self.push_cte(l_cte_name, Select(l_cte_sel), false, sspan) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let items : Array[SqlSelectItem] = []
     for idx in 0..<k {
       match l_pcols[idx] {
@@ -11392,7 +12281,7 @@ fn Planner::apply_window_multiset_setop(
       havings: [],
       qualifies: [],
       order_by: [],
-      limit: None,
+      pagination: NoPagination,
     }
   } else {
     let (sel, _, _) = match
@@ -11470,7 +12359,7 @@ fn Planner::apply_window_multiset_setop(
         havings: [],
         qualifies: [],
         order_by: [],
-        limit: None,
+        pagination: NoPagination,
       }
     }
     Pipeline(inner_trs) if bottom_decl.name is None &&
@@ -11506,7 +12395,7 @@ fn Planner::apply_window_multiset_setop(
         )
       }
       match r_body {
-        Select(rsel) if rsel.limit is None &&
+        Select(rsel) if rsel.pagination is NoPagination &&
           rsel.order_by.is_empty() &&
           rsel.distinct_on.is_empty() &&
           rsel.qualifies.is_empty() => rsel
@@ -11519,11 +12408,10 @@ fn Planner::apply_window_multiset_setop(
             Ok(q) => q
             Err(e) => return Err(e)
           }
-          self.ctes.push({
-            name: r_cte_name,
-            body: r_body,
-            materialized: false,
-          })
+          match self.push_cte(r_cte_name, r_body, false, sspan) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
           let items : Array[SqlSelectItem] = []
           for idx in 0..<k {
             match r_pcols[idx] {
@@ -11554,7 +12442,7 @@ fn Planner::apply_window_multiset_setop(
             havings: [],
             qualifies: [],
             order_by: [],
-            limit: None,
+            pagination: NoPagination,
           }
         }
       }
@@ -11591,7 +12479,7 @@ fn Planner::apply_window_multiset_setop(
         havings: [],
         qualifies: [],
         order_by: [],
-        limit: None,
+        pagination: NoPagination,
       }
     }
   }
@@ -11671,16 +12559,21 @@ fn Planner::apply_window_multiset_setop(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  self.ctes.push({
-    name: tagged_cte,
-    body: Compound(
-      { ..left_sel_raw, items: tagged_left_items, },
-      [(UnionAll, { ..right_sel_raw, items: tagged_right_items, })],
-      [],
-      None,
-    ),
-    materialized: false,
-  })
+  match
+    self.push_cte(
+      tagged_cte,
+      Compound(
+        { ..left_sel_raw, items: tagged_left_items, },
+        [(UnionAll, { ..right_sel_raw, items: tagged_right_items, })],
+        [],
+        NoPagination,
+      ),
+      false,
+      sspan,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   // 5. Dialect-specific multiset counting:
   //    - `Bigquery`: Scan `table_0` STRICTLY ONCE via `GROUP BY c1..ck` (supports `FLOAT64`,
   //      `NULL`, `NaN`, `STRUCT`, and `ARRAY` without `PARTITION BY` or `IS NOT DISTINCT FROM`,
@@ -11729,22 +12622,27 @@ fn Planner::apply_window_multiset_setop(
       Ok(q) => q
       Err(e) => return Err(e)
     }
-    self.ctes.push({
-      name: grouped_cte,
-      body: Select({
-        distinct_on: [],
-        items: group_items,
-        from: Some(q_tagged),
-        joins: [],
-        wheres: [],
-        group_by: group_by_cols,
-        havings: [cnt_expr + " > 0"],
-        qualifies: [],
-        order_by: [],
-        limit: None,
-      }),
-      materialized: false,
-    })
+    match
+      self.push_cte(
+        grouped_cte,
+        Select({
+          distinct_on: [],
+          items: group_items,
+          from: Some(q_tagged),
+          joins: [],
+          wheres: [],
+          group_by: group_by_cols,
+          havings: [cnt_expr + " > 0"],
+          qualifies: [],
+          order_by: [],
+          pagination: NoPagination,
+        }),
+        false,
+        sspan,
+      ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let emit_as_cte = !is_terminal_identity || is_cte
     let out_items : Array[SqlSelectItem] = []
     let out_pos_cols : Array[CtePosCol?] = []
@@ -11799,7 +12697,7 @@ fn Planner::apply_window_multiset_setop(
       havings: [],
       qualifies: [],
       order_by: [],
-      limit: None,
+      pagination: NoPagination,
     }
     if is_terminal_identity {
       return Ok(Done(Select(bq_outer_sel), out_pos_cols, false, NoUnmatSString))
@@ -11812,11 +12710,10 @@ fn Planner::apply_window_multiset_setop(
       Ok(q) => q
       Err(e) => return Err(e)
     }
-    self.ctes.push({
-      name: res_cte,
-      body: Select(bq_outer_sel),
-      materialized: false,
-    })
+    match self.push_cte(res_cte, Select(bq_outer_sel), false, sspan) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let next_src : Map[Int32, SourceColInfo] = Map([])
     for idx in 0..<k {
       next_src.set(out_cids[idx], {
@@ -11860,9 +12757,14 @@ fn Planner::apply_window_multiset_setop(
     counted_items.push(Expr(q_phys_names[idx], None))
   }
   counted_items.push(Expr(q_side, None))
+  let sum_side_arg = if self.dialect == Mssql {
+    "CAST(" + q_side + " AS BIGINT)"
+  } else {
+    q_side
+  }
   counted_items.push(
     Expr(
-      "SUM(" + q_side + ") OVER (PARTITION BY " + part_keys_sql + ")",
+      "SUM(" + sum_side_arg + ") OVER (PARTITION BY " + part_keys_sql + ")",
       Some(q_rcnt),
     ),
   )
@@ -11886,22 +12788,27 @@ fn Planner::apply_window_multiset_setop(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  self.ctes.push({
-    name: counted_cte,
-    body: Select({
-      distinct_on: [],
-      items: counted_items,
-      from: Some(q_tagged),
-      joins: [],
-      wheres: [],
-      group_by: [],
-      havings: [],
-      qualifies: [],
-      order_by: [],
-      limit: None,
-    }),
-    materialized: false,
-  })
+  match
+    self.push_cte(
+      counted_cte,
+      Select({
+        distinct_on: [],
+        items: counted_items,
+        from: Some(q_tagged),
+        joins: [],
+        wheres: [],
+        group_by: [],
+        havings: [],
+        qualifies: [],
+        order_by: [],
+        pagination: NoPagination,
+      }),
+      false,
+      sspan,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   // 6. Emit direct outer SELECT when terminal identity, or continue stage reading FROM `counted_cte`.
   if is_terminal_identity {
     let cmp_op = match kind {
@@ -11949,7 +12856,7 @@ fn Planner::apply_window_multiset_setop(
       havings: [],
       qualifies: [],
       order_by: [],
-      limit: None,
+      pagination: NoPagination,
     }
     return Ok(Done(Select(outer_sel), out_pos_cols, false, NoUnmatSString))
   }
@@ -12043,13 +12950,13 @@ fn Planner::try_fold_compound_suffix(
   last_idx : Int32,
   is_cte : Bool,
   sspan : @syntax.Span,
-) -> Result[(Array[SqlOrderItem], String?)?, SqlError] {
+) -> Result[(Array[SqlOrderItem], SqlPagination)?, SqlError] {
   guard transforms[last_idx] is Select(final_cids) else { return Ok(None) }
   if final_cids != out_cids {
     return Ok(None)
   }
   if setop_idx + 1 == last_idx {
-    return Ok(Some(([], None)))
+    return Ok(Some(([], NoPagination)))
   }
   // CTE compound bodies cannot carry trailing `ORDER BY` without `LIMIT`, and
   // any trailing `Sort`/`Take` inside a CTE is handled cleanly by wrapping.
@@ -12151,11 +13058,22 @@ fn Planner::try_fold_compound_suffix(
       }
     }
   }
-  let limit_sql : String? = match active_take {
-    Some(clause) => render_limit_clause(clause, self.dialect)
-    None => None
+  let pagination : SqlPagination = match active_take {
+    Some(clause) => plan_pagination(clause, self.dialect)
+    None => NoPagination
   }
-  Ok(Some((order_items, limit_sql)))
+  // MSSQL `TOP (N)` binds to the first `SELECT` arm of a compound `UNION ALL`, and
+  // unsorted `OFFSET ... FETCH` needs a synthetic `ORDER BY (SELECT NULL)` which SQL Server
+  // rejects on compound set queries (Error 104); wrap in a CTE in both cases.
+  if pagination is Top(_) ||
+    (
+      self.dialect == Mssql &&
+      pagination is OffsetFetch(_, _, _) &&
+      order_items.is_empty()
+    ) {
+    return Ok(None)
+  }
+  Ok(Some((order_items, pagination)))
 }
 
 ///|
@@ -12249,11 +13167,10 @@ fn Planner::apply_compound_setop(
       Err(e) => return Err(e)
     }
     let l_mat = self.cte_needs_sqlite_materialized(stage, left_cids, sspan)
-    self.ctes.push({
-      name: l_cte_name,
-      body: Select(l_cte_sel),
-      materialized: l_mat,
-    })
+    match self.push_cte(l_cte_name, Select(l_cte_sel), l_mat, sspan) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     left_unmat_ss = classify_stage_cte_unmat_sstring(
       stage, left_cids, l_mat, sspan,
     )
@@ -12291,7 +13208,7 @@ fn Planner::apply_compound_setop(
       havings: [],
       qualifies: [],
       order_by: [],
-      limit: None,
+      pagination: NoPagination,
     }
   } else {
     let (sel, _, _) = match
@@ -12335,7 +13252,7 @@ fn Planner::apply_compound_setop(
           havings: [],
           qualifies: [],
           order_by: [],
-          limit: None,
+          pagination: NoPagination,
         }
       } else {
         for rel_col in bottom_decl.relation.columns {
@@ -12393,7 +13310,7 @@ fn Planner::apply_compound_setop(
           havings: [],
           qualifies: [],
           order_by: [],
-          limit: None,
+          pagination: NoPagination,
         }
       }
     }
@@ -12455,7 +13372,7 @@ fn Planner::apply_compound_setop(
         }
       }
       match r_body {
-        Select(rsel) if rsel.limit is None &&
+        Select(rsel) if rsel.pagination is NoPagination &&
           rsel.order_by.is_empty() &&
           rsel.distinct_on.is_empty() &&
           rsel.qualifies.is_empty() &&
@@ -12472,11 +13389,10 @@ fn Planner::apply_compound_setop(
             Ok(q) => q
             Err(e) => return Err(e)
           }
-          self.ctes.push({
-            name: r_cte_name,
-            body: r_body,
-            materialized: r_needs_mat,
-          })
+          match self.push_cte(r_cte_name, r_body, r_needs_mat, sspan) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
           right_unmat_ss = if r_needs_mat { NoUnmatSString } else { r_unmat_ss }
           let items : Array[SqlSelectItem] = []
           if is_open_wildcard {
@@ -12512,7 +13428,7 @@ fn Planner::apply_compound_setop(
             havings: [],
             qualifies: [],
             order_by: [],
-            limit: None,
+            pagination: NoPagination,
           }
         }
       }
@@ -12573,7 +13489,7 @@ fn Planner::apply_compound_setop(
         havings: [],
         qualifies: [],
         order_by: [],
-        limit: None,
+        pagination: NoPagination,
       }
     }
   }
@@ -12690,13 +13606,13 @@ fn Planner::apply_compound_setop(
   let right_sel : SqlSelect = { ..right_sel_raw, items: final_right_items, }
   let compound_unmat_ss = merge_unmat_sstring(left_unmat_ss, right_unmat_ss)
   match folded {
-    Some((order_items, limit_sql)) => {
+    Some((order_items, pagination)) => {
       let done_mat = is_cte &&
         self.dialect == Sqlite &&
         compound_unmat_ss != NoUnmatSString
       return Ok(
         Done(
-          Compound(left_sel, [(sql_op, right_sel)], order_items, limit_sql),
+          Compound(left_sel, [(sql_op, right_sel)], order_items, pagination),
           out_pos_cols,
           done_mat,
           if done_mat {
@@ -12720,11 +13636,16 @@ fn Planner::apply_compound_setop(
   }
   let compound_mat = self.dialect == Sqlite &&
     compound_unmat_ss != NoUnmatSString
-  self.ctes.push({
-    name: cte_name,
-    body: Compound(left_sel, [(sql_op, right_sel)], [], None),
-    materialized: compound_mat,
-  })
+  match
+    self.push_cte(
+      cte_name,
+      Compound(left_sel, [(sql_op, right_sel)], [], NoPagination),
+      compound_mat,
+      sspan,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let next_unmat_ss : UnmatSStringKind = if compound_mat {
     NoUnmatSString
   } else {
@@ -12961,6 +13882,17 @@ fn Planner::materialize_loop_table_decl(
   step : Array[@rq.Transform],
   span : @syntax.Span,
 ) -> Result[MaterializedTable, SqlError] {
+  // 0. Check dialect support for recursive CTEs (`loop`).
+  if !dialect_supports_recursive_cte(self.dialect) {
+    return Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "recursive `loop` is not supported in `\{self.dialect.as_str()}`",
+        span,
+        hint="use a dialect with verified recursive CTE support such as `sql.postgres`, `sql.duckdb`, `sql.sqlite`, or `sql.snowflake`",
+      ),
+    )
+  }
   // 1. Fail-fast structural validation of `step`, `self_ref`, and `initial_tref`.
   if step.length() < 2 {
     return Err(
@@ -13194,6 +14126,16 @@ fn Planner::materialize_loop_table_decl(
       ),
     )
   }
+  if is_open && requires_recursive_column_list(self.dialect) {
+    return Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "open-wildcard recursive `loop` is not supported in `\{self.dialect.as_str()}` because it requires an explicit recursive CTE column list",
+        span,
+        hint="close the schema before and inside `loop` with an explicit `select { ... }`",
+      ),
+    )
+  }
   let k = loop_single
   if is_closed {
     if self_ref.columns.length() != k ||
@@ -13356,22 +14298,27 @@ fn Planner::materialize_loop_table_decl(
                 Ok(n) => n
                 Err(e) => return Err(e)
               }
-              self.ctes.push({
-                name: r_mat_cte,
-                body: Select({
-                  distinct_on: [],
-                  items: [Wildcard],
-                  from: Some(q_orig),
-                  joins: [],
-                  wheres: [],
-                  group_by: [],
-                  havings: [],
-                  qualifies: [],
-                  order_by: [],
-                  limit: None,
-                }),
-                materialized: true,
-              })
+              match
+                self.push_cte(
+                  r_mat_cte,
+                  Select({
+                    distinct_on: [],
+                    items: [Wildcard],
+                    from: Some(q_orig),
+                    joins: [],
+                    wheres: [],
+                    group_by: [],
+                    havings: [],
+                    qualifies: [],
+                    order_by: [],
+                    pagination: NoPagination,
+                  }),
+                  true,
+                  jspan,
+                ) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
               join_cte_name = r_mat_cte
             }
             pre_mat_joins.set(i, Cte(join_cte_name, mat, right_decl))
@@ -13400,11 +14347,46 @@ fn Planner::materialize_loop_table_decl(
     Err(e) => return Err(e)
   }
   self.has_recursive_cte = true
-  self.ctes.push({
-    name: rec_cte_name,
-    body: Compound(base_select_final, [(UnionAll, step_select_final)], [], None),
-    materialized: false,
-  })
+  let rec_col_aliases : Array[String]? = if !is_open &&
+    recommends_recursive_column_list(self.dialect) {
+    let cols : Array[String] = []
+    for idx in 0..<out_pos_cols.length() {
+      match out_pos_cols[idx] {
+        Some(pcol) =>
+          match self.quote_ident(pcol.phys_name, span) {
+            Ok(q) => cols.push(q)
+            Err(e) => return Err(e)
+          }
+        None =>
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "missing physical column name for recursive CTE column \{idx}",
+              span,
+            ),
+          )
+      }
+    }
+    Some(cols)
+  } else {
+    None
+  }
+  match
+    self.push_cte(
+      rec_cte_name,
+      Compound(
+        base_select_final,
+        [(UnionAll, step_select_final)],
+        [],
+        NoPagination,
+      ),
+      false,
+      span,
+      column_aliases=rec_col_aliases,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   // SQLite executes a recursive CTE as a coroutine: single scans never flatten/duplicate
   // volatile expressions, while outer `JOIN`s / set-ops restart it per outer row unless
   // pinned branch-locally with `AS MATERIALIZED` (`CoroutineUnmatSString`).
@@ -13459,7 +14441,7 @@ fn Planner::plan_loop_base(
               havings: [],
               qualifies: [],
               order_by: [],
-              limit: None,
+              pagination: NoPagination,
             },
             [None],
             NoUnmatSString,
@@ -13526,7 +14508,7 @@ fn Planner::plan_loop_base(
             havings: [],
             qualifies: [],
             order_by: [],
-            limit: None,
+            pagination: NoPagination,
           },
           pos_cols,
           NoUnmatSString,
@@ -13556,6 +14538,10 @@ fn Planner::plan_loop_base(
         order_by_has_wildcard: false,
         expanding_cids: [],
         known_float_cids: self.known_float_cids,
+        sstring_source_cids: self.sstring_source_cids,
+        non_numeric_cids: self.non_numeric_cids,
+        case_depth: 0,
+        context: Scalar,
         validate_only: false,
         budget: self.budget,
       }
@@ -13600,14 +14586,18 @@ fn Planner::plan_loop_base(
           {
             distinct_on: [],
             items,
-            from: None,
+            from: if self.dialect == Oracle {
+              Some("DUAL")
+            } else {
+              None
+            },
             joins: [],
             wheres: [],
             group_by: [],
             havings: [],
             qualifies: [],
             order_by: [],
-            limit: None,
+            pagination: NoPagination,
           },
           pos_cols,
           if any_sstring {
@@ -13675,7 +14665,7 @@ fn Planner::plan_loop_base(
         }
       }
       match b_body {
-        Select(bsel) if bsel.limit is None &&
+        Select(bsel) if bsel.pagination is NoPagination &&
           bsel.order_by.is_empty() &&
           bsel.distinct_on.is_empty() &&
           bsel.qualifies.is_empty() &&
@@ -13694,11 +14684,10 @@ fn Planner::plan_loop_base(
             Ok(q) => q
             Err(e) => return Err(e)
           }
-          self.ctes.push({
-            name: init_cte_name,
-            body: b_body,
-            materialized: b_needs_mat,
-          })
+          match self.push_cte(init_cte_name, b_body, b_needs_mat, span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
           let items : Array[SqlSelectItem] = []
           if is_open {
             items.push(Wildcard)
@@ -13740,7 +14729,7 @@ fn Planner::plan_loop_base(
                 havings: [],
                 qualifies: [],
                 order_by: [],
-                limit: None,
+                pagination: NoPagination,
               },
               if is_open {
                 [None]
@@ -13793,7 +14782,7 @@ fn Planner::plan_loop_base(
               havings: [],
               qualifies: [],
               order_by: [],
-              limit: None,
+              pagination: NoPagination,
             },
             [None],
             mat.unmat_sstring,
@@ -13840,7 +14829,7 @@ fn Planner::plan_loop_base(
               havings: [],
               qualifies: [],
               order_by: [],
-              limit: None,
+              pagination: NoPagination,
             },
             mat.pos_cols,
             mat.unmat_sstring,
@@ -14008,6 +14997,7 @@ fn Planner::plan_loop_step(
             true,
             false,
             false,
+            context=Predicate,
           ),
           validate_only: true,
         }
@@ -14059,7 +15049,7 @@ fn Planner::plan_loop_step(
             let tsql = if parts.length() == 1 && raw_alias == last_seg {
               q_path
             } else {
-              q_path + " AS " + q_alias
+              format_table_alias(q_path, q_alias, self.dialect)
             }
             step_stage.active_tref_quals.set(right_tref.id, q_alias)
             for pair in right_tref.columns {
@@ -14110,7 +15100,7 @@ fn Planner::plan_loop_step(
             let tsql = if raw_alias == join_cte_name {
               q_cte
             } else {
-              q_cte + " AS " + q_alias
+              format_table_alias(q_cte, q_alias, self.dialect)
             }
             let mut has_wildcard = false
             for rel_col in right_decl.relation.columns {
@@ -14236,6 +15226,7 @@ fn Planner::plan_loop_step(
           true,
           false,
           false,
+          context=Predicate,
         )
         let cond_rendered = match render_expr(cond, cond_ctx) {
           Ok(r) => r
@@ -14373,7 +15364,7 @@ fn Planner::plan_loop_step(
   }
   for pred in step_stage.wheres {
     let ec : Map[Int32, Int32] = Map([])
-    count_expr_cid_refs(pred, self.dialect, ec)
+    count_expr_cid_refs_in_pred(pred, self.dialect, ec)
     for rcid, mult in ec {
       count_stage_compute_uses_inner(
         step_stage,
@@ -14387,7 +15378,7 @@ fn Planner::plan_loop_step(
   }
   for cond in join_cond_exprs {
     let ec : Map[Int32, Int32] = Map([])
-    count_expr_cid_refs(cond, self.dialect, ec)
+    count_expr_cid_refs_in_pred(cond, self.dialect, ec)
     for rcid, mult in ec {
       count_stage_compute_uses_inner(
         step_stage,

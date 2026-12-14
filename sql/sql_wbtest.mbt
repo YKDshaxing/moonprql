@@ -148,12 +148,21 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
     { range_start: s, range_end: e, partition: [], sort: [], }
   }
 
-  // take 0 -> LIMIT 0
+  // take 0 -> LIMIT 0 / TOP (0) / FETCH FIRST 0 ROWS ONLY
   guard eval_take_clause(mk_take(None, Some(int_e("0"))), Generic, z) is Ok(c0) else {
     fail("expected Ok")
   }
-  assert_eq(render_limit_clause(c0, Sqlite), Some("LIMIT 0"))
-  assert_eq(render_limit_clause(c0, Generic), Some("LIMIT 0"))
+  assert_true(plan_pagination(c0, Sqlite) is Trailing("LIMIT 0"))
+  assert_true(plan_pagination(c0, Generic) is Trailing("LIMIT 0"))
+  assert_true(plan_pagination(c0, Mssql) is Top("0"))
+  assert_true(
+    plan_pagination(c0, Ansi)
+    is OffsetFetch(None, Some("FETCH FIRST 0 ROWS ONLY"), false),
+  )
+  assert_true(
+    plan_pagination(c0, Oracle)
+    is OffsetFetch(None, Some("FETCH FIRST 0 ROWS ONLY"), false),
+  )
 
   // take 1..1 -> LIMIT 1 (no OFFSET 0)
   guard eval_take_clause(
@@ -164,9 +173,9 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
     is Ok(c11) else {
     fail("expected Ok")
   }
-  assert_eq(render_limit_clause(c11, Sqlite), Some("LIMIT 1"))
+  assert_true(plan_pagination(c11, Sqlite) is Trailing("LIMIT 1"))
 
-  // take 5..15 -> LIMIT 11 OFFSET 4
+  // take 5..15 -> LIMIT 11 OFFSET 4 / OFFSET 4 ROWS FETCH NEXT 11 ROWS ONLY
   guard eval_take_clause(
       mk_take(Some(int_e("5")), Some(int_e("15"))),
       Generic,
@@ -175,24 +184,43 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
     is Ok(c515) else {
     fail("expected Ok")
   }
-  assert_eq(render_limit_clause(c515, Sqlite), Some("LIMIT 11 OFFSET 4"))
-  assert_eq(render_limit_clause(c515, Generic), Some("LIMIT 11 OFFSET 4"))
+  assert_true(plan_pagination(c515, Sqlite) is Trailing("LIMIT 11 OFFSET 4"))
+  assert_true(plan_pagination(c515, Generic) is Trailing("LIMIT 11 OFFSET 4"))
+  assert_true(
+    plan_pagination(c515, Mssql)
+    is OffsetFetch(Some("OFFSET 4 ROWS"), Some("FETCH NEXT 11 ROWS ONLY"), true),
+  )
+  assert_true(
+    plan_pagination(c515, Oracle)
+    is OffsetFetch(
+      Some("OFFSET 4 ROWS"),
+      Some("FETCH NEXT 11 ROWS ONLY"),
+      false,
+    ),
+  )
 
   // take 1.. -> NoOp (omits LIMIT/OFFSET)
   guard eval_take_clause(mk_take(Some(int_e("1")), None), Generic, z)
     is Ok(c1open) else {
     fail("expected Ok")
   }
-  assert_eq(render_limit_clause(c1open, Sqlite), None)
-  assert_eq(render_limit_clause(c1open, Generic), None)
+  assert_true(plan_pagination(c1open, Sqlite) is NoPagination)
+  assert_true(plan_pagination(c1open, Generic) is NoPagination)
 
-  // take 5.. -> SQLite: LIMIT -1 OFFSET 4, Generic: OFFSET 4
+  // take 5.. -> SQLite: LIMIT -1 OFFSET 4, Generic: OFFSET 4, Snowflake: LIMIT NULL OFFSET 4
   guard eval_take_clause(mk_take(Some(int_e("5")), None), Generic, z)
     is Ok(c5open) else {
     fail("expected Ok")
   }
-  assert_eq(render_limit_clause(c5open, Sqlite), Some("LIMIT -1 OFFSET 4"))
-  assert_eq(render_limit_clause(c5open, Generic), Some("OFFSET 4"))
+  assert_true(plan_pagination(c5open, Sqlite) is Trailing("LIMIT -1 OFFSET 4"))
+  assert_true(plan_pagination(c5open, Generic) is Trailing("OFFSET 4"))
+  assert_true(
+    plan_pagination(c5open, Snowflake) is Trailing("LIMIT NULL OFFSET 4"),
+  )
+  assert_true(
+    plan_pagination(c5open, Mssql)
+    is OffsetFetch(Some("OFFSET 4 ROWS"), None, true),
+  )
 
   // take 1..9223372036854775807 -> no Int64 overflow!
   guard eval_take_clause(
@@ -203,9 +231,8 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
     is Ok(cmax) else {
     fail("expected Ok")
   }
-  assert_eq(
-    render_limit_clause(cmax, Sqlite),
-    Some("LIMIT 9223372036854775807"),
+  assert_true(
+    plan_pagination(cmax, Sqlite) is Trailing("LIMIT 9223372036854775807"),
   )
 
   // take 0x10 / take (+5) / take $n
@@ -213,17 +240,17 @@ test "eval_take_clause covers 1-based inclusive bounds, overflow guard, and dial
     is Ok(chex) else {
     fail("expected Ok")
   }
-  assert_eq(render_limit_clause(chex, Generic), Some("LIMIT 16"))
+  assert_true(plan_pagination(chex, Generic) is Trailing("LIMIT 16"))
   let pos5 : @rq.Expr = { kind: Unary(Pos, int_e("5")), span: z, }
   guard eval_take_clause(mk_take(None, Some(pos5)), Generic, z) is Ok(cpos) else {
     fail("expected Ok")
   }
-  assert_eq(render_limit_clause(cpos, Generic), Some("LIMIT 5"))
+  assert_true(plan_pagination(cpos, Generic) is Trailing("LIMIT 5"))
   let param_n : @rq.Expr = { kind: Param("limit_n"), span: z, }
   guard eval_take_clause(mk_take(None, Some(param_n)), Generic, z) is Ok(cparam) else {
     fail("expected Ok")
   }
-  assert_eq(render_limit_clause(cparam, Sqlite), Some("LIMIT $limit_n"))
+  assert_true(plan_pagination(cparam, Sqlite) is Trailing("LIMIT $limit_n"))
 
   // Invalid bounds
   guard eval_take_clause(mk_take(None, None), Generic, z) is Err(e_open) else {
@@ -792,6 +819,10 @@ test "Commit 5 wbtest R2-#6: validate_only validates shared long-literal DAGs wi
     order_by_has_wildcard: false,
     expanding_cids: [],
     known_float_cids: Map([]),
+    sstring_source_cids: Map([]),
+    non_numeric_cids: Map([]),
+    case_depth: 0,
+    context: Scalar,
     validate_only: true,
     budget,
   }
@@ -1138,16 +1169,21 @@ test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits
   guard eval_take_clause(open_take, Mysql, z) is Ok(c_open) else {
     fail("expected Ok")
   }
-  assert_eq(
-    render_limit_clause(c_open, Mysql),
-    Some("LIMIT 18446744073709551615 OFFSET 5"),
+  assert_true(
+    plan_pagination(c_open, Mysql)
+    is Trailing("LIMIT 18446744073709551615 OFFSET 5"),
   )
-  assert_eq(
-    render_limit_clause(c_open, Clickhouse),
-    Some("LIMIT 18446744073709551615 OFFSET 5"),
+  assert_true(
+    plan_pagination(c_open, Clickhouse)
+    is Trailing("LIMIT 18446744073709551615 OFFSET 5"),
   )
-  assert_eq(render_limit_clause(c_open, Postgres), Some("OFFSET 5"))
-  assert_eq(render_limit_clause(c_open, Duckdb), Some("OFFSET 5"))
+  assert_true(plan_pagination(c_open, Postgres) is Trailing("OFFSET 5"))
+  assert_true(plan_pagination(c_open, Duckdb) is Trailing("OFFSET 5"))
+  assert_true(
+    plan_pagination(c_open, Snowflake) is Trailing("LIMIT NULL OFFSET 5"),
+  )
+  assert_true(plan_pagination(c_open, Redshift) is Trailing("OFFSET 5"))
+  assert_true(plan_pagination(c_open, Glaredb) is Trailing("OFFSET 5"))
   guard eval_take_clause(open_take, Bigquery, z) is Err(e_bq_off) else {
     fail("expected BigQuery open OFFSET rejection")
   }
@@ -1253,6 +1289,10 @@ test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits
         order_by_has_wildcard: false,
         expanding_cids: [],
         known_float_cids: Map([]),
+        sstring_source_cids: Map([]),
+        non_numeric_cids: Map([]),
+        case_depth: 0,
+        context: Scalar,
         validate_only: val_only,
         budget: RenderBudget::new(@rq.CompileLimits::default()),
       }
@@ -1275,6 +1315,10 @@ test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits
       order_by_has_wildcard: false,
       expanding_cids: [],
       known_float_cids: Map([]),
+      sstring_source_cids: Map([]),
+      non_numeric_cids: Map([]),
+      case_depth: 0,
+      context: Scalar,
       validate_only: val_only,
       budget: RenderBudget::new(@rq.CompileLimits::default()),
     }
