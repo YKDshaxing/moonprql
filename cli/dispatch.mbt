@@ -371,9 +371,10 @@ fn read_input(
 fn format_canonical(
   input : InputSource,
   source : String,
+  parse_limits : @syntax.ParseLimits,
   ef : ErrorFormat,
 ) -> Result[String, String] {
-  match @moonprql.format(source) {
+  match @moonprql.format_with_limits(source, parse_limits) {
     Ok(formatted) =>
       if formatted.has_prefix("\u{FEFF}") {
         let span = find_leading_bom_span(source)
@@ -602,6 +603,66 @@ fn render_lineage_summary(lin : @lineage.QueryLineage) -> String {
 }
 
 ///|
+fn render_detailed_lineage_summary(det : @lineage.DetailedLineage) -> String {
+  let sb = StringBuilder()
+  sb.write_string(render_lineage_summary(det.lineage))
+  sb.write_string("file_sources: ")
+  sb.write_string(det.file_sources.length().to_string())
+  sb.write_char('\n')
+  for fs in det.file_sources {
+    sb.write_string("- ")
+    sb.write_string(fs.reader)
+    sb.write_string(" ")
+    sb.write_string(fs.path)
+    if fs.credentials_redacted {
+      sb.write_string(" [credentials_redacted]")
+    }
+    sb.write_string(" (columns_known=false, is_opaque=false)\n")
+  }
+  sb.write_string("execution_dependencies: ")
+  sb.write_string(det.execution_dependencies.length().to_string())
+  sb.write_char('\n')
+  for dep in det.execution_dependencies {
+    sb.write_string("- ")
+    sb.write_string(dep.kind)
+    sb.write_string(" ")
+    sb.write_string(dep.operator)
+    sb.write_string(" owner_cid=")
+    sb.write_string(dep.owner_cid.to_string())
+    if dep.has_opaque_sstring {
+      sb.write_string(" [opaque_sstring]")
+    }
+    sb.write_char('\n')
+  }
+  sb.to_string()
+}
+
+///|
+fn render_plan_summary(plan : @sql.SqlPlanSummary) -> String {
+  let sb = StringBuilder()
+  sb.write_string("dialect: ")
+  sb.write_string(plan.dialect.as_str())
+  sb.write_char('\n')
+  sb.write_string("is_recursive: ")
+  sb.write_string(if plan.is_recursive { "true" } else { "false" })
+  sb.write_char('\n')
+  sb.write_string("ctes: ")
+  sb.write_string(plan.ctes.length().to_string())
+  sb.write_char('\n')
+  for cte in plan.ctes {
+    sb.write_string("- ")
+    sb.write_string(cte.name)
+    if cte.materialized {
+      sb.write_string(" (materialized)")
+    }
+    sb.write_char('\n')
+  }
+  sb.write_string("main_sql:\n")
+  sb.write_string(ensure_trailing_lf(plan.main_sql))
+  sb.to_string()
+}
+
+///|
 fn render_targets_json(targets : Array[String]) -> String {
   let sb = StringBuilder()
   sb.write_char('[')
@@ -617,6 +678,20 @@ fn render_targets_json(targets : Array[String]) -> String {
 
 ///|
 fn render_help(topic : String?) -> String {
+  let parse_limit_help = "      --max-source-bytes <N>     Limit input UTF-8 bytes (1..1048576, default 1048576)\n" +
+    "      --max-tokens <N>           Limit cumulative lexer tokens (default 100000)\n" +
+    "      --max-ast-nodes <N>        Limit PL AST node allocation (default 100000)\n" +
+    "      --max-parse-depth <N>      Limit parser & AST expression nesting depth (1..512, default 128)\n"
+  let semantic_help = "      --strict-duplicate-aliases Reject duplicate output column aliases during resolution\n" +
+    "      --strict-return-types      Enforce strict declared return-type checks on functions\n" +
+    "      --first-last-explicit-frames Preserve explicit window frames on first()/last()\n" +
+    "      --max-call-depth <N>       Limit nested user function call depth (1..256, default 32)\n" +
+    "      --max-expansion-steps <N>  Limit macro/function expansion steps (1..100000, default 4096)\n"
+  let sql_help = "      --reject-format-specifiers Reject SQL interpolation format specifiers\n" +
+    "      --sqlite-profile <MODE>    SQLite math/regexp profile: minimal, math, math-regexp\n" +
+    "      --intersect-mode <MODE>    Intersect lowering mode: upstream, bag-all\n" +
+    "      --max-cte-count <N>        Limit Anchor-split CTE stages (1..256, default 128)\n" +
+    "      --max-output-bytes <N>     Limit generated SQL UTF-8 bytes (1..16777216, default 4194304)\n"
   match topic {
     Some("compile") =>
       "Usage: moonprql compile [OPTIONS] [FILE|-]\n\n" +
@@ -626,6 +701,22 @@ fn render_help(topic : String?) -> String {
       "      --compact                  Emit compact SQL\n" +
       "      --no-signature             Omit the trailing MoonPRQL signature comment\n" +
       "  -o, --output <FILE>            Write SQL to FILE (or `-` for stdout; use `-o=--` for `--`)\n" +
+      semantic_help +
+      sql_help +
+      parse_limit_help +
+      "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
+      "  -h, --help                     Show this help message\n"
+    Some("plan") =>
+      "Usage: moonprql plan [OPTIONS] [FILE|-]\n\n" +
+      "Compile a PRQL query and inspect its Anchor-split SQL CTE plan.\n\n" +
+      "Options:\n" +
+      "  -t, --target <DIALECT>         Override SQL target dialect\n" +
+      "      --compact                  Emit compact SQL fragments\n" +
+      "      --no-signature             Omit the trailing MoonPRQL signature comment\n" +
+      "      --json                     Output deterministic SQL plan summary JSON\n" +
+      semantic_help +
+      sql_help +
+      parse_limit_help +
       "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
       "  -h, --help                     Show this help message\n"
     Some("parse") =>
@@ -633,6 +724,7 @@ fn render_help(topic : String?) -> String {
       "Parse a PRQL program into a PL AST.\n\n" +
       "Options:\n" +
       "      --json                     Output deterministic PL AST JSON\n" +
+      parse_limit_help +
       "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
       "  -h, --help                     Show this help message\n"
     Some("resolve") =>
@@ -640,13 +732,18 @@ fn render_help(topic : String?) -> String {
       "Resolve a PRQL query into database-independent RQ IR.\n\n" +
       "Options:\n" +
       "      --json                     Output deterministic RQ IR JSON\n" +
+      semantic_help +
+      parse_limit_help +
       "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
       "  -h, --help                     Show this help message\n"
     Some("lineage") =>
       "Usage: moonprql lineage [OPTIONS] [FILE|-]\n\n" +
       "Analyze output column lineage for a PRQL query.\n\n" +
       "Options:\n" +
+      "      --detailed                 Include validated file sources (redacted URIs) and live execution dependencies\n" +
       "      --json                     Output deterministic column lineage JSON\n" +
+      semantic_help +
+      parse_limit_help +
       "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
       "  -h, --help                     Show this help message\n"
     Some("fmt") =>
@@ -656,6 +753,7 @@ fn render_help(topic : String?) -> String {
       "Options:\n" +
       "      --check                    Check formatting without modifying files (exit 1 if unformatted)\n" +
       "  -w, --write                    Atomically rewrite unformatted files in place\n" +
+      parse_limit_help +
       "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
       "  -h, --help                     Show this help message\n"
     Some("targets") =>
@@ -681,6 +779,7 @@ fn render_help(topic : String?) -> String {
       "Usage: moonprql <SUBCOMMAND> [OPTIONS]\n\n" +
       "Subcommands:\n" +
       "  compile    Compile PRQL into SQL\n" +
+      "  plan       Inspect Anchor-split SQL CTE plan\n" +
       "  parse      Parse PRQL into PL AST\n" +
       "  resolve    Resolve PRQL into RQ IR\n" +
       "  lineage    Analyze output column lineage\n" +
@@ -696,8 +795,13 @@ fn render_help(topic : String?) -> String {
 }
 
 ///|
-fn run_compile(cmd : CompileCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
-  let max_bytes = default_max_source_bytes()
+fn run_compile(
+  cmd : CompileCommand,
+  settings : CompilerSettings,
+  ef : ErrorFormat,
+  io : CliIo,
+) -> Int32 {
+  let max_bytes = settings.limits.parse.max_source_bytes
   let loaded = match read_input(io, cmd.input, max_bytes) {
     Ok(v) => v
     Err(err) => {
@@ -711,9 +815,15 @@ fn run_compile(cmd : CompileCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
     target: cmd.target,
     format: !cmd.compact,
     signature_comment: !cmd.no_signature,
-    limits: @rq.CompileLimits::default(),
+    limits: settings.limits,
   }
-  match @moonprql.compile_with_options(loaded.source, options) {
+  match
+    @moonprql.compile_with_policy(
+      loaded.source,
+      options,
+      settings.semantic_policy,
+      settings.sql_policy,
+    ) {
     Ok(sql) => {
       let out = ensure_trailing_lf(sql)
       match cmd.output {
@@ -749,8 +859,13 @@ fn run_compile(cmd : CompileCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
 }
 
 ///|
-fn run_parse(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
-  let max_bytes = default_max_source_bytes()
+fn run_plan(
+  cmd : PlanCommand,
+  settings : CompilerSettings,
+  ef : ErrorFormat,
+  io : CliIo,
+) -> Int32 {
+  let max_bytes = settings.limits.parse.max_source_bytes
   let loaded = match read_input(io, cmd.input, max_bytes) {
     Ok(v) => v
     Err(err) => {
@@ -760,7 +875,64 @@ fn run_parse(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
       return EXIT_ERROR
     }
   }
-  match @moonprql.parse(loaded.source) {
+  let options : @sql.CompileOptions = {
+    target: cmd.target,
+    format: !cmd.compact,
+    signature_comment: !cmd.no_signature,
+    limits: settings.limits,
+  }
+  match
+    @moonprql.inspect_sql_plan_with_policy(
+      loaded.source,
+      options,
+      settings.semantic_policy,
+      settings.sql_policy,
+    ) {
+    Ok(plan) => {
+      let out = if cmd.json {
+        ensure_trailing_lf(plan.to_json())
+      } else {
+        render_plan_summary(plan)
+      }
+      match emit_stdout(io, out, ef) {
+        Some(code) => code
+        None => EXIT_OK
+      }
+    }
+    Err(err) => {
+      let msg = format_rendered_error(
+        cmd.input,
+        err.code_str(),
+        err.message(),
+        err.span(),
+        err.hint(),
+        err.render(loaded.source),
+        ef,
+      )
+      ignore(emit_stderr(io, msg))
+      EXIT_ERROR
+    }
+  }
+}
+
+///|
+fn run_parse(
+  cmd : InspectCommand,
+  settings : CompilerSettings,
+  ef : ErrorFormat,
+  io : CliIo,
+) -> Int32 {
+  let max_bytes = settings.limits.parse.max_source_bytes
+  let loaded = match read_input(io, cmd.input, max_bytes) {
+    Ok(v) => v
+    Err(err) => {
+      ignore(
+        emit_stderr(io, format_io_error(cmd.input.display_path(), err, ef)),
+      )
+      return EXIT_ERROR
+    }
+  }
+  match @moonprql.parse_with_limits(loaded.source, settings.limits.parse) {
     Ok(program) => {
       let out = if cmd.json {
         ensure_trailing_lf(program.to_json())
@@ -789,8 +961,13 @@ fn run_parse(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
 }
 
 ///|
-fn run_resolve(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
-  let max_bytes = default_max_source_bytes()
+fn run_resolve(
+  cmd : InspectCommand,
+  settings : CompilerSettings,
+  ef : ErrorFormat,
+  io : CliIo,
+) -> Int32 {
+  let max_bytes = settings.limits.parse.max_source_bytes
   let loaded = match read_input(io, cmd.input, max_bytes) {
     Ok(v) => v
     Err(err) => {
@@ -800,7 +977,11 @@ fn run_resolve(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
       return EXIT_ERROR
     }
   }
-  match @moonprql.resolve(loaded.source) {
+  let resolve_opts : @semantic.ResolveOptions = {
+    limits: settings.limits,
+    policy: settings.semantic_policy,
+  }
+  match @moonprql.resolve_with_options(loaded.source, resolve_opts) {
     Ok(query) => {
       let out = if cmd.json {
         ensure_trailing_lf(query.to_json())
@@ -829,8 +1010,13 @@ fn run_resolve(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
 }
 
 ///|
-fn run_lineage(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
-  let max_bytes = default_max_source_bytes()
+fn run_lineage(
+  cmd : InspectCommand,
+  settings : CompilerSettings,
+  ef : ErrorFormat,
+  io : CliIo,
+) -> Int32 {
+  let max_bytes = settings.limits.parse.max_source_bytes
   let loaded = match read_input(io, cmd.input, max_bytes) {
     Ok(v) => v
     Err(err) => {
@@ -840,7 +1026,11 @@ fn run_lineage(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
       return EXIT_ERROR
     }
   }
-  match @moonprql.lineage(loaded.source) {
+  let resolve_opts : @semantic.ResolveOptions = {
+    limits: settings.limits,
+    policy: settings.semantic_policy,
+  }
+  match @moonprql.lineage_with_options(loaded.source, resolve_opts) {
     Ok(lin) => {
       let out = if cmd.json {
         ensure_trailing_lf(lin.to_json())
@@ -869,8 +1059,63 @@ fn run_lineage(cmd : InspectCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
 }
 
 ///|
-fn run_fmt(cmd : FmtCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
-  let max_bytes = default_max_source_bytes()
+fn run_lineage_detailed(
+  cmd : DetailedLineageCommand,
+  settings : CompilerSettings,
+  ef : ErrorFormat,
+  io : CliIo,
+) -> Int32 {
+  let max_bytes = settings.limits.parse.max_source_bytes
+  let loaded = match read_input(io, cmd.input, max_bytes) {
+    Ok(v) => v
+    Err(err) => {
+      ignore(
+        emit_stderr(io, format_io_error(cmd.input.display_path(), err, ef)),
+      )
+      return EXIT_ERROR
+    }
+  }
+  let resolve_opts : @semantic.ResolveOptions = {
+    limits: settings.limits,
+    policy: settings.semantic_policy,
+  }
+  match @moonprql.lineage_detailed_with_options(loaded.source, resolve_opts) {
+    Ok(det) => {
+      let out = if cmd.json {
+        ensure_trailing_lf(det.to_json())
+      } else {
+        render_detailed_lineage_summary(det)
+      }
+      match emit_stdout(io, out, ef) {
+        Some(code) => code
+        None => EXIT_OK
+      }
+    }
+    Err(err) => {
+      let msg = format_rendered_error(
+        cmd.input,
+        err.code.as_str(),
+        err.message,
+        err.span,
+        err.hint,
+        err.render(loaded.source),
+        ef,
+      )
+      ignore(emit_stderr(io, msg))
+      EXIT_ERROR
+    }
+  }
+}
+
+///|
+fn run_fmt(
+  cmd : FmtCommand,
+  settings : CompilerSettings,
+  ef : ErrorFormat,
+  io : CliIo,
+) -> Int32 {
+  let max_bytes = settings.limits.parse.max_source_bytes
+  let parse_limits = settings.limits.parse
   match cmd.mode {
     Stdout => {
       let input = cmd.inputs[0]
@@ -883,7 +1128,7 @@ fn run_fmt(cmd : FmtCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
           return EXIT_ERROR
         }
       }
-      match format_canonical(input, loaded.source, ef) {
+      match format_canonical(input, loaded.source, parse_limits, ef) {
         Ok(formatted) =>
           match emit_stdout(io, formatted, ef) {
             Some(code) => code
@@ -908,7 +1153,7 @@ fn run_fmt(cmd : FmtCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
             continue
           }
         }
-        match format_canonical(input, loaded.source, ef) {
+        match format_canonical(input, loaded.source, parse_limits, ef) {
           Ok(formatted) =>
             if formatted != loaded.original {
               had_error = true
@@ -960,7 +1205,7 @@ fn run_fmt(cmd : FmtCommand, ef : ErrorFormat, io : CliIo) -> Int32 {
             continue
           }
         }
-        match format_canonical(input, loaded.source, ef) {
+        match format_canonical(input, loaded.source, parse_limits, ef) {
           Ok(formatted) =>
             if formatted != loaded.original {
               let expected_version = match loaded.version {
@@ -1032,7 +1277,7 @@ fn run_targets(json : Bool, ef : ErrorFormat, io : CliIo) -> Int32 {
 /// Execute the MoonPRQL CLI against an argument vector (without `argv[0]`)
 /// and host-supplied `CliIo` callbacks, returning the process exit code (`0`/`1`/`2`).
 pub fn run(args : Array[String], io : CliIo) -> Int32 {
-  let parsed = match parse_args(args) {
+  let parsed = match parse_extended_args(args) {
     Ok(p) => p
     Err(err) =>
       if emit_stderr(io, format_arg_error(err)) {
@@ -1042,19 +1287,22 @@ pub fn run(args : Array[String], io : CliIo) -> Int32 {
       }
   }
   let ef = parsed.error_format
+  let settings = parsed.settings
   match parsed.command {
-    Compile(cmd) => run_compile(cmd, ef, io)
-    Parse(cmd) => run_parse(cmd, ef, io)
-    Resolve(cmd) => run_resolve(cmd, ef, io)
-    Lineage(cmd) => run_lineage(cmd, ef, io)
-    Fmt(cmd) => run_fmt(cmd, ef, io)
-    Targets(json) => run_targets(json, ef, io)
-    Version =>
+    Legacy(Compile(cmd)) => run_compile(cmd, settings, ef, io)
+    Plan(cmd) => run_plan(cmd, settings, ef, io)
+    Legacy(Parse(cmd)) => run_parse(cmd, settings, ef, io)
+    Legacy(Resolve(cmd)) => run_resolve(cmd, settings, ef, io)
+    Legacy(Lineage(cmd)) => run_lineage(cmd, settings, ef, io)
+    LineageDetailed(cmd) => run_lineage_detailed(cmd, settings, ef, io)
+    Legacy(Fmt(cmd)) => run_fmt(cmd, settings, ef, io)
+    Legacy(Targets(json)) => run_targets(json, ef, io)
+    Legacy(Version) =>
       match emit_stdout(io, "moonprql " + @moonprql.version() + "\n", ef) {
         Some(code) => code
         None => EXIT_OK
       }
-    Help(topic) =>
+    Legacy(Help(topic)) =>
       match emit_stdout(io, render_help(topic), ef) {
         Some(code) => code
         None => EXIT_OK

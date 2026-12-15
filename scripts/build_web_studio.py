@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Build or verify the MoonPRQL Web Studio JS ES Module bundle."""
+"""Build or verify the MoonPRQL Web Studio and JS SDK ES Module bundles."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,12 +17,16 @@ from package_cli import validate_notice_bytes  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_ARTIFACT = REPO_ROOT / "_build" / "js" / "release" / "build" / "cmd" / "studio" / "studio.js"
 STUDIO_DIR = REPO_ROOT / "examples" / "web-studio"
-DIST_DIR = STUDIO_DIR / "dist"
-DIST_BUNDLE = DIST_DIR / "moonprql_studio.js"
+JS_SDK_DIR = REPO_ROOT / "js"
+BUNDLE_DESTS = (
+    STUDIO_DIR / "dist" / "moonprql_studio.js",
+    JS_SDK_DIR / "dist" / "moonprql_studio.js",
+)
+LEGAL_DEST_DIRS = (STUDIO_DIR, JS_SDK_DIR)
 LEGAL_FILES = ("LICENSE", "NOTICE")
 ATTRIBUTION_BANNER = (
     b"/*!\n"
-    b" * MoonPRQL Web Studio Engine (YKDshaxing/moonprql)\n"
+    b" * MoonPRQL Web Studio & JS SDK Engine (YKDshaxing/moonprql)\n"
     b" * Copyright 2026 YKDshaxing. Licensed under the Apache License, Version 2.0.\n"
     b" *\n"
     b" * Incorporates compiled code from moonbitlang/core (Apache-2.0):\n"
@@ -67,11 +70,11 @@ def atomic_write_bytes(dest: Path, data: bytes) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build or check the MoonPRQL Web Studio ESM bundle.")
+    parser = argparse.ArgumentParser(description="Build or check the MoonPRQL Web Studio & JS SDK ESM bundles.")
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Run incremental moon build and fail if dist/moonprql_studio.js is missing or out of date.",
+        help="Run incremental moon build and fail if dist/moonprql_studio.js or legal mirrors are missing or out of date.",
     )
     args = parser.parse_args()
 
@@ -93,47 +96,57 @@ def main() -> int:
     built_hash = sha256_bytes(built_bytes)
 
     if args.check:
-        if not DIST_BUNDLE.is_file():
-            print(
-                f"error: studio bundle missing: {DIST_BUNDLE}\n"
-                "hint: run `python scripts/build_web_studio.py`",
-                file=sys.stderr,
-            )
-            return 1
-        dist_bytes = DIST_BUNDLE.read_bytes()
-        dist_hash = sha256_bytes(dist_bytes)
-        if dist_bytes != built_bytes:
-            print(
-                f"error: studio bundle is stale: {DIST_BUNDLE}\n"
-                f"  built sha256: {built_hash} ({len(built_bytes)} bytes)\n"
-                f"  dist  sha256: {dist_hash} ({len(dist_bytes)} bytes)\n"
-                "hint: run `python scripts/build_web_studio.py`",
-                file=sys.stderr,
-            )
-            return 1
-        for name, expected_bytes in legal_payloads.items():
-            mirror = STUDIO_DIR / name
-            if not mirror.is_file():
+        for dest in BUNDLE_DESTS:
+            if not dest.is_file():
                 print(
-                    f"error: studio legal mirror missing: {mirror}\n"
+                    f"error: studio/sdk bundle missing: {dest}\n"
                     "hint: run `python scripts/build_web_studio.py`",
                     file=sys.stderr,
                 )
                 return 1
-            if mirror.read_bytes() != expected_bytes:
+            dist_bytes = dest.read_bytes()
+            dist_hash = sha256_bytes(dist_bytes)
+            if dist_bytes != built_bytes:
                 print(
-                    f"error: studio legal mirror is stale: {mirror}\n"
+                    f"error: studio/sdk bundle is stale: {dest}\n"
+                    f"  built sha256: {built_hash} ({len(built_bytes)} bytes)\n"
+                    f"  dist  sha256: {dist_hash} ({len(dist_bytes)} bytes)\n"
                     "hint: run `python scripts/build_web_studio.py`",
                     file=sys.stderr,
                 )
                 return 1
-        print(f"OK: {DIST_BUNDLE} and legal files match build ({len(built_bytes)} bytes, sha256={built_hash[:12]})")
+        for dest_dir in LEGAL_DEST_DIRS:
+            for name, expected_bytes in legal_payloads.items():
+                mirror = dest_dir / name
+                if not mirror.is_file():
+                    print(
+                        f"error: legal mirror missing: {mirror}\n"
+                        "hint: run `python scripts/build_web_studio.py`",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if mirror.read_bytes() != expected_bytes:
+                    print(
+                        f"error: legal mirror is stale: {mirror}\n"
+                        "hint: run `python scripts/build_web_studio.py`",
+                        file=sys.stderr,
+                    )
+                    return 1
+        print(
+            f"OK: {len(BUNDLE_DESTS)} bundles and legal mirrors match build "
+            f"({len(built_bytes)} bytes, sha256={built_hash[:12]})"
+        )
         return 0
 
-    atomic_write_bytes(DIST_BUNDLE, built_bytes)
-    for name, expected_bytes in legal_payloads.items():
-        atomic_write_bytes(STUDIO_DIR / name, expected_bytes)
-    print(f"Built {DIST_BUNDLE} and synced LICENSE/NOTICE ({len(built_bytes)} bytes, sha256={built_hash[:12]})")
+    for dest in BUNDLE_DESTS:
+        atomic_write_bytes(dest, built_bytes)
+    for dest_dir in LEGAL_DEST_DIRS:
+        for name, expected_bytes in legal_payloads.items():
+            atomic_write_bytes(dest_dir / name, expected_bytes)
+    print(
+        f"Built {len(BUNDLE_DESTS)} bundles and synced LICENSE/NOTICE "
+        f"({len(built_bytes)} bytes, sha256={built_hash[:12]})"
+    )
     return 0
 
 

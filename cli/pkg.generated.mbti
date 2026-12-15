@@ -2,12 +2,16 @@
 package "YKDshaxing/moonprql/cli"
 
 import {
+  "YKDshaxing/moonprql/rq",
+  "YKDshaxing/moonprql/semantic",
   "YKDshaxing/moonprql/sql",
   "YKDshaxing/moonprql/syntax",
   "moonbitlang/core/debug",
 }
 
 // Values
+pub const CLI_HARD_MAX_SOURCE_BYTES : Int32 = 1048576
+
 pub const EXIT_ERROR : Int32 = 1
 
 pub const EXIT_OK : Int32 = 0
@@ -21,6 +25,8 @@ pub fn detect_error_format(Array[String?]) -> ErrorFormat
 pub fn format_diagnostic_json(String?, String, String, @syntax.Span?, String?) -> String
 
 pub fn parse_args(Array[String]) -> Result[ParsedArgs, ArgError]
+
+pub fn parse_extended_args(Array[String]) -> Result[ExtendedParsedArgs, ArgError]
 
 pub fn run(Array[String], CliIo) -> Int32
 
@@ -64,11 +70,40 @@ pub(all) struct CompileCommand {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct CompilerSettings {
+  limits : @rq.CompileLimits
+  semantic_policy : @semantic.SemanticPolicy
+  sql_policy : @sql.SqlPolicy
+}
+pub fn CompilerSettings::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DetailedLineageCommand {
+  json : Bool
+  detailed : Bool
+  input : InputSource
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum ErrorFormat {
   Text
   Json
 }
 pub fn ErrorFormat::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ExtendedCommand {
+  Legacy(Command)
+  Plan(PlanCommand)
+  LineageDetailed(DetailedLineageCommand)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ExtendedParsedArgs {
+  command : ExtendedCommand
+  settings : CompilerSettings
+  error_format : ErrorFormat
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct FileSnapshot {
@@ -118,6 +153,15 @@ pub fn IoError::message(Self) -> String
 pub(all) struct ParsedArgs {
   command : Command
   error_format : ErrorFormat
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PlanCommand {
+  target : @sql.Dialect?
+  compact : Bool
+  no_signature : Bool
+  json : Bool
+  input : InputSource
 }
 
 // Type aliases

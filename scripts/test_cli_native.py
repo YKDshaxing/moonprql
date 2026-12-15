@@ -616,6 +616,205 @@ def build_cases(cli_bin: Path, version: str, work: Path) -> list[tuple[str, str,
 
         add("redteam", "cli_078_rt_posix_dangling_symlink_refused", t_rt_posix_dangling_symlink_refused)
 
+    # Batch 3: Policies, 8 --max-* limits, `plan`, `lineage --detailed`, inapplicable flags
+    def t_b3_strict_duplicate_aliases() -> None:
+        rc, _, err = run_cli(
+            cli_bin,
+            ["compile", "--strict-duplicate-aliases", "--error-format", "json"],
+            stdin_bytes=b"from t | select { z = id, z = amt }\n",
+        )
+        assert rc == 1
+        assert parse_json_diag(err)["code"] == "duplicate_column"
+
+    def t_b3_strict_return_types() -> None:
+        rc, _, err = run_cli(
+            cli_bin,
+            ["resolve", "--strict-return-types", "--error-format", "json"],
+            stdin_bytes=b'let f = x <int> -> <int> "bad"\nfrom t | select { v = f id }\n',
+        )
+        assert rc == 1
+        diag = parse_json_diag(err)
+        assert diag["code"] == "invalid_argument" and "return value" in diag["message"]
+
+    def t_b3_first_last_explicit_frames() -> None:
+        src = b"from t | group g (sort id | window rows:-2..0 (derive { f = first val })) | select { f }\n"
+        rc1, out1, _ = run_cli(cli_bin, ["compile", "-t", "sql.sqlite", "--no-signature"], stdin_bytes=src)
+        assert rc1 == 0 and b"ROWS BETWEEN" not in out1
+        rc2, out2, _ = run_cli(
+            cli_bin,
+            ["compile", "-t", "sql.sqlite", "--no-signature", "--first-last-explicit-frames"],
+            stdin_bytes=src,
+        )
+        assert rc2 == 0 and b"ROWS BETWEEN 2 PRECEDING" in out2
+
+    def t_b3_reject_format_specifiers() -> None:
+        rc, _, err = run_cli(
+            cli_bin,
+            ["compile", "--reject-format-specifiers", "--error-format", "json"],
+            stdin_bytes=b'from t | select { x = s"{id:04d}" }\n',
+        )
+        assert rc == 1
+        assert parse_json_diag(err)["code"] == "unsupported_feature"
+
+    def t_b3_sqlite_profile_minimal() -> None:
+        rc, _, err = run_cli(
+            cli_bin,
+            ["compile", "-t", "sql.sqlite", "--sqlite-profile", "minimal", "--error-format", "json"],
+            stdin_bytes=b"from t | select { x = math.floor amt }\n",
+        )
+        assert rc == 1
+        assert parse_json_diag(err)["code"] == "unsupported_feature"
+
+    def t_b3_intersect_mode_bag_all() -> None:
+        rc, out, err = run_cli(
+            cli_bin,
+            ["compile", "-t", "sql.sqlite", "--intersect-mode", "bag-all", "--no-signature"],
+            stdin_bytes=b"from a | select { id } | intersect (from b | select { id })\n",
+        )
+        assert rc == 0 and not err
+        assert b"AS MATERIALIZED" in out
+
+    def t_b3_plan_text_and_json() -> None:
+        src = b"from employees | take 10 | filter salary > 100 | select { name }\n"
+        rc1, out1, err1 = run_cli(cli_bin, ["plan", "-t", "sql.postgres", "--no-signature"], stdin_bytes=src)
+        assert rc1 == 0 and not err1
+        txt = out1.decode("utf-8")
+        assert "dialect: sql.postgres" in txt and "ctes: 1" in txt and "main_sql:" in txt
+
+        rc2, out2, err2 = run_cli(cli_bin, ["plan", "-t", "sql.postgres", "--no-signature", "--json"], stdin_bytes=src)
+        assert rc2 == 0 and not err2
+        plan = json.loads(out2.decode("utf-8"))
+        assert plan["dialect"] == "sql.postgres" and len(plan["ctes"]) == 1 and "SELECT" in plan["full_sql"]
+
+    def t_b3_lineage_detailed_json_and_text() -> None:
+        src = (
+            b'from (read_csv "https://alice:pw@example.com/sales.csv?token=sec123&k=1")\n'
+            b'sort id\n'
+            b'derive { r = rank (lag 1 (s"ABS({x})")) }\n'
+            b'select { id, r }\n'
+        )
+        rc, out, err = run_cli(cli_bin, ["lineage", "--detailed", "--json"], stdin_bytes=src)
+        assert rc == 0 and not err
+        det = json.loads(out.decode("utf-8"))
+        assert det["kind"] == "detailed_lineage"
+        assert det["file_sources"][0]["path"] == "https://***@example.com/sales.csv?token=***&k=1"
+        assert det["file_sources"][0]["credentials_redacted"] is True
+        assert det["file_sources"][0]["columns_known"] is False
+        assert det["file_sources"][0]["is_opaque"] is False
+        assert len(det["execution_dependencies"]) == 1
+        assert det["has_opaque_execution_dependency"] is True
+        assert "alice:pw" not in out.decode("utf-8") and "sec123" not in out.decode("utf-8")
+
+        rc2, out2, err2 = run_cli(cli_bin, ["lineage", "--detailed"], stdin_bytes=src)
+        assert rc2 == 0 and not err2
+        assert "[credentials_redacted]" in out2.decode("utf-8")
+        assert "[opaque_sstring]" in out2.decode("utf-8")
+
+        # Percent-encoded query param & GCS/OSS/COS signed URL redaction
+        gcs_src = b'from (read_csv "https://example.test/a.csv?%61ccess_token=fixture&X-Goog-Signature=fixture&X-Oss-Credential=fixture&x-cos-security-token=fixture") | select { id }\n'
+        rc_g, out_g, err_g = run_cli(cli_bin, ["lineage", "--detailed", "--json"], stdin_bytes=gcs_src)
+        assert rc_g == 0 and not err_g
+        det_g = json.loads(out_g.decode("utf-8"))
+        assert det_g["file_sources"][0]["credentials_redacted"] is True
+        assert "fixture" not in det_g["file_sources"][0]["path"]
+
+        # Cross-let `take 1..` inlining parity across decimal, hex, binary, and octal literals
+        radix_sqls = []
+        for lit in ("1", "0x1", "0b1", "0o1"):
+            r_src = f"let q = (from t | sort id | take {lit}.. | select {{ id }})\nfrom q\n".encode("utf-8")
+            rc_r, out_r, err_r = run_cli(cli_bin, ["plan", "--no-signature", "--json"], stdin_bytes=r_src)
+            assert rc_r == 0 and not err_r, f"take {lit}.. failed: {err_r!r}"
+            pr = json.loads(out_r.decode("utf-8"))
+            assert len(pr["ctes"]) == 0
+            radix_sqls.append(pr["full_sql"])
+        assert len(set(radix_sqls)) == 1
+
+        # Cross-let consistency between `plan --json` and `lineage --detailed --json` (incl. `append`)
+        inlined_src = b"let q = (from t | sort id | derive { r = rank (lag 1 x) } | select { r, id })\nfrom q | select { id }\n"
+        rc_p1, out_p1, err_p1 = run_cli(cli_bin, ["plan", "--json"], stdin_bytes=inlined_src)
+        rc_l1, out_l1, err_l1 = run_cli(cli_bin, ["lineage", "--detailed", "--json"], stdin_bytes=inlined_src)
+        assert rc_p1 == 0 and not err_p1 and rc_l1 == 0 and not err_l1
+        assert len(json.loads(out_p1.decode("utf-8"))["ctes"]) == 0
+        assert len(json.loads(out_l1.decode("utf-8"))["execution_dependencies"]) == 0
+
+        cross_src = b"let q = (from t | sort id | derive { v = lag 1 x } | select { id, v })\nfrom q | sort id | derive { r = rank v } | select { id, r }\n"
+        rc_p2, out_p2, err_p2 = run_cli(cli_bin, ["plan", "--json"], stdin_bytes=cross_src)
+        rc_l2, out_l2, err_l2 = run_cli(cli_bin, ["lineage", "--detailed", "--json"], stdin_bytes=cross_src)
+        assert rc_p2 == 0 and not err_p2 and rc_l2 == 0 and not err_l2
+        p2 = json.loads(out_p2.decode("utf-8"))
+        assert len(p2["ctes"]) == 1 and "LAG(" in p2["full_sql"]
+        assert len(json.loads(out_l2.decode("utf-8"))["execution_dependencies"]) == 1
+
+        append_src = (
+            b"let q = (\n"
+            b"  from a | group g (sort id | derive { v = lag 1 (x + $left) }) | select { id, v }\n"
+            b"  append (from b | group g (sort id | derive { v = lag 1 (y + $right) }) | select { id, v })\n"
+            b")\n"
+            b"from q | sort id | derive { r = rank v } | select { id, r }\n"
+        )
+        rc_pa, out_pa, err_pa = run_cli(cli_bin, ["plan", "--json"], stdin_bytes=append_src)
+        rc_la, out_la, err_la = run_cli(cli_bin, ["lineage", "--detailed", "--json"], stdin_bytes=append_src)
+        assert rc_pa == 0 and not err_pa and rc_la == 0 and not err_la
+        assert "LAG(" in json.loads(out_pa.decode("utf-8"))["full_sql"]
+        la = json.loads(out_la.decode("utf-8"))
+        assert len(la["execution_dependencies"]) == 1
+        assert la["execution_dependencies"][0]["params"] == ["left", "right"]
+        assert len(la["execution_dependencies"][0]["dependency_cids"]) == 2
+
+    def t_b3_all_8_max_limits() -> None:
+        limit_cases = [
+            (["parse", "--max-source-bytes", "10", "--error-format=json"], b"from employees | select { id, name }\n", "input_too_large"),
+            (["parse", "--max-tokens=3", "--error-format=json"], b"from employees | select { id, name }\n", "too_many_tokens"),
+            (["fmt", "--max-ast-nodes=2", "--error-format=json"], b"from employees | select { id, name }\n", "too_many_ast_nodes"),
+            (["parse", "--max-parse-depth=2", "--error-format=json"], b"from t | select { x = (((1 + 2))) }\n", "parse_depth_exceeded"),
+            (["resolve", "--max-call-depth=1", "--error-format=json"], b"let f = x -> x + 1\nlet g = x -> f (f x)\nfrom t | select { y = g id }\n", "call_depth_exceeded"),
+            (["resolve", "--max-expansion-steps=1", "--error-format=json"], b"from t | select { a = 1 + 2, b = 3 + 4 }\n", "expansion_steps_exceeded"),
+            (["plan", "--max-cte-count=1", "--error-format=json"], b"from t | take 10 | filter a > 1 | take 5 | filter b > 2 | select { a }\n", "cte_limit_exceeded"),
+            (["compile", "--max-output-bytes=8", "--error-format=json"], b"from employees | select { id, name }\n", "output_too_large"),
+        ]
+        for argv, payload, expected_code in limit_cases:
+            rc, _, err = run_cli(cli_bin, argv, stdin_bytes=payload)
+            assert rc == 1, f"{argv}: expected rc=1, got {rc}"
+            assert parse_json_diag(err)["code"] == expected_code, f"{argv}: {err!r}"
+
+    def t_b3_bounds_and_inapplicable_flags_exit_2() -> None:
+        bad_argvs = [
+            ["compile", "--max-source-bytes", "0"],
+            ["compile", "--max-source-bytes", "1048577"],
+            ["compile", "--max-cte-count", "257"],
+            ["parse", "--strict-duplicate-aliases"],
+            ["parse", "--max-cte-count", "10"],
+            ["parse", "--detailed"],
+            ["resolve", "--sqlite-profile", "minimal"],
+            ["lineage", "--intersect-mode", "bag-all"],
+            ["fmt", "--max-call-depth", "8"],
+            ["targets", "--max-source-bytes", "100"],
+            ["parse", "--help", "--sqlite-profile", "minimal"],
+            ["parse", "--sqlite-profile", "minimal", "--help"],
+            ["help", "--help", "--sqlite-profile", "minimal"],
+            ["help", "--sqlite-profile", "minimal", "--help"],
+            ["--help", "--sqlite-profile", "minimal"],
+            ["--sqlite-profile", "minimal", "--help"],
+        ]
+        for argv in bad_argvs:
+            rc, out, _ = run_cli(cli_bin, argv, stdin_bytes=b"from t\n")
+            assert rc == 2 and not out, f"expected EXIT_USAGE=2 for {argv}, got rc={rc}"
+        rc_ok, out_ok, err_ok = run_cli(cli_bin, ["parse", "--help"])
+        assert rc_ok == 0 and out_ok and not err_ok
+        rc_hok, out_hok, err_hok = run_cli(cli_bin, ["help", "--help"])
+        assert rc_hok == 0 and out_hok and not err_hok
+
+    add("core", "cli_079_policy_strict_duplicate_aliases", t_b3_strict_duplicate_aliases)
+    add("core", "cli_080_policy_strict_return_types", t_b3_strict_return_types)
+    add("core", "cli_081_policy_first_last_explicit_frames", t_b3_first_last_explicit_frames)
+    add("core", "cli_082_policy_reject_format_specifiers", t_b3_reject_format_specifiers)
+    add("core", "cli_083_policy_sqlite_profile_minimal", t_b3_sqlite_profile_minimal)
+    add("core", "cli_084_policy_intersect_mode_bag_all", t_b3_intersect_mode_bag_all)
+    add("core", "cli_085_plan_text_and_json", t_b3_plan_text_and_json)
+    add("core", "cli_086_lineage_detailed_json_and_text", t_b3_lineage_detailed_json_and_text)
+    add("redteam", "cli_087_rt_all_8_max_limits", t_b3_all_8_max_limits)
+    add("redteam", "cli_088_rt_bounds_and_inapplicable_flags_exit_2", t_b3_bounds_and_inapplicable_flags_exit_2)
+
     return cases
 
 

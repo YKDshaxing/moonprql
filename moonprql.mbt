@@ -95,6 +95,21 @@ pub type OutputColumnLineage = @lineage.OutputColumnLineage
 pub type QueryLineage = @lineage.QueryLineage
 
 ///|
+pub type FileSourceInfo = @lineage.FileSourceInfo
+
+///|
+pub type ExecutionDependency = @lineage.ExecutionDependency
+
+///|
+pub type DetailedLineage = @lineage.DetailedLineage
+
+///|
+pub type ReadFileSpec = @rq.ReadFileSpec
+
+///|
+pub type RankExecutionDep = @rq.RankExecutionDep
+
+///|
 /// Unified error type returned by end-to-end `compile` / `compile_with_options`.
 #derive(Eq, Debug)
 pub(all) enum CompileError {
@@ -440,4 +455,68 @@ pub fn lineage_to_json(source : String) -> Result[String, SemanticError] {
     Ok(lin) => Ok(lin.to_json())
     Err(e) => Err(e)
   }
+}
+
+///|
+/// Parse, resolve, and analyze output column lineage with explicit `ResolveOptions`
+/// (`CompileLimits` + `SemanticPolicy`).
+pub fn lineage_with_options(
+  source : String,
+  options : ResolveOptions,
+) -> Result[QueryLineage, SemanticError] {
+  match @semantic.resolve_with_options(source, options) {
+    Ok(query) => Ok(@lineage.analyze(query))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Analyze detailed lineage (base `QueryLineage` + validated file sources + live
+/// execution dependencies) for a pre-resolved RQ IR `Query`.
+pub fn lineage_detailed_query(
+  query : Query,
+  redact_credentials~ : Bool = true,
+) -> DetailedLineage {
+  @lineage.analyze_detailed_with_options(query, redact_credentials~)
+}
+
+///|
+/// Parse, resolve, and analyze detailed lineage using default `ResolveOptions`.
+pub fn lineage_detailed(
+  source : String,
+) -> Result[DetailedLineage, SemanticError] {
+  lineage_detailed_with_options(source, @semantic.ResolveOptions::default())
+}
+
+///|
+/// Parse, resolve, and analyze detailed lineage with explicit `ResolveOptions`
+/// and optional URI credential redaction (enabled by default).
+pub fn lineage_detailed_with_options(
+  source : String,
+  options : ResolveOptions,
+  redact_credentials~ : Bool = true,
+) -> Result[DetailedLineage, SemanticError] {
+  match @semantic.resolve_with_options(source, options) {
+    Ok(query) =>
+      Ok(@lineage.analyze_detailed_with_options(query, redact_credentials~))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Parse, resolve, and serialize `DetailedLineage` into deterministic JSON.
+pub fn lineage_detailed_to_json(
+  source : String,
+) -> Result[String, SemanticError] {
+  match lineage_detailed(source) {
+    Ok(det) => Ok(det.to_json())
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Inspect live SQL execution dependencies (e.g., `std.rank` / `std.rank_dense`
+/// nested window computes) for a pre-resolved RQ IR `Query`.
+pub fn inspect_query_dependencies(query : Query) -> Array[ExecutionDependency] {
+  @lineage.inspect_execution_dependencies(query)
 }

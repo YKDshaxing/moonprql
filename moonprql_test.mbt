@@ -887,3 +887,67 @@ test "M2C root facade: additive policy APIs, unified options.limits, and zero cr
   }
   assert_eq(lim_err.code.as_str(), "output_too_large")
 }
+
+///|
+test "Batch 3 root facade: lineage_with_options, lineage_detailed*, and inspect_query_dependencies" {
+  // 1. lineage_with_options enforces SemanticPolicy (strict_duplicate_aliases)
+  let dup_src = "from t | select { z = id, z = salary }"
+  assert_true(@moonprql.lineage(dup_src) is Ok(_))
+  let strict_opts : @moonprql.ResolveOptions = {
+    ..@moonprql.ResolveOptions::default(),
+    policy: {
+      ..@moonprql.SemanticPolicy::default(),
+      strict_duplicate_aliases: true,
+    },
+  }
+  guard @moonprql.lineage_with_options(dup_src, strict_opts) is Err(err) else {
+    fail("expected duplicate_column via lineage_with_options")
+  }
+  assert_eq(err.code.as_str(), "duplicate_column")
+
+  // 2. lineage_detailed + lineage_detailed_to_json + inspect_query_dependencies
+  let src =
+    #|from (read_parquet "https://u:p@host/p.parquet?sig=xyz" hive_partitioning:true)
+    #|sort id
+    #|derive { r = rank (lag 1 (s"ABS({x})")) }
+    #|select { id, r }
+  guard @moonprql.lineage_detailed(src) is Ok(det) else {
+    fail("expected lineage_detailed Ok")
+  }
+  assert_eq(det.file_sources.length(), 1)
+  assert_eq(det.file_sources[0].reader, "std.read_parquet")
+  assert_eq(det.file_sources[0].path, "https://***@host/p.parquet?sig=***")
+  assert_true(det.file_sources[0].credentials_redacted)
+  assert_true(det.file_sources[0].has_explicit_options)
+  assert_eq(det.execution_dependencies.length(), 1)
+  assert_true(det.has_opaque_execution_dependency)
+
+  guard @moonprql.lineage_detailed_to_json(src) is Ok(det_json) else {
+    fail("expected lineage_detailed_to_json Ok")
+  }
+  assert_eq(det_json, det.to_json())
+  assert_false(det_json.contains("u:p"))
+  assert_false(det_json.contains("xyz"))
+
+  guard @moonprql.resolve(src) is Ok(q) else { fail("resolve failed") }
+  assert_eq(@moonprql.lineage_detailed_query(q), det)
+  assert_eq(@moonprql.inspect_query_dependencies(q), det.execution_dependencies)
+
+  // 3. Cross-`let` `take 1..` inlining parity across decimal, hex, binary, and octal literals
+  let mut baseline_sql : String? = None
+  for lit in ["1", "0x1", "0b1", "0o1"] {
+    let q_src = "let q = (from t | sort id | take \{lit}.. | select { id })\nfrom q"
+    guard @moonprql.inspect_sql_plan(q_src, options={
+        ..@moonprql.CompileOptions::default(),
+        signature_comment: false,
+      })
+      is Ok(p) else {
+      fail("expected cross-let take \{lit}.. to compile cleanly")
+    }
+    assert_eq(p.ctes.length(), 0)
+    match baseline_sql {
+      None => baseline_sql = Some(p.full_sql)
+      Some(expected) => assert_eq(p.full_sql, expected)
+    }
+  }
+}

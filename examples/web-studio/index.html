@@ -482,6 +482,12 @@ python -m http.server -d examples/web-studio 8080</pre>
                 </h3>
                 <div id="lineage-predicates" class="predicate-list"></div>
               </div>
+              <div class="lineage-side-block lineage-pred-block">
+                <h3 class="section-title" data-i18n="lineage.detailedHeading">
+                  外部文件来源与执行依赖
+                </h3>
+                <div id="lineage-detailed-list" class="predicate-list"></div>
+              </div>
             </aside>
 
             <div class="lineage-main">
@@ -556,6 +562,67 @@ python -m http.server -d examples/web-studio 8080</pre>
           <div class="lab-layout">
             <section class="lab-band">
               <div class="section-bar">
+                <h2 class="pane-title" data-i18n="lab.policiesHeading">
+                  编译策略（SemanticPolicy 与 SqlPolicy）
+                </h2>
+                <button
+                  id="reset-policies-btn"
+                  class="action-link"
+                  type="button"
+                  data-i18n="lab.resetPolicies"
+                >
+                  恢复默认策略
+                </button>
+              </div>
+              <div class="policy-grid">
+                <label class="policy-check">
+                  <input id="policy-strict-dup" type="checkbox" />
+                  <span data-i18n="lab.policyStrictDup">
+                    严格禁止重复输出列别名（strict_duplicate_aliases）
+                  </span>
+                </label>
+                <label class="policy-check">
+                  <input id="policy-strict-ret" type="checkbox" />
+                  <span data-i18n="lab.policyStrictRet">
+                    严格校验函数返回类型（strict_return_types）
+                  </span>
+                </label>
+                <label class="policy-check">
+                  <input id="policy-first-last-frames" type="checkbox" />
+                  <span data-i18n="lab.policyFirstLastFrames">
+                    保留 first()/last() 显式窗口帧（first_last_explicit_frames）
+                  </span>
+                </label>
+                <label class="policy-check">
+                  <input id="policy-reject-fmt-spec" type="checkbox" />
+                  <span data-i18n="lab.policyRejectFmtSpec">
+                    拒绝 SQL 插值格式说明符（reject_format_specifiers）
+                  </span>
+                </label>
+                <label class="field-group">
+                  <span class="field-label" data-i18n="lab.policySqliteProfile">
+                    SQLite 扩展档位（sqlite_profile）
+                  </span>
+                  <select id="policy-sqlite-profile" class="select-input">
+                    <option value="math">math (default)</option>
+                    <option value="minimal">minimal</option>
+                    <option value="math-regexp">math-regexp</option>
+                  </select>
+                </label>
+                <label class="field-group">
+                  <span class="field-label" data-i18n="lab.policyIntersectMode">
+                    集合交集模式（intersect_mode）
+                  </span>
+                  <select id="policy-intersect-mode" class="select-input">
+                    <option value="upstream">upstream (default)</option>
+                    <option value="bag-all">bag-all</option>
+                  </select>
+                </label>
+              </div>
+            </section>
+
+            <section class="lab-band">
+              <div class="section-bar">
                 <h2 class="pane-title" data-i18n="lab.limitsHeading">
                   编译安全护栏（CompileLimits）
                 </h2>
@@ -578,6 +645,46 @@ python -m http.server -d examples/web-studio 8080</pre>
                     最大源码字节数（0 = 默认 1 MiB）
                   </span>
                   <input id="limit-source-bytes" class="num-input" type="number" min="0" value="0" />
+                </label>
+                <label class="field-group">
+                  <span
+                    id="limit-tokens-label"
+                    class="field-label"
+                    data-i18n="lab.limitTokens"
+                  >
+                    最大词法 Token 数（0 = 默认 100000）
+                  </span>
+                  <input id="limit-tokens" class="num-input" type="number" min="0" value="0" />
+                </label>
+                <label class="field-group">
+                  <span
+                    id="limit-ast-nodes-label"
+                    class="field-label"
+                    data-i18n="lab.limitAstNodes"
+                  >
+                    最大 AST 节点数（0 = 默认 100000）
+                  </span>
+                  <input id="limit-ast-nodes" class="num-input" type="number" min="0" value="0" />
+                </label>
+                <label class="field-group">
+                  <span
+                    id="limit-parse-depth-label"
+                    class="field-label"
+                    data-i18n="lab.limitParseDepth"
+                  >
+                    最大语法嵌套深度（0 = 默认 128）
+                  </span>
+                  <input id="limit-parse-depth" class="num-input" type="number" min="0" value="0" />
+                </label>
+                <label class="field-group">
+                  <span
+                    id="limit-call-depth-label"
+                    class="field-label"
+                    data-i18n="lab.limitCallDepth"
+                  >
+                    最大函数调用深度（0 = 默认 32）
+                  </span>
+                  <input id="limit-call-depth" class="num-input" type="number" min="0" value="0" />
                 </label>
                 <label class="field-group">
                   <span
@@ -605,6 +712,16 @@ python -m http.server -d examples/web-studio 8080</pre>
                   </span>
                   <input id="limit-cte-count" class="num-input" type="number" min="0" value="0" />
                 </label>
+                <label class="field-group">
+                  <span
+                    id="limit-output-bytes-label"
+                    class="field-label"
+                    data-i18n="lab.limitOutputBytes"
+                  >
+                    最大输出 SQL 字节数（0 = 默认 4 MiB）
+                  </span>
+                  <input id="limit-output-bytes" class="num-input" type="number" min="0" value="0" />
+                </label>
               </div>
 
               <div class="bench-bar">
@@ -614,10 +731,10 @@ python -m http.server -d examples/web-studio 8080</pre>
                   type="button"
                   data-i18n="lab.runBench"
                 >
-                  运行全部 6 项压测
+                  运行全部 12 项压测
                 </button>
                 <span id="bench-summary" class="meta-text" data-i18n="lab.benchIdle">
-                  在隔离的浏览器 Web Worker 中运行全部 6 个标准预设，校验编译与安全拦截行为。
+                  在隔离的浏览器 Web Worker 中运行全部 12 个标准与策略预设，校验编译与安全拦截行为。
                 </span>
               </div>
               <div id="bench-results" class="bench-results"></div>

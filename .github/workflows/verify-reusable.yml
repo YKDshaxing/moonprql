@@ -204,6 +204,7 @@ jobs:
           set -euo pipefail
           mkdir -p _build/reports
           python3 scripts/test_web_studio.py
+          node --test js/test/sdk.test.mjs
           python3 scripts/publish_release.py --self-test
           python3 scripts/release_audit.py --self-test
           python3 scripts/release_audit.py --skip-web-studio --json-report _build/reports/release_audit.json

@@ -37,6 +37,74 @@ function normalizeLimitArg(val) {
   return -1;
 }
 
+function buildLimitsObject(msg) {
+  const src = msg && typeof msg.limits === "object" && msg.limits ? msg.limits : {};
+  return {
+    max_source_bytes: normalizeLimitArg(
+      src.max_source_bytes !== undefined ? src.max_source_bytes : msg.maxSourceBytes
+    ),
+    max_tokens: normalizeLimitArg(
+      src.max_tokens !== undefined ? src.max_tokens : msg.maxTokens
+    ),
+    max_ast_nodes: normalizeLimitArg(
+      src.max_ast_nodes !== undefined ? src.max_ast_nodes : msg.maxAstNodes
+    ),
+    max_parse_depth: normalizeLimitArg(
+      src.max_parse_depth !== undefined ? src.max_parse_depth : msg.maxParseDepth
+    ),
+    max_call_depth: normalizeLimitArg(
+      src.max_call_depth !== undefined ? src.max_call_depth : msg.maxCallDepth
+    ),
+    max_expansion_steps: normalizeLimitArg(
+      src.max_expansion_steps !== undefined ? src.max_expansion_steps : msg.maxExpansionSteps
+    ),
+    max_cte_count: normalizeLimitArg(
+      src.max_cte_count !== undefined ? src.max_cte_count : msg.maxCteCount
+    ),
+    max_output_bytes: normalizeLimitArg(
+      src.max_output_bytes !== undefined ? src.max_output_bytes : msg.maxOutputBytes
+    ),
+  };
+}
+
+function buildSemanticPolicyObject(msg, presetOverride) {
+  const base =
+    msg && typeof msg.semanticPolicy === "object" && msg.semanticPolicy
+      ? msg.semanticPolicy
+      : msg && msg.policies && typeof msg.policies.semantic === "object" && msg.policies.semantic
+        ? msg.policies.semantic
+        : {};
+  const over =
+    presetOverride && typeof presetOverride.semantic_policy === "object" && presetOverride.semantic_policy
+      ? presetOverride.semantic_policy
+      : null;
+  const src = over || base;
+  return {
+    strict_duplicate_aliases: Boolean(src.strict_duplicate_aliases),
+    strict_return_types: Boolean(src.strict_return_types),
+    first_last_explicit_frames: Boolean(src.first_last_explicit_frames),
+  };
+}
+
+function buildSqlPolicyObject(msg, presetOverride) {
+  const base =
+    msg && typeof msg.sqlPolicy === "object" && msg.sqlPolicy
+      ? msg.sqlPolicy
+      : msg && msg.policies && typeof msg.policies.sql === "object" && msg.policies.sql
+        ? msg.policies.sql
+        : {};
+  const over =
+    presetOverride && typeof presetOverride.sql_policy === "object" && presetOverride.sql_policy
+      ? presetOverride.sql_policy
+      : null;
+  const src = over || base;
+  return {
+    reject_format_specifiers: Boolean(src.reject_format_specifiers),
+    sqlite_profile: typeof src.sqlite_profile === "string" ? src.sqlite_profile : "math",
+    intersect_mode: typeof src.intersect_mode === "string" ? src.intersect_mode : "upstream",
+  };
+}
+
 export function createWorkerHandler(loadEngine) {
   let engine = null;
   let loadError = null;
@@ -56,7 +124,10 @@ export function createWorkerHandler(loadEngine) {
         typeof mod.studio_info !== "function" ||
         typeof mod.studio_analyze !== "function" ||
         typeof mod.studio_format !== "function" ||
-        typeof mod.studio_compile_all_dialects !== "function"
+        typeof mod.studio_compile_all_dialects !== "function" ||
+        typeof mod.studio_analyze_v2 !== "function" ||
+        typeof mod.studio_compare_v2 !== "function" ||
+        typeof mod.studio_format_v2 !== "function"
       ) {
         throw new Error(
           "Loaded bundle is missing required studio_* exports. Rebuild via `python scripts/build_web_studio.py`."
@@ -118,21 +189,17 @@ export function createWorkerHandler(loadEngine) {
 
     if (kind === "analyze") {
       const source = typeof msg.source === "string" ? msg.source : "";
-      const target = typeof msg.target === "string" ? msg.target : "";
-      const compact = Boolean(msg.compact);
-      const signatureComment = Boolean(msg.signatureComment);
-      const maxSourceBytes = normalizeLimitArg(msg.maxSourceBytes);
-      const maxExpansionSteps = normalizeLimitArg(msg.maxExpansionSteps);
-      const maxCteCount = normalizeLimitArg(msg.maxCteCount);
-      const raw = mod.studio_analyze(
-        source,
-        target,
-        compact,
-        signatureComment,
-        maxSourceBytes,
-        maxExpansionSteps,
-        maxCteCount
-      );
+      const optsObj = {
+        target: typeof msg.target === "string" ? msg.target : "",
+        compact: Boolean(msg.compact),
+        signature_comment: Boolean(msg.signatureComment),
+        detailed_lineage: msg.detailedLineage !== false,
+        redact_credentials: msg.redactCredentials !== false,
+        limits: buildLimitsObject(msg),
+        semantic_policy: buildSemanticPolicyObject(msg, null),
+        sql_policy: buildSqlPolicyObject(msg, null),
+      };
+      const raw = mod.studio_analyze_v2(source, JSON.stringify(optsObj));
       const payload = safeJsonParse(raw, "analyze");
       return {
         reqId,
@@ -147,8 +214,7 @@ export function createWorkerHandler(loadEngine) {
 
     if (kind === "format") {
       const source = typeof msg.source === "string" ? msg.source : "";
-      const maxSourceBytes = normalizeLimitArg(msg.maxSourceBytes);
-      const raw = mod.studio_format(source, maxSourceBytes);
+      const raw = mod.studio_format_v2(source, JSON.stringify({ limits: buildLimitsObject(msg) }));
       const payload = safeJsonParse(raw, "format");
       return {
         reqId,
@@ -163,19 +229,14 @@ export function createWorkerHandler(loadEngine) {
 
     if (kind === "compile_all") {
       const source = typeof msg.source === "string" ? msg.source : "";
-      const compact = Boolean(msg.compact);
-      const signatureComment = Boolean(msg.signatureComment);
-      const maxSourceBytes = normalizeLimitArg(msg.maxSourceBytes);
-      const maxExpansionSteps = normalizeLimitArg(msg.maxExpansionSteps);
-      const maxCteCount = normalizeLimitArg(msg.maxCteCount);
-      const raw = mod.studio_compile_all_dialects(
-        source,
-        compact,
-        signatureComment,
-        maxSourceBytes,
-        maxExpansionSteps,
-        maxCteCount
-      );
+      const optsObj = {
+        compact: Boolean(msg.compact),
+        signature_comment: Boolean(msg.signatureComment),
+        limits: buildLimitsObject(msg),
+        semantic_policy: buildSemanticPolicyObject(msg, null),
+        sql_policy: buildSqlPolicyObject(msg, null),
+      };
+      const raw = mod.studio_compare_v2(source, JSON.stringify(optsObj));
       const payload = safeJsonParse(raw, "compile_all");
       return {
         reqId,
@@ -195,22 +256,23 @@ export function createWorkerHandler(loadEngine) {
       const presets = cachedInfo && Array.isArray(cachedInfo.presets) ? cachedInfo.presets : [];
       const compact = Boolean(msg.compact);
       const signatureComment = Boolean(msg.signatureComment);
-      const maxSourceBytes = normalizeLimitArg(msg.maxSourceBytes);
-      const maxExpansionSteps = normalizeLimitArg(msg.maxExpansionSteps);
-      const maxCteCount = normalizeLimitArg(msg.maxCteCount);
+      const limits = buildLimitsObject(msg);
 
       const results = [];
       for (const preset of presets) {
-        const t0 = nowMs();
-        const raw = mod.studio_analyze(
-          preset.source,
-          preset.default_dialect,
+        const presetOpts = preset.default_options || null;
+        const optsObj = {
+          target: preset.default_dialect,
           compact,
-          signatureComment,
-          maxSourceBytes,
-          maxExpansionSteps,
-          maxCteCount
-        );
+          signature_comment: signatureComment,
+          detailed_lineage: true,
+          redact_credentials: true,
+          limits,
+          semantic_policy: buildSemanticPolicyObject({}, presetOpts),
+          sql_policy: buildSqlPolicyObject({}, presetOpts),
+        };
+        const t0 = nowMs();
+        const raw = mod.studio_analyze_v2(preset.source, JSON.stringify(optsObj));
         const elapsed = Number((nowMs() - t0).toFixed(3));
         const res = safeJsonParse(raw, "benchmark");
         const passedExpectation = preset.expect_blocked

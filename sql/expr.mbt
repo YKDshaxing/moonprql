@@ -1524,92 +1524,16 @@ fn validate_discarded_expr(
 
 ///|
 /// Parse an unsigned 64-bit integer literal supporting `_` separators and `0x`/`0b`/`0o` prefixes.
+/// Delegates to `@rq.parse_uint64_literal` so SQL and RQ share one exact parser.
 fn parse_uint64_literal(raw : String) -> Int64? {
-  let chars : Array[Char] = []
-  for ch in raw {
-    if ch != '_' {
-      chars.push(ch)
-    }
-  }
-  if chars.is_empty() {
-    return None
-  }
-  let mut base : Int64 = 10
-  let mut start : Int32 = 0
-  if chars.length() >= 2 && chars[0] == '0' {
-    match chars[1] {
-      'x' | 'X' => {
-        base = 16
-        start = 2
-      }
-      'b' | 'B' => {
-        base = 2
-        start = 2
-      }
-      'o' | 'O' => {
-        base = 8
-        start = 2
-      }
-      _ => ()
-    }
-  }
-  if start >= chars.length() {
-    return None
-  }
-  let mut acc : Int64 = 0
-  for i in start..<chars.length() {
-    let ch = chars[i]
-    let digit : Int64 = if ch >= '0' && ch <= '9' {
-      (ch.to_int() - '0'.to_int()).to_int64()
-    } else if ch >= 'a' && ch <= 'f' {
-      (ch.to_int() - 'a'.to_int() + 10).to_int64()
-    } else if ch >= 'A' && ch <= 'F' {
-      (ch.to_int() - 'A'.to_int() + 10).to_int64()
-    } else {
-      return None
-    }
-    if digit >= base {
-      return None
-    }
-    if acc > (9223372036854775807L - digit) / base {
-      return None
-    }
-    acc = acc * base + digit
-  }
-  Some(acc)
+  @rq.parse_uint64_literal(raw)
 }
 
 ///|
 /// Evaluate an RQ expression as a static signed 64-bit integer (`_`, `0x`/`0b`/`0o`, unary `+`/`-`).
+/// Delegates to `@rq.eval_const_int64` so SQL and RQ share one exact evaluator.
 fn eval_const_int64(expr : @rq.Expr) -> Int64? {
-  match expr.kind {
-    Literal(Int(raw)) => parse_uint64_literal(raw)
-    Unary(Pos, inner) => eval_const_int64(inner)
-    Unary(Neg, inner) =>
-      match inner.kind {
-        Literal(Int(raw)) => {
-          let sb = StringBuilder()
-          for ch in raw {
-            if ch != '_' {
-              sb.write_char(ch)
-            }
-          }
-          if sb.to_string() == "9223372036854775808" {
-            return Some(-9223372036854775808L)
-          }
-          match parse_uint64_literal(raw) {
-            Some(v) => Some(-v)
-            None => None
-          }
-        }
-        _ =>
-          match eval_const_int64(inner) {
-            Some(v) => if v == -9223372036854775808L { None } else { Some(-v) }
-            None => None
-          }
-      }
-    _ => None
-  }
+  @rq.eval_const_int64(expr)
 }
 
 ///|

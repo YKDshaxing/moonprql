@@ -189,10 +189,74 @@ pub(all) struct ParsedArgs {
 }
 
 ///|
+/// Hard maximum source byte limit accepted by the native CLI (`1 MiB`), matching
+/// `MP_MAX_VERIFY_BYTES` in `cmd/moonprql/io_bridge.c` so read limits and atomic
+/// `fmt --write` verification boundaries stay strictly aligned.
+pub const CLI_HARD_MAX_SOURCE_BYTES : Int32 = 1048576
+
+///|
 /// Argument parsing or option conflict failure reported prior to any I/O.
 #derive(Eq, Debug)
 pub(all) struct ArgError {
   message : String
   hint : String?
+  error_format : ErrorFormat
+}
+
+///|
+/// Compiler limits and semantic/SQL policy flags shared across extended CLI commands.
+#derive(Eq, Debug)
+pub(all) struct CompilerSettings {
+  limits : @rq.CompileLimits
+  semantic_policy : @semantic.SemanticPolicy
+  sql_policy : @sql.SqlPolicy
+}
+
+///|
+/// Construct default `CompilerSettings` matching library defaults.
+pub fn CompilerSettings::default() -> CompilerSettings {
+  {
+    limits: @rq.CompileLimits::default(),
+    semantic_policy: @semantic.SemanticPolicy::default(),
+    sql_policy: @sql.SqlPolicy::default(),
+  }
+}
+
+///|
+/// Parsed options for the additive `moonprql plan` subcommand.
+#derive(Eq, Debug)
+pub(all) struct PlanCommand {
+  target : @sql.Dialect?
+  compact : Bool
+  no_signature : Bool
+  json : Bool
+  input : InputSource
+}
+
+///|
+/// Parsed options for `moonprql lineage --detailed`.
+#derive(Eq, Debug)
+pub(all) struct DetailedLineageCommand {
+  json : Bool
+  detailed : Bool
+  input : InputSource
+}
+
+///|
+/// Additive CLI subcommand AST preserving legacy `pub(all) enum Command` unchanged
+/// for source compatibility with existing consumers.
+#derive(Eq, Debug)
+pub(all) enum ExtendedCommand {
+  Legacy(Command)
+  Plan(PlanCommand)
+  LineageDetailed(DetailedLineageCommand)
+}
+
+///|
+/// Extended result of validating a complete CLI argument vector (without `argv[0]`).
+#derive(Eq, Debug)
+pub(all) struct ExtendedParsedArgs {
+  command : ExtendedCommand
+  settings : CompilerSettings
   error_format : ErrorFormat
 }

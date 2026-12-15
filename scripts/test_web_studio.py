@@ -198,6 +198,13 @@ def check_static_assets() -> None:
     assert (STUDIO_DIR / "LICENSE").read_bytes() == license_raw, "examples/web-studio/LICENSE differs from repo LICENSE"
     assert (STUDIO_DIR / "NOTICE").read_bytes() == notice_raw, "examples/web-studio/NOTICE differs from repo NOTICE"
 
+    js_sdk_dir = REPO_ROOT / "js"
+    assert (js_sdk_dir / "LICENSE").read_bytes() == license_raw, "js/LICENSE differs from repo LICENSE"
+    assert (js_sdk_dir / "NOTICE").read_bytes() == notice_raw, "js/NOTICE differs from repo NOTICE"
+    assert (js_sdk_dir / "dist" / "moonprql_studio.js").read_bytes() == DIST_BUNDLE.read_bytes(), (
+        "js/dist/moonprql_studio.js differs from examples/web-studio/dist/moonprql_studio.js"
+    )
+
     bundle_text = DIST_BUNDLE.read_text(encoding="utf-8")
     assert "International Digital Economy Academy" in bundle_text, "dist/moonprql_studio.js missing attribution banner"
 
@@ -267,7 +274,60 @@ assert.deepEqual(dec, {
   signatureComment: true,
   tab: "lineage",
   lang: "zh",
+  policies: {
+    semantic: {
+      strict_duplicate_aliases: false,
+      strict_return_types: false,
+      first_last_explicit_frames: false,
+    },
+    sql: {
+      reject_format_specifiers: false,
+      sqlite_profile: "math",
+      intersect_mode: "upstream",
+    },
+  },
 });
+// v2 share link round-trip with non-default policies + backward-compatible v1 decode
+const encV2 = share.encodeShareState({
+  source: "from a | intersect b",
+  target: "sql.sqlite",
+  compact: false,
+  signatureComment: false,
+  tab: "lab",
+  lang: "en",
+  policies: {
+    semantic: { strict_duplicate_aliases: true, strict_return_types: false, first_last_explicit_frames: true },
+    sql: { reject_format_specifiers: true, sqlite_profile: "minimal", intersect_mode: "bag-all" },
+  },
+});
+assert.equal(encV2.ok, true);
+const decV2 = share.decodeShareHash(encV2.hash);
+assert.equal(decV2.policies.semantic.strict_duplicate_aliases, true);
+assert.equal(decV2.policies.semantic.first_last_explicit_frames, true);
+assert.equal(decV2.policies.sql.reject_format_specifiers, true);
+assert.equal(decV2.policies.sql.sqlite_profile, "minimal");
+assert.equal(decV2.policies.sql.intersect_mode, "bag-all");
+// Explicit legacy v1 link still decodes cleanly with default policies
+const legacyV1Hash =
+  "#s=" +
+  Buffer.from(JSON.stringify({ v: 1, q: "from orders", d: "sql.postgres", c: 0, s: 1, t: "compiler", l: "en" }))
+    .toString("base64url");
+const decLegacyV1 = share.decodeShareHash(legacyV1Hash);
+assert.equal(decLegacyV1.source, "from orders");
+assert.equal(decLegacyV1.target, "sql.postgres");
+assert.equal(decLegacyV1.signatureComment, true);
+assert.equal(decLegacyV1.policies.sql.sqlite_profile, "math");
+assert.equal(decLegacyV1.policies.sql.intersect_mode, "upstream");
+// Malformed v2 share links MUST be rejected (`null`) instead of silently coerced
+for (const badPayload of [
+  { v: 2, q: "from t", d: "", c: 0, s: 0, t: "compiler", l: "en" },
+  { v: 2, q: "from t", d: "", c: 0, s: 0, t: "compiler", l: "en", p: { sda: "false", srt: 0, flef: 0, rfs: 0, sp: "typo", im: "upstream" } },
+  { v: 2, q: "from t", d: "", c: 0, s: 0, t: "compiler", l: "en", p: { sda: 1, srt: 0, flef: 0, rfs: 0, sp: "math", im: "upstream", extra: 1 } },
+  { v: 2, q: "from t", d: "", c: 0, s: 0, t: "compiler", l: "en", p: { sda: 2, srt: 0, flef: 0, rfs: 0, sp: "math", im: "upstream" } },
+]) {
+  const badHash = "#s=" + Buffer.from(JSON.stringify(badPayload)).toString("base64url");
+  assert.equal(share.decodeShareHash(badHash), null, `expected null for malformed v2 share payload ${JSON.stringify(badPayload)}`);
+}
 assert.equal(share.decodeShareHash("#s=!!!not_base64!!!"), null);
 assert.equal(share.decodeShareHash("#other=123"), null);
 assert.equal(share.encodeShareState({ source: "x".repeat(share.MAX_SHARE_SOURCE_CHARS + 1) }).ok, false);
@@ -292,7 +352,10 @@ assert.deepEqual(info.dialects, [
   "sql.glaredb",
   "sql.oracle",
 ]);
-assert.equal(info.presets.length, 6);
+assert.equal(info.presets.length, 12);
+assert.equal(info.limits_ceiling.max_tokens, 1000000);
+assert.equal(info.limits_ceiling.max_output_bytes, 16777216);
+assert.equal(info.policies_default.sql.sqlite_profile, "math");
 const presetById = Object.fromEntries(info.presets.map((p) => [p.id, p]));
 for (const id of [
   "ecommerce_funnel",
@@ -301,6 +364,12 @@ for (const id of [
   "recursive_loop",
   "identifier_escaping",
   "macro_bomb_defense",
+  "types_and_modules",
+  "from_text_csv_json",
+  "file_readers_duckdb",
+  "math_and_text_std",
+  "strict_policy_guard",
+  "multiset_bag_intersect",
 ]) {
   assert.ok(presetById[id], `missing preset ${id}`);
   assert.ok(i18n.PRESET_COPY[id] && i18n.PRESET_COPY[id].zh && i18n.PRESET_COPY[id].en, `missing bilingual copy for preset ${id}`);
@@ -311,12 +380,22 @@ for (const id of [
 }
 
 const sqliteSqls = {};
+const nonSqlitePresets = new Set(["file_readers_duckdb", "math_and_text_std"]);
 
-// 2. All 6 presets verification (correctness strictly separated from latency measurement)
+// 2. All 12 presets verification via v2 API (correctness strictly separated from latency measurement)
 const latencyReport = {};
 for (const p of info.presets) {
+  const po = p.default_options || {};
+  const v2Opts = {
+    target: p.default_dialect,
+    compact: false,
+    signature_comment: false,
+    detailed_lineage: true,
+    semantic_policy: po.semantic_policy || {},
+    sql_policy: po.sql_policy || {},
+  };
   const t0 = performance.now();
-  const res = JSON.parse(mod.studio_analyze(p.source, p.default_dialect, false, false, 0, 0, 0));
+  const res = JSON.parse(mod.studio_analyze_v2(p.source, JSON.stringify(v2Opts)));
   latencyReport[p.id] = Number((performance.now() - t0).toFixed(2));
   if (p.expect_blocked) {
     assert.equal(res.ok, false, `${p.id} should be blocked`);
@@ -328,13 +407,41 @@ for (const p of info.presets) {
     assert.equal(res.ok, true, `${p.id} failed: ${JSON.stringify(res.error)}`);
     assert.equal(res.stage, "complete");
     assert.ok(res.sql && res.sql_plan && res.sql_plan.full_sql === res.sql);
-    assert.ok(res.pl_ast && res.rq_ir && res.lineage);
-    // Also compile to sql.sqlite for Python sqlite3 execution equivalence check
-    const sq = JSON.parse(mod.studio_analyze(p.source, "sql.sqlite", false, false, 0, 0, 0));
-    assert.equal(sq.ok, true, `${p.id} sqlite compile failed: ${JSON.stringify(sq.error)}`);
-    sqliteSqls[p.id] = sq.sql_plan.full_sql;
+    assert.ok(res.pl_ast && res.rq_ir && res.lineage && res.detailed_lineage);
+    if (p.id === "file_readers_duckdb") {
+      assert.equal(res.detailed_lineage.file_sources.length, 1);
+      assert.equal(res.detailed_lineage.file_sources[0].credentials_redacted, true);
+      assert.equal(
+        res.detailed_lineage.file_sources[0].path,
+        "https://***@lake.example.com/events.parquet?token=***"
+      );
+    }
+    if (!nonSqlitePresets.has(p.id)) {
+      const sqOpts = { ...v2Opts, target: "sql.sqlite" };
+      const sq = JSON.parse(mod.studio_analyze_v2(p.source, JSON.stringify(sqOpts)));
+      assert.equal(sq.ok, true, `${p.id} sqlite compile failed: ${JSON.stringify(sq.error)}`);
+      sqliteSqls[p.id] = sq.sql_plan.full_sql;
+    }
   }
 }
+
+// 2b. Verify all 3 v2 ESM exports directly (policies, limits, invalid options)
+const v2Cmp = JSON.parse(
+  mod.studio_compare_v2(
+    "from t | select { x = math.floor amt }",
+    JSON.stringify({ sql_policy: { sqlite_profile: "minimal" } })
+  )
+);
+assert.equal(v2Cmp.ok, true);
+assert.equal(v2Cmp.results.find((r) => r.dialect === "sql.sqlite").ok, false);
+assert.equal(v2Cmp.results.find((r) => r.dialect === "sql.postgres").ok, true);
+const v2FmtErr = JSON.parse(
+  mod.studio_format_v2("from t | select { a, b, c }", JSON.stringify({ limits: { max_tokens: 3 } }))
+);
+assert.equal(v2FmtErr.ok, false);
+assert.equal(v2FmtErr.error.code, "too_many_tokens");
+assert.equal(JSON.parse(mod.studio_analyze_v2("from t", "{bad")).error.code, "invalid_options");
+assert.equal(JSON.parse(mod.studio_analyze_v2(null, "{}")).error.code, "invalid_argument");
 
 // 3. Preset-specific compiler & lineage assertions
 // 3a. ecommerce_funnel -> CTE anchor split
@@ -678,7 +785,7 @@ assert.equal(loaded.__workerLoaded, true);
 worker.postMessage({ reqId: 1, kind: "init", docVersion: 0, optionsHash: "" });
 const initMsg = await nextWorkerMsg();
 assert.equal(initMsg.ok, true);
-assert.equal(initMsg.payload.presets.length, 6);
+assert.equal(initMsg.payload.presets.length, 12);
 
 worker.postMessage({
   reqId: 2,
@@ -693,7 +800,7 @@ worker.postMessage({
 });
 const benchMsg = await nextWorkerMsg();
 assert.equal(benchMsg.ok, true);
-assert.equal(benchMsg.payload.results.length, 6);
+assert.equal(benchMsg.payload.results.length, 12);
 for (const r of benchMsg.payload.results) {
   assert.equal(r.passedExpectation, true, `benchmark preset ${r.id} did not match expectation: ${JSON.stringify(r)}`);
 }
@@ -821,7 +928,28 @@ def verify_sqlite_execution(sqlite_sqls: dict[str, str]) -> None:
     assert conn.execute("SELECT id, username FROM users").fetchall() == [(1, "admin")]
     conn.close()
 
-    print("[4/5] Real SQLite 3 execution equivalence (all 5 executable presets): PASS")
+    # 6. types_and_modules (module + type alias + import + partial application + std.math.abs)
+    conn = sqlite3.connect(":memory:")
+    cur = conn.execute(sqlite_sqls["types_and_modules"])
+    assert [d[0] for d in cur.description] == ["id", "final_amt"]
+    assert cur.fetchall() == [(1, 45), (2, 30)]
+    conn.close()
+
+    # 7. from_text_csv_json (CSV + JSON inline tables joined & aggregated)
+    conn = sqlite3.connect(":memory:")
+    cur = conn.execute(sqlite_sqls["from_text_csv_json"])
+    assert [d[0] for d in cur.description] == ["tier", "weighted"]
+    assert cur.fetchall() == [("gold", 30), ("silver", 7)]
+    conn.close()
+
+    # 8. multiset_bag_intersect (SQLite BagAll exact duplicate multiplicity preservation!)
+    conn = sqlite3.connect(":memory:")
+    cur = conn.execute(sqlite_sqls["multiset_bag_intersect"])
+    assert [d[0] for d in cur.description] == ["id"]
+    assert cur.fetchall() == [(1,), (1,), (2,)]
+    conn.close()
+
+    print("[4/5] Real SQLite 3 execution equivalence (all 8 executable SQLite presets): PASS")
 
 
 def verify_check_still_clean() -> None:

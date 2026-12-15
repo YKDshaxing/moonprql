@@ -119,6 +119,10 @@ export const MESSAGES = {
     "lineage.exportSvg": "导出 SVG",
     "lineage.exportJson": "导出 JSON",
     "lineage.predicatesHeading": "查询级谓词来源与参数",
+    "lineage.detailedHeading": "外部文件来源与执行依赖",
+    "lineage.noDetailed": "无外部文件或嵌套 rank 窗口依赖",
+    "lineage.fileRedacted": "已脱敏凭据",
+    "lineage.execOpaque": "不透明 s-string",
     "lineage.noneSelected": "未选中输出列",
     "lineage.emptyPrompt": "编译查询后，在左侧选择任意输出列以追踪其完整上游血缘。",
     "lineage.emptyList": "暂无血缘数据。",
@@ -139,14 +143,27 @@ export const MESSAGES = {
     "lineage.anon": "（匿名）",
     "lineage.expr": "（表达式）",
 
+    "lab.policiesHeading": "编译策略（SemanticPolicy 与 SqlPolicy）",
+    "lab.resetPolicies": "恢复默认策略",
+    "lab.policyStrictDup": "严格禁止重复输出列别名（strict_duplicate_aliases）",
+    "lab.policyStrictRet": "严格校验函数返回类型（strict_return_types）",
+    "lab.policyFirstLastFrames": "保留 first()/last() 显式窗口帧（first_last_explicit_frames）",
+    "lab.policyRejectFmtSpec": "拒绝 SQL 插值格式说明符（reject_format_specifiers）",
+    "lab.policySqliteProfile": "SQLite 扩展档位（sqlite_profile）",
+    "lab.policyIntersectMode": "集合交集模式（intersect_mode）",
     "lab.limitsHeading": "编译安全护栏（CompileLimits）",
     "lab.resetLimits": "恢复默认",
     "lab.limitSourceBytes": "最大源码字节数（0 = 默认 {default}）",
+    "lab.limitTokens": "最大词法 Token 数（0 = 默认 {default}）",
+    "lab.limitAstNodes": "最大 AST 节点数（0 = 默认 {default}）",
+    "lab.limitParseDepth": "最大语法嵌套深度（0 = 默认 {default}）",
+    "lab.limitCallDepth": "最大函数调用深度（0 = 默认 {default}）",
     "lab.limitExpansionSteps": "最大宏展开步数（0 = 默认 {default}）",
     "lab.limitCteCount": "最大 CTE 数量（0 = 默认 {default}）",
-    "lab.runBench": "运行全部 6 项压测",
-    "lab.benchIdle": "在隔离的浏览器 Web Worker 中运行全部 6 个标准预设，校验编译与安全拦截行为。",
-    "lab.benchRunning": "正在 Web Worker 中运行全部 6 项预设…",
+    "lab.limitOutputBytes": "最大输出 SQL 字节数（0 = 默认 {default}）",
+    "lab.runBench": "运行全部 12 项压测",
+    "lab.benchIdle": "在隔离的浏览器 Web Worker 中运行全部 12 个标准与策略预设，校验编译与安全拦截行为。",
+    "lab.benchRunning": "正在 Web Worker 中运行全部 12 项预设…",
     "lab.benchSummary": "{passed}/{total} 项符合预期行为 · 总耗时 {ms} ms",
     "lab.presetsHeading": "典型场景与安全测试预设",
     "lab.guardrailLabel": "安全护栏拦截 · {dialect}",
@@ -284,6 +301,10 @@ export const MESSAGES = {
     "lineage.exportSvg": "Export SVG",
     "lineage.exportJson": "Export JSON",
     "lineage.predicatesHeading": "Query Predicate Sources & Params",
+    "lineage.detailedHeading": "File Sources & Execution Deps",
+    "lineage.noDetailed": "No external file sources or nested rank window deps",
+    "lineage.fileRedacted": "credentials redacted",
+    "lineage.execOpaque": "opaque s-string",
     "lineage.noneSelected": "No output column selected",
     "lineage.emptyPrompt": "Compile a query and select an output column to trace its upstream graph.",
     "lineage.emptyList": "No lineage available.",
@@ -304,14 +325,27 @@ export const MESSAGES = {
     "lineage.anon": "(anonymous)",
     "lineage.expr": "(expr)",
 
+    "lab.policiesHeading": "Compiler Policies (SemanticPolicy & SqlPolicy)",
+    "lab.resetPolicies": "Reset Policies",
+    "lab.policyStrictDup": "Reject duplicate output aliases (strict_duplicate_aliases)",
+    "lab.policyStrictRet": "Enforce strict return types (strict_return_types)",
+    "lab.policyFirstLastFrames": "Preserve explicit frames on first()/last() (first_last_explicit_frames)",
+    "lab.policyRejectFmtSpec": "Reject SQL format specifiers (reject_format_specifiers)",
+    "lab.policySqliteProfile": "SQLite profile (sqlite_profile)",
+    "lab.policyIntersectMode": "Intersect mode (intersect_mode)",
     "lab.limitsHeading": "Compiler Guardrails (CompileLimits)",
     "lab.resetLimits": "Reset Defaults",
     "lab.limitSourceBytes": "Max Source Bytes (0 = default {default})",
+    "lab.limitTokens": "Max Lexer Tokens (0 = default {default})",
+    "lab.limitAstNodes": "Max AST Nodes (0 = default {default})",
+    "lab.limitParseDepth": "Max Parse Depth (0 = default {default})",
+    "lab.limitCallDepth": "Max Call Depth (0 = default {default})",
     "lab.limitExpansionSteps": "Max Expansion Steps (0 = default {default})",
     "lab.limitCteCount": "Max CTE Count (0 = default {default})",
-    "lab.runBench": "Run All 6 Presets",
-    "lab.benchIdle": "Execute all 6 canonical presets inside the isolated Web Worker to verify compilation and guardrail blocks.",
-    "lab.benchRunning": "Running all 6 presets in Web Worker…",
+    "lab.limitOutputBytes": "Max Output Bytes (0 = default {default})",
+    "lab.runBench": "Run All 12 Presets",
+    "lab.benchIdle": "Execute all 12 canonical and policy presets inside the isolated Web Worker to verify compilation and guardrail blocks.",
+    "lab.benchRunning": "Running all 12 presets in Web Worker…",
     "lab.benchSummary": "{passed}/{total} matched expected behavior · total {ms} ms",
     "lab.presetsHeading": "Canonical & Adversarial Presets",
     "lab.guardrailLabel": "Guardrail block · {dialect}",
@@ -406,6 +440,78 @@ export const PRESET_COPY = {
       title: "Exponential Macro Bomb Defense",
       description:
         "Nested exponential macro expansion (2^13 calls) deterministically intercepted by CompileLimits::max_expansion_steps without hanging the Web Worker.",
+    },
+  },
+  types_and_modules: {
+    zh: {
+      title: "模块、类型别名与导入",
+      description:
+        "演示 PRQL module 模块定义、结构类型别名、选择性 import 导入与函数偏应用，零开销编译为目标 SQL。",
+    },
+    en: {
+      title: "Modules, Type Aliases & Imports",
+      description:
+        "PRQL module definitions, structural type aliases, selective imports, and partial function application compiled cleanly to SQL.",
+    },
+  },
+  from_text_csv_json: {
+    zh: {
+      title: "内联 CSV 与 JSON 表（from_text）",
+      description:
+        "通过 from_text 解析内联 CSV 与 JSON 数据表，执行关联与分组聚合，无需依赖外部数据库表。",
+    },
+    en: {
+      title: "Inline CSV & JSON (from_text)",
+      description:
+        "Parses inline CSV and JSON tables via from_text, joins them, and aggregates totals without external table dependencies.",
+    },
+  },
+  file_readers_duckdb: {
+    zh: {
+      title: "DuckDB 文件读取与详细血缘脱敏",
+      description:
+        "通过 read_parquet 读取外部 Parquet 文件并配置 hive_partitioning，在详细血缘中自动脱敏 URI 凭据。",
+    },
+    en: {
+      title: "DuckDB File Readers & Detailed Lineage",
+      description:
+        "Reads external Parquet files with hive_partitioning and demonstrates URI credential redaction in detailed lineage.",
+    },
+  },
+  math_and_text_std: {
+    zh: {
+      title: "标准数学与文本函数库",
+      description:
+        "演示 std.math 与 std.text 标准库函数（round、floor、sqrt、lower、trim、starts_with）在不同方言与 SQLite 档位下的行为。",
+    },
+    en: {
+      title: "Standard Math & Text Library",
+      description:
+        "Uses std.math and std.text helpers (round, floor, sqrt, lower, trim, starts_with) across dialects and SQLite profiles.",
+    },
+  },
+  strict_policy_guard: {
+    zh: {
+      title: "严格重复列别名策略拦截",
+      description:
+        "启用 SemanticPolicy::strict_duplicate_aliases 后，在语义解析阶段确定性拦截重复输出列别名。",
+    },
+    en: {
+      title: "Strict Duplicate Alias Policy Guard",
+      description:
+        "Demonstrates SemanticPolicy::strict_duplicate_aliases rejecting silent duplicate output column aliases before SQL generation.",
+    },
+  },
+  multiset_bag_intersect: {
+    zh: {
+      title: "多重集交集（SQLite BagAll）",
+      description:
+        "启用 SqlPolicy::intersect_mode = bag-all 后，SQLite 通过 MATERIALIZED CTE 与 ROW_NUMBER 精确保留重复行重数。",
+    },
+    en: {
+      title: "Multiset Bag Intersect (SQLite BagAll)",
+      description:
+        "Opt-in SqlPolicy::intersect_mode = bag-all preserves exact duplicate row multiplicity in SQLite via MATERIALIZED CTEs and ROW_NUMBER pairing.",
     },
   },
 };
@@ -581,13 +687,36 @@ export function applyLimitMetadataToDom(domRefs, lang, limitsDefault, limitsCeil
   const parseDef = def.parse || {};
   const defBytes =
     typeof parseDef.max_source_bytes === "number" ? parseDef.max_source_bytes : 1048576;
+  const defTokens = typeof parseDef.max_tokens === "number" ? parseDef.max_tokens : 100000;
+  const defAst = typeof parseDef.max_ast_nodes === "number" ? parseDef.max_ast_nodes : 100000;
+  const defParseDepth =
+    typeof parseDef.max_parse_depth === "number" ? parseDef.max_parse_depth : 128;
+  const defCallDepth = typeof def.max_call_depth === "number" ? def.max_call_depth : 32;
   const defSteps =
     typeof def.max_expansion_steps === "number" ? def.max_expansion_steps : 4096;
   const defCtes = typeof def.max_cte_count === "number" ? def.max_cte_count : 128;
+  const defOutBytes =
+    typeof def.max_output_bytes === "number" ? def.max_output_bytes : 4194304;
 
   if (domRefs.limitSourceBytesLabel) {
     domRefs.limitSourceBytesLabel.textContent = t(lang, "lab.limitSourceBytes", {
       default: formatByteLimit(defBytes),
+    });
+  }
+  if (domRefs.limitTokensLabel) {
+    domRefs.limitTokensLabel.textContent = t(lang, "lab.limitTokens", { default: defTokens });
+  }
+  if (domRefs.limitAstNodesLabel) {
+    domRefs.limitAstNodesLabel.textContent = t(lang, "lab.limitAstNodes", { default: defAst });
+  }
+  if (domRefs.limitParseDepthLabel) {
+    domRefs.limitParseDepthLabel.textContent = t(lang, "lab.limitParseDepth", {
+      default: defParseDepth,
+    });
+  }
+  if (domRefs.limitCallDepthLabel) {
+    domRefs.limitCallDepthLabel.textContent = t(lang, "lab.limitCallDepth", {
+      default: defCallDepth,
     });
   }
   if (domRefs.limitExpansionStepsLabel) {
@@ -600,15 +729,35 @@ export function applyLimitMetadataToDom(domRefs, lang, limitsDefault, limitsCeil
       default: defCtes,
     });
   }
+  if (domRefs.limitOutputBytesLabel) {
+    domRefs.limitOutputBytesLabel.textContent = t(lang, "lab.limitOutputBytes", {
+      default: formatByteLimit(defOutBytes),
+    });
+  }
 
   const ceil = limitsCeiling || {};
   if (domRefs.limitSourceBytes && typeof ceil.max_source_bytes === "number") {
     domRefs.limitSourceBytes.max = String(ceil.max_source_bytes);
+  }
+  if (domRefs.limitTokens && typeof ceil.max_tokens === "number") {
+    domRefs.limitTokens.max = String(ceil.max_tokens);
+  }
+  if (domRefs.limitAstNodes && typeof ceil.max_ast_nodes === "number") {
+    domRefs.limitAstNodes.max = String(ceil.max_ast_nodes);
+  }
+  if (domRefs.limitParseDepth && typeof ceil.max_parse_depth === "number") {
+    domRefs.limitParseDepth.max = String(ceil.max_parse_depth);
+  }
+  if (domRefs.limitCallDepth && typeof ceil.max_call_depth === "number") {
+    domRefs.limitCallDepth.max = String(ceil.max_call_depth);
   }
   if (domRefs.limitExpansionSteps && typeof ceil.max_expansion_steps === "number") {
     domRefs.limitExpansionSteps.max = String(ceil.max_expansion_steps);
   }
   if (domRefs.limitCteCount && typeof ceil.max_cte_count === "number") {
     domRefs.limitCteCount.max = String(ceil.max_cte_count);
+  }
+  if (domRefs.limitOutputBytes && typeof ceil.max_output_bytes === "number") {
+    domRefs.limitOutputBytes.max = String(ceil.max_output_bytes);
   }
 }

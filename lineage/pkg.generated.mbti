@@ -10,6 +10,12 @@ import {
 // Values
 pub fn analyze(@rq.Query) -> QueryLineage
 
+pub fn analyze_detailed(@rq.Query) -> DetailedLineage
+
+pub fn analyze_detailed_with_options(@rq.Query, redact_credentials? : Bool) -> DetailedLineage
+
+pub fn inspect_execution_dependencies(@rq.Query) -> Array[ExecutionDependency]
+
 // Errors
 
 // Types and methods
@@ -21,6 +27,44 @@ pub(all) enum DependencyRole {
   Predicate
 }
 pub fn DependencyRole::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DetailedLineage {
+  lineage : QueryLineage
+  file_sources : Array[FileSourceInfo]
+  execution_dependencies : Array[ExecutionDependency]
+  has_opaque_execution_dependency : Bool
+}
+pub fn DetailedLineage::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ExecutionDependency {
+  kind : String
+  table_id : Int32?
+  owner_cid : Int32
+  owner_name : String?
+  operator : String
+  dependency_cids : Array[Int32]
+  sources : Array[SourceRef]
+  params : Array[String]
+  has_opaque_sstring : Bool
+  span : @syntax.Span
+}
+pub fn ExecutionDependency::to_json(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FileSourceInfo {
+  table_id : Int32?
+  table_name : String?
+  reader : String
+  path : String
+  credentials_redacted : Bool
+  columns_known : Bool
+  is_opaque : Bool
+  has_explicit_options : Bool
+  span : @syntax.Span
+}
+pub fn FileSourceInfo::to_json(Self) -> String
 
 #derive(Eq, @debug.Debug)
 pub(all) struct LineageEdge {

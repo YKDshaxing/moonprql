@@ -12,6 +12,7 @@ import {
 import {
   decodeShareHash,
   encodeShareState,
+  normalizePolicies,
   sanitizeFilenameSegment,
 } from "./share_utils.js";
 
@@ -154,6 +155,7 @@ const dom = {
   planJsonView: document.getElementById("plan-json-view"),
   lineageColList: document.getElementById("lineage-col-list"),
   lineagePredicates: document.getElementById("lineage-predicates"),
+  lineageDetailedList: document.getElementById("lineage-detailed-list"),
   lineageSelectedTitle: document.getElementById("lineage-selected-title"),
   lineageSelectedTags: document.getElementById("lineage-selected-tags"),
   exportLineageSvgBtn: document.getElementById("export-lineage-svg-btn"),
@@ -162,13 +164,30 @@ const dom = {
   lineageSvgHost: document.getElementById("lineage-svg-host"),
   lineageDetailTable: document.getElementById("lineage-detail-table"),
   lineageJsonView: document.getElementById("lineage-json-view"),
+  resetPoliciesBtn: document.getElementById("reset-policies-btn"),
+  policyStrictDup: document.getElementById("policy-strict-dup"),
+  policyStrictRet: document.getElementById("policy-strict-ret"),
+  policyFirstLastFrames: document.getElementById("policy-first-last-frames"),
+  policyRejectFmtSpec: document.getElementById("policy-reject-fmt-spec"),
+  policySqliteProfile: document.getElementById("policy-sqlite-profile"),
+  policyIntersectMode: document.getElementById("policy-intersect-mode"),
   resetLimitsBtn: document.getElementById("reset-limits-btn"),
   limitSourceBytesLabel: document.getElementById("limit-source-bytes-label"),
+  limitTokensLabel: document.getElementById("limit-tokens-label"),
+  limitAstNodesLabel: document.getElementById("limit-ast-nodes-label"),
+  limitParseDepthLabel: document.getElementById("limit-parse-depth-label"),
+  limitCallDepthLabel: document.getElementById("limit-call-depth-label"),
   limitExpansionStepsLabel: document.getElementById("limit-expansion-steps-label"),
   limitCteCountLabel: document.getElementById("limit-cte-count-label"),
+  limitOutputBytesLabel: document.getElementById("limit-output-bytes-label"),
   limitSourceBytes: document.getElementById("limit-source-bytes"),
+  limitTokens: document.getElementById("limit-tokens"),
+  limitAstNodes: document.getElementById("limit-ast-nodes"),
+  limitParseDepth: document.getElementById("limit-parse-depth"),
+  limitCallDepth: document.getElementById("limit-call-depth"),
   limitExpansionSteps: document.getElementById("limit-expansion-steps"),
   limitCteCount: document.getElementById("limit-cte-count"),
+  limitOutputBytes: document.getElementById("limit-output-bytes"),
   runBenchBtn: document.getElementById("run-bench-btn"),
   presetCards: document.getElementById("preset-cards"),
   benchSummary: document.getElementById("bench-summary"),
@@ -199,14 +218,26 @@ const state = {
   },
   presets: [],
   limitsDefault: {
-    parse: { max_source_bytes: 1048576 },
+    parse: {
+      max_source_bytes: 1048576,
+      max_tokens: 100000,
+      max_ast_nodes: 100000,
+      max_parse_depth: 128,
+    },
+    max_call_depth: 32,
     max_expansion_steps: 4096,
     max_cte_count: 128,
+    max_output_bytes: 4194304,
   },
   limitsCeiling: {
     max_source_bytes: 2097152,
+    max_tokens: 1000000,
+    max_ast_nodes: 1000000,
+    max_parse_depth: 512,
+    max_call_depth: 256,
     max_expansion_steps: 100000,
     max_cte_count: 256,
+    max_output_bytes: 16777216,
   },
   lastStatus: { key: "status.initializing", params: null, tone: "muted" },
   lastBanner: null,
@@ -272,26 +303,50 @@ function getCurrentOptions() {
   const target = dom.dialectSelect.value;
   const compact = dom.compactToggle.checked;
   const signatureComment = dom.signatureToggle.checked;
-  const maxSourceBytes = parseIntField(dom.limitSourceBytes);
-  const maxExpansionSteps = parseIntField(dom.limitExpansionSteps);
-  const maxCteCount = parseIntField(dom.limitCteCount);
-  const optionsHash = JSON.stringify([
-    target,
-    compact,
-    signatureComment,
-    maxSourceBytes,
-    maxExpansionSteps,
-    maxCteCount,
-  ]);
+  const limits = {
+    max_source_bytes: parseIntField(dom.limitSourceBytes),
+    max_tokens: parseIntField(dom.limitTokens),
+    max_ast_nodes: parseIntField(dom.limitAstNodes),
+    max_parse_depth: parseIntField(dom.limitParseDepth),
+    max_call_depth: parseIntField(dom.limitCallDepth),
+    max_expansion_steps: parseIntField(dom.limitExpansionSteps),
+    max_cte_count: parseIntField(dom.limitCteCount),
+    max_output_bytes: parseIntField(dom.limitOutputBytes),
+  };
+  const policies = normalizePolicies({
+    semantic: {
+      strict_duplicate_aliases: dom.policyStrictDup.checked,
+      strict_return_types: dom.policyStrictRet.checked,
+      first_last_explicit_frames: dom.policyFirstLastFrames.checked,
+    },
+    sql: {
+      reject_format_specifiers: dom.policyRejectFmtSpec.checked,
+      sqlite_profile: dom.policySqliteProfile.value,
+      intersect_mode: dom.policyIntersectMode.value,
+    },
+  });
+  const optionsHash = JSON.stringify([target, compact, signatureComment, limits, policies]);
   return {
     target,
     compact,
     signatureComment,
-    maxSourceBytes,
-    maxExpansionSteps,
-    maxCteCount,
+    limits,
+    policies,
+    maxSourceBytes: limits.max_source_bytes,
+    maxExpansionSteps: limits.max_expansion_steps,
+    maxCteCount: limits.max_cte_count,
     optionsHash,
   };
+}
+
+function applyPoliciesToDom(rawPolicies) {
+  const norm = normalizePolicies(rawPolicies);
+  dom.policyStrictDup.checked = norm.semantic.strict_duplicate_aliases;
+  dom.policyStrictRet.checked = norm.semantic.strict_return_types;
+  dom.policyFirstLastFrames.checked = norm.semantic.first_last_explicit_frames;
+  dom.policyRejectFmtSpec.checked = norm.sql.reject_format_specifiers;
+  dom.policySqliteProfile.value = norm.sql.sqlite_profile;
+  dom.policyIntersectMode.value = norm.sql.intersect_mode;
 }
 
 function setStatus(key, tone, params = null) {
@@ -1398,15 +1453,21 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
   detailHost.appendChild(table);
 }
 
-function renderLineageView(lineage) {
+function renderLineageView(lineage, detailedLineage = null) {
   clearChildren(dom.lineageColList);
   clearChildren(dom.lineagePredicates);
-  dom.lineageJsonView.textContent = formatJsonBudgeted(lineage);
+  if (dom.lineageDetailedList) {
+    clearChildren(dom.lineageDetailedList);
+  }
+  dom.lineageJsonView.textContent = formatJsonBudgeted(detailedLineage || lineage);
 
   if (!lineage || !Array.isArray(lineage.columns) || lineage.columns.length === 0) {
     state.selectedLineageNodeId = null;
     dom.lineageColList.appendChild(makeEl("div", "empty-state", msg("lineage.emptyList")));
     dom.lineagePredicates.appendChild(makeEl("div", null, msg("lineage.nonePredicates")));
+    if (dom.lineageDetailedList) {
+      dom.lineageDetailedList.appendChild(makeEl("div", null, msg("lineage.noDetailed")));
+    }
     renderLineageSvg(dom.lineageSvgHost, dom.lineageDetailTable, null, null);
     return;
   }
@@ -1437,7 +1498,7 @@ function renderLineageView(lineage) {
     );
     btn.addEventListener("click", () => {
       state.selectedLineageNodeId = col.node_id;
-      renderLineageView(lineage);
+      renderLineageView(lineage, detailedLineage);
     });
     dom.lineageColList.appendChild(btn);
   }
@@ -1461,6 +1522,34 @@ function renderLineageView(lineage) {
       dom.lineagePredicates.appendChild(
         makeEl("div", null, `${msg("lineage.paramsPrefix")}${params.join(", ")}`)
       );
+    }
+  }
+
+  if (dom.lineageDetailedList) {
+    const fileSources =
+      detailedLineage && Array.isArray(detailedLineage.file_sources)
+        ? detailedLineage.file_sources
+        : [];
+    const execDeps =
+      detailedLineage && Array.isArray(detailedLineage.execution_dependencies)
+        ? detailedLineage.execution_dependencies
+        : [];
+    if (fileSources.length === 0 && execDeps.length === 0) {
+      dom.lineageDetailedList.appendChild(makeEl("div", null, msg("lineage.noDetailed")));
+    } else {
+      for (const fs of fileSources) {
+        const tag = fs.credentials_redacted ? ` [${msg("lineage.fileRedacted")}]` : "";
+        dom.lineageDetailedList.appendChild(
+          makeEl("div", null, `• ${fs.reader}: ${fs.path}${tag}`)
+        );
+      }
+      for (const dep of execDeps) {
+        const opTag = dep.has_opaque_sstring ? ` [${msg("lineage.execOpaque")}]` : "";
+        const owner = dep.owner_name || `c${dep.owner_cid}`;
+        dom.lineageDetailedList.appendChild(
+          makeEl("div", null, `• ${dep.kind} (${dep.operator} -> ${owner})${opTag}`)
+        );
+      }
     }
   }
 
@@ -1526,7 +1615,7 @@ function renderAnalyzeResult(payload, durationMs, docVersion, optionsHash, prese
   renderSqlPlanCards(dom.planCardsView, payload.sql_plan);
   dom.planJsonView.textContent = formatJsonBudgeted(payload.sql_plan);
 
-  renderLineageView(payload.lineage);
+  renderLineageView(payload.lineage, payload.detailed_lineage || null);
 }
 
 function renderCompareResults(payload) {
@@ -1963,9 +2052,9 @@ function requestAnalyze() {
       target: opts.target,
       compact: opts.compact,
       signatureComment: opts.signatureComment,
-      maxSourceBytes: opts.maxSourceBytes,
-      maxExpansionSteps: opts.maxExpansionSteps,
-      maxCteCount: opts.maxCteCount,
+      detailedLineage: true,
+      limits: opts.limits,
+      policies: opts.policies,
     });
     if (state.compareOpen) {
       requestCompareAll();
@@ -1981,9 +2070,8 @@ function requestCompareAll() {
       source: dom.editor.value,
       compact: opts.compact,
       signatureComment: opts.signatureComment,
-      maxSourceBytes: opts.maxSourceBytes,
-      maxExpansionSteps: opts.maxExpansionSteps,
-      maxCteCount: opts.maxCteCount,
+      limits: opts.limits,
+      policies: opts.policies,
     });
   });
 }
@@ -1995,7 +2083,7 @@ function requestFormat() {
     sendWorkerRequest({
       kind: "format",
       source: dom.editor.value,
-      maxSourceBytes: opts.maxSourceBytes,
+      limits: opts.limits,
     });
   });
 }
@@ -2009,9 +2097,7 @@ function requestBenchmark() {
       kind: "benchmark",
       compact: opts.compact,
       signatureComment: opts.signatureComment,
-      maxSourceBytes: opts.maxSourceBytes,
-      maxExpansionSteps: opts.maxExpansionSteps,
-      maxCteCount: opts.maxCteCount,
+      limits: opts.limits,
     });
   });
 }
@@ -2033,6 +2119,15 @@ function loadPresetById(presetId) {
   }
   dom.presetSelect.value = preset.id;
   dom.dialectSelect.value = preset.default_dialect || "";
+  const po = preset.default_options || null;
+  applyPoliciesToDom(
+    po
+      ? {
+          semantic: po.semantic_policy || {},
+          sql: po.sql_policy || {},
+        }
+      : null
+  );
   dom.editor.value = preset.source;
   state.docVersion += 1;
   state.selectedLineageNodeId = null;
@@ -2064,6 +2159,7 @@ function applySharedState(shared, triggerAnalyze = true, allowLangSwitch = true)
   dom.dialectSelect.value = shared.target || "";
   dom.compactToggle.checked = Boolean(shared.compact);
   dom.signatureToggle.checked = Boolean(shared.signatureComment);
+  applyPoliciesToDom(shared.policies || null);
   dom.editor.value = shared.source;
   state.docVersion += 1;
   state.selectedLineageNodeId = null;
@@ -2100,7 +2196,8 @@ function exportLineageJson() {
   if (!isCurrentAnalyzeFresh() || !state.lastAnalyze.lineage) {
     return;
   }
-  const jsonText = `${JSON.stringify(state.lastAnalyze.lineage, null, 2)}\n`;
+  const payload = state.lastAnalyze.detailed_lineage || state.lastAnalyze.lineage;
+  const jsonText = `${JSON.stringify(payload, null, 2)}\n`;
   downloadTextFile("moonprql_lineage.json", jsonText, "application/json;charset=utf-8");
 }
 
@@ -2198,9 +2295,20 @@ for (const ctrl of [
   dom.dialectSelect,
   dom.compactToggle,
   dom.signatureToggle,
+  dom.policyStrictDup,
+  dom.policyStrictRet,
+  dom.policyFirstLastFrames,
+  dom.policyRejectFmtSpec,
+  dom.policySqliteProfile,
+  dom.policyIntersectMode,
   dom.limitSourceBytes,
+  dom.limitTokens,
+  dom.limitAstNodes,
+  dom.limitParseDepth,
+  dom.limitCallDepth,
   dom.limitExpansionSteps,
   dom.limitCteCount,
+  dom.limitOutputBytes,
 ]) {
   ctrl.addEventListener("change", () => {
     invalidateStaleOutputActions();
@@ -2208,10 +2316,21 @@ for (const ctrl of [
   });
 }
 
+dom.resetPoliciesBtn.addEventListener("click", () => {
+  applyPoliciesToDom(null);
+  invalidateStaleOutputActions();
+  requestAnalyze();
+});
+
 dom.resetLimitsBtn.addEventListener("click", () => {
   dom.limitSourceBytes.value = "0";
+  dom.limitTokens.value = "0";
+  dom.limitAstNodes.value = "0";
+  dom.limitParseDepth.value = "0";
+  dom.limitCallDepth.value = "0";
   dom.limitExpansionSteps.value = "0";
   dom.limitCteCount.value = "0";
+  dom.limitOutputBytes.value = "0";
   invalidateStaleOutputActions();
   requestAnalyze();
 });
@@ -2295,6 +2414,7 @@ dom.shareBtn.addEventListener("click", async () => {
     signatureComment: opts.signatureComment,
     tab: state.activeTab,
     lang: state.lang,
+    policies: opts.policies,
   });
   if (!encoded.ok) {
     showTransientShareLabel("toolbar.shareTooLarge");

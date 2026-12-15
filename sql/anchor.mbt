@@ -2875,31 +2875,15 @@ fn Planner::prepare_rank_pipeline(
       computes.set(comp.id, comp)
     }
   }
-  // Map each `std.rank` / `std.rank_dense` compute to window computes reachable from its operand.
-  let rank_win_deps_local : Map[Int32, Array[Int32]] = Map([])
-  for transform in transforms {
-    if transform is Compute(comp) &&
-      rank_validation_arg(comp) is Some((name, arg)) &&
-      (name == "std.rank" || name == "std.rank_dense") {
-      let arg_refs : Array[Int32] = []
-      collect_expr_cids(arg, arg_refs, Map([]))
-      let arg_deps = collect_compute_dependencies(arg_refs, computes)
-      let win_deps : Array[Int32] = []
-      for dep_cid, _ in arg_deps {
-        if dep_cid != comp.id &&
-          computes.get(dep_cid) is Some(dep_comp) &&
-          dep_comp.window is Some(_) {
-          win_deps.push(dep_cid)
-        }
-      }
-      if !win_deps.is_empty() {
-        rank_win_deps_local.set(comp.id, win_deps)
-      }
-    }
+  // Shared pure RQ analysis computes live `std.rank` / `std.rank_dense` nested-window
+  // execution dependencies so SQL CTE planning and detailed lineage agree 100%.
+  let shared_rank_deps = @rq.compute_live_rank_window_deps(transforms)
+  for rank_cid, win_deps in shared_rank_deps {
+    self.rank_exec_deps.set(rank_cid, win_deps)
   }
   let candidates = collect_compute_dependencies(rank_refs, computes)
   // Backward runtime reachability from all non-Compute consumers (`Select`, `Filter`,
-  // `Sort`, `Take`, `Aggregate`, `Join`, `SetOp`) over ALL computes + `rank_win_deps_local`.
+  // `Sort`, `Take`, `Aggregate`, `Join`, `SetOp`) over ALL computes + `shared_rank_deps`.
   let non_compute_roots : Array[@rq.Transform] = []
   for transform in transforms {
     match transform {
@@ -2917,20 +2901,13 @@ fn Planner::prepare_rank_pipeline(
     if !live_all.contains(cid) && computes.get(cid) is Some(comp) {
       live_all.set(cid, true)
       collect_compute_cids(comp, queue, Map([]))
-      match rank_win_deps_local.get(cid) {
+      match shared_rank_deps.get(cid) {
         Some(win_deps) =>
           for wcid in win_deps {
             queue.push(wcid)
           }
         None => ()
       }
-    }
-  }
-  // Persist `rank_exec_deps` ONLY for live `rank`/`rank_dense` computes so dropped
-  // rank outputs never force CTE materialization downstream.
-  for rank_cid, win_deps in rank_win_deps_local {
-    if live_all.contains(rank_cid) {
-      self.rank_exec_deps.set(rank_cid, win_deps)
     }
   }
   let live = live_all
@@ -4283,24 +4260,16 @@ fn Planner::plan_pipeline(
       Ok(d) => d
       Err(e) => return Err(e)
     }
-    let consumer_is_open = self.downstream_selects_tref_wildcard(
-      transforms, 1, tref,
+    let must_inline_shared = @rq.should_inline_from_table_decl(
+      self.query,
+      decl,
+      tref,
+      transforms,
     )
-    let must_inline_for_sort = self.table_decl_has_trailing_untaken_sort(decl)
-    let must_inline_for_open = consumer_is_open &&
-      self.open_consumer_must_inline_table_decl(decl, tref, transforms)
-    let must_inline_for_closed_wc = !consumer_is_open &&
-      table_decl_has_wildcard_and_singles(decl)
-    let must_inline_for_window = table_decl_has_wildcard_and_singles(decl) &&
-      self.table_decl_has_window(decl)
     let must_inline_for_open_setop = !is_cte &&
       self.dialect == Sqlite &&
       self.table_decl_is_open_setop(decl)
-    if must_inline_for_sort ||
-      must_inline_for_open ||
-      must_inline_for_closed_wc ||
-      must_inline_for_window ||
-      must_inline_for_open_setop {
+    if must_inline_shared || must_inline_for_open_setop {
       guard decl.relation.kind is Pipeline(inner_trs) else { break }
       if inlined_decls.contains(decl.id) ||
         self.active_table_decls.contains(decl.id) {

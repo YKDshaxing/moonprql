@@ -880,3 +880,252 @@ test "Query::column_meta and Query::table_decl handle non-sequential IDs and emp
   assert_eq(non_seq.column_meta(0), None)
   assert_eq(non_seq.column_meta(-1), None)
 }
+
+///|
+test "Batch 3 rq analysis: parse_read_file_sstring validation and redact_uri_credentials" {
+  let z = @syntax.Span::new(2, 18)
+  // Valid read_csv / read_json / read_parquet
+  let csv_spec = @rq.parse_read_file_sstring([
+    Expr(
+      mk_expr(
+        BuiltinCall("std.read_csv", [
+          mk_expr(Literal(String("data/orders.csv")), 5, 17),
+        ]),
+        2,
+        18,
+      ),
+      None,
+    ),
+  ])
+  guard csv_spec is Some(cs) else { fail("expected valid read_csv spec") }
+  assert_eq(cs.reader, "std.read_csv")
+  assert_eq(cs.path, "data/orders.csv")
+  assert_false(cs.has_explicit_opts)
+
+  let pq_spec = @rq.parse_read_file_sstring([
+    Expr(
+      mk_expr(
+        BuiltinCall("std.read_parquet", [
+          mk_expr(Literal(String("s3://bucket/a.parquet")), 0, 10),
+          mk_expr(Literal(Bool(true)), 0, 1),
+          mk_expr(Literal(Bool(false)), 0, 1),
+          mk_expr(Literal(Bool(true)), 0, 1),
+          mk_expr(Literal(Bool(false)), 0, 1),
+          mk_expr(Literal(Bool(true)), 0, 1),
+        ]),
+        2,
+        18,
+      ),
+      None,
+    ),
+  ])
+  guard pq_spec is Some(ps) else { fail("expected valid read_parquet spec") }
+  assert_eq(ps.reader, "std.read_parquet")
+  assert_true(ps.binary_as_string)
+  assert_eq(ps.hive_partitioning, Some(true))
+  assert_true(ps.has_explicit_opts)
+
+  // Malformed or raw SQL SString parts MUST return None
+  assert_eq(
+    @rq.parse_read_file_sstring([Literal("SELECT * FROM raw_tbl")]),
+    None,
+  )
+  assert_eq(
+    @rq.parse_read_file_sstring([
+      Expr(
+        mk_expr(
+          BuiltinCall("std.read_csv", [mk_expr(Literal(String("")), 0, 2)]),
+          0,
+          5,
+        ),
+        None,
+      ),
+    ]),
+    None,
+  )
+  assert_eq(
+    @rq.parse_read_file_sstring([
+      Expr(
+        mk_expr(
+          BuiltinCall("std.read_csv", [
+            mk_expr(Literal(String("a\u{0}b.csv")), 0, 5),
+          ]),
+          0,
+          5,
+        ),
+        None,
+      ),
+    ]),
+    None,
+  )
+  assert_eq(
+    @rq.parse_read_file_sstring([
+      Expr(
+        mk_expr(
+          BuiltinCall("std.read_csv", [mk_expr(Literal(String("a.csv")), 0, 5)]),
+          0,
+          5,
+        ),
+        Some("fmt"),
+      ),
+    ]),
+    None,
+  )
+  // Inconsistent 6-arg read_parquet (explicit=false with non-default bool=true) rejected
+  assert_eq(
+    @rq.parse_read_file_sstring([
+      Expr(
+        mk_expr(
+          BuiltinCall("std.read_parquet", [
+            mk_expr(Literal(String("a.parquet")), 0, 5),
+            mk_expr(Literal(Bool(true)), 0, 1),
+            mk_expr(Literal(Bool(false)), 0, 1),
+            mk_expr(Literal(Null), 0, 1),
+            mk_expr(Literal(Bool(false)), 0, 1),
+            mk_expr(Literal(Bool(false)), 0, 1),
+          ]),
+          0,
+          5,
+        ),
+        None,
+      ),
+    ]),
+    None,
+  )
+
+  // URI credential redaction
+  assert_eq(
+    @rq.redact_uri_credentials("data/sales.csv"),
+    ("data/sales.csv", false),
+  )
+  assert_eq(
+    @rq.redact_uri_credentials("https://alice:s3cr3t@example.com/a.csv"),
+    ("https://***@example.com/a.csv", true),
+  )
+  assert_eq(
+    @rq.redact_uri_credentials(
+      "https://example.com/a.parquet?region=us&X-Amz-Signature=deadbeef&token=abc#frag",
+    ),
+    (
+      "https://example.com/a.parquet?region=us&X-Amz-Signature=***&token=***#frag",
+      true,
+    ),
+  )
+  assert_eq(
+    @rq.redact_uri_credentials("s3://my-bucket/prefix/data.parquet"),
+    ("s3://my-bucket/prefix/data.parquet", false),
+  )
+  // Percent-encoded query param names and GCS/Azure signed URL params
+  assert_eq(
+    @rq.redact_uri_credentials(
+      "https://example.test/a.csv?%61ccess_token=fixture&X-Goog-Signature=fixture&env=prod",
+    ),
+    (
+      "https://example.test/a.csv?%61ccess_token=***&X-Goog-Signature=***&env=prod",
+      true,
+    ),
+  )
+  assert_eq(
+    @rq.redact_uri_credentials(
+      "https://example.test/b.parquet?%58-%47oog-%43redential=cred&sas_token=tok",
+    ),
+    (
+      "https://example.test/b.parquet?%58-%47oog-%43redential=***&sas_token=***",
+      true,
+    ),
+  )
+  // Alibaba OSS V4 & Tencent COS signed URL parameters
+  assert_eq(
+    @rq.redact_uri_credentials(
+      "https://example.test/c.csv?X-Oss-Credential=fixture&x-cos-security-token=fixture&q-ak=fixture&security-token=fixture&env=prod",
+    ),
+    (
+      "https://example.test/c.csv?X-Oss-Credential=***&x-cos-security-token=***&q-ak=***&security-token=***&env=prod",
+      true,
+    ),
+  )
+
+  // Shared 4-radix overflow-checked constant integer evaluation
+  assert_eq(@rq.parse_uint64_literal("1"), Some(1L))
+  assert_eq(@rq.parse_uint64_literal("0x1"), Some(1L))
+  assert_eq(@rq.parse_uint64_literal("0b1"), Some(1L))
+  assert_eq(@rq.parse_uint64_literal("0o1"), Some(1L))
+  assert_eq(@rq.parse_uint64_literal("0x1_0"), Some(16L))
+  assert_eq(
+    @rq.parse_uint64_literal("9223372036854775807"),
+    Some(9223372036854775807L),
+  )
+  assert_eq(@rq.parse_uint64_literal("9223372036854775808"), None)
+  assert_eq(@rq.eval_const_int64(mk_expr(Literal(Int("0x1")), 0, 3)), Some(1L))
+  assert_eq(
+    @rq.eval_const_int64(
+      mk_expr(
+        Unary(Neg, mk_expr(Literal(Int("9223372036854775808")), 1, 20)),
+        0,
+        20,
+      ),
+    ),
+    Some(-9223372036854775808L),
+  )
+
+  // Unreachable dead TableDecl with read_csv is excluded by inspect_file_sources
+  let live_tbl : @rq.TableDecl = {
+    id: 0,
+    name: Some("live_csv"),
+    relation: {
+      kind: SString([
+        Expr(
+          mk_expr(
+            BuiltinCall("std.read_csv", [
+              mk_expr(Literal(String("live.csv")), 0, 8),
+            ]),
+            0,
+            8,
+          ),
+          None,
+        ),
+      ]),
+      columns: [Wildcard],
+      span: z,
+    },
+    prefer_cte: false,
+  }
+  let dead_tbl : @rq.TableDecl = {
+    id: 1,
+    name: Some("dead_csv"),
+    relation: {
+      kind: SString([
+        Expr(
+          mk_expr(
+            BuiltinCall("std.read_csv", [
+              mk_expr(Literal(String("dead.csv")), 0, 8),
+            ]),
+            0,
+            8,
+          ),
+          None,
+        ),
+      ]),
+      columns: [Wildcard],
+      span: z,
+    },
+    prefer_cte: false,
+  }
+  let q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [live_tbl, dead_tbl],
+    columns: [{ id: 0, name: None, origin: TableWildcard(0, 0), span: z, }],
+    relation: {
+      kind: Pipeline([
+        From({ id: 0, source: 0, columns: [(Wildcard, 0)], name: None, }),
+        Select([0]),
+      ]),
+      columns: [Wildcard],
+      span: z,
+    },
+  }
+  let files = @rq.inspect_file_sources(q)
+  assert_eq(files.length(), 1)
+  assert_eq(files[0].0, Some(0))
+  assert_eq(files[0].2.path, "live.csv")
+}

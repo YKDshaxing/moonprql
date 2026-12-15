@@ -860,3 +860,215 @@ test "M2A Case C lineage: open-wildcard partitioned take, post-window filter, an
     "sales.*:predicate", "sales.dept:predicate", "sales.amount:predicate", "sales.id:predicate",
   ])
 }
+
+///|
+test "Batch 3 detailed lineage D6: validated file sources, credential redaction, and opaque s-string separation" {
+  let src =
+    #|from (read_csv "https://user:secret@data.example.com/orders.csv?token=tok123&env=prod")
+    #|select { id, amount }
+  guard @semantic.resolve(src) is Ok(q) else { fail("resolve failed") }
+  let base = @lineage.analyze(q)
+  let det = @lineage.analyze_detailed(q)
+  // Existing QueryLineage is preserved verbatim
+  assert_eq(det.lineage, base)
+  assert_eq(det.execution_dependencies.length(), 0)
+  assert_false(det.has_opaque_execution_dependency)
+  assert_eq(det.file_sources.length(), 1)
+  let fs = det.file_sources[0]
+  assert_eq(fs.reader, "std.read_csv")
+  assert_eq(
+    fs.path,
+    "https://***@data.example.com/orders.csv?token=***&env=prod",
+  )
+  assert_true(fs.credentials_redacted)
+  assert_false(fs.columns_known)
+  assert_false(fs.is_opaque)
+
+  // Opt-out redaction keeps raw URI
+  let det_raw = @lineage.analyze_detailed_with_options(
+    q,
+    redact_credentials=false,
+  )
+  assert_eq(
+    det_raw.file_sources[0].path,
+    "https://user:secret@data.example.com/orders.csv?token=tok123&env=prod",
+  )
+  assert_false(det_raw.file_sources[0].credentials_redacted)
+
+  // Deterministic JSON output
+  let j1 = det.to_json()
+  assert_eq(j1, det.to_json())
+  assert_true(j1.contains("\"kind\":\"detailed_lineage\""))
+  assert_true(j1.contains("\"credentials_redacted\":true"))
+  assert_true(j1.contains("\"columns_known\":false"))
+  assert_true(j1.contains("\"is_opaque\":false"))
+  assert_false(j1.contains("secret"))
+  assert_false(j1.contains("tok123"))
+
+  // Arbitrary raw `s"..."` relation is NOT classified as a FileSourceInfo
+  guard @semantic.resolve("from s\"SELECT id FROM raw_t\" | select { id }")
+    is Ok(q_raw) else {
+    fail("resolve failed")
+  }
+  let det_s = @lineage.analyze_detailed(q_raw)
+  assert_eq(det_s.file_sources.length(), 0)
+}
+
+///|
+test "Batch 3 detailed lineage D7: live rank/rank_dense nested window execution dependencies" {
+  // 1. Live `rank (lag 1 (s"ABS({x})"))` captures execution dependency while keeping base lineage pure
+  let live_src =
+    #|from t
+    #|sort id
+    #|derive { r = rank (lag 1 (s"ABS({x})")) }
+    #|select { id, r }
+  guard @semantic.resolve(live_src) is Ok(q_live) else {
+    fail("resolve failed")
+  }
+  let base_live = @lineage.analyze(q_live)
+  let det_live = @lineage.analyze_detailed(q_live)
+  assert_eq(det_live.lineage, base_live)
+  // Base lineage of `r` must NOT be polluted by `x` or opaque `s"ABS(...)"`
+  guard base_live.column_by_name("r") is Some(col_r) else { fail("missing r") }
+  assert_false(col_r.is_opaque)
+  assert_false(col_r.sources.iter().any(fn(s) { s.column == Some("x") }))
+  // Detailed execution dependencies surface the nested window + `t.x` + opaque flag
+  assert_eq(det_live.execution_dependencies.length(), 1)
+  assert_true(det_live.has_opaque_execution_dependency)
+  let dep = det_live.execution_dependencies[0]
+  assert_eq(dep.kind, "rank_nested_window")
+  assert_eq(dep.operator, "std.rank")
+  assert_eq(dep.owner_name, Some("r"))
+  assert_true(dep.has_opaque_sstring)
+  assert_true(dep.sources.iter().any(fn(s) { s.qualified_name() == "t.x" }))
+
+  // 2. Dropped `rank (lag 1 x)` produces ZERO execution dependencies
+  guard @semantic.resolve(
+      "from t | sort id | derive { r = rank (lag 1 x) } | select { id }",
+    )
+    is Ok(q_drop) else {
+    fail("resolve failed")
+  }
+  assert_eq(
+    @lineage.analyze_detailed(q_drop).execution_dependencies.length(),
+    0,
+  )
+
+  // 3. `row_number (lag 1 x)` and scalar `rank (s"ABS({x})")` produce ZERO execution dependencies
+  guard @semantic.resolve(
+      "from t | sort id | derive { a = row_number (lag 1 x), b = rank (s\"ABS({x})\") } | select { id, a, b }",
+    )
+    is Ok(q_non_win) else {
+    fail("resolve failed")
+  }
+  assert_eq(
+    @lineage.analyze_detailed(q_non_win).execution_dependencies.length(),
+    0,
+  )
+
+  // 4. `rank_dense (lag 1 (x + $k))` captures `$k` parameter in execution dependency
+  guard @semantic.resolve(
+      "from t | sort id | derive { d = rank_dense (lag 1 (x + $k)) } | select { id, d }",
+    )
+    is Ok(q_param) else {
+    fail("resolve failed")
+  }
+  let deps_p = @lineage.inspect_execution_dependencies(q_param)
+  assert_eq(deps_p.length(), 1)
+  assert_eq(deps_p[0].operator, "std.rank_dense")
+  assert_eq(deps_p[0].params, ["k"])
+  assert_false(deps_p[0].has_opaque_sstring)
+
+  // 5. Validation-only inner `rank` operand (`rank (rank $unused)` / `rank (rank (s"tick()"))`)
+  //    MUST NOT leak `$unused` or `has_opaque_sstring=true` into execution_dependencies!
+  guard @semantic.resolve(
+      "from t | sort id | derive { r = rank (rank $unused) } | select { r }",
+    )
+    is Ok(q_rr_p) else {
+    fail("resolve failed")
+  }
+  let det_rr_p = @lineage.analyze_detailed(q_rr_p)
+  assert_eq(det_rr_p.execution_dependencies.length(), 1)
+  assert_eq(det_rr_p.execution_dependencies[0].params, [])
+  assert_false(det_rr_p.execution_dependencies[0].has_opaque_sstring)
+  assert_false(det_rr_p.has_opaque_execution_dependency)
+
+  guard @semantic.resolve(
+      "from t | sort id | derive { r = rank (rank (s\"tick()\")) } | select { r }",
+    )
+    is Ok(q_rr_s) else {
+    fail("resolve failed")
+  }
+  let det_rr_s = @lineage.analyze_detailed(q_rr_s)
+  assert_eq(det_rr_s.execution_dependencies.length(), 1)
+  assert_false(det_rr_s.execution_dependencies[0].has_opaque_sstring)
+  assert_false(det_rr_s.has_opaque_execution_dependency)
+
+  // 6. Cross-`let` consistency with SQL inlining (both directions!):
+  // 6a. Inlined `let q` with unused `r = rank (lag 1 x)` -> 0 execution deps (matches 0 CTEs)
+  guard @semantic.resolve(
+      "let q = (from t | sort id | derive { r = rank (lag 1 x) } | select { r, id })\nfrom q | select { id }",
+    )
+    is Ok(q_a1) else {
+    fail("resolve failed")
+  }
+  assert_eq(@lineage.analyze_detailed(q_a1).execution_dependencies.length(), 0)
+
+  // 6b. Non-inlined `let q` with `r = rank (lag 1 x)` selected inside CTE -> 1 execution dep
+  guard @semantic.resolve(
+      "let q = (from t | derive { r = rank (lag 1 x) } | select { r, id })\nfrom q | select { id }",
+    )
+    is Ok(q_a2) else {
+    fail("resolve failed")
+  }
+  assert_eq(@lineage.analyze_detailed(q_a2).execution_dependencies.length(), 1)
+
+  // 6c. Inlined `let q` defining `v = lag 1 x`, main doing live `r = rank v` -> 1 execution dep
+  guard @semantic.resolve(
+      "let q = (from t | sort id | derive { v = lag 1 x } | select { id, v })\nfrom q | sort id | derive { r = rank v } | select { id, r }",
+    )
+    is Ok(q_b1) else {
+    fail("resolve failed")
+  }
+  let det_b1 = @lineage.analyze_detailed(q_b1)
+  assert_eq(det_b1.execution_dependencies.length(), 1)
+  assert_true(
+    det_b1.execution_dependencies[0].sources
+    .iter()
+    .any(fn(s) { s.qualified_name() == "t.x" }),
+  )
+
+  // 6d. Materialized `let q` defining `v = lag 1 x`, main doing live `r = rank v` -> 1 execution dep
+  guard @semantic.resolve(
+      "let q = (from t | derive { v = lag 1 x } | select { id, v })\nfrom q | sort id | derive { r = rank v } | select { id, r }",
+    )
+    is Ok(q_b2) else {
+    fail("resolve failed")
+  }
+  let det_b2 = @lineage.analyze_detailed(q_b2)
+  assert_eq(det_b2.execution_dependencies.length(), 1)
+  assert_true(
+    det_b2.execution_dependencies[0].sources
+    .iter()
+    .any(fn(s) { s.qualified_name() == "t.x" }),
+  )
+
+  // 7. SetOp (`append`) column mapping propagates window dependencies from BOTH arms
+  //    (both cross-`let` and direct same-pipeline `append`)
+  let append_cases = [
+    "let q = (\n  from a | group g (sort id | derive { v = lag 1 (x + $left) }) | select { id, v }\n  append (from b | group g (sort id | derive { v = lag 1 (y + $right) }) | select { id, v })\n)\nfrom q | sort id | derive { r = rank v } | select { id, r }",
+    "from a | group g (sort id | derive { v = lag 1 (x + $left) }) | select { id, v }\nappend (from b | group g (sort id | derive { v = lag 1 (y + $right) }) | select { id, v })\nsort id | derive { r = rank v } | select { id, r }",
+  ]
+  for append_src in append_cases {
+    guard @semantic.resolve(append_src) is Ok(q_app) else {
+      fail("append resolve failed")
+    }
+    let det_app = @lineage.analyze_detailed(q_app)
+    assert_eq(det_app.execution_dependencies.length(), 1)
+    let dep = det_app.execution_dependencies[0]
+    assert_eq(dep.dependency_cids.length(), 2)
+    assert_eq(dep.params, ["left", "right"])
+    assert_true(dep.sources.iter().any(fn(s) { s.qualified_name() == "a.x" }))
+    assert_true(dep.sources.iter().any(fn(s) { s.qualified_name() == "b.y" }))
+  }
+}

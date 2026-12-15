@@ -5,6 +5,7 @@ PLAN_*.md
 cmd/
 docs/
 examples/
+js/
 scripts/
 testdata/
 tests/

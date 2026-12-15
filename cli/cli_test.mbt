@@ -867,3 +867,328 @@ test "M2A cli: parse text/json and fmt for type declarations and imports" {
   assert_true(fmt_out.contains("type Score = int"))
   assert_true(fmt_out.contains("import a = std.math.abs"))
 }
+
+///|
+test "Batch 3 cli: policies, 8 --max-* limits, plan, lineage --detailed, and legacy parse_args guard" {
+  // 1. SemanticPolicy flags on compile/resolve/lineage/plan
+  let dup_src = "from t | select { z = id, z = salary }\n"
+  let h_dup = MockHost::new()
+  h_dup.stdin_result = Ok(dup_src)
+  assert_eq(
+    @cli.run(
+      ["compile", "--strict-duplicate-aliases", "--error-format", "json"],
+      h_dup.io(),
+    ),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_dup.stderr_buf.to_string().contains("\"code\":\"duplicate_column\""),
+  )
+
+  let ret_src = "let f = x <int> -> <int> \"oops\"\nfrom t | select { v = f id }\n"
+  let h_ret = MockHost::new()
+  h_ret.stdin_result = Ok(ret_src)
+  assert_eq(
+    @cli.run(
+      ["resolve", "--strict-return-types", "--error-format=json"],
+      h_ret.io(),
+    ),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_ret.stderr_buf.to_string().contains("\"code\":\"invalid_argument\""),
+  )
+  assert_true(h_ret.stderr_buf.to_string().contains("return value"))
+
+  let fl_src = "from t | group g (sort id | window rows:-2..0 (derive { f = first val })) | select { f }\n"
+  let h_fl_def = MockHost::new()
+  h_fl_def.stdin_result = Ok(fl_src)
+  assert_eq(
+    @cli.run(["compile", "--no-signature", "-t", "sql.sqlite"], h_fl_def.io()),
+    @cli.EXIT_OK,
+  )
+  assert_false(h_fl_def.stdout_buf.to_string().contains("ROWS BETWEEN"))
+
+  let h_fl = MockHost::new()
+  h_fl.stdin_result = Ok(fl_src)
+  assert_eq(
+    @cli.run(
+      [
+        "compile", "--no-signature", "-t", "sql.sqlite", "--first-last-explicit-frames",
+      ],
+      h_fl.io(),
+    ),
+    @cli.EXIT_OK,
+  )
+  assert_true(h_fl.stdout_buf.to_string().contains("ROWS BETWEEN 2 PRECEDING"))
+
+  // 2. SqlPolicy flags (`--reject-format-specifiers`, `--sqlite-profile`, `--intersect-mode`)
+  let h_fmt_spec = MockHost::new()
+  h_fmt_spec.stdin_result = Ok("from t | select { x = s\"{id:04d}\" }\n")
+  assert_eq(
+    @cli.run(
+      ["compile", "--reject-format-specifiers", "--error-format=json"],
+      h_fmt_spec.io(),
+    ),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_fmt_spec.stderr_buf
+    .to_string()
+    .contains("\"code\":\"unsupported_feature\""),
+  )
+
+  let h_sp = MockHost::new()
+  h_sp.stdin_result = Ok("from t | select { x = math.floor amt }\n")
+  assert_eq(
+    @cli.run(
+      [
+        "compile", "-t", "sql.sqlite", "--sqlite-profile", "minimal", "--error-format=json",
+      ],
+      h_sp.io(),
+    ),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_sp.stderr_buf.to_string().contains("\"code\":\"unsupported_feature\""),
+  )
+
+  let h_im = MockHost::new()
+  h_im.stdin_result = Ok(
+    "from a | select { id } | intersect (from b | select { id })\n",
+  )
+  assert_eq(
+    @cli.run(
+      [
+        "compile", "-t", "sql.sqlite", "--intersect-mode", "bag-all", "--no-signature",
+      ],
+      h_im.io(),
+    ),
+    @cli.EXIT_OK,
+  )
+  assert_true(h_im.stdout_buf.to_string().contains("AS MATERIALIZED"))
+
+  // 3. `plan` subcommand (text & --json) and `help plan`
+  let plan_src = "from employees | take 10 | filter salary > 100 | select { name }\n"
+  let h_plan_txt = MockHost::new()
+  h_plan_txt.stdin_result = Ok(plan_src)
+  assert_eq(
+    @cli.run(["plan", "-t", "sql.postgres", "--no-signature"], h_plan_txt.io()),
+    @cli.EXIT_OK,
+  )
+  let pt = h_plan_txt.stdout_buf.to_string()
+  assert_true(pt.contains("dialect: sql.postgres\n"))
+  assert_true(pt.contains("ctes: 1\n"))
+  assert_true(pt.contains("main_sql:\n"))
+
+  let h_plan_json = MockHost::new()
+  h_plan_json.stdin_result = Ok(plan_src)
+  assert_eq(
+    @cli.run(
+      ["plan", "-t", "sql.postgres", "--compact", "--no-signature", "--json"],
+      h_plan_json.io(),
+    ),
+    @cli.EXIT_OK,
+  )
+  let pj = h_plan_json.stdout_buf.to_string()
+  assert_true(pj.contains("\"dialect\":\"sql.postgres\""))
+  assert_true(pj.contains("\"ctes\":[{"))
+  assert_true(pj.contains("\"full_sql\":\""))
+
+  let h_help_plan = MockHost::new()
+  assert_eq(@cli.run(["help", "plan"], h_help_plan.io()), @cli.EXIT_OK)
+  assert_true(
+    h_help_plan.stdout_buf.to_string().contains("Usage: moonprql plan"),
+  )
+
+  // 4. `lineage --detailed` (text & --json) with credential redaction & live rank dep
+  let det_src = "from (read_csv \"https://a:b@h/x.csv?token=t\") | sort id | derive { r = rank (lag 1 (s\"ABS({x})\")) } | select { id, r }\n"
+  let h_det_j = MockHost::new()
+  h_det_j.stdin_result = Ok(det_src)
+  assert_eq(
+    @cli.run(["lineage", "--detailed", "--json"], h_det_j.io()),
+    @cli.EXIT_OK,
+  )
+  let dj = h_det_j.stdout_buf.to_string()
+  assert_true(dj.contains("\"kind\":\"detailed_lineage\""))
+  assert_true(dj.contains("https://***@h/x.csv?token=***"))
+  assert_true(dj.contains("\"has_opaque_execution_dependency\":true"))
+  assert_false(dj.contains("a:b"))
+
+  let h_det_t = MockHost::new()
+  h_det_t.stdin_result = Ok(det_src)
+  assert_eq(@cli.run(["lineage", "--detailed"], h_det_t.io()), @cli.EXIT_OK)
+  let dt = h_det_t.stdout_buf.to_string()
+  assert_true(dt.contains("file_sources: 1\n"))
+  assert_true(dt.contains("[credentials_redacted]"))
+  assert_true(dt.contains("execution_dependencies: 1\n"))
+  assert_true(dt.contains("[opaque_sstring]"))
+
+  // 5. All 8 `--max-*` limits enforced + strict range checks (including 1048577 ceiling!)
+  let h_sb = MockHost::new()
+  h_sb.stdin_result = Ok("from employees | select { id, name }\n")
+  assert_eq(
+    @cli.run(
+      ["parse", "--max-source-bytes", "10", "--error-format=json"],
+      h_sb.io(),
+    ),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_sb.stderr_buf.to_string().contains("\"code\":\"input_too_large\""),
+  )
+
+  let h_tok = MockHost::new()
+  h_tok.stdin_result = Ok("from employees | select { id, name }\n")
+  assert_eq(
+    @cli.run(["parse", "--max-tokens=3", "--error-format=json"], h_tok.io()),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_tok.stderr_buf.to_string().contains("\"code\":\"too_many_tokens\""),
+  )
+
+  let h_ast = MockHost::new()
+  h_ast.stdin_result = Ok("from employees | select { id, name }\n")
+  assert_eq(
+    @cli.run(["fmt", "--max-ast-nodes=2", "--error-format=json"], h_ast.io()),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_ast.stderr_buf.to_string().contains("\"code\":\"too_many_ast_nodes\""),
+  )
+
+  let h_pd = MockHost::new()
+  h_pd.stdin_result = Ok("from t | select { x = (((1 + 2))) }\n")
+  assert_eq(
+    @cli.run(["parse", "--max-parse-depth=2", "--error-format=json"], h_pd.io()),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_pd.stderr_buf.to_string().contains("\"code\":\"parse_depth_exceeded\""),
+  )
+
+  let h_cd = MockHost::new()
+  h_cd.stdin_result = Ok(
+    "let f = x -> x + 1\nlet g = x -> f (f x)\nfrom t | select { y = g id }\n",
+  )
+  assert_eq(
+    @cli.run(
+      ["resolve", "--max-call-depth=1", "--error-format=json"],
+      h_cd.io(),
+    ),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_cd.stderr_buf.to_string().contains("\"code\":\"call_depth_exceeded\""),
+  )
+
+  let h_es = MockHost::new()
+  h_es.stdin_result = Ok("from t | select { a = 1 + 2, b = 3 + 4 }\n")
+  assert_eq(
+    @cli.run(
+      ["resolve", "--max-expansion-steps=1", "--error-format=json"],
+      h_es.io(),
+    ),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_es.stderr_buf
+    .to_string()
+    .contains("\"code\":\"expansion_steps_exceeded\""),
+  )
+
+  let h_cte = MockHost::new()
+  h_cte.stdin_result = Ok(
+    "from t | take 10 | filter a > 1 | take 5 | filter b > 2 | select { a }\n",
+  )
+  assert_eq(
+    @cli.run(["plan", "--max-cte-count=1", "--error-format=json"], h_cte.io()),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_cte.stderr_buf.to_string().contains("\"code\":\"cte_limit_exceeded\""),
+  )
+
+  let h_ob = MockHost::new()
+  h_ob.stdin_result = Ok("from employees | select { id, name }\n")
+  assert_eq(
+    @cli.run(
+      ["compile", "--max-output-bytes=8", "--error-format=json"],
+      h_ob.io(),
+    ),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(
+    h_ob.stderr_buf.to_string().contains("\"code\":\"output_too_large\""),
+  )
+
+  // 6. Invalid bounds & inapplicable flags MUST exit 2 before any I/O
+  let bad_cases : Array[Array[String]] = [
+    ["compile", "--max-source-bytes", "0"],
+    ["compile", "--max-source-bytes", "1048577"],
+    ["compile", "--max-source-bytes", "-1"],
+    ["compile", "--max-source-bytes", "abc"],
+    ["compile", "--max-cte-count", "257"],
+    ["compile", "--sqlite-profile", "unknown"],
+    ["compile", "--intersect-mode", "invalid"],
+    ["parse", "--strict-duplicate-aliases"],
+    ["parse", "--sqlite-profile", "minimal"],
+    ["parse", "--max-cte-count", "10"],
+    ["parse", "--detailed"],
+    ["resolve", "--sqlite-profile", "minimal"],
+    ["resolve", "--max-output-bytes", "100"],
+    ["lineage", "--intersect-mode", "bag-all"],
+    ["fmt", "--strict-return-types"],
+    ["fmt", "--max-call-depth", "8"],
+    ["targets", "--max-source-bytes", "100"],
+    ["version", "--max-source-bytes", "100"],
+    // Order-independent inapplicable-option rejection even when combined with `--help`
+    ["parse", "--help", "--sqlite-profile", "minimal"],
+    ["parse", "--sqlite-profile", "minimal", "--help"],
+    ["targets", "--help", "--max-source-bytes", "100"],
+    ["help", "--help", "--sqlite-profile", "minimal"],
+    ["help", "--sqlite-profile", "minimal", "--help"],
+    ["--help", "--sqlite-profile", "minimal"],
+    ["--sqlite-profile", "minimal", "--help"],
+  ]
+  for argv in bad_cases {
+    let h = MockHost::new()
+    assert_eq(@cli.run(argv, h.io()), @cli.EXIT_USAGE)
+    assert_eq(h.read_calls, 0)
+  }
+  let h_help_ok = MockHost::new()
+  assert_eq(@cli.run(["help", "--help"], h_help_ok.io()), @cli.EXIT_OK)
+  assert_true(h_help_ok.stdout_buf.to_string().contains("Usage: moonprql"))
+
+  // 7. Legacy `parse_args` explicitly rejects extended commands or non-default settings
+  assert_true(@cli.parse_args(["plan"]) is Err(_))
+  assert_true(@cli.parse_args(["lineage", "--detailed"]) is Err(_))
+  assert_true(
+    @cli.parse_args(["compile", "--strict-duplicate-aliases"]) is Err(_),
+  )
+  assert_true(@cli.parse_args(["parse", "--max-tokens", "50"]) is Err(_))
+  assert_true(@cli.parse_args(["compile", "-t", "sql.sqlite"]) is Ok(_))
+
+  // 8. `detect_error_format` skips values of new value-taking flags
+  assert_eq(
+    @cli.detect_error_format([
+      Some("plan"),
+      Some("--max-cte-count"),
+      Some("--error-format=json"),
+      None,
+    ]),
+    Text,
+  )
+  assert_eq(
+    @cli.detect_error_format([
+      Some("plan"),
+      Some("--max-cte-count"),
+      Some("16"),
+      Some("--error-format"),
+      Some("json"),
+      None,
+    ]),
+    Json,
+  )
+}

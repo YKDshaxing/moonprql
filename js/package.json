@@ -1,0 +1,42 @@
+{
+  "name": "@ykdshaxing/moonprql",
+  "version": "0.2.0",
+  "description": "Zero-dependency ES Module JavaScript/TypeScript SDK for the pure MoonBit PRQL 0.13 compiler, formatter, SQL planner, and column lineage analyzer.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "dist/moonprql_studio.js",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/sdk.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YKDshaxing/moonprql.git",
+    "directory": "js"
+  },
+  "keywords": [
+    "prql",
+    "sql",
+    "compiler",
+    "lineage",
+    "moonbit",
+    "formatter"
+  ]
+}

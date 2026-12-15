@@ -25,6 +25,8 @@ pub fn format(String) -> Result[String, @syntax.SyntaxError]
 
 pub fn format_with_limits(String, @syntax.ParseLimits) -> Result[String, @syntax.SyntaxError]
 
+pub fn inspect_query_dependencies(@rq.Query) -> Array[@lineage.ExecutionDependency]
+
 pub fn inspect_query_plan(@rq.Query, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, @sql.SqlError]
 
 pub fn inspect_query_plan_with_policy(@rq.Query, @sql.CompileOptions, @sql.SqlPolicy) -> Result[@sql.SqlPlanSummary, @sql.SqlError]
@@ -39,11 +41,21 @@ pub fn lex_with_limits(String, @syntax.ParseLimits) -> Result[@syntax.LexResult,
 
 pub fn lineage(String) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
 
+pub fn lineage_detailed(String) -> Result[@lineage.DetailedLineage, @semantic.SemanticError]
+
+pub fn lineage_detailed_query(@rq.Query, redact_credentials? : Bool) -> @lineage.DetailedLineage
+
+pub fn lineage_detailed_to_json(String) -> Result[String, @semantic.SemanticError]
+
+pub fn lineage_detailed_with_options(String, @semantic.ResolveOptions, redact_credentials? : Bool) -> Result[@lineage.DetailedLineage, @semantic.SemanticError]
+
 pub fn lineage_query(@rq.Query) -> @lineage.QueryLineage
 
 pub fn lineage_to_json(String) -> Result[String, @semantic.SemanticError]
 
 pub fn lineage_with_limits(String, @rq.CompileLimits) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
+
+pub fn lineage_with_options(String, @semantic.ResolveOptions) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
 
 pub fn parse(String) -> Result[@syntax.Program, @syntax.SyntaxError]
 
@@ -95,7 +107,13 @@ pub using @sql {type CteStageSummary}
 
 pub using @lineage {type DependencyRole}
 
+pub using @lineage {type DetailedLineage}
+
 pub using @sql {type Dialect}
+
+pub using @lineage {type ExecutionDependency}
+
+pub using @lineage {type FileSourceInfo}
 
 pub using @sql {type IntersectMode}
 
@@ -118,6 +136,10 @@ pub using @syntax {type Program}
 pub using @rq {type Query}
 
 pub using @lineage {type QueryLineage}
+
+pub using @rq {type RankExecutionDep}
+
+pub using @rq {type ReadFileSpec}
 
 pub using @semantic {type ResolveOptions}
 

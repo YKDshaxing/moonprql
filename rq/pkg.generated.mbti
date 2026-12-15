@@ -7,6 +7,21 @@ import {
 }
 
 // Values
+pub fn compute_live_rank_window_deps(Array[Transform]) -> Map[Int32, Array[Int32]]
+
+pub fn eval_const_int64(Expr) -> Int64?
+
+pub fn inspect_file_sources(Query) -> Array[(Int32?, String?, ReadFileSpec)]
+
+pub fn inspect_rank_execution_deps(Query) -> Array[RankExecutionDep]
+
+pub fn parse_read_file_sstring(Array[InterpolatePart]) -> ReadFileSpec?
+
+pub fn parse_uint64_literal(String) -> Int64?
+
+pub fn redact_uri_credentials(String) -> (String, Bool)
+
+pub fn should_inline_from_table_decl(Query, TableDecl, TableRef, Array[Transform]) -> Bool
 
 // Errors
 
@@ -119,6 +134,30 @@ pub(all) struct QueryDef {
   other : Array[(String, String)]
 }
 pub fn QueryDef::empty() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RankExecutionDep {
+  table_id : Int32?
+  rank_cid : Int32
+  rank_name : String?
+  rank_fn : String
+  dependency_cids : Array[Int32]
+  has_opaque_sstring : Bool
+  params : Array[String]
+  span : @syntax.Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ReadFileSpec {
+  reader : String
+  path : String
+  binary_as_string : Bool
+  file_row_number : Bool
+  hive_partitioning : Bool?
+  union_by_name : Bool
+  has_explicit_opts : Bool
+  span : @syntax.Span
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct Relation {

@@ -42,6 +42,7 @@ FORBIDDEN_PACKAGE_PREFIXES = (
     "cmd/",
     "docs/",
     "examples/",
+    "js/",
     "scripts/",
     "testdata/",
     "tests/",
@@ -62,6 +63,8 @@ TEXT_EXTENSIONS = {
     ".prql",
     ".py",
     ".js",
+    ".mjs",
+    ".ts",
     ".html",
     ".css",
     ".c",
@@ -483,12 +486,16 @@ def audit_examples(repo_root: Path, skip_web_studio: bool) -> None:
             raise RuntimeError(f"analytics-suite {p.name} lineage JSON invalid")
     print(f"[audit] Example `analytics-suite` ({len(prql_files)} queries) passed fmt --check, 13-dialect compile, lineage JSON, and bounded SQLite 3 execution.")
 
-    # 4: web-studio
+    # 4: web-studio & standalone JS SDK
     if not skip_web_studio:
         ws_res = run_cmd([sys.executable, str(repo_root / "scripts" / "test_web_studio.py")], repo_root)
         if ws_res.returncode != 0:
             raise RuntimeError(f"examples/web-studio verification failed:\n{ws_res.stdout}\n{ws_res.stderr}")
         print("[audit] Example `web-studio` passed scripts/test_web_studio.py.")
+        sdk_res = run_cmd(["node", "--test", str(repo_root / "js" / "test" / "sdk.test.mjs")], repo_root)
+        if sdk_res.returncode != 0:
+            raise RuntimeError(f"js/ SDK verification failed:\n{sdk_res.stdout}\n{sdk_res.stderr}")
+        print("[audit] Standalone `js/` SDK passed node --test js/test/sdk.test.mjs.")
 
 
 def export_git_ref(repo_root: Path, git_ref: str, dest: Path) -> None:
@@ -649,13 +656,24 @@ def run_self_test(repo_root: Path) -> int:
             lambda: validate_package_zip_inventory(leaked_zip, repo_root),
         )
 
+        leaked_js_zip = tmp / "leaked_js_pkg.zip"
+        with zipfile.ZipFile(leaked_js_zip, "w") as zf:
+            for rel in expected_files:
+                zf.writestr(rel, (repo_root / rel).read_bytes())
+            zf.writestr("js/index.mjs", b"export const x = 1;\n")
+        expect_fail(
+            "leaked js/index.mjs in package ZIP",
+            "js/index.mjs",
+            lambda: validate_package_zip_inventory(leaked_js_zip, repo_root),
+        )
+
         # 8. Relative link in README.md rejected (mooncakes.io compatibility)
         c8 = tmp / "f8_rel_link"
         make_minimal_copy(c8)
         (c8 / "README.md").write_bytes(b"# MoonPRQL\nSee [local](docs/dialects.md).\n")
         expect_fail("relative link in README.md", "relative links", lambda: check_readme_links(c8))
 
-    print("ALL RELEASE_AUDIT SELF-TESTS PASSED (2 positive controls + 9 targeted single-fault checks)!")
+    print("ALL RELEASE_AUDIT SELF-TESTS PASSED (2 positive controls + 10 targeted single-fault checks)!")
     return 0
 
 
