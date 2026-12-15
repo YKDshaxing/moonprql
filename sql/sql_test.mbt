@@ -11875,3 +11875,403 @@ test "M2C: SQLite offset bounds, group clear-sort + take CTE, Redshift first/las
     assert_eq(en2.code, UnsupportedFeature)
   }
 }
+
+///|
+test "Batch 1: validate_only temporal checks, Oracle timestamp normalization, quarter intervals, ClickHouse hint, and RQ depth guard" {
+  // D1: `quarter` and `quarters` end-to-end SQL lowering across dialects (standalone & date arithmetic)
+  let pg_q = compile_prql_ok(
+    "from t | select { a = 1quarter, b = dt + 2quarters }",
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+  assert_true(pg_q.contains("INTERVAL '3 MONTH'"))
+  assert_true(pg_q.contains("INTERVAL '6 MONTH'"))
+  let ora_q = compile_prql_ok(
+    "from t | select { a = 1quarter, b = dt + 2quarters }",
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  assert_true(ora_q.contains("INTERVAL '3' MONTH"))
+  assert_true(ora_q.contains("INTERVAL '6' MONTH"))
+  let mssql_q = compile_prql_ok(
+    "from t | select { b = dt + 2quarters }",
+    options=@sql.CompileOptions::for_dialect(Mssql),
+  )
+  assert_true(mssql_q.contains("DATEADD(QUARTER, 2, dt)"))
+  let _ = compile_prql_err(
+    "from t | select { a = 1quarter }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Sqlite),
+  )
+  let _ = compile_prql_err(
+    "from t | select { a = 9223372036854775807quarters }",
+    UnsupportedExpression,
+    options=@sql.CompileOptions::for_dialect(Postgres),
+  )
+
+  // D3: `validate_only` paths (ranking args, discarded `count` arg, & pruned window compute) MUST enforce Oracle `@time` and SQLite `±14:59` checks
+  let ora_time_pruned : Array[String] = [
+    "from t | select { a = rank @12:30 }", "from t | select { a = rank_dense @12:30:00 }",
+    "from t | select { a = row_number @12:30:00 }", "from t | aggregate { c = count @12:30:00 }",
+    "from t | sort id | derive { w = lag 1 @12:30:00 } | select { id }",
+  ]
+  let ora_opts : @sql.CompileOptions = {
+    ..@sql.CompileOptions::default(),
+    target: Some(@sql.Dialect::Oracle),
+  }
+  for src in ora_time_pruned {
+    let q = match @semantic.resolve(src) {
+      Ok(v) => v
+      Err(e) => fail("unexpected resolve error for \{src}: \{e.message}")
+    }
+    guard @sql.compile_query(q, options=ora_opts) is Err(ce) else {
+      fail("expected Oracle UnsupportedFeature on compile_query for: " + src)
+    }
+    assert_eq(ce.code, UnsupportedFeature)
+    guard @sql.inspect_query_plan(q, options=ora_opts) is Err(pe) else {
+      fail(
+        "expected Oracle UnsupportedFeature on inspect_query_plan for: " + src,
+      )
+    }
+    assert_eq(pe.code, UnsupportedFeature)
+  }
+
+  let sqlite_tz_pruned : Array[String] = [
+    "from t | select { a = rank @12:30+1500 }", "from t | select { a = rank_dense @2024-01-01T12:00:00+15:00 }",
+    "from t | select { a = row_number @2024-01-01T12:00:00-15:00 }", "from t | aggregate { c = count @2024-01-01T12:00:00+15:00 }",
+    "from t | sort id | derive { w = lag 1 @2024-01-01T12:00:00+15:00 } | select { id }",
+  ]
+  let sqlite_opts : @sql.CompileOptions = {
+    ..@sql.CompileOptions::default(),
+    target: Some(@sql.Dialect::Sqlite),
+  }
+  for src in sqlite_tz_pruned {
+    let q = match @semantic.resolve(src) {
+      Ok(v) => v
+      Err(e) => fail("unexpected resolve error for \{src}: \{e.message}")
+    }
+    guard @sql.compile_query(q, options=sqlite_opts) is Err(ce) else {
+      fail("expected SQLite UnsupportedFeature on compile_query for: " + src)
+    }
+    assert_eq(ce.code, UnsupportedFeature)
+    guard @sql.inspect_query_plan(q, options=sqlite_opts) is Err(pe) else {
+      fail(
+        "expected SQLite UnsupportedFeature on inspect_query_plan for: " + src,
+      )
+    }
+    assert_eq(pe.code, UnsupportedFeature)
+  }
+
+  // D4: Oracle timestamp normalization (missing seconds, Z, ±HHMM -> ±HH:MM, fractional seconds)
+  let ora_ts_sql = compile_prql_ok(
+    "from t | select { a = @2024-01-01T12:30, b = @2024-01-01T12:30Z, c = @2024-01-01T12:30+0800, d = @2024-01-01T12:30:45.123-0530 }",
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  assert_true(ora_ts_sql.contains("TIMESTAMP '2024-01-01 12:30:00'"))
+  assert_true(ora_ts_sql.contains("TIMESTAMP '2024-01-01 12:30:00+00:00'"))
+  assert_true(ora_ts_sql.contains("TIMESTAMP '2024-01-01 12:30:00+08:00'"))
+  assert_true(ora_ts_sql.contains("TIMESTAMP '2024-01-01 12:30:45.123-05:30'"))
+
+  // D4 + D3 + B3 + R2-B3: Oracle Gregorian calendar, year-0, TZ range (-12:59..+14:00), and 9-digit fractional precision
+  let ora_ok_bounds = compile_prql_ok(
+    "from t | select { a = @2000-02-29T00:00, b = @2024-02-29T12:30:12.123456789Z, c = @2024-02-29T12:30-1259, d = @2024-02-29T12:30-12:30, e = @2024-02-29T12:30+1400, f = rank @2024-02-29T12:30-1259 }",
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  assert_true(ora_ok_bounds.contains("TIMESTAMP '2000-02-29 00:00:00'"))
+  assert_true(
+    ora_ok_bounds.contains("TIMESTAMP '2024-02-29 12:30:12.123456789+00:00'"),
+  )
+  assert_true(ora_ok_bounds.contains("TIMESTAMP '2024-02-29 12:30:00-12:59'"))
+  assert_true(ora_ok_bounds.contains("TIMESTAMP '2024-02-29 12:30:00-12:30'"))
+  assert_true(ora_ok_bounds.contains("TIMESTAMP '2024-02-29 12:30:00+14:00'"))
+
+  let _ = compile_prql_err(
+    "from t | select { d = @0000-01-01 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { ts = @0000-02-29T12:34 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { ts = @2024-02-29T12:30+2359 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { ts = @2024-02-29T12:30-2359 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { ts = @2024-02-29T12:30-1300 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { ts = @2024-02-29T12:30-13:00 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { ts = @2024-02-29T12:30+1401 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { ts = @2024-02-29T12:30+14:01 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  // Pruned `validate_only` paths also enforce `-12:59..+14:00`
+  let _ = compile_prql_err(
+    "from t | select { r = rank @2024-02-29T12:30-1300 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { r = rank @2024-02-29T12:30+1401 }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { ts = @2024-02-29T12:30:12.1234567891Z }",
+    UnsupportedExpression,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+
+  // B4: Oracle INTERVAL leading field precision (1..2 default, 3..9 explicit, >9 rejected)
+  let ora_iv_sql = compile_prql_ok(
+    "from t | select { a = 33quarters, b = 34quarters, c = 333333333quarters, d = dt + 34quarters, e = dt - 34quarters, f = 15weeks, g = 100days }",
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  assert_true(ora_iv_sql.contains("INTERVAL '99' MONTH AS \"a\""))
+  assert_true(ora_iv_sql.contains("INTERVAL '102' MONTH(3) AS \"b\""))
+  assert_true(ora_iv_sql.contains("INTERVAL '999999999' MONTH(9) AS \"c\""))
+  assert_true(ora_iv_sql.contains("INTERVAL '102' MONTH(3) AS \"d\""))
+  assert_true(ora_iv_sql.contains("INTERVAL '102' MONTH(3) AS \"e\""))
+  assert_true(ora_iv_sql.contains("INTERVAL '105' DAY(3) AS \"f\""))
+  assert_true(ora_iv_sql.contains("INTERVAL '100' DAY(3) AS \"g\""))
+  let _ = compile_prql_err(
+    "from t | select { a = 333333334quarters }",
+    UnsupportedExpression,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+  let _ = compile_prql_err(
+    "from t | select { a = 1000000000days }",
+    UnsupportedExpression,
+    options=@sql.CompileOptions::for_dialect(Oracle),
+  )
+
+  // D4 + D3 + B3: Malformed / invalid-Gregorian hand-built RQ timestamps fail on Oracle in BOTH direct AND pruned validate_only paths on compile_query AND inspect_query_plan
+  let z = @syntax.Span::empty(0)
+  for
+    bad_ts in [
+      "not-a-timestamp", "2024-01-01T12:30.5", "2024-01-01T12:30:00+2500", "1900-02-29T00:00",
+      "2023-02-29T12:30", "2024-04-31T00:00",
+    ] {
+    let bad_lit : @rq.Expr = { kind: Literal(Timestamp(bad_ts)), span: z, }
+    let direct_q : @rq.Query = {
+      def: @rq.QueryDef::empty(),
+      tables: [
+        {
+          id: 0,
+          name: Some("t"),
+          relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: z, },
+          prefer_cte: false,
+        },
+      ],
+      columns: [
+        { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+        { id: 1, name: Some("x"), origin: Computed(bad_lit, Derived), span: z, },
+      ],
+      relation: {
+        kind: Pipeline([
+          From({ id: 0, source: 0, columns: [(Wildcard, 0)], name: Some("t"), }),
+          Compute({
+            id: 1,
+            expr: bad_lit,
+            window: None,
+            is_aggregation: false,
+            name: Some("x"),
+            span: z,
+          }),
+          Select([1]),
+        ]),
+        columns: [Single(Some("x"))],
+        span: z,
+      },
+    }
+    guard @sql.compile_query(direct_q, options=ora_opts) is Err(be1) else {
+      fail("expected Oracle error on direct compile_query for: " + bad_ts)
+    }
+    assert_eq(be1.code, UnsupportedExpression)
+    guard @sql.inspect_query_plan(direct_q, options=ora_opts) is Err(be2) else {
+      fail("expected Oracle error on direct inspect_query_plan for: " + bad_ts)
+    }
+    assert_eq(be2.code, UnsupportedExpression)
+
+    // Pruned validate_only path: inside a `std.rank` argument whose scalar operand is validation-only
+    let rank_expr : @rq.Expr = {
+      kind: BuiltinCall("std.rank", [bad_lit]),
+      span: z,
+    }
+    let pruned_q : @rq.Query = {
+      def: @rq.QueryDef::empty(),
+      tables: [
+        {
+          id: 0,
+          name: Some("t"),
+          relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: z, },
+          prefer_cte: false,
+        },
+      ],
+      columns: [
+        { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+        {
+          id: 1,
+          name: Some("r"),
+          origin: Computed(rank_expr, Windowed),
+          span: z,
+        },
+      ],
+      relation: {
+        kind: Pipeline([
+          From({ id: 0, source: 0, columns: [(Wildcard, 0)], name: Some("t"), }),
+          Compute({
+            id: 1,
+            expr: rank_expr,
+            window: Some({ frame: None, partition: [], sort: [], }),
+            is_aggregation: false,
+            name: Some("r"),
+            span: z,
+          }),
+          Select([1]),
+        ]),
+        columns: [Single(Some("r"))],
+        span: z,
+      },
+    }
+    guard @sql.compile_query(pruned_q, options=ora_opts) is Err(pe1) else {
+      fail("expected Oracle error on pruned rank compile_query for: " + bad_ts)
+    }
+    assert_eq(pe1.code, UnsupportedExpression)
+    guard @sql.inspect_query_plan(pruned_q, options=ora_opts) is Err(pe2) else {
+      fail(
+        "expected Oracle error on pruned rank inspect_query_plan for: " + bad_ts,
+      )
+    }
+    assert_eq(pe2.code, UnsupportedExpression)
+  }
+
+  // D9: ClickHouse `$param` hint uses escaped `s"{{min_x:Int64}}"` and compiles cleanly when followed
+  let ch_err = compile_prql_err(
+    "from t | select { x = $min_x }",
+    UnsupportedFeature,
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  match ch_err.hint {
+    Some(h) => assert_true(h.contains("s\"{{min_x:Int64}}\""))
+    None => fail("expected ClickHouse param hint")
+  }
+  let ch_hint_sql = compile_prql_ok(
+    "from t | select { a = s\"{{min_x:Int64}}\" }",
+    options=@sql.CompileOptions::for_dialect(Clickhouse),
+  )
+  assert_true(ch_hint_sql.contains("{min_x:Int64} AS a"))
+
+  // D11: Hand-constructed super-deep `@rq.Query` is rejected safely by compile_query & inspect_query_plan
+  let mut deep_rq : @rq.Expr = { kind: Literal(Int("1")), span: z, }
+  for _ in 0..<200 {
+    deep_rq = {
+      kind: Binary(Add, deep_rq, { kind: Literal(Int("1")), span: z, }),
+      span: z,
+    }
+  }
+  let deep_rq_query : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [
+      {
+        id: 0,
+        name: Some("t"),
+        relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: z, },
+        prefer_cte: false,
+      },
+    ],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("x"), origin: Computed(deep_rq, Derived), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({ id: 0, source: 0, columns: [(Wildcard, 0)], name: Some("t"), }),
+        Compute({
+          id: 1,
+          expr: deep_rq,
+          window: None,
+          is_aggregation: false,
+          name: Some("x"),
+          span: z,
+        }),
+        Select([1]),
+      ]),
+      columns: [Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(deep_rq_query) is Err(rq_ce) else {
+    fail("expected InvalidIr for deep hand-built RQ in compile_query")
+  }
+  assert_eq(rq_ce.code, InvalidIr)
+  guard @sql.inspect_query_plan(deep_rq_query) is Err(rq_pe) else {
+    fail("expected InvalidIr for deep hand-built RQ in inspect_query_plan")
+  }
+  assert_eq(rq_pe.code, InvalidIr)
+
+  // N2: Exponential shared-DAG hand-constructed RQ hits traversal budget cleanly
+  let mut rq_dag : @rq.Expr = { kind: Literal(Int("1")), span: z, }
+  for _ in 0..<25 {
+    rq_dag = { kind: Binary(Add, rq_dag, rq_dag), span: z, }
+  }
+  let dag_rq_query : @rq.Query = {
+    ..deep_rq_query,
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+      { id: 1, name: Some("x"), origin: Computed(rq_dag, Derived), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From({ id: 0, source: 0, columns: [(Wildcard, 0)], name: Some("t"), }),
+        Compute({
+          id: 1,
+          expr: rq_dag,
+          window: None,
+          is_aggregation: false,
+          name: Some("x"),
+          span: z,
+        }),
+        Select([1]),
+      ]),
+      columns: [Single(Some("x"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(dag_rq_query) is Err(dag_rq_err) else {
+    fail("expected InvalidIr for exponential shared RQ DAG")
+  }
+  assert_eq(dag_rq_err.code, InvalidIr)
+
+  // R2-N1: Wide expressionless RQ transforms (500,001 Select transforms) hit RQ step budget cleanly
+  let wide_trs : Array[@rq.Transform] = Array::make(
+    500_001,
+    @rq.Transform::Select([]),
+  )
+  let wide_rq_query : @rq.Query = {
+    ..deep_rq_query,
+    relation: { kind: Pipeline(wide_trs), columns: [], span: z, },
+  }
+  guard @sql.compile_query(wide_rq_query) is Err(wide_rq_err) else {
+    fail("expected InvalidIr for 500,001 expressionless RQ transforms")
+  }
+  assert_eq(wide_rq_err.code, InvalidIr)
+}

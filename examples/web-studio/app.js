@@ -1,5 +1,6 @@
 import { buildLineageSubgraph, extractRqGraph } from "./graph_utils.js";
 import {
+  applyLimitMetadataToDom,
   detectInitialLang,
   localizeNodeKind,
   localizePreset,
@@ -162,6 +163,9 @@ const dom = {
   lineageDetailTable: document.getElementById("lineage-detail-table"),
   lineageJsonView: document.getElementById("lineage-json-view"),
   resetLimitsBtn: document.getElementById("reset-limits-btn"),
+  limitSourceBytesLabel: document.getElementById("limit-source-bytes-label"),
+  limitExpansionStepsLabel: document.getElementById("limit-expansion-steps-label"),
+  limitCteCountLabel: document.getElementById("limit-cte-count-label"),
   limitSourceBytes: document.getElementById("limit-source-bytes"),
   limitExpansionSteps: document.getElementById("limit-expansion-steps"),
   limitCteCount: document.getElementById("limit-cte-count"),
@@ -194,6 +198,16 @@ const state = {
     benchmark: 0,
   },
   presets: [],
+  limitsDefault: {
+    parse: { max_source_bytes: 1048576 },
+    max_expansion_steps: 4096,
+    max_cte_count: 128,
+  },
+  limitsCeiling: {
+    max_source_bytes: 2097152,
+    max_expansion_steps: 100000,
+    max_cte_count: 256,
+  },
   lastStatus: { key: "status.initializing", params: null, tone: "muted" },
   lastBanner: null,
   lastAnalyze: null,
@@ -340,6 +354,10 @@ function renderBannerState() {
   }
 }
 
+function renderLimitLabels() {
+  applyLimitMetadataToDom(dom, state.lang, state.limitsDefault, state.limitsCeiling);
+}
+
 function updateCompareToggleLabel() {
   dom.compareDialectsBtn.textContent = msg(
     state.compareOpen ? "sql.compareBtnActive" : "sql.compareBtn"
@@ -411,6 +429,7 @@ function applyLanguage(newLang) {
   }
   dom.shareBtn.textContent = msg("toolbar.share");
   updateCompareToggleLabel();
+  renderLimitLabels();
 
   updateEditorChrome();
   setStatus(state.lastStatus.key, state.lastStatus.tone, state.lastStatus.params);
@@ -1824,6 +1843,13 @@ function handleWorkerMessage(msgData, gen) {
     state.lastBanner = null;
     renderBannerState();
     dom.versionBadge.textContent = `v${msgData.payload.version || "0.2.0"}`;
+    if (msgData.payload.limits_default && typeof msgData.payload.limits_default === "object") {
+      state.limitsDefault = msgData.payload.limits_default;
+    }
+    if (msgData.payload.limits_ceiling && typeof msgData.payload.limits_ceiling === "object") {
+      state.limitsCeiling = msgData.payload.limits_ceiling;
+    }
+    renderLimitLabels();
     setControlsEnabled(true);
     setStatus("status.ready", "ok");
     if (state.presets.length === 0 && Array.isArray(msgData.payload.presets)) {
@@ -2221,6 +2247,7 @@ dom.compareDialectsBtn.addEventListener("click", () => {
   state.compareOpen = !state.compareOpen;
   dom.compareDrawer.classList.toggle("hidden", !state.compareOpen);
   updateCompareToggleLabel();
+  renderLimitLabels();
   if (state.compareOpen) {
     requestCompareAll();
   }
@@ -2230,6 +2257,7 @@ dom.closeCompareBtn.addEventListener("click", () => {
   state.compareOpen = false;
   dom.compareDrawer.classList.add("hidden");
   updateCompareToggleLabel();
+  renderLimitLabels();
 });
 
 dom.copySqlBtn.addEventListener("click", async () => {

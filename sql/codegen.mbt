@@ -20,6 +20,318 @@ fn resolve_dialect(
 }
 
 ///|
+const HARD_MAX_RQ_DEPTH : Int32 = 512
+
+///|
+const HARD_MAX_RQ_TRAVERSAL_STEPS : Int32 = 500_000
+
+///|
+fn charge_rq_step(
+  steps_ref : Array[Int32],
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  steps_ref[0] += 1
+  if steps_ref[0] > HARD_MAX_RQ_TRAVERSAL_STEPS {
+    return Err(
+      SqlError::new(
+        InvalidIr,
+        "RQ traversal exceeds safety budget of \{HARD_MAX_RQ_TRAVERSAL_STEPS} visited nodes",
+        span,
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+/// Iterative O(N) expression nesting depth check (N = expanded visited nodes,
+/// bounded by `HARD_MAX_RQ_TRAVERSAL_STEPS` and charged on push across RQ
+/// relations, transforms, literal rows, columns, and expressions) for hand-built
+/// `@rq.Query` inputs, guarding `compile_query*` and `inspect_query_plan*`.
+fn validate_rq_expr_depth(
+  root : @rq.Expr,
+  max_depth : Int32,
+  steps_ref : Array[Int32],
+) -> Result[Unit, SqlError] {
+  match charge_rq_step(steps_ref, root.span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let stack : Array[(@rq.Expr, Int32)] = [(root, 1)]
+  let push_expr = fn(expr : @rq.Expr, depth : Int32) -> Result[Unit, SqlError] {
+    match charge_rq_step(steps_ref, expr.span) {
+      Ok(_) => {
+        stack.push((expr, depth))
+        Ok(())
+      }
+      Err(e) => Err(e)
+    }
+  }
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some((expr, d)) => {
+        if d > max_depth {
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "RQ expression nesting depth exceeds limit of \{max_depth}",
+              expr.span,
+            ),
+          )
+        }
+        match expr.kind {
+          ColumnRef(_) | Literal(_) | Param(_) => ()
+          Unary(_, inner) | Cast(inner, _) =>
+            match push_expr(inner, d + 1) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Binary(_, lhs, rhs) => {
+            match push_expr(rhs, d + 1) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            match push_expr(lhs, d + 1) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          BuiltinCall(_, args) | Array(args) => {
+            let mut i = args.length() - 1
+            while i >= 0 {
+              match push_expr(args[i], d + 1) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              i -= 1
+            }
+          }
+          Case(branches, otherwise) => {
+            match otherwise {
+              Some(o) =>
+                match push_expr(o, d + 1) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              None => ()
+            }
+            for br in branches {
+              let (cond, val) = br
+              match push_expr(val, d + 1) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              match push_expr(cond, d + 1) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+          }
+          SString(parts) | FString(parts) =>
+            for part in parts {
+              match part {
+                Literal(_) => ()
+                Expr(inner, _) =>
+                  match push_expr(inner, d + 1) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+              }
+            }
+          Range(start_opt, end_opt) => {
+            match end_opt {
+              Some(e) =>
+                match push_expr(e, d + 1) {
+                  Ok(_) => ()
+                  Err(err) => return Err(err)
+                }
+              None => ()
+            }
+            match start_opt {
+              Some(s) =>
+                match push_expr(s, d + 1) {
+                  Ok(_) => ()
+                  Err(err) => return Err(err)
+                }
+              None => ()
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+fn validate_rq_transforms_depth(
+  transforms : Array[@rq.Transform],
+  rel_span : @syntax.Span,
+  max_depth : Int32,
+  steps_ref : Array[Int32],
+) -> Result[Unit, SqlError] {
+  for tr in transforms {
+    match charge_rq_step(steps_ref, rel_span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match tr {
+      Compute(comp) => {
+        match validate_rq_expr_depth(comp.expr, max_depth, steps_ref) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match comp.window {
+          Some(win) =>
+            match win.frame {
+              Some(frame) => {
+                match frame.start {
+                  Some(s) =>
+                    match validate_rq_expr_depth(s, max_depth, steps_ref) {
+                      Ok(_) => ()
+                      Err(e) => return Err(e)
+                    }
+                  None => ()
+                }
+                match frame.end {
+                  Some(e) =>
+                    match validate_rq_expr_depth(e, max_depth, steps_ref) {
+                      Ok(_) => ()
+                      Err(err) => return Err(err)
+                    }
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          None => ()
+        }
+      }
+      Filter(pred) =>
+        match validate_rq_expr_depth(pred, max_depth, steps_ref) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      Take(tk) => {
+        match tk.range_start {
+          Some(s) =>
+            match validate_rq_expr_depth(s, max_depth, steps_ref) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          None => ()
+        }
+        match tk.range_end {
+          Some(e) =>
+            match validate_rq_expr_depth(e, max_depth, steps_ref) {
+              Ok(_) => ()
+              Err(err) => return Err(err)
+            }
+          None => ()
+        }
+      }
+      Join(_, _, cond, _) =>
+        match validate_rq_expr_depth(cond, max_depth, steps_ref) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      From(_) | Select(_) | Aggregate(_, _) | Sort(_) | SetOp(_, _, _, _) => ()
+    }
+  }
+  Ok(())
+}
+
+///|
+fn validate_rq_relation_depth(
+  rel : @rq.Relation,
+  max_depth : Int32,
+  steps_ref : Array[Int32],
+) -> Result[Unit, SqlError] {
+  match charge_rq_step(steps_ref, rel.span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match rel.kind {
+    ExternRef(_) => Ok(())
+    Literal(_, rows) => {
+      for row in rows {
+        match charge_rq_step(steps_ref, rel.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        for cell in row {
+          match validate_rq_expr_depth(cell, max_depth, steps_ref) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+      }
+      Ok(())
+    }
+    SString(parts) => {
+      for part in parts {
+        match charge_rq_step(steps_ref, rel.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match part {
+          Literal(_) => ()
+          Expr(inner, _) =>
+            match validate_rq_expr_depth(inner, max_depth, steps_ref) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+        }
+      }
+      Ok(())
+    }
+    Pipeline(transforms) | Loop(_, _, transforms) =>
+      validate_rq_transforms_depth(transforms, rel.span, max_depth, steps_ref)
+  }
+}
+
+///|
+fn validate_rq_query_depth(
+  query : @rq.Query,
+  configured_limit : Int32,
+) -> Result[Unit, SqlError] {
+  let max_depth = if configured_limit <= 0 {
+    0
+  } else if configured_limit > HARD_MAX_RQ_DEPTH {
+    HARD_MAX_RQ_DEPTH
+  } else {
+    configured_limit
+  }
+  let steps_ref : Array[Int32] = [0]
+  match validate_rq_relation_depth(query.relation, max_depth, steps_ref) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  for tbl in query.tables {
+    match validate_rq_relation_depth(tbl.relation, max_depth, steps_ref) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  for col in query.columns {
+    match charge_rq_step(steps_ref, col.span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match col.origin {
+      Computed(expr, _) =>
+        match validate_rq_expr_depth(expr, max_depth, steps_ref) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+///|
 /// Shared SQL compilation core returning `(dialect, plan, final_sql)` with full
 /// signature and `max_output_bytes` enforcement. Avoids rendering per-CTE display
 /// fragments on the hot `compile_query` path.
@@ -28,6 +340,10 @@ fn compile_query_internal(
   options : CompileOptions,
   policy : SqlPolicy,
 ) -> Result[(Dialect, SqlPlan, String), SqlError] {
+  match validate_rq_query_depth(query, options.limits.parse.max_parse_depth) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let dialect = match resolve_dialect(query, options) {
     Ok(d) => d
     Err(e) => return Err(e)

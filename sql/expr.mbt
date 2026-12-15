@@ -1751,6 +1751,45 @@ fn map_interval_unit(
 }
 
 ///|
+/// Render an Oracle 19c/21c `INTERVAL` literal with required leading field precision:
+/// - 1..2 significant digits: default precision `INTERVAL 'N' UNIT`
+/// - 3..9 significant digits: explicit precision `INTERVAL 'N' UNIT(p)`
+/// - >9 digits: rejected (`UnsupportedExpression`, Oracle max leading precision is 9).
+fn format_oracle_interval(
+  val_str : String,
+  sql_unit : String,
+  orig_val : String,
+  orig_unit : String,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  let chars : Array[Char] = []
+  for ch in val_str {
+    chars.push(ch)
+  }
+  let mut start : Int32 = 0
+  while start + 1 < chars.length() && chars[start] == '0' {
+    start += 1
+  }
+  let digits = chars.length() - start
+  if digits <= 2 {
+    Ok("INTERVAL '" + val_str + "' " + sql_unit)
+  } else if digits <= 9 {
+    Ok(
+      "INTERVAL '" + val_str + "' " + sql_unit + "(" + digits.to_string() + ")",
+    )
+  } else {
+    Err(
+      SqlError::new(
+        UnsupportedExpression,
+        "interval literal `\{orig_val}\{orig_unit}` exceeds Oracle's maximum leading field precision of 9 digits",
+        span,
+        hint="use a smaller interval value or a larger unit",
+      ),
+    )
+  }
+}
+
+///|
 /// Validate and render a PRQL `ValueAndUnit` interval literal for `dialect`.
 /// Shared by both `validate_only` and normal expression rendering so validation never diverges.
 fn render_interval_literal(
@@ -1835,7 +1874,52 @@ fn render_interval_literal(
         Ok("INTERVAL '" + norm_val + " " + sql_unit + "'")
       }
     Snowflake => Ok("INTERVAL '" + norm_val + " " + sql_unit + "'")
-    Ansi | Oracle | Redshift =>
+    Oracle =>
+      if sql_unit == "QUARTER" {
+        match int_val_opt {
+          Some(n) if n <= 9223372036854775807L / 3L =>
+            format_oracle_interval(
+              (n * 3L).to_string(),
+              "MONTH",
+              val,
+              unit,
+              span,
+            )
+          _ =>
+            Err(
+              SqlError::new(
+                UnsupportedExpression,
+                "interval literal `\{val}\{unit}` overflows 64-bit integer when converted to months for `sql.oracle`",
+                span,
+              ),
+            )
+        }
+      } else if sql_unit == "WEEK" {
+        match int_val_opt {
+          Some(n) if n <= 9223372036854775807L / 7L =>
+            format_oracle_interval((n * 7L).to_string(), "DAY", val, unit, span)
+          _ =>
+            Err(
+              SqlError::new(
+                UnsupportedExpression,
+                "interval literal `\{val}\{unit}` overflows 64-bit integer when converted to days for `sql.oracle`",
+                span,
+              ),
+            )
+        }
+      } else if sql_unit == "MILLISECOND" || sql_unit == "MICROSECOND" {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "interval unit `\{unit}` is not supported in `sql.oracle`",
+            span,
+            hint="use `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, or `second`",
+          ),
+        )
+      } else {
+        format_oracle_interval(norm_val, sql_unit, val, unit, span)
+      }
+    Ansi | Redshift =>
       if sql_unit == "QUARTER" {
         match int_val_opt {
           Some(n) if n <= 9223372036854775807L / 3L =>
@@ -1862,7 +1946,7 @@ fn render_interval_literal(
               ),
             )
         }
-      } else if (dialect == Ansi || dialect == Oracle) &&
+      } else if dialect == Ansi &&
         (sql_unit == "MILLISECOND" || sql_unit == "MICROSECOND") {
         Err(
           SqlError::new(
@@ -2463,91 +2547,139 @@ fn render_column_ref(
 }
 
 ///|
+/// Unified dialect-aware literal validation shared by both `validate_only` and
+/// normal rendering so pruned/validation-only paths never bypass temporal,
+/// NUL-byte, numeric, or interval dialect checks without charging output bytes.
+fn validate_literal_for_dialect(
+  lit : @syntax.Literal,
+  dialect : Dialect,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  match lit {
+    Null | Bool(_) => Ok(())
+    Int(raw) =>
+      match normalize_int_literal(raw, span) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+    Float(raw) =>
+      match normalize_float_literal(raw, span) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+    String(s) | RawString(s) =>
+      if dialect != Sqlite && contains_nul(s) {
+        Err(
+          SqlError::new(
+            UnsupportedExpression,
+            "string literal containing NUL byte (\\u0000) is not supported in `\{dialect.as_str()}`",
+            span,
+            hint="use `sql.sqlite` or remove NUL bytes from string literals",
+          ),
+        )
+      } else {
+        Ok(())
+      }
+    Date(s) => {
+      if contains_nul(s) {
+        return Err(
+          SqlError::new(
+            UnsupportedExpression,
+            "date literal cannot contain NUL byte",
+            span,
+          ),
+        )
+      }
+      if dialect == Oracle {
+        validate_oracle_date_literal(s, span)
+      } else {
+        Ok(())
+      }
+    }
+    Time(s) => {
+      if contains_nul(s) {
+        return Err(
+          SqlError::new(
+            UnsupportedExpression,
+            "time literal cannot contain NUL byte",
+            span,
+          ),
+        )
+      }
+      match dialect {
+        Oracle =>
+          Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "time literal is not supported in `sql.oracle` (Oracle 19c/21c has no standalone SQL TIME type)",
+              span,
+              hint="use a timestamp literal or string representation instead",
+            ),
+          )
+        Sqlite =>
+          match validate_sqlite_temporal(s, false, span) {
+            Ok(_) => Ok(())
+            Err(e) => Err(e)
+          }
+        _ => Ok(())
+      }
+    }
+    Timestamp(s) => {
+      if contains_nul(s) {
+        return Err(
+          SqlError::new(
+            UnsupportedExpression,
+            "timestamp literal cannot contain NUL byte",
+            span,
+          ),
+        )
+      }
+      match dialect {
+        Sqlite =>
+          match validate_sqlite_temporal(s, true, span) {
+            Ok(_) => Ok(())
+            Err(e) => Err(e)
+          }
+        Oracle =>
+          match normalize_oracle_timestamp(s, span) {
+            Ok(_) => Ok(())
+            Err(e) => Err(e)
+          }
+        _ => Ok(())
+      }
+    }
+    ValueAndUnit(val, unit) =>
+      match dialect {
+        Mysql | Mssql =>
+          Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "standalone interval literal `\{val}\{unit}` is not supported in `\{dialect.as_str()}` (intervals are only valid in date `+`/`-` arithmetic)",
+              span,
+              hint="combine the interval with a date/timestamp expression using `+` or `-` (e.g. `dt + 3days`)",
+            ),
+          )
+        _ =>
+          match render_interval_literal(val, unit, dialect, span) {
+            Ok(_) => Ok(())
+            Err(e) => Err(e)
+          }
+      }
+  }
+}
+
+///|
 fn render_literal(
   lit : @syntax.Literal,
   span : @syntax.Span,
   ctx : ExprRenderCtx,
 ) -> Result[RenderedExpr, SqlError] {
+  match validate_literal_for_dialect(lit, ctx.dialect, span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   if ctx.validate_only {
-    match lit {
-      Null | Bool(_) => return Ok(atom_expr("0"))
-      Int(raw) =>
-        return match normalize_int_literal(raw, span) {
-          Ok(_) => Ok(atom_expr("0"))
-          Err(e) => Err(e)
-        }
-      Float(raw) =>
-        return match normalize_float_literal(raw, span) {
-          Ok(_) => Ok(atom_expr("0"))
-          Err(e) => Err(e)
-        }
-      String(s) | RawString(s) =>
-        if ctx.dialect != Sqlite && contains_nul(s) {
-          return Err(
-            SqlError::new(
-              UnsupportedExpression,
-              "string literal containing NUL byte (\\u0000) is not supported in `\{ctx.dialect.as_str()}`",
-              span,
-              hint="use `sql.sqlite` or remove NUL bytes from string literals",
-            ),
-          )
-        } else {
-          return Ok(atom_expr("0"))
-        }
-      Date(s) =>
-        if contains_nul(s) {
-          return Err(
-            SqlError::new(
-              UnsupportedExpression,
-              "date literal cannot contain NUL byte",
-              span,
-            ),
-          )
-        } else {
-          return Ok(atom_expr("0"))
-        }
-      Time(s) =>
-        if contains_nul(s) {
-          return Err(
-            SqlError::new(
-              UnsupportedExpression,
-              "time literal cannot contain NUL byte",
-              span,
-            ),
-          )
-        } else {
-          return Ok(atom_expr("0"))
-        }
-      Timestamp(s) =>
-        if contains_nul(s) {
-          return Err(
-            SqlError::new(
-              UnsupportedExpression,
-              "timestamp literal cannot contain NUL byte",
-              span,
-            ),
-          )
-        } else {
-          return Ok(atom_expr("0"))
-        }
-      ValueAndUnit(val, unit) =>
-        match ctx.dialect {
-          Mysql =>
-            return Err(
-              SqlError::new(
-                UnsupportedFeature,
-                "standalone interval literal `\{val}\{unit}` is not supported in `sql.mysql` (MySQL `INTERVAL` is only valid in date `+`/`-` arithmetic)",
-                span,
-                hint="combine the interval with a date/timestamp expression using `+` or `-` (e.g. `dt + 3days`)",
-              ),
-            )
-          _ =>
-            return match render_interval_literal(val, unit, ctx.dialect, span) {
-              Ok(_) => Ok(atom_expr("0"))
-              Err(e) => Err(e)
-            }
-        }
-    }
+    return Ok(atom_expr("0"))
   }
   let rendered : RenderedExpr = match lit {
     Null => atom_expr("NULL")
@@ -2607,15 +2739,6 @@ fn render_literal(
         Err(e) => return Err(e)
       }
     Date(s) => {
-      if contains_nul(s) {
-        return Err(
-          SqlError::new(
-            UnsupportedExpression,
-            "date literal cannot contain NUL byte",
-            span,
-          ),
-        )
-      }
       let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
         Sqlite => atom_expr("DATE(" + q + ")")
@@ -2636,15 +2759,6 @@ fn render_literal(
       }
     }
     Time(s) => {
-      if contains_nul(s) {
-        return Err(
-          SqlError::new(
-            UnsupportedExpression,
-            "time literal cannot contain NUL byte",
-            span,
-          ),
-        )
-      }
       let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
         Oracle =>
@@ -2680,15 +2794,6 @@ fn render_literal(
       }
     }
     Timestamp(s) => {
-      if contains_nul(s) {
-        return Err(
-          SqlError::new(
-            UnsupportedExpression,
-            "timestamp literal cannot contain NUL byte",
-            span,
-          ),
-        )
-      }
       let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
         Sqlite => {
@@ -2720,10 +2825,11 @@ fn render_literal(
             atom_expr("CAST(" + q + " AS DATETIME2)")
           }
         Oracle => {
-          let nq = quote_simple_sql_string_for_dialect(
-            normalize_oracle_timestamp(s),
-            Oracle,
-          )
+          let norm = match normalize_oracle_timestamp(s, span) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let nq = quote_simple_sql_string_for_dialect(norm, Oracle)
           atom_expr("TIMESTAMP " + nq)
         }
         Postgres | Ansi | Redshift | Glaredb =>
@@ -2772,26 +2878,301 @@ fn render_literal(
 }
 
 ///|
-/// Normalize a PRQL timestamp literal for Oracle 19c/21c `TIMESTAMP '...'` literals:
-/// replace `T`/`t` with space and trailing `Z`/`z` with `+00:00`.
-fn normalize_oracle_timestamp(s : String) -> String {
+fn parse_two_digits(chars : Array[Char], idx : Int32) -> Int32? {
+  if idx < 0 || idx + 1 >= chars.length() {
+    return None
+  }
+  if is_ascii_digit(chars[idx]) && is_ascii_digit(chars[idx + 1]) {
+    Some(
+      (chars[idx].to_int() - '0'.to_int()) * 10 +
+      (chars[idx + 1].to_int() - '0'.to_int()),
+    )
+  } else {
+    None
+  }
+}
+
+///|
+fn is_gregorian_leap_year(year : Int32) -> Bool {
+  (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+///|
+fn gregorian_days_in_month(year : Int32, month : Int32) -> Int32 {
+  match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+    4 | 6 | 9 | 11 => 30
+    2 => if is_gregorian_leap_year(year) { 29 } else { 28 }
+    _ => 0
+  }
+}
+
+///|
+fn parse_four_digits(chars : Array[Char], idx : Int32) -> Int32? {
+  match (parse_two_digits(chars, idx), parse_two_digits(chars, idx + 2)) {
+    (Some(hi), Some(lo)) => Some(hi * 100 + lo)
+    _ => None
+  }
+}
+
+///|
+/// Validate `YYYY-MM-DD` calendar prefix for Oracle 19c/21c:
+/// enforces proleptic Gregorian month/day & leap-year rules and rejects year `0000`
+/// (ORA-01841: Oracle excludes year 0).
+fn validate_oracle_calendar_date(
+  chars : Array[Char],
+  raw_s : String,
+  kind_label : String,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  if chars.length() < 10 || chars[4] != '-' || chars[7] != '-' {
+    return Err(
+      SqlError::new(
+        UnsupportedExpression,
+        "invalid \{kind_label} literal `\{raw_s}` for `sql.oracle`: malformed date prefix",
+        span,
+        hint="use `YYYY-MM-DD` with a valid Gregorian calendar date (year 0001..9999)",
+      ),
+    )
+  }
+  match
+    (
+      parse_four_digits(chars, 0),
+      parse_two_digits(chars, 5),
+      parse_two_digits(chars, 8),
+    ) {
+    (Some(year), Some(mo), Some(da)) => {
+      if year == 0 {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "\{kind_label} literal `\{raw_s}` uses year `0000`, which is not supported in `sql.oracle` (ORA-01841)",
+            span,
+            hint="use a year between 0001 and 9999 for `sql.oracle`",
+          ),
+        )
+      }
+      if mo < 1 || mo > 12 || da < 1 || da > gregorian_days_in_month(year, mo) {
+        return Err(
+          SqlError::new(
+            UnsupportedExpression,
+            "invalid \{kind_label} literal `\{raw_s}` for `sql.oracle`: invalid Gregorian calendar date",
+            span,
+            hint="use a valid Gregorian date (accounting for month lengths and leap years)",
+          ),
+        )
+      }
+      Ok(())
+    }
+    _ =>
+      Err(
+        SqlError::new(
+          UnsupportedExpression,
+          "invalid \{kind_label} literal `\{raw_s}` for `sql.oracle`: malformed date digits",
+          span,
+        ),
+      )
+  }
+}
+
+///|
+fn validate_oracle_date_literal(
+  s : String,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  let chars : Array[Char] = []
+  for ch in s {
+    chars.push(ch)
+  }
+  if chars.length() != 10 {
+    return Err(
+      SqlError::new(
+        UnsupportedExpression,
+        "invalid date literal `\{s}` for `sql.oracle`: expected `YYYY-MM-DD`",
+        span,
+      ),
+    )
+  }
+  validate_oracle_calendar_date(chars, s, "date", span)
+}
+
+///|
+/// Validate Oracle 19c/21c signed timezone offset bounds (`-12:59..+14:00`, ORA-01874).
+fn validate_oracle_timezone_offset(
+  sign : Char,
+  oh : Int32,
+  om : Int32,
+  raw_s : String,
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  if oh > 23 || om > 59 {
+    return Err(
+      SqlError::new(
+        UnsupportedExpression,
+        "invalid timestamp literal `\{raw_s}` for `sql.oracle`: timezone offset out of range",
+        span,
+      ),
+    )
+  }
+  let signed_mins = if sign == '-' { -(oh * 60 + om) } else { oh * 60 + om }
+  if signed_mins < -779 || signed_mins > 840 {
+    return Err(
+      SqlError::new(
+        UnsupportedFeature,
+        "timestamp literal `\{raw_s}` has timezone offset outside `sql.oracle` supported range `-12:59`..`+14:00` (ORA-01874)",
+        span,
+        hint="use a timezone offset between `-12:59` and `+14:00` or convert to UTC (`Z`)",
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+/// Structurally validate and normalize a PRQL timestamp literal for Oracle 19c/21c
+/// `TIMESTAMP 'YYYY-MM-DD HH24:MI:SS[.FF9][±HH:MM]'` literals:
+/// - validates Gregorian date (excl. year 0000 / ORA-01841) and separator (`T`/`t`/` `);
+/// - parses `HH:MM`, supplies `:00` when seconds are omitted, caps fractional seconds to 1..9 digits;
+/// - normalizes trailing `Z`/`z` to `+00:00` and 4-digit offsets `±HHMM` to `±HH:MM`, enforcing `-12:59..+14:00` (ORA-01874);
+/// - returns a structured `SqlError` on malformed or out-of-range inputs (including hand-built RQ).
+fn normalize_oracle_timestamp(
+  s : String,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
   let chars : Array[Char] = []
   for ch in s {
     chars.push(ch)
   }
   let n = chars.length()
+  let bad = fn(reason : String) -> Result[String, SqlError] {
+    Err(
+      SqlError::new(
+        UnsupportedExpression,
+        "invalid timestamp literal `\{s}` for `sql.oracle`: \{reason}",
+        span,
+        hint="use `YYYY-MM-DDTHH:MM[:SS][.fraction][Z|±HH:MM]` format",
+      ),
+    )
+  }
+  // Minimum valid: `YYYY-MM-DDTHH:MM` (16 chars).
+  if n < 16 {
+    return bad("expected `YYYY-MM-DDTHH:MM[:SS]`")
+  }
+  match validate_oracle_calendar_date(chars, s, "timestamp", span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if chars[10] != 'T' && chars[10] != 't' && chars[10] != ' ' {
+    return bad("expected `T` or space between date and time")
+  }
+  // Validate `HH:MM`.
+  if chars[13] != ':' {
+    return bad("expected `:` between hour and minute")
+  }
+  match (parse_two_digits(chars, 11), parse_two_digits(chars, 14)) {
+    (Some(hh), Some(mi)) if hh <= 23 && mi <= 59 => ()
+    _ => return bad("hour or minute out of range")
+  }
   let sb = StringBuilder()
-  for i in 0..<n {
-    let ch = chars[i]
-    if ch == 'T' || ch == 't' {
-      sb.write_char(' ')
-    } else if i == n - 1 && (ch == 'Z' || ch == 'z') {
-      sb.write_string("+00:00")
-    } else {
-      sb.write_char(ch)
+  for i in 0..<10 {
+    sb.write_char(chars[i])
+  }
+  sb.write_char(' ')
+  for i in 11..<16 {
+    sb.write_char(chars[i])
+  }
+  let mut idx : Int32 = 16
+  // Optional `:SS`, supplying `:00` when omitted.
+  if idx < n && chars[idx] == ':' {
+    match parse_two_digits(chars, idx + 1) {
+      Some(sec) if sec <= 59 => {
+        sb.write_char(':')
+        sb.write_char(chars[idx + 1])
+        sb.write_char(chars[idx + 2])
+        idx += 3
+      }
+      _ => return bad("invalid seconds component")
+    }
+  } else {
+    sb.write_string(":00")
+    if idx < n && chars[idx] == '.' {
+      return bad("fractional seconds require explicit `:SS`")
     }
   }
-  sb.to_string()
+  // Optional fractional seconds `.digits` (Oracle supports 1..9 fractional digits).
+  if idx < n && chars[idx] == '.' {
+    sb.write_char('.')
+    idx += 1
+    let frac_start = idx
+    while idx < n && is_ascii_digit(chars[idx]) {
+      sb.write_char(chars[idx])
+      idx += 1
+    }
+    let frac_len = idx - frac_start
+    if frac_len == 0 {
+      return bad("missing digits after fractional decimal point")
+    }
+    if frac_len > 9 {
+      return bad(
+        "fractional seconds exceed Oracle's maximum precision of 9 digits",
+      )
+    }
+  }
+  // Optional timezone suffix: `Z`/`z`, `±HH:MM`, or `±HHMM`.
+  if idx < n {
+    let tz_ch = chars[idx]
+    if (tz_ch == 'Z' || tz_ch == 'z') && idx + 1 == n {
+      sb.write_string("+00:00")
+      idx += 1
+    } else if tz_ch == '+' || tz_ch == '-' {
+      let rem = n - idx
+      if rem == 6 && chars[idx + 3] == ':' {
+        match
+          (parse_two_digits(chars, idx + 1), parse_two_digits(chars, idx + 4)) {
+          (Some(oh), Some(om)) => {
+            match validate_oracle_timezone_offset(tz_ch, oh, om, s, span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            sb.write_char(tz_ch)
+            sb.write_char(chars[idx + 1])
+            sb.write_char(chars[idx + 2])
+            sb.write_char(':')
+            sb.write_char(chars[idx + 4])
+            sb.write_char(chars[idx + 5])
+            idx = n
+          }
+          _ => return bad("timezone offset out of range")
+        }
+      } else if rem == 5 {
+        match
+          (parse_two_digits(chars, idx + 1), parse_two_digits(chars, idx + 3)) {
+          (Some(oh), Some(om)) => {
+            match validate_oracle_timezone_offset(tz_ch, oh, om, s, span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            sb.write_char(tz_ch)
+            sb.write_char(chars[idx + 1])
+            sb.write_char(chars[idx + 2])
+            sb.write_char(':')
+            sb.write_char(chars[idx + 3])
+            sb.write_char(chars[idx + 4])
+            idx = n
+          }
+          _ => return bad("timezone offset out of range")
+        }
+      } else {
+        return bad("malformed timezone offset")
+      }
+    } else {
+      return bad("unexpected trailing characters")
+    }
+  }
+  if idx != n {
+    return bad("unexpected trailing characters")
+  }
+  Ok(sb.to_string())
 }
 
 ///|

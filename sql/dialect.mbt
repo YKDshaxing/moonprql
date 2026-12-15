@@ -1591,7 +1591,7 @@ fn validate_param_name(
           UnsupportedFeature,
           "parameter `$\{name}` is not supported in `sql.clickhouse` (ClickHouse query parameters require explicit `{name:Type}` annotations)",
           span,
-          hint="use a typed ClickHouse s-string placeholder such as `s\"{min_x:Int64}\"` or substitute literal values",
+          hint="use a typed ClickHouse s-string placeholder such as `s\"{{min_x:Int64}}\"` or substitute literal values",
         ),
       )
   }

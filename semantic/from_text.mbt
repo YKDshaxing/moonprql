@@ -68,64 +68,57 @@ fn Resolver::match_piped_from_text_stage(
 }
 
 ///|
-/// Resolve a constant string argument for `from_text`, unwrapping parentheses,
-/// function parameter thunks (`Param`), and scalar `let` bindings (`Var`) with
-/// cycle detection via `active_vars`.
+/// Resolve a constant string argument for `from_text` or `read_*`, iteratively
+/// unwrapping parentheses, function parameter thunks (`Param`), and scalar `let`
+/// bindings (`Var`) in O(1) stack depth with cycle detection via `active_vars`.
 fn Resolver::resolve_const_string_arg(
   self : Resolver,
   expr : @syntax.Expr,
   ctx : EvalCtx,
+  expect_msg : String,
 ) -> Result[String, SemanticError] {
-  let (u, u_ctx) = match self.unwrap_syntax_arg(expr, ctx) {
-    Ok(pair) => pair
-    Err(e) => return Err(e)
-  }
-  match u.kind {
-    Literal(String(s)) | Literal(RawString(s)) => Ok(s)
-    Ident(parts) =>
-      match self.resolve_env_lookup(u_ctx.env, parts, u.span) {
-        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
-          if u_ctx.active_vars.contains(bid) {
-            return Err(
-              SemanticError::new(
-                RecursionDetected,
-                "cyclic variable reference detected for `\{vname}`",
-                u.span,
-              ),
-            )
+  let mut cur_expr = expr
+  let mut cur_ctx = ctx
+  while true {
+    let (u, u_ctx) = match self.unwrap_syntax_arg(cur_expr, cur_ctx) {
+      Ok(pair) => pair
+      Err(e) => return Err(e)
+    }
+    match u.kind {
+      Literal(String(s)) | Literal(RawString(s)) => return Ok(s)
+      Ident(parts) =>
+        match self.resolve_env_lookup(u_ctx.env, parts, u.span) {
+          Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
+            if u_ctx.active_vars.contains(bid) {
+              return Err(
+                SemanticError::new(
+                  RecursionDetected,
+                  "cyclic variable reference detected for `\{vname}`",
+                  u.span,
+                ),
+              )
+            }
+            match self.step(u.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let next_vars = u_ctx.active_vars.copy()
+            next_vars.push(bid)
+            cur_expr = vexpr
+            cur_ctx = {
+              env: venv,
+              active_calls: u_ctx.active_calls,
+              active_vars: next_vars,
+            }
           }
-          match self.step(u.span) {
-            Ok(_) => ()
-            Err(e) => return Err(e)
-          }
-          let next_vars = u_ctx.active_vars.copy()
-          next_vars.push(bid)
-          let var_ctx : EvalCtx = {
-            env: venv,
-            active_calls: u_ctx.active_calls,
-            active_vars: next_vars,
-          }
-          self.resolve_const_string_arg(vexpr, var_ctx)
+          Err(e) => return Err(e)
+          _ =>
+            return Err(SemanticError::new(InvalidArgument, expect_msg, u.span))
         }
-        Err(e) => Err(e)
-        _ =>
-          Err(
-            SemanticError::new(
-              InvalidArgument,
-              "`from_text` expects a constant string literal",
-              u.span,
-            ),
-          )
-      }
-    _ =>
-      Err(
-        SemanticError::new(
-          InvalidArgument,
-          "`from_text` expects a constant string literal",
-          u.span,
-        ),
-      )
+      _ => return Err(SemanticError::new(InvalidArgument, expect_msg, u.span))
+    }
   }
+  Err(SemanticError::new(InvalidArgument, expect_msg, expr.span))
 }
 
 ///|
@@ -185,7 +178,12 @@ fn Resolver::resolve_from_text(
       ),
     )
   }
-  let raw = match self.resolve_const_string_arg(args[0], ctx) {
+  let raw = match
+    self.resolve_const_string_arg(
+      args[0],
+      ctx,
+      "`from_text` expects a constant string literal",
+    ) {
     Ok(s) => s
     Err(e) => return Err(e)
   }
@@ -291,7 +289,8 @@ fn Resolver::match_piped_read_file_stage(
 }
 
 ///|
-/// Resolve a constant boolean (or optional null) argument for `read_parquet` named options.
+/// Resolve a constant boolean (or optional null) argument for `read_parquet`
+/// named options iteratively in O(1) stack depth.
 fn Resolver::resolve_const_bool_option(
   self : Resolver,
   opt_name : String,
@@ -299,69 +298,73 @@ fn Resolver::resolve_const_bool_option(
   allow_null : Bool,
   ctx : EvalCtx,
 ) -> Result[Bool?, SemanticError] {
-  let (u, u_ctx) = match self.unwrap_syntax_arg(expr, ctx) {
-    Ok(pair) => pair
-    Err(e) => return Err(e)
+  let exp_desc = if allow_null {
+    "a boolean literal or `null`"
+  } else {
+    "a boolean literal (`true` or `false`)"
   }
-  match u.kind {
-    Literal(Bool(b)) => Ok(Some(b))
-    Literal(Null) if allow_null => Ok(None)
-    Ident(parts) =>
-      match self.resolve_env_lookup(u_ctx.env, parts, u.span) {
-        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
-          if u_ctx.active_vars.contains(bid) {
+  let mut cur_expr = expr
+  let mut cur_ctx = ctx
+  while true {
+    let (u, u_ctx) = match self.unwrap_syntax_arg(cur_expr, cur_ctx) {
+      Ok(pair) => pair
+      Err(e) => return Err(e)
+    }
+    match u.kind {
+      Literal(Bool(b)) => return Ok(Some(b))
+      Literal(Null) if allow_null => return Ok(None)
+      Ident(parts) =>
+        match self.resolve_env_lookup(u_ctx.env, parts, u.span) {
+          Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
+            if u_ctx.active_vars.contains(bid) {
+              return Err(
+                SemanticError::new(
+                  RecursionDetected,
+                  "cyclic variable reference detected for `\{vname}`",
+                  u.span,
+                ),
+              )
+            }
+            match self.step(u.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let next_vars = u_ctx.active_vars.copy()
+            next_vars.push(bid)
+            cur_expr = vexpr
+            cur_ctx = {
+              env: venv,
+              active_calls: u_ctx.active_calls,
+              active_vars: next_vars,
+            }
+          }
+          Err(e) => return Err(e)
+          _ =>
             return Err(
               SemanticError::new(
-                RecursionDetected,
-                "cyclic variable reference detected for `\{vname}`",
+                InvalidArgument,
+                "`read_parquet` option `\{opt_name}` expects \{exp_desc}",
                 u.span,
               ),
             )
-          }
-          match self.step(u.span) {
-            Ok(_) => ()
-            Err(e) => return Err(e)
-          }
-          let next_vars = u_ctx.active_vars.copy()
-          next_vars.push(bid)
-          let var_ctx : EvalCtx = {
-            env: venv,
-            active_calls: u_ctx.active_calls,
-            active_vars: next_vars,
-          }
-          self.resolve_const_bool_option(opt_name, vexpr, allow_null, var_ctx)
         }
-        Err(e) => Err(e)
-        _ => {
-          let exp_desc = if allow_null {
-            "a boolean literal or `null`"
-          } else {
-            "a boolean literal (`true` or `false`)"
-          }
-          Err(
-            SemanticError::new(
-              InvalidArgument,
-              "`read_parquet` option `\{opt_name}` expects \{exp_desc}",
-              u.span,
-            ),
-          )
-        }
-      }
-    _ => {
-      let exp_desc = if allow_null {
-        "a boolean literal or `null`"
-      } else {
-        "a boolean literal (`true` or `false`)"
-      }
-      Err(
-        SemanticError::new(
-          InvalidArgument,
-          "`read_parquet` option `\{opt_name}` expects \{exp_desc}",
-          u.span,
-        ),
-      )
+      _ =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "`read_parquet` option `\{opt_name}` expects \{exp_desc}",
+            u.span,
+          ),
+        )
     }
   }
+  Err(
+    SemanticError::new(
+      InvalidArgument,
+      "`read_parquet` option `\{opt_name}` expects \{exp_desc}",
+      expr.span,
+    ),
+  )
 }
 
 ///|
@@ -385,16 +388,14 @@ fn Resolver::resolve_read_file(
       ),
     )
   }
-  let path = match self.resolve_const_string_arg(args[0], ctx) {
+  let path = match
+    self.resolve_const_string_arg(
+      args[0],
+      ctx,
+      "`\{tr_name}` expects a constant string path literal",
+    ) {
     Ok(s) => s
-    Err(_) =>
-      return Err(
-        SemanticError::new(
-          InvalidArgument,
-          "`\{tr_name}` expects a constant string path literal",
-          args[0].span,
-        ),
-      )
+    Err(e) => return Err(e)
   }
   if path.is_empty() {
     return Err(

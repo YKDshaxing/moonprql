@@ -2973,3 +2973,303 @@ test "M2C: partial application, HOF signatures, return-type propagation, strict_
   }
   assert_eq(tight_err.code, ExpansionStepsExceeded)
 }
+
+///|
+test "Batch 1: read_* error preservation, hand-built AST depth guard, and SemanticError::render bounds" {
+  // D5: `read_csv`, `read_parquet`, `read_json` must preserve RecursionDetected & ExpansionStepsExceeded
+  for fn_name in ["read_csv", "read_parquet", "read_json"] {
+    let _ = assert_err_resolve(
+      "let p = p\nfrom (\{fn_name} p)\nselect { id }",
+      RecursionDetected,
+    )
+    let _ = assert_err_resolve(
+      "let a = b\nlet b = a\nfrom (\{fn_name} a)\nselect { id }",
+      RecursionDetected,
+    )
+    let tight : @rq.CompileLimits = {
+      ..@rq.CompileLimits::default(),
+      max_expansion_steps: 3,
+    }
+    let step_src = "let p1 = \"a.csv\"\nlet p2 = p1\nlet p3 = p2\nlet p4 = p3\nlet p5 = p4\nfrom (\{fn_name} p5)\nselect { id }"
+    guard @semantic.resolve_with_limits(step_src, tight) is Err(step_err) else {
+      fail("expected ExpansionStepsExceeded for " + fn_name)
+    }
+    assert_eq(step_err.code, ExpansionStepsExceeded)
+
+    // Non-constant argument still reports InvalidArgument with reader-specific message
+    let bad_err = assert_err_resolve(
+      "from (\{fn_name} 123)\nselect { id }",
+      InvalidArgument,
+    )
+    assert_true(bad_err.message.contains(fn_name))
+  }
+  // `read_parquet` cyclic bool option also preserves RecursionDetected
+  let _ = assert_err_resolve(
+    "let b = b\nfrom (read_parquet \"a.parquet\" union_by_name:b)\nselect { id }",
+    RecursionDetected,
+  )
+
+  // D11: Hand-constructed super-deep `@syntax.Program` bypassing parser is rejected safely
+  let z = @syntax.Span::empty(0)
+  let mut deep_expr : @syntax.Expr = { kind: Literal(Int("1")), span: z, }
+  for _ in 0..<200 {
+    deep_expr = {
+      kind: Binary(Add, deep_expr, { kind: Literal(Int("1")), span: z, }),
+      span: z,
+    }
+  }
+  let deep_prog : @syntax.Program = {
+    stmts: [{ kind: Query(deep_expr), annotations: [], span: z, }],
+    comments: [],
+    span: z,
+  }
+  guard @semantic.resolve_program(deep_prog) is Err(ast_err) else {
+    fail("expected resolve_program to reject hand-built deep AST")
+  }
+  assert_eq(ast_err.code, SyntaxError)
+  assert_true(ast_err.message.contains("depth"))
+
+  // D10: SemanticError::render clamps negative, reversed, out-of-bounds, CJK, and empty-source spans
+  let edge_spans : Array[@syntax.Span] = [
+    @syntax.Span::new(-10, -5),
+    @syntax.Span::new(20, 5),
+    @syntax.Span::new(9999, 10050),
+    @syntax.Span::new(0, 0),
+  ]
+  for sp in edge_spans {
+    let e = @semantic.SemanticError::new(InvalidArgument, "edge", sp)
+    let r_empty = e.render("")
+    assert_true(r_empty.contains("--> line 1, column 1"))
+    let r_cjk = e.render("from 表 | select { 列 }")
+    assert_true(r_cjk.contains("error[invalid_argument]: edge"))
+    assert_true(r_cjk.contains("^"))
+  }
+
+  // B1: Deep scalar let expansion chains (300 & 1,000) fail cleanly with ExpansionStepsExceeded (never stack overflow)
+  for count in [300, 1000] {
+    let sb = StringBuilder()
+    sb.write_string("let x0 = 1\n")
+    for i in 1..<count {
+      sb.write_string("let x\{i} = x\{i - 1} + 1\n")
+    }
+    sb.write_string("from t\nselect { x\{count - 1} }")
+    guard @semantic.resolve(sb.to_string()) is Err(err) else {
+      fail("expected ExpansionStepsExceeded for \{count}-deep let chain")
+    }
+    assert_eq(err.code, ExpansionStepsExceeded)
+  }
+
+  // B1: 1,000-level pure forward type alias chain resolves iteratively in O(1) stack depth
+  let sb_ty = StringBuilder()
+  for i in 0..<1000 {
+    if i == 999 {
+      sb_ty.write_string("type t\{i} = int\n")
+    } else {
+      sb_ty.write_string("type t\{i} = t\{i + 1}\n")
+    }
+  }
+  sb_ty.write_string("let f = x <t0> -> x + 1\nfrom t\nselect { y = f 1 }")
+  guard @semantic.resolve(sb_ty.to_string()) is Ok(_) else {
+    fail(
+      "expected 1,000-level forward type alias chain to resolve cleanly without stack overflow",
+    )
+  }
+
+  // B1: Deeply nested compound type expansion hits structured ExpansionStepsExceeded
+  let sb_cty = StringBuilder()
+  for i in 0..<200 {
+    if i == 199 {
+      sb_cty.write_string("type c\{i} = int\n")
+    } else {
+      sb_cty.write_string("type c\{i} = [c\{i + 1}]\n")
+    }
+  }
+  sb_cty.write_string("from t\nselect { id }")
+  guard @semantic.resolve(sb_cty.to_string()) is Err(cty_err) else {
+    fail(
+      "expected ExpansionStepsExceeded for 200-deep compound array type chain",
+    )
+  }
+  assert_eq(cty_err.code, ExpansionStepsExceeded)
+
+  // B1: Deep read_csv path alias chain resolves iteratively in O(1) stack depth
+  let sb_read = StringBuilder()
+  sb_read.write_string("let p0 = \"data.csv\"\n")
+  for i in 1..<400 {
+    sb_read.write_string("let p\{i} = p\{i - 1}\n")
+  }
+  sb_read.write_string("from (read_csv p399)\nselect { id }")
+  guard @semantic.resolve(sb_read.to_string()) is Ok(_) else {
+    fail("expected 400-level read_csv path alias chain to resolve iteratively")
+  }
+
+  // B1: Deep scalar expansion into rank & typed function inference fails cleanly (no stack overflow)
+  let sb_rank = StringBuilder()
+  sb_rank.write_string("let x0 = 1\n")
+  for i in 1..<300 {
+    sb_rank.write_string("let x\{i} = x\{i - 1} + 1\n")
+  }
+  sb_rank.write_string(
+    "let check_int = v <int> -> v\nfrom t\nselect { a = rank (check_int x299) }",
+  )
+  guard @semantic.resolve(sb_rank.to_string()) is Err(rk_err) else {
+    fail(
+      "expected ExpansionStepsExceeded for 300-deep scalar chain into typed fn + rank",
+    )
+  }
+  assert_eq(rk_err.code, ExpansionStepsExceeded)
+
+  // R2-B2: Pure scalar `let` alias chains of 300 and 1000 hops pass typed function inference & lowering iteratively
+  for chain_len in [300, 1000] {
+    let sb_pure = StringBuilder()
+    sb_pure.write_string("let x0 = 1\n")
+    for i in 1..<chain_len {
+      sb_pure.write_string("let x\{i} = x\{i - 1}\n")
+    }
+    sb_pure.write_string(
+      "let id = v <int> -> v\nfrom [{k = 1}]\nselect { a = id x\{chain_len - 1} }",
+    )
+    let pq = match @semantic.resolve(sb_pure.to_string()) {
+      Ok(v) => v
+      Err(e) =>
+        fail(
+          "expected \{chain_len}-level pure let chain into typed fn to succeed, got: \{e.message}",
+        )
+    }
+    assert_eq(pq.relation.columns.length(), 1)
+  }
+
+  // R2-B2 (proactive): Deep tuple `let` alias chain passes structural tuple type validation iteratively
+  let sb_tup = StringBuilder()
+  sb_tup.write_string("type R = {a = int}\nlet r0 = {a = 1}\n")
+  for i in 1..<400 {
+    sb_tup.write_string("let r\{i} = r\{i - 1}\n")
+  }
+  sb_tup.write_string(
+    "let take_r = r <R> -> 1\nfrom [{k = 1}]\nselect { z = take_r r399 }",
+  )
+  guard @semantic.resolve(sb_tup.to_string()) is Ok(_) else {
+    fail(
+      "expected 400-level tuple alias chain to pass structural validation iteratively",
+    )
+  }
+
+  // R2-B1: `this.*` / `that.*` inside a scalar `let` alias ALWAYS binds to relation scope,
+  // never `module this` / `module that`, while normal module-qualified aliases still resolve lexically.
+  let this_shadow_src =
+    #|module this { let v = 7 }
+    #|let a = this.v
+    #|from [{v = 2}]
+    #|select { x = a, y = this.v }
+  let this_shadow_q = match @semantic.resolve(this_shadow_src) {
+    Ok(v) => v
+    Err(e) => fail("unexpected error on module this shadow test: \{e.message}")
+  }
+  // Both `x` and `y` must reference the same table column `v` (not literal 7).
+  let mut col_x_origin : @rq.ColumnOrigin? = None
+  let mut col_y_origin : @rq.ColumnOrigin? = None
+  for col in this_shadow_q.columns {
+    if col.name == Some("x") {
+      col_x_origin = Some(col.origin)
+    } else if col.name == Some("y") {
+      col_y_origin = Some(col.origin)
+    }
+  }
+  guard col_x_origin is Some(Computed(ex, _)) && ex.kind is ColumnRef(x_ref) else {
+    fail(
+      "expected `x = a` to resolve to relation column `v`, not module literal 7",
+    )
+  }
+  guard col_y_origin is Some(Computed(ey, _)) && ey.kind is ColumnRef(y_ref) else {
+    fail("expected `y = this.v` to resolve to relation column `v`")
+  }
+  assert_eq(x_ref, y_ref)
+
+  // `that.*` inside JOIN via scalar alias must also bind to right-side relation column, not `module that`
+  let that_shadow_src =
+    #|module that { let k = 99 }
+    #|let rhs_k = that.k
+    #|from l=[{k = 1, a = 10}]
+    #|join r=[{k = 1, b = 20}] (this.k == rhs_k)
+    #|select { l.a, r.b }
+  let that_shadow_q = match @semantic.resolve(that_shadow_src) {
+    Ok(v) => v
+    Err(e) =>
+      fail("unexpected error on module that JOIN shadow test: \{e.message}")
+  }
+  // Verify the join condition compares two ColumnRefs (not ColumnRef == Literal(99))
+  guard that_shadow_q.relation.kind is Pipeline(trs) else {
+    fail("expected Pipeline for JOIN test")
+  }
+  let mut checked_join = false
+  for tr in trs {
+    if tr is Join(_, _, cond, _) {
+      guard cond.kind is Binary(Eq, lhs, rhs) &&
+        lhs.kind is ColumnRef(_) &&
+        rhs.kind is ColumnRef(_) else {
+        fail(
+          "expected JOIN condition `this.k == rhs_k` to compare two ColumnRefs",
+        )
+      }
+      checked_join = true
+    }
+  }
+  assert_true(checked_join)
+
+  // Normal module-qualified alias chain still resolves lexically (and passes typed fn)
+  let mod_alias_src =
+    #|module cfg { let base = 42 }
+    #|let a = cfg.base
+    #|let b = a
+    #|let id = v <int> -> v
+    #|from [{k = 1}]
+    #|select { z = id b }
+  let mod_alias_q = match @semantic.resolve(mod_alias_src) {
+    Ok(v) => v
+    Err(e) =>
+      fail("unexpected error on normal module-qualified alias: \{e.message}")
+  }
+  let mut found_lit_42 = false
+  for col in mod_alias_q.columns {
+    if col.name == Some("z") &&
+      col.origin is Computed(e, _) &&
+      e.kind is Literal(Int("42")) {
+      found_lit_42 = true
+    }
+  }
+  assert_true(found_lit_42)
+
+  // N2: Exponential shared-DAG hand-constructed AST hits traversal step budget cleanly
+  let mut dag : @syntax.Expr = { kind: Literal(Int("1")), span: z, }
+  for _ in 0..<25 {
+    dag = { kind: Binary(Add, dag, dag), span: z, }
+  }
+  let dag_prog : @syntax.Program = {
+    stmts: [{ kind: Query(dag), annotations: [], span: z, }],
+    comments: [],
+    span: z,
+  }
+  guard @semantic.resolve_program(dag_prog) is Err(dag_err) else {
+    fail("expected traversal budget error for exponential shared AST DAG")
+  }
+  assert_eq(dag_err.code, ExpansionStepsExceeded)
+
+  // R2-N1: Wide hand-constructed AST (500,001 flat children) hits on-push traversal budget cleanly
+  let leaf_lit : @syntax.Expr = { kind: Literal(Int("1")), span: z, }
+  let wide_items : Array[@syntax.Expr] = Array::make(500_001, leaf_lit)
+  let wide_prog : @syntax.Program = {
+    stmts: [
+      {
+        kind: Query({ kind: Tuple(wide_items), span: z, }),
+        annotations: [],
+        span: z,
+      },
+    ],
+    comments: [],
+    span: z,
+  }
+  guard @semantic.resolve_program(wide_prog) is Err(wide_err) else {
+    fail("expected on-push traversal budget error for 500,001-wide AST Tuple")
+  }
+  assert_eq(wide_err.code, ExpansionStepsExceeded)
+}

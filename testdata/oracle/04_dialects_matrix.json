@@ -747,6 +747,27 @@
       "prql": "from employees\nselect { a = math.radians 90, b = math.degrees 1, c = math.radians (-90), d = math.degrees salary, e = math.radians null, f = (math.radians 90) / 2 }\n",
       "moonprql_contains": ["RADIANS(CAST(90 AS FLOAT)) AS a", "DEGREES(CAST(1 AS FLOAT)) AS b", "RADIANS(CAST(-90 AS FLOAT)) AS c", "DEGREES(CAST(salary AS FLOAT)) AS d", "RADIANS(CAST(NULL AS FLOAT)) AS e", "CAST(RADIANS(CAST(90 AS FLOAT)) AS FLOAT) / 2 AS f"],
       "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_104_oracle_timestamp_normalized_seconds_and_tz",
+      "dialect": "sql.oracle",
+      "prql": "from t\nselect { a = @2024-01-01T12:30, b = @2024-01-01T12:30Z, c = @2024-01-01T12:30+0800, d = @2024-01-01T12:30:45.123-0530 }\n",
+      "moonprql_contains": ["TIMESTAMP '2024-01-01 12:30:00'", "TIMESTAMP '2024-01-01 12:30:00+00:00'", "TIMESTAMP '2024-01-01 12:30:00+08:00'", "TIMESTAMP '2024-01-01 12:30:45.123-05:30'"],
+      "prqlc_expect": "ok"
+    },
+    {
+      "id": "dia_105_postgres_quarter_interval_extension",
+      "dialect": "sql.postgres",
+      "prql": "from t\nselect { a = 1quarter, b = dt + 2quarters }\n",
+      "moonprql_contains": ["INTERVAL '3 MONTH'", "INTERVAL '6 MONTH'"],
+      "prqlc_expect": "err"
+    },
+    {
+      "id": "dia_106_oracle_interval_leading_precision_quarters_and_days",
+      "dialect": "sql.oracle",
+      "prql": "from t\nselect { a = 33quarters, b = 34quarters, c = dt + 34quarters, d = 15weeks, e = 100days }\n",
+      "moonprql_contains": ["INTERVAL '99' MONTH", "INTERVAL '102' MONTH(3)", "INTERVAL '105' DAY(3)", "INTERVAL '100' DAY(3)"],
+      "prqlc_expect": "err"
     }
   ]
 }

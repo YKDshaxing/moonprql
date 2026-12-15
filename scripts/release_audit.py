@@ -215,6 +215,7 @@ def expected_library_files(repo_root: Path) -> set[str]:
         "NOTICE",
         "README.md",
         "README.zh-CN.md",
+        "SECURITY.md",
         "moon.mod",
         "moon.pkg",
         "moonprql.mbt",

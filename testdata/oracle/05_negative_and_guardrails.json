@@ -659,6 +659,83 @@
       "dialect": "sql.duckdb",
       "prql": "from (read_csv \"\") | select { id }\n",
       "expected_code": "invalid_argument"
+    },
+    {
+      "id": "guard_101_moonprql_oracle_rank_time_validate_only_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.oracle",
+      "prql": "from t | select { a = rank @12:30 }\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_102_moonprql_sqlite_rank_tz_15h_validate_only_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.sqlite",
+      "prql": "from t | select { a = rank @12:30+1500 }\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_103_moonprql_read_csv_cyclic_var_recursion_detected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.duckdb",
+      "prql": "let p = p\nfrom (read_csv p) | select { id }\n",
+      "expected_code": "recursion_detected"
+    },
+    {
+      "id": "guard_104_moonprql_flat_binary_chain_parse_depth_exceeded",
+      "kind": "moonprql_guardrail",
+      "subcommand": "parse",
+      "prql": "from t | derive { x = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 }\n",
+      "expected_code": "parse_depth_exceeded"
+    },
+    {
+      "id": "guard_105_moonprql_right_assoc_pow_chain_parse_depth_exceeded",
+      "kind": "moonprql_guardrail",
+      "subcommand": "parse",
+      "prql": "from t | derive { x = 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 ** 2 }\n",
+      "expected_code": "parse_depth_exceeded"
+    },
+    {
+      "id": "guard_106_moonprql_oracle_year_zero_date_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.oracle",
+      "prql": "from t | select { d = @0000-01-01 }\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_107_moonprql_oracle_tz_2359_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.oracle",
+      "prql": "from t | select { ts = @2024-02-29T12:30+2359 }\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_107b_moonprql_oracle_tz_neg_1300_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.oracle",
+      "prql": "from t | select { ts = @2024-02-29T12:30-1300 }\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_107c_moonprql_oracle_tz_pos_1401_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.oracle",
+      "prql": "from t | select { ts = @2024-02-29T12:30+1401 }\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_108_moonprql_oracle_fractional_10_digits_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.oracle",
+      "prql": "from t | select { ts = @2024-02-29T12:30:12.1234567891Z }\n",
+      "expected_code": "unsupported_expression"
+    },
+    {
+      "id": "guard_109_moonprql_oracle_interval_over_9_digits_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.oracle",
+      "prql": "from t | select { x = 333333334quarters }\n",
+      "expected_code": "unsupported_expression"
     }
   ]
 }

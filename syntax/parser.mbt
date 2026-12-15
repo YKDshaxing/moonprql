@@ -5,11 +5,23 @@ priv struct Parser {
   mut pos : Int32
   mut depth : Int32
   mut node_count : Int32
+  mut token_count : Int32
 }
 
 ///|
-fn Parser::new(tokens : Array[Token], limits : ParseLimits) -> Parser {
-  { tokens, limits, pos: 0, depth: 0, node_count: 0, }
+fn Parser::new(
+  tokens : Array[Token],
+  limits : ParseLimits,
+  initial_token_count~ : Int32 = 0,
+) -> Parser {
+  let real_tokens = if initial_token_count > 0 {
+    initial_token_count
+  } else if tokens.length() > 0 && tokens[tokens.length() - 1].kind == Eof {
+    tokens.length() - 1
+  } else {
+    tokens.length()
+  }
+  { tokens, limits, pos: 0, depth: 0, node_count: 0, token_count: real_tokens, }
 }
 
 ///|
@@ -53,13 +65,35 @@ fn Parser::peek_non_newline(self : Parser) -> Token {
 }
 
 ///|
+/// Platform-independent hard ceiling on parse and AST structural nesting depth
+/// to prevent host call-stack overflows even when callers raise `max_parse_depth`.
+const HARD_MAX_PARSE_DEPTH : Int32 = 512
+
+///|
+fn effective_parse_depth(configured : Int32) -> Int32 {
+  if configured <= 0 {
+    0
+  } else if configured > HARD_MAX_PARSE_DEPTH {
+    HARD_MAX_PARSE_DEPTH
+  } else {
+    configured
+  }
+}
+
+///|
+fn Parser::effective_max_depth(self : Parser) -> Int32 {
+  effective_parse_depth(self.limits.max_parse_depth)
+}
+
+///|
 fn Parser::enter_depth(self : Parser, span : Span) -> Result[Unit, SyntaxError] {
+  let max_depth = self.effective_max_depth()
   self.depth += 1
-  if self.depth > self.limits.max_parse_depth {
+  if self.depth > max_depth {
     return Err(
       SyntaxError::new(
         ParseDepthExceeded,
-        "nesting depth exceeds limit of \{self.limits.max_parse_depth}",
+        "nesting depth exceeds limit of \{max_depth}",
         span,
       ),
     )
@@ -147,39 +181,335 @@ fn Parser::parse_annotations(
   let anns : Array[Annotation] = []
   while self.current().kind == AnnotateStart {
     let start_tok = self.advance()
-    self.skip_newlines()
-    let items : Array[Expr] = []
-    while self.current().kind != RBrace && self.current().kind != Eof {
-      match self.parse_tuple_item() {
-        Ok(item) => items.push(item)
-        Err(e) => return Err(e)
-      }
-      if self.current().kind == Comma {
-        let _ = self.advance()
-        self.skip_newlines()
-      } else if self.current().kind == Newline {
-        self.skip_newlines()
-      } else {
-        break
-      }
-    }
-    let end_tok = match self.expect(RBrace) {
-      Ok(t) => t
+    match self.enter_depth(start_tok.span) {
+      Ok(_) => ()
       Err(e) => return Err(e)
     }
-    let ann_span = start_tok.span.merge(end_tok.span)
-    let expr = if items.length() == 1 {
-      items[0]
-    } else {
-      match self.make_expr(Tuple(items), ann_span) {
-        Ok(e) => e
-        Err(e) => return Err(e)
-      }
+    let ann_res = self.parse_single_annotation(start_tok.span)
+    self.leave_depth()
+    match ann_res {
+      Ok(ann) => anns.push(ann)
+      Err(e) => return Err(e)
     }
-    anns.push({ expr, span: ann_span, })
     self.skip_newlines()
   }
   Ok(anns)
+}
+
+///|
+fn Parser::parse_single_annotation(
+  self : Parser,
+  start_span : Span,
+) -> Result[Annotation, SyntaxError] {
+  self.skip_newlines()
+  let items : Array[Expr] = []
+  while self.current().kind != RBrace && self.current().kind != Eof {
+    match self.parse_tuple_item() {
+      Ok(item) => items.push(item)
+      Err(e) => return Err(e)
+    }
+    if self.current().kind == Comma {
+      let _ = self.advance()
+      self.skip_newlines()
+    } else if self.current().kind == Newline {
+      self.skip_newlines()
+    } else {
+      break
+    }
+  }
+  let end_tok = match self.expect(RBrace) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  let ann_span = start_span.merge(end_tok.span)
+  let expr = if items.length() == 1 {
+    items[0]
+  } else {
+    match self.make_expr(Tuple(items), ann_span) {
+      Ok(e) => e
+      Err(e) => return Err(e)
+    }
+  }
+  Ok({ expr, span: ann_span, })
+}
+
+///|
+priv enum AstDepthWork {
+  StmtNode(Stmt, Int32)
+  ExprNode(Expr, Int32)
+  TypeNode(TypeExpr, Int32)
+}
+
+///|
+const HARD_MAX_AST_TRAVERSAL_STEPS : Int32 = 500_000
+
+///|
+/// Iterative O(N) structural height guard over the complete PL AST (where N is
+/// expanded visited nodes, bounded by `HARD_MAX_AST_TRAVERSAL_STEPS` and charged
+/// on push so wide hand-constructed nodes cannot overshoot the workstack budget).
+/// Prevents deeply nested left-associative binary chains (e.g. 15,000 `+` ops)
+/// from bypassing parser recursion depth while preserving exact associativity.
+fn validate_program_depth(
+  program : Program,
+  configured_limit : Int32,
+) -> Result[Unit, SyntaxError] {
+  let max_depth = effective_parse_depth(configured_limit)
+  let stack : Array[AstDepthWork] = []
+  let steps_ref : Array[Int32] = [0]
+  let push_work = fn(
+    item : AstDepthWork,
+    span : Span,
+  ) -> Result[Unit, SyntaxError] {
+    steps_ref[0] += 1
+    if steps_ref[0] > HARD_MAX_AST_TRAVERSAL_STEPS {
+      return Err(
+        SyntaxError::new(
+          TooManyAstNodes,
+          "AST traversal exceeds safety budget of \{HARD_MAX_AST_TRAVERSAL_STEPS} visited nodes",
+          span,
+        ),
+      )
+    }
+    stack.push(item)
+    Ok(())
+  }
+  let mut i = program.stmts.length() - 1
+  while i >= 0 {
+    match push_work(StmtNode(program.stmts[i], 1), program.span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    i -= 1
+  }
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some(StmtNode(stmt, d)) => {
+        if d > max_depth {
+          return Err(
+            SyntaxError::new(
+              ParseDepthExceeded,
+              "AST nesting depth exceeds limit of \{max_depth}",
+              stmt.span,
+            ),
+          )
+        }
+        for ann in stmt.annotations {
+          match push_work(ExprNode(ann.expr, d + 1), stmt.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        match stmt.kind {
+          PrqlHeader(args) =>
+            for na in args {
+              match push_work(ExprNode(na.value, d + 1), stmt.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+          VarDef(_, expr, _) | Query(expr) =>
+            match push_work(ExprNode(expr, d + 1), stmt.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          ModuleDef(_, body) => {
+            let mut j = body.length() - 1
+            while j >= 0 {
+              match push_work(StmtNode(body[j], d + 1), stmt.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              j -= 1
+            }
+          }
+          TypeDef(_, ty) =>
+            match push_work(TypeNode(ty, d + 1), stmt.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Import(_, _) => ()
+        }
+      }
+      Some(TypeNode(ty, d)) => {
+        if d > max_depth {
+          return Err(
+            SyntaxError::new(
+              ParseDepthExceeded,
+              "AST nesting depth exceeds limit of \{max_depth}",
+              ty.span,
+            ),
+          )
+        }
+        match ty.kind {
+          Named(_) => ()
+          Tuple(fields) =>
+            for f in fields {
+              match f {
+                Single(_, fty) =>
+                  match push_work(TypeNode(fty, d + 1), ty.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                Wildcard => ()
+              }
+            }
+          Array(Some(elem)) =>
+            match push_work(TypeNode(elem, d + 1), ty.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Array(None) => ()
+          Func(params_opt, ret_opt) => {
+            match params_opt {
+              Some(ps) =>
+                for p in ps {
+                  match push_work(TypeNode(p, d + 1), ty.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                }
+              None => ()
+            }
+            match ret_opt {
+              Some(r) =>
+                match push_work(TypeNode(r, d + 1), ty.span) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              None => ()
+            }
+          }
+        }
+      }
+      Some(ExprNode(expr, d)) => {
+        if d > max_depth {
+          return Err(
+            SyntaxError::new(
+              ParseDepthExceeded,
+              "AST nesting depth exceeds limit of \{max_depth}",
+              expr.span,
+            ),
+          )
+        }
+        match expr.kind {
+          Ident(_) | Literal(_) | Param(_) => ()
+          FString(items) | SString(items) =>
+            for item in items {
+              match item {
+                Literal(_) => ()
+                Expr(inner, _) =>
+                  match push_work(ExprNode(inner, d + 1), expr.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+              }
+            }
+          Unary(_, inner) | Assign(_, inner) | Paren(inner) =>
+            match push_work(ExprNode(inner, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Binary(_, lhs, rhs) => {
+            match push_work(ExprNode(rhs, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            match push_work(ExprNode(lhs, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          Range(start_opt, end_opt) => {
+            match end_opt {
+              Some(e) =>
+                match push_work(ExprNode(e, d + 1), expr.span) {
+                  Ok(_) => ()
+                  Err(err) => return Err(err)
+                }
+              None => ()
+            }
+            match start_opt {
+              Some(s) =>
+                match push_work(ExprNode(s, d + 1), expr.span) {
+                  Ok(_) => ()
+                  Err(err) => return Err(err)
+                }
+              None => ()
+            }
+          }
+          Tuple(items) | Array(items) | Pipeline(items) => {
+            let mut j = items.length() - 1
+            while j >= 0 {
+              match push_work(ExprNode(items[j], d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              j -= 1
+            }
+          }
+          FuncCall(callee, args, named_args) => {
+            for na in named_args {
+              match push_work(ExprNode(na.value, d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+            let mut j = args.length() - 1
+            while j >= 0 {
+              match push_work(ExprNode(args[j], d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              j -= 1
+            }
+            match push_work(ExprNode(callee, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          Func(pos_params, named_params, _, body) => {
+            match push_work(ExprNode(body, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            for p in named_params {
+              match p.default_value {
+                Some(dv) =>
+                  match push_work(ExprNode(dv, d + 1), expr.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                None => ()
+              }
+            }
+            for p in pos_params {
+              match p.default_value {
+                Some(dv) =>
+                  match push_work(ExprNode(dv, d + 1), expr.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                None => ()
+              }
+            }
+          }
+          Case(branches) =>
+            for br in branches {
+              match push_work(ExprNode(br.value, d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              match push_work(ExprNode(br.condition, d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+        }
+      }
+    }
+  }
+  Ok(())
 }
 
 ///|
@@ -212,7 +542,11 @@ fn Parser::parse_program(
   } else {
     stmts[0].span.merge(end_span)
   }
-  Ok({ stmts, comments, span: full_span, })
+  let program : Program = { stmts, comments, span: full_span, }
+  match validate_program_depth(program, self.limits.max_parse_depth) {
+    Ok(_) => Ok(program)
+    Err(e) => Err(e)
+  }
 }
 
 ///|
@@ -1002,7 +1336,7 @@ fn Parser::looks_like_lambda(self : Parser) -> Bool {
         // Optional default value `:expr`
         if self.peek(i).kind == Colon {
           i += 1
-          match self.scan_default_param_value(i) {
+          match self.scan_default_param_value(i, true) {
             Some(next_i) => i = next_i
             None => return false
           }
@@ -1084,7 +1418,11 @@ fn Parser::scan_type_annotation(self : Parser, start : Int32) -> Int32? {
 }
 
 ///|
-fn Parser::scan_default_param_value(self : Parser, start : Int32) -> Int32? {
+fn Parser::scan_default_param_value(
+  self : Parser,
+  start : Int32,
+  allow_range : Bool,
+) -> Int32? {
   let mut i = start
   // Optional prefix unary operator(s)
   while true {
@@ -1118,12 +1456,12 @@ fn Parser::scan_default_param_value(self : Parser, start : Int32) -> Int32? {
           _ => return None
         }
       }
-      // Allow range default like `rows:-2..0` or `rows:0..`
-      if self.peek(i).kind == Range {
+      // Allow range default like `rows:-2..0` or `rows:0..` (at most one `..`)
+      if allow_range && self.peek(i).kind == Range {
         let range_tok = self.peek(i)
         i += 1
         if !range_tok.space_after {
-          match self.scan_default_param_value(i) {
+          match self.scan_default_param_value(i, false) {
             Some(next_i) => i = next_i
             None => ()
           }
@@ -1131,11 +1469,11 @@ fn Parser::scan_default_param_value(self : Parser, start : Int32) -> Int32? {
       }
       Some(i)
     }
-    Range => {
+    Range if allow_range => {
       let range_tok = self.peek(i)
       i += 1
       if !range_tok.space_after {
-        match self.scan_default_param_value(i) {
+        match self.scan_default_param_value(i, false) {
           Some(next_i) => i = next_i
           None => ()
         }
@@ -1460,6 +1798,8 @@ fn Parser::parse_binary_tail(
   allow_multiline_infix : Bool,
 ) -> Result[Expr, SyntaxError] {
   let mut lhs = initial_lhs
+  let max_depth = self.effective_max_depth()
+  let mut chain_steps : Int32 = 0
   while true {
     let op_tok = if allow_multiline_infix && self.current().kind == Newline {
       let next = self.peek_non_newline()
@@ -1477,6 +1817,16 @@ fn Parser::parse_binary_tail(
       Some(o) if o.precedence() >= min_prec => o
       _ => break
     }
+    chain_steps += 1
+    if self.depth + chain_steps > max_depth {
+      return Err(
+        SyntaxError::new(
+          ParseDepthExceeded,
+          "nesting depth exceeds limit of \{max_depth}",
+          op_tok.span,
+        ),
+      )
+    }
     let _ = self.advance()
     // Allow line breaks after an explicit binary operator (e.g. `a &&\n b`).
     if self.current().kind == Newline {
@@ -1487,10 +1837,29 @@ fn Parser::parse_binary_tail(
     } else {
       op.precedence() + 1
     }
-    let rhs = match
-      self.parse_binary_expr(next_min_prec, in_call_arg, allow_multiline_infix) {
-      Ok(e) => e
-      Err(e) => return Err(e)
+    // Right-associative `**` recurses at the same precedence level and must
+    // consume parser depth budget just like parenthesized nesting.
+    let rhs = if op == Pow {
+      match self.enter_depth(op_tok.span) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let rhs_res = self.parse_binary_expr(
+        next_min_prec, in_call_arg, allow_multiline_infix,
+      )
+      self.leave_depth()
+      match rhs_res {
+        Ok(e) => e
+        Err(e) => return Err(e)
+      }
+    } else {
+      match
+        self.parse_binary_expr(
+          next_min_prec, in_call_arg, allow_multiline_infix,
+        ) {
+        Ok(e) => e
+        Err(e) => return Err(e)
+      }
     }
     let span = lhs.span.merge(rhs.span)
     lhs = match self.make_expr(Binary(op, lhs, rhs), span) {
@@ -1683,22 +2052,31 @@ fn Parser::parse_interpolated_parts(
             ),
           )
         }
-        let sub_lex = match lex_at_offset(expr_src, self.limits, base_offset) {
+        let (sub_lex, next_token_count) = match
+          lex_at_offset_with_budget(
+            expr_src,
+            self.limits,
+            base_offset,
+            self.token_count,
+          ) {
           Ok(r) => r
           Err(e) => return Err(e)
         }
+        self.token_count = next_token_count
         let sub_parser : Parser = {
           tokens: sub_lex.tokens,
           limits: self.limits,
           pos: 0,
           depth: self.depth + 1,
           node_count: self.node_count,
+          token_count: self.token_count,
         }
-        if sub_parser.depth > self.limits.max_parse_depth {
+        let max_depth = self.effective_max_depth()
+        if sub_parser.depth > max_depth {
           return Err(
             SyntaxError::new(
               ParseDepthExceeded,
-              "nesting depth exceeds limit of \{self.limits.max_parse_depth}",
+              "nesting depth exceeds limit of \{max_depth}",
               outer_span,
             ),
           )
@@ -1720,6 +2098,7 @@ fn Parser::parse_interpolated_parts(
           )
         }
         self.node_count = sub_parser.node_count
+        self.token_count = sub_parser.token_count
         items.push(Expr(inner_expr, fmt_spec))
       }
     }
@@ -2084,10 +2463,15 @@ pub fn parse_with_limits(
   source : String,
   limits : ParseLimits,
 ) -> Result[Program, SyntaxError] {
-  let lexed = match lex_with_limits(source, limits) {
+  let (lexed, used_tokens) = match
+    lex_at_offset_with_budget(source, limits, 0, 0) {
     Ok(r) => r
     Err(e) => return Err(e)
   }
-  let parser = Parser::new(lexed.tokens, limits)
+  let parser = Parser::new(
+    lexed.tokens,
+    limits,
+    initial_token_count=used_tokens,
+  )
   parser.parse_program(lexed.comments)
 }

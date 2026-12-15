@@ -1041,3 +1041,235 @@ test "M2C: proleptic Gregorian calendar, time bounds, fractional-without-seconds
     assert_eq(err.code, InvalidDateTime)
   }
 }
+
+///|
+test "Batch 1: quarter/quarters interval extension and dual-layer expression depth hardening" {
+  // D1: `quarter` and `quarters` lex, parse, and format idempotently
+  let q_prog = assert_ok_parse(
+    "from t | select { a = 1quarter, b = 2quarters, c = dt + 3quarters }",
+  )
+  assert_eq(q_prog.stmts.length(), 1)
+  let _ = assert_fmt_idempotent_and_roundtrip(
+    "from t\nselect {a = 1quarter, b = 2quarters, c = dt + 3quarters}",
+  )
+  guard @syntax.parse("from t | select { x = 1bogus }") is Err(unit_err) else {
+    fail("expected invalid_number for unknown interval unit")
+  }
+  assert_eq(unit_err.code, InvalidNumber)
+  match unit_err.hint {
+    Some(h) => assert_true(h.contains("quarters"))
+    None => fail("expected hint listing valid interval units")
+  }
+
+  // D11: Left-associative binary chain within depth passes & preserves exact left-associativity
+  let tight : @syntax.ParseLimits = {
+    ..@syntax.ParseLimits::default(),
+    max_parse_depth: 12,
+  }
+  let ok_chain = assert_ok_parse("from t | select { x = 1 + 2 + 3 + 4 }")
+  assert_eq(ok_chain.stmts.length(), 1)
+  let shallow_ok = @syntax.parse_with_limits("1 + 2 + 3 + 4", tight)
+  guard shallow_ok is Ok(chain_prog) else {
+    fail(
+      "expected shallow left-assoc chain to succeed within max_parse_depth=12",
+    )
+  }
+  // Verify left-associativity `(((1 + 2) + 3) + 4)` was NOT rebalanced
+  match chain_prog.stmts[0].kind {
+    Query(
+      {
+        kind: Binary(
+          Add,
+          {
+            kind: Binary(
+              Add,
+              {
+                kind: Binary(
+                  Add,
+                  { kind: Literal(Int("1")), .. },
+                  { kind: Literal(Int("2")), .. },
+                ),
+                ..
+              },
+              { kind: Literal(Int("3")), .. },
+            ),
+            ..
+          },
+          { kind: Literal(Int("4")), .. },
+        ),
+        ..
+      },
+    ) => ()
+    _ =>
+      fail("left-associative addition chain must preserve exact associativity")
+  }
+
+  // D11: Left-associative chain over limit -> ParseDepthExceeded (including 15,000 `+`)
+  let sb_add = StringBuilder()
+  sb_add.write_string("from t | derive { x = ")
+  for _ in 0..<20 {
+    sb_add.write_string("1 + ")
+  }
+  sb_add.write_string("1 }")
+  guard @syntax.parse_with_limits(sb_add.to_string(), tight) is Err(add_err) else {
+    fail(
+      "expected ParseDepthExceeded for 20-add chain under max_parse_depth=12",
+    )
+  }
+  assert_eq(add_err.code, ParseDepthExceeded)
+
+  let sb_huge = StringBuilder()
+  sb_huge.write_string("from t | derive { x = ")
+  for _ in 0..<15000 {
+    sb_huge.write_string("1 + ")
+  }
+  sb_huge.write_string("1 }")
+  guard @syntax.parse(sb_huge.to_string()) is Err(huge_err) else {
+    fail(
+      "expected ParseDepthExceeded for 15,000-add chain under default limits",
+    )
+  }
+  assert_eq(huge_err.code, ParseDepthExceeded)
+
+  // D11: Right-associative `**` chain over limit -> ParseDepthExceeded
+  let sb_pow = StringBuilder()
+  sb_pow.write_string("from t | derive { x = ")
+  for _ in 0..<20 {
+    sb_pow.write_string("2 ** ")
+  }
+  sb_pow.write_string("2 }")
+  guard @syntax.parse_with_limits(sb_pow.to_string(), tight) is Err(pow_err) else {
+    fail("expected ParseDepthExceeded for right-associative `**` chain")
+  }
+  assert_eq(pow_err.code, ParseDepthExceeded)
+
+  // D11: Deep unary chain over limit -> ParseDepthExceeded
+  let sb_unary = StringBuilder()
+  for _ in 0..<20 {
+    sb_unary.write_char('-')
+  }
+  sb_unary.write_char('1')
+  guard @syntax.parse_with_limits(sb_unary.to_string(), tight) is Err(un_err) else {
+    fail("expected ParseDepthExceeded for deep unary chain")
+  }
+  assert_eq(un_err.code, ParseDepthExceeded)
+
+  // D11: Deep nested interpolation over limit -> ParseDepthExceeded
+  let sb_interp = StringBuilder()
+  sb_interp.write_string("f\"{")
+  for _ in 0..<15 {
+    sb_interp.write_char('(')
+  }
+  sb_interp.write_char('x')
+  for _ in 0..<15 {
+    sb_interp.write_char(')')
+  }
+  sb_interp.write_string("}\"")
+  guard @syntax.parse_with_limits(sb_interp.to_string(), tight) is Err(int_err) else {
+    fail("expected ParseDepthExceeded inside interpolation")
+  }
+  assert_eq(int_err.code, ParseDepthExceeded)
+
+  // D11: Wide-but-shallow tuple passes under tight max_parse_depth (bounded by max_ast_nodes, not depth)
+  let sb_wide = StringBuilder()
+  sb_wide.write_string("from t | select { ")
+  for i in 0..<100 {
+    if i > 0 {
+      sb_wide.write_string(", ")
+    }
+    sb_wide.write_string("c\{i}")
+  }
+  sb_wide.write_string(" }")
+  guard @syntax.parse_with_limits(sb_wide.to_string(), tight) is Ok(_) else {
+    fail("expected wide shallow tuple to pass under max_parse_depth=12")
+  }
+
+  // D11: Platform hard ceiling (512) blocks stack risk even when caller passes huge max_parse_depth
+  let huge_limit : @syntax.ParseLimits = {
+    ..@syntax.ParseLimits::default(),
+    max_parse_depth: 50_000,
+  }
+  let sb_cap = StringBuilder()
+  for _ in 0..<600 {
+    sb_cap.write_string("1 + ")
+  }
+  sb_cap.write_char('1')
+  guard @syntax.parse_with_limits(sb_cap.to_string(), huge_limit)
+    is Err(cap_err) else {
+    fail(
+      "expected platform hard depth ceiling to block 600-add chain even with max_parse_depth=50000",
+    )
+  }
+  assert_eq(cap_err.code, ParseDepthExceeded)
+
+  // B2: Nested interpolation depth uses the same 512 hard ceiling in BOTH lex_with_limits & parse_with_limits
+  let sb_nested_f = StringBuilder()
+  for _ in 0..<520 {
+    sb_nested_f.write_string("f\"{")
+  }
+  sb_nested_f.write_char('1')
+  for _ in 0..<520 {
+    sb_nested_f.write_string("}\"")
+  }
+  let nested_f = sb_nested_f.to_string()
+  guard @syntax.lex_with_limits(nested_f, huge_limit) is Err(lex_nest_err) else {
+    fail("expected lex_with_limits hard depth ceiling on 520 nested f-strings")
+  }
+  assert_eq(lex_nest_err.code, ParseDepthExceeded)
+  guard @syntax.parse_with_limits(nested_f, huge_limit) is Err(parse_nest_err) else {
+    fail(
+      "expected parse_with_limits hard depth ceiling on 520 nested f-strings",
+    )
+  }
+  assert_eq(parse_nest_err.code, ParseDepthExceeded)
+
+  // B2: Cumulative token budget across multiple f"" and s"" interpolations
+  let tight_tok : @syntax.ParseLimits = {
+    ..@syntax.ParseLimits::default(),
+    max_tokens: 32,
+  }
+  let sb_multi_f = StringBuilder()
+  sb_multi_f.write_string("from t | select { z = f\"")
+  for _ in 0..<10 {
+    sb_multi_f.write_string("{1 + 2}")
+  }
+  sb_multi_f.write_string("\" }")
+  guard @syntax.parse_with_limits(sb_multi_f.to_string(), tight_tok)
+    is Err(f_tok_err) else {
+    fail("expected TooManyTokens across multiple f-string interpolations")
+  }
+  assert_eq(f_tok_err.code, TooManyTokens)
+
+  let sb_multi_s = StringBuilder()
+  sb_multi_s.write_string("from t | select { z = s\"")
+  for _ in 0..<10 {
+    sb_multi_s.write_string("{1 + 2}")
+  }
+  sb_multi_s.write_string("\" }")
+  guard @syntax.parse_with_limits(sb_multi_s.to_string(), tight_tok)
+    is Err(s_tok_err) else {
+    fail("expected TooManyTokens across multiple s-string interpolations")
+  }
+  assert_eq(s_tok_err.code, TooManyTokens)
+
+  // Default max_tokens (100,000) catches 15,000 x 11-token interpolations
+  let sb_bomb = StringBuilder()
+  sb_bomb.write_string("from t | select { z = f\"")
+  for _ in 0..<15000 {
+    sb_bomb.write_string("{(((((1)))))}")
+  }
+  sb_bomb.write_string("\" }")
+  guard @syntax.parse(sb_bomb.to_string()) is Err(bomb_err) else {
+    fail("expected TooManyTokens for 15,000 x 11-token f-string interpolations")
+  }
+  assert_eq(bomb_err.code, TooManyTokens)
+
+  // Normal f-string, s-string, and empty interpolation error behavior remain intact
+  let _ = assert_ok_parse(
+    "from t | select { a = f\"hi {x}\", b = s\"COALESCE({x}, 0)\" }",
+  )
+  guard @syntax.parse("from t | select { a = f\"{}\" }") is Err(empty_i_err) else {
+    fail("expected UnterminatedInterpolation for empty {}")
+  }
+  assert_eq(empty_i_err.code, UnterminatedInterpolation)
+}

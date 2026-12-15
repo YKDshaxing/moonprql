@@ -111,23 +111,36 @@ fn extract_line(source : String, target_line : Int32) -> String {
 
 ///|
 /// Render a human-readable diagnostic with 1-based line/column coordinates and caret underline.
+/// Safe against empty source strings, `Span(0, 0)`, negative offsets, and reversed or out-of-bounds spans.
 pub fn SemanticError::render(self : SemanticError, source : String) -> String {
-  let start_pos = @syntax.position_at(source, self.span.start)
-  let end_pos = @syntax.position_at(source, self.span.end)
-  let line_text = extract_line(source, start_pos.line)
-  let line_num = start_pos.line.to_string()
+  let safe_start : Int32 = if self.span.start < 0 { 0 } else { self.span.start }
+  let safe_end : Int32 = if self.span.end < safe_start {
+    safe_start
+  } else {
+    self.span.end
+  }
+  let start_pos = @syntax.position_at(source, safe_start)
+  let end_pos = @syntax.position_at(source, safe_end)
+  let start_line : Int32 = if start_pos.line < 1 { 1 } else { start_pos.line }
+  let start_col : Int32 = if start_pos.column < 1 {
+    1
+  } else {
+    start_pos.column
+  }
+  let line_text = extract_line(source, start_line)
+  let line_num = start_line.to_string()
   let pad = StringBuilder()
   for _ in 0..<line_num.length() {
     pad.write_char(' ')
   }
   let gutter_pad = pad.to_string()
   let caret_pad = StringBuilder()
-  for _ in 1..<start_pos.column {
+  for _ in 1..<start_col {
     caret_pad.write_char(' ')
   }
-  let caret_len : Int32 = if end_pos.line == start_pos.line &&
-    end_pos.column > start_pos.column {
-    end_pos.column - start_pos.column
+  let caret_len : Int32 = if end_pos.line == start_line &&
+    end_pos.column > start_col {
+    end_pos.column - start_col
   } else {
     1
   }
@@ -144,9 +157,9 @@ pub fn SemanticError::render(self : SemanticError, source : String) -> String {
   out.write_string("\n ")
   out.write_string(gutter_pad)
   out.write_string("--> line ")
-  out.write_string(start_pos.line.to_string())
+  out.write_string(start_line.to_string())
   out.write_string(", column ")
-  out.write_string(start_pos.column.to_string())
+  out.write_string(start_col.to_string())
   out.write_string("\n ")
   out.write_string(gutter_pad)
   out.write_string(" |\n ")

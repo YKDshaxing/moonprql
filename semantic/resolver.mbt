@@ -175,6 +175,7 @@ priv struct Resolver {
   mut next_table_ref_id : Int32
   mut next_binding_id : Int32
   mut call_depth : Int32
+  mut eval_depth : Int32
   mut expansion_steps : Int32
   mut cte_count : Int32
   extern_table_cache : Map[String, Int32]
@@ -370,10 +371,15 @@ fn Resolver::resolve_env_lookup_inner(
         }
         let next_visited = visited_imports.copy()
         next_visited.push(bid)
-        let target = match
-          self.resolve_env_lookup_inner(
-            import_env, target_path, err_span, next_visited, true, true,
-          ) {
+        match self.enter_eval_depth(err_span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        let target_res = self.resolve_env_lookup_inner(
+          import_env, target_path, err_span, next_visited, true, true,
+        )
+        self.leave_eval_depth()
+        let target = match target_res {
           Ok(res) => res
           Err(err) => return Err(err)
         }
@@ -382,10 +388,17 @@ fn Resolver::resolve_env_lookup_inner(
         }
         let rest = slice_parts_from(parts, 1)
         match target {
-          Some(Module(sub_env)) =>
-            return self.resolve_env_lookup_inner(
+          Some(Module(sub_env)) => {
+            match self.enter_eval_depth(span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let sub_res = self.resolve_env_lookup_inner(
               sub_env, rest, span, next_visited, false, must_exist,
             )
+            self.leave_eval_depth()
+            return sub_res
+          }
           Some(StdModule(prefix)) => {
             let full = prefix.copy()
             for seg in rest {
@@ -475,6 +488,7 @@ fn Resolver::new(
     next_table_ref_id: 0,
     next_binding_id: 0,
     call_depth: 0,
+    eval_depth: 0,
     expansion_steps: 0,
     cte_count: 0,
     extern_table_cache: Map([]),
@@ -532,6 +546,49 @@ fn Resolver::enter_call(
 fn Resolver::leave_call(self : Resolver) -> Unit {
   if self.call_depth > 0 {
     self.call_depth -= 1
+  }
+}
+
+///|
+const HARD_MAX_SEMANTIC_EVAL_DEPTH : Int32 = 256
+
+///|
+fn Resolver::effective_eval_depth_limit(self : Resolver) -> Int32 {
+  let cfg = self.limits.parse.max_parse_depth
+  if cfg <= 0 {
+    0
+  } else if cfg > HARD_MAX_SEMANTIC_EVAL_DEPTH {
+    HARD_MAX_SEMANTIC_EVAL_DEPTH
+  } else {
+    cfg
+  }
+}
+
+///|
+fn Resolver::enter_eval_depth(
+  self : Resolver,
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  let max_d = self.effective_eval_depth_limit()
+  self.eval_depth += 1
+  if self.eval_depth > max_d {
+    self.eval_depth -= 1
+    return Err(
+      SemanticError::new(
+        ExpansionStepsExceeded,
+        "semantic expression/type expansion nesting depth exceeds limit of \{max_d}",
+        span,
+        hint="simplify deeply chained variable or type expansions",
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+fn Resolver::leave_eval_depth(self : Resolver) -> Unit {
+  if self.eval_depth > 0 {
+    self.eval_depth -= 1
   }
 }
 
@@ -933,13 +990,640 @@ pub fn resolve_with_options(
 }
 
 ///|
+const HARD_MAX_AST_DEPTH : Int32 = 512
+
+///|
+const HARD_MAX_TRAVERSAL_STEPS : Int32 = 500_000
+
+///|
+priv enum PlDepthWork {
+  StmtWork(@syntax.Stmt, Int32)
+  ExprWork(@syntax.Expr, Int32)
+  TypeWork(@syntax.TypeExpr, Int32)
+}
+
+///|
+fn charge_pl_step(
+  steps_ref : Array[Int32],
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  steps_ref[0] += 1
+  if steps_ref[0] > HARD_MAX_TRAVERSAL_STEPS {
+    return Err(
+      SemanticError::new(
+        ExpansionStepsExceeded,
+        "AST traversal exceeds safety budget of \{HARD_MAX_TRAVERSAL_STEPS} visited nodes",
+        span,
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+/// Iterative O(N) structural AST height guard (N = expanded visited nodes, bounded
+/// by `HARD_MAX_TRAVERSAL_STEPS`, charged on push so wide hand-constructed nodes
+/// cannot overshoot the workstack budget) protecting `resolve_program*`.
+fn validate_program_ast_depth(
+  program : @syntax.Program,
+  configured_limit : Int32,
+) -> Result[Unit, SemanticError] {
+  let max_depth = if configured_limit <= 0 {
+    0
+  } else if configured_limit > HARD_MAX_AST_DEPTH {
+    HARD_MAX_AST_DEPTH
+  } else {
+    configured_limit
+  }
+  let stack : Array[PlDepthWork] = []
+  let steps_ref : Array[Int32] = [0]
+  let push_work = fn(
+    item : PlDepthWork,
+    span : @syntax.Span,
+  ) -> Result[Unit, SemanticError] {
+    match charge_pl_step(steps_ref, span) {
+      Ok(_) => {
+        stack.push(item)
+        Ok(())
+      }
+      Err(e) => Err(e)
+    }
+  }
+  let mut i = program.stmts.length() - 1
+  while i >= 0 {
+    match push_work(StmtWork(program.stmts[i], 1), program.span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    i -= 1
+  }
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some(StmtWork(stmt, d)) => {
+        if d > max_depth {
+          return Err(
+            SemanticError::new(
+              SyntaxError,
+              "AST nesting depth exceeds limit of \{max_depth}",
+              stmt.span,
+            ),
+          )
+        }
+        for ann in stmt.annotations {
+          match push_work(ExprWork(ann.expr, d + 1), stmt.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        match stmt.kind {
+          PrqlHeader(args) =>
+            for na in args {
+              match push_work(ExprWork(na.value, d + 1), stmt.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+          VarDef(_, expr, _) | Query(expr) =>
+            match push_work(ExprWork(expr, d + 1), stmt.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          ModuleDef(_, body) => {
+            let mut j = body.length() - 1
+            while j >= 0 {
+              match push_work(StmtWork(body[j], d + 1), stmt.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              j -= 1
+            }
+          }
+          TypeDef(_, ty) =>
+            match push_work(TypeWork(ty, d + 1), stmt.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Import(_, _) => ()
+        }
+      }
+      Some(TypeWork(ty, d)) => {
+        if d > max_depth {
+          return Err(
+            SemanticError::new(
+              SyntaxError,
+              "AST nesting depth exceeds limit of \{max_depth}",
+              ty.span,
+            ),
+          )
+        }
+        match ty.kind {
+          Named(_) => ()
+          Tuple(fields) =>
+            for f in fields {
+              match f {
+                Single(_, fty) =>
+                  match push_work(TypeWork(fty, d + 1), ty.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                Wildcard => ()
+              }
+            }
+          Array(Some(elem)) =>
+            match push_work(TypeWork(elem, d + 1), ty.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Array(None) => ()
+          Func(params_opt, ret_opt) => {
+            match params_opt {
+              Some(ps) =>
+                for p in ps {
+                  match push_work(TypeWork(p, d + 1), ty.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                }
+              None => ()
+            }
+            match ret_opt {
+              Some(r) =>
+                match push_work(TypeWork(r, d + 1), ty.span) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              None => ()
+            }
+          }
+        }
+      }
+      Some(ExprWork(expr, d)) => {
+        if d > max_depth {
+          return Err(
+            SemanticError::new(
+              SyntaxError,
+              "AST nesting depth exceeds limit of \{max_depth}",
+              expr.span,
+            ),
+          )
+        }
+        match expr.kind {
+          Ident(_) | Literal(_) | Param(_) => ()
+          FString(items) | SString(items) =>
+            for item in items {
+              match item {
+                Literal(_) => ()
+                Expr(inner, _) =>
+                  match push_work(ExprWork(inner, d + 1), expr.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+              }
+            }
+          Unary(_, inner) | Assign(_, inner) | Paren(inner) =>
+            match push_work(ExprWork(inner, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Binary(_, lhs, rhs) => {
+            match push_work(ExprWork(rhs, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            match push_work(ExprWork(lhs, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          Range(start_opt, end_opt) => {
+            match end_opt {
+              Some(e) =>
+                match push_work(ExprWork(e, d + 1), expr.span) {
+                  Ok(_) => ()
+                  Err(err) => return Err(err)
+                }
+              None => ()
+            }
+            match start_opt {
+              Some(s) =>
+                match push_work(ExprWork(s, d + 1), expr.span) {
+                  Ok(_) => ()
+                  Err(err) => return Err(err)
+                }
+              None => ()
+            }
+          }
+          Tuple(items) | Array(items) | Pipeline(items) => {
+            let mut j = items.length() - 1
+            while j >= 0 {
+              match push_work(ExprWork(items[j], d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              j -= 1
+            }
+          }
+          FuncCall(callee, args, named_args) => {
+            for na in named_args {
+              match push_work(ExprWork(na.value, d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+            let mut j = args.length() - 1
+            while j >= 0 {
+              match push_work(ExprWork(args[j], d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              j -= 1
+            }
+            match push_work(ExprWork(callee, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          Func(pos_params, named_params, _, body) => {
+            match push_work(ExprWork(body, d + 1), expr.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            for p in named_params {
+              match p.default_value {
+                Some(dv) =>
+                  match push_work(ExprWork(dv, d + 1), expr.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                None => ()
+              }
+            }
+            for p in pos_params {
+              match p.default_value {
+                Some(dv) =>
+                  match push_work(ExprWork(dv, d + 1), expr.span) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                None => ()
+              }
+            }
+          }
+          Case(branches) =>
+            for br in branches {
+              match push_work(ExprWork(br.value, d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              match push_work(ExprWork(br.condition, d + 1), expr.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+fn charge_produced_rq_step(
+  steps_ref : Array[Int32],
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  steps_ref[0] += 1
+  if steps_ref[0] > HARD_MAX_TRAVERSAL_STEPS {
+    return Err(
+      SemanticError::new(
+        ExpansionStepsExceeded,
+        "generated RQ traversal exceeds safety budget of \{HARD_MAX_TRAVERSAL_STEPS} visited nodes",
+        span,
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+fn validate_produced_rq_expr_depth(
+  root : @rq.Expr,
+  max_depth : Int32,
+  steps_ref : Array[Int32],
+) -> Result[Unit, SemanticError] {
+  match charge_produced_rq_step(steps_ref, root.span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let stack : Array[(@rq.Expr, Int32)] = [(root, 1)]
+  let push_expr = fn(
+    expr : @rq.Expr,
+    depth : Int32,
+  ) -> Result[Unit, SemanticError] {
+    match charge_produced_rq_step(steps_ref, expr.span) {
+      Ok(_) => {
+        stack.push((expr, depth))
+        Ok(())
+      }
+      Err(e) => Err(e)
+    }
+  }
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some((expr, d)) => {
+        if d > max_depth {
+          return Err(
+            SemanticError::new(
+              ExpansionStepsExceeded,
+              "generated RQ expression nesting depth exceeds limit of \{max_depth}",
+              expr.span,
+              hint="simplify deeply chained variable or expression expansions",
+            ),
+          )
+        }
+        match expr.kind {
+          ColumnRef(_) | Literal(_) | Param(_) => ()
+          Unary(_, inner) | Cast(inner, _) =>
+            match push_expr(inner, d + 1) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Binary(_, lhs, rhs) => {
+            match push_expr(rhs, d + 1) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            match push_expr(lhs, d + 1) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          }
+          BuiltinCall(_, args) | Array(args) => {
+            let mut i = args.length() - 1
+            while i >= 0 {
+              match push_expr(args[i], d + 1) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              i -= 1
+            }
+          }
+          Case(branches, otherwise) => {
+            match otherwise {
+              Some(o) =>
+                match push_expr(o, d + 1) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              None => ()
+            }
+            for br in branches {
+              let (cond, val) = br
+              match push_expr(val, d + 1) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              match push_expr(cond, d + 1) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            }
+          }
+          SString(parts) | FString(parts) =>
+            for part in parts {
+              match part {
+                Literal(_) => ()
+                Expr(inner, _) =>
+                  match push_expr(inner, d + 1) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+              }
+            }
+          Range(start_opt, end_opt) => {
+            match end_opt {
+              Some(e) =>
+                match push_expr(e, d + 1) {
+                  Ok(_) => ()
+                  Err(err) => return Err(err)
+                }
+              None => ()
+            }
+            match start_opt {
+              Some(s) =>
+                match push_expr(s, d + 1) {
+                  Ok(_) => ()
+                  Err(err) => return Err(err)
+                }
+              None => ()
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+fn validate_produced_rq_transforms_depth(
+  transforms : Array[@rq.Transform],
+  rel_span : @syntax.Span,
+  max_depth : Int32,
+  steps_ref : Array[Int32],
+) -> Result[Unit, SemanticError] {
+  for tr in transforms {
+    match charge_produced_rq_step(steps_ref, rel_span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match tr {
+      Compute(comp) => {
+        match validate_produced_rq_expr_depth(comp.expr, max_depth, steps_ref) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match comp.window {
+          Some(win) =>
+            match win.frame {
+              Some(frame) => {
+                match frame.start {
+                  Some(s) =>
+                    match
+                      validate_produced_rq_expr_depth(s, max_depth, steps_ref) {
+                      Ok(_) => ()
+                      Err(e) => return Err(e)
+                    }
+                  None => ()
+                }
+                match frame.end {
+                  Some(e) =>
+                    match
+                      validate_produced_rq_expr_depth(e, max_depth, steps_ref) {
+                      Ok(_) => ()
+                      Err(err) => return Err(err)
+                    }
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          None => ()
+        }
+      }
+      Filter(pred) =>
+        match validate_produced_rq_expr_depth(pred, max_depth, steps_ref) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      Take(tk) => {
+        match tk.range_start {
+          Some(s) =>
+            match validate_produced_rq_expr_depth(s, max_depth, steps_ref) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          None => ()
+        }
+        match tk.range_end {
+          Some(e) =>
+            match validate_produced_rq_expr_depth(e, max_depth, steps_ref) {
+              Ok(_) => ()
+              Err(err) => return Err(err)
+            }
+          None => ()
+        }
+      }
+      Join(_, _, cond, _) =>
+        match validate_produced_rq_expr_depth(cond, max_depth, steps_ref) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      From(_) | Select(_) | Aggregate(_, _) | Sort(_) | SetOp(_, _, _, _) => ()
+    }
+  }
+  Ok(())
+}
+
+///|
+fn validate_produced_rq_relation_depth(
+  rel : @rq.Relation,
+  max_depth : Int32,
+  steps_ref : Array[Int32],
+) -> Result[Unit, SemanticError] {
+  match charge_produced_rq_step(steps_ref, rel.span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match rel.kind {
+    ExternRef(_) => Ok(())
+    Literal(_, rows) => {
+      for row in rows {
+        match charge_produced_rq_step(steps_ref, rel.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        for cell in row {
+          match validate_produced_rq_expr_depth(cell, max_depth, steps_ref) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+      }
+      Ok(())
+    }
+    SString(parts) => {
+      for part in parts {
+        match charge_produced_rq_step(steps_ref, rel.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match part {
+          Literal(_) => ()
+          Expr(inner, _) =>
+            match validate_produced_rq_expr_depth(inner, max_depth, steps_ref) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+        }
+      }
+      Ok(())
+    }
+    Pipeline(transforms) | Loop(_, _, transforms) =>
+      validate_produced_rq_transforms_depth(
+        transforms,
+        rel.span,
+        max_depth,
+        steps_ref,
+      )
+  }
+}
+
+///|
+fn validate_produced_rq_depth(
+  query : @rq.Query,
+  configured_limit : Int32,
+) -> Result[Unit, SemanticError] {
+  let max_depth = if configured_limit <= 0 {
+    0
+  } else if configured_limit > HARD_MAX_AST_DEPTH {
+    HARD_MAX_AST_DEPTH
+  } else {
+    configured_limit
+  }
+  let steps_ref : Array[Int32] = [0]
+  match
+    validate_produced_rq_relation_depth(query.relation, max_depth, steps_ref) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  for tbl in query.tables {
+    match
+      validate_produced_rq_relation_depth(tbl.relation, max_depth, steps_ref) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  for col in query.columns {
+    match charge_produced_rq_step(steps_ref, col.span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match col.origin {
+      Computed(expr, _) =>
+        match validate_produced_rq_expr_depth(expr, max_depth, steps_ref) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+///|
 /// Resolve a parsed `@syntax.Program` AST into a Relational Query IR using explicit limits and policy.
 pub fn resolve_program_with_options(
   program : @syntax.Program,
   options : ResolveOptions,
 ) -> Result[@rq.Query, SemanticError] {
+  match
+    validate_program_ast_depth(program, options.limits.parse.max_parse_depth) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let resolver = Resolver::new(options.limits, options.policy)
-  resolver.resolve_program_inner(program)
+  let query = match resolver.resolve_program_inner(program) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  match
+    validate_produced_rq_depth(query, options.limits.parse.max_parse_depth) {
+    Ok(_) => Ok(query)
+    Err(e) => Err(e)
+  }
 }
 
 ///|
@@ -2835,174 +3519,271 @@ fn StaticExprType::as_str(self : StaticExprType) -> String {
 
 ///|
 /// Resolve a `@syntax.TypeExpr` in lexical `env`, expanding `type` aliases and
-/// `import`ed types with cycle detection (`active_types`) and step accounting.
+/// `import`ed types with cycle detection (`active_types`), iterative pure-alias
+/// chain unwinding (O(1) stack depth for arbitrarily deep acyclic alias chains),
+/// and recursion depth guarding for compound `Tuple`/`Array`/`Func` types.
 fn Resolver::resolve_type_expr(
   self : Resolver,
   ty : @syntax.TypeExpr,
   env : Env,
   active_types : Array[Int32],
 ) -> Result[ExpectedParamType, SemanticError] {
-  match self.step(ty.span) {
+  let mut cur_ty = ty
+  let mut cur_env = env
+  let chain : Array[(Int32, String)] = []
+  let chain_bids : Map[Int32, Bool] = Map([])
+  while true {
+    match self.step(cur_ty.span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match cur_ty.kind {
+      Named(parts) => {
+        if parts.is_empty() {
+          return Err(
+            SemanticError::new(UndefinedIdent, "empty type name", cur_ty.span),
+          )
+        }
+        match self.resolve_env_lookup(cur_env, parts, cur_ty.span) {
+          Err(e) => return Err(e)
+          Ok(Some(User(TypeDef(bid, tname, rhs, def_env, def_span)))) => {
+            let err_span = if cur_ty.span.len() > 0 {
+              cur_ty.span
+            } else {
+              def_span
+            }
+            if active_types.contains(bid) || chain_bids.contains(bid) {
+              return Err(
+                SemanticError::new(
+                  RecursionDetected,
+                  "cyclic type definition detected for `\{tname}`",
+                  err_span,
+                ),
+              )
+            }
+            match self.resolved_types.get(bid) {
+              Some(cached) => {
+                let mut acc = cached
+                let mut k = chain.length() - 1
+                while k >= 0 {
+                  let (cbid, cname) = chain[k]
+                  acc = ExpAlias(cbid, cname, acc)
+                  self.resolved_types.set(cbid, acc)
+                  k -= 1
+                }
+                return Ok(acc)
+              }
+              None => ()
+            }
+            chain.push((bid, tname))
+            chain_bids.set(bid, true)
+            cur_ty = rhs
+            cur_env = def_env
+            continue
+          }
+          Ok(Some(StdType(exp))) => {
+            let mut acc = exp
+            let mut k = chain.length() - 1
+            while k >= 0 {
+              let (cbid, cname) = chain[k]
+              acc = ExpAlias(cbid, cname, acc)
+              self.resolved_types.set(cbid, acc)
+              k -= 1
+            }
+            return Ok(acc)
+          }
+          Ok(Some(User(Var(_, vname, _, _, _, _)))) =>
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "expected a type, but found value `\{vname}`",
+                cur_ty.span,
+              ),
+            )
+          Ok(Some(User(Func(_, fname, _, _, _, _, _)))) =>
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "expected a type, but found function `\{fname}`",
+                cur_ty.span,
+              ),
+            )
+          Ok(Some(User(Param(_)))) | Ok(Some(User(CurrentRelation))) =>
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "expected a type, but found value `\{join_parts(parts)}`",
+                cur_ty.span,
+              ),
+            )
+          Ok(Some(StdBuiltin(_)))
+          | Ok(Some(StdTransform(_)))
+          | Ok(Some(StdCast)) =>
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "expected a type, but found `\{join_parts(parts)}`",
+                cur_ty.span,
+              ),
+            )
+          Ok(Some(Module(_)))
+          | Ok(Some(StdModule(_)))
+          | Ok(Some(User(Import(_, _, _, _)))) =>
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "expected a type, but found `\{join_parts(parts)}`",
+                cur_ty.span,
+              ),
+            )
+          Ok(None) => ()
+        }
+        let builtin_name : String? = match parts {
+          [name] => Some(name)
+          ["std", name] => Some(name)
+          _ => None
+        }
+        let base_exp = match builtin_name {
+          Some(name) =>
+            match parse_builtin_type_name(name) {
+              Some(exp) => exp
+              None =>
+                return Err(
+                  SemanticError::new(
+                    UndefinedIdent,
+                    "unknown type `\{join_parts(parts)}`",
+                    cur_ty.span,
+                  ),
+                )
+            }
+          None =>
+            return Err(
+              SemanticError::new(
+                UndefinedIdent,
+                "unknown type `\{join_parts(parts)}`",
+                cur_ty.span,
+              ),
+            )
+        }
+        let mut acc = base_exp
+        let mut k = chain.length() - 1
+        while k >= 0 {
+          let (cbid, cname) = chain[k]
+          acc = ExpAlias(cbid, cname, acc)
+          self.resolved_types.set(cbid, acc)
+          k -= 1
+        }
+        return Ok(acc)
+      }
+      _ => break
+    }
+  }
+  let next_active = if chain.is_empty() {
+    active_types
+  } else {
+    let copied = active_types.copy()
+    for pair in chain {
+      let (cbid, _) = pair
+      copied.push(cbid)
+    }
+    copied
+  }
+  match self.enter_eval_depth(cur_ty.span) {
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  match ty.kind {
-    Named(parts) => {
-      if parts.is_empty() {
-        return Err(
-          SemanticError::new(UndefinedIdent, "empty type name", ty.span),
-        )
-      }
-      match self.resolve_env_lookup(env, parts, ty.span) {
-        Err(e) => return Err(e)
-        Ok(Some(User(TypeDef(bid, tname, rhs, def_env, def_span)))) => {
-          let err_span = if ty.span.len() > 0 { ty.span } else { def_span }
-          if active_types.contains(bid) {
-            return Err(
-              SemanticError::new(
-                RecursionDetected,
-                "cyclic type definition detected for `\{tname}`",
-                err_span,
-              ),
-            )
-          }
-          match self.resolved_types.get(bid) {
-            Some(cached) => return Ok(cached)
-            None => ()
-          }
-          let next_active = active_types.copy()
-          next_active.push(bid)
-          match self.resolve_type_expr(rhs, def_env, next_active) {
-            Ok(resolved) => {
-              let wrapped = ExpAlias(bid, tname, resolved)
-              self.resolved_types.set(bid, wrapped)
-              return Ok(wrapped)
-            }
-            Err(e) => return Err(e)
-          }
-        }
-        Ok(Some(StdType(exp))) => return Ok(exp)
-        Ok(Some(User(Var(_, vname, _, _, _, _)))) =>
-          return Err(
-            SemanticError::new(
-              InvalidArgument,
-              "expected a type, but found value `\{vname}`",
-              ty.span,
-            ),
-          )
-        Ok(Some(User(Func(_, fname, _, _, _, _, _)))) =>
-          return Err(
-            SemanticError::new(
-              InvalidArgument,
-              "expected a type, but found function `\{fname}`",
-              ty.span,
-            ),
-          )
-        Ok(Some(User(Param(_)))) | Ok(Some(User(CurrentRelation))) =>
-          return Err(
-            SemanticError::new(
-              InvalidArgument,
-              "expected a type, but found value `\{join_parts(parts)}`",
-              ty.span,
-            ),
-          )
-        Ok(Some(StdBuiltin(_)))
-        | Ok(Some(StdTransform(_)))
-        | Ok(Some(StdCast)) =>
-          return Err(
-            SemanticError::new(
-              InvalidArgument,
-              "expected a type, but found `\{join_parts(parts)}`",
-              ty.span,
-            ),
-          )
-        Ok(Some(Module(_)))
-        | Ok(Some(StdModule(_)))
-        | Ok(Some(User(Import(_, _, _, _)))) =>
-          return Err(
-            SemanticError::new(
-              InvalidArgument,
-              "expected a type, but found `\{join_parts(parts)}`",
-              ty.span,
-            ),
-          )
-        Ok(None) => ()
-      }
-      let builtin_name : String? = match parts {
-        [name] => Some(name)
-        ["std", name] => Some(name)
-        _ => None
-      }
-      match builtin_name {
-        Some(name) =>
-          match parse_builtin_type_name(name) {
-            Some(exp) => Ok(exp)
-            None =>
-              Err(
-                SemanticError::new(
-                  UndefinedIdent,
-                  "unknown type `\{join_parts(parts)}`",
-                  ty.span,
-                ),
-              )
-          }
-        None =>
-          Err(
-            SemanticError::new(
-              UndefinedIdent,
-              "unknown type `\{join_parts(parts)}`",
-              ty.span,
-            ),
-          )
-      }
-    }
+  let compound_res : Result[ExpectedParamType, SemanticError] = match
+    cur_ty.kind {
     Tuple(fields) => {
       let resolved : Array[(String?, ExpectedParamType)] = []
       let mut has_wc = false
+      let mut field_err : SemanticError? = None
       for field in fields {
         match field {
-          Single(name_opt, fty) => {
-            let exp = match self.resolve_type_expr(fty, env, active_types) {
-              Ok(t) => t
-              Err(e) => return Err(e)
+          Single(name_opt, fty) =>
+            match self.resolve_type_expr(fty, cur_env, next_active) {
+              Ok(t) => resolved.push((name_opt, t))
+              Err(e) => {
+                field_err = Some(e)
+                break
+              }
             }
-            resolved.push((name_opt, exp))
-          }
           Wildcard => has_wc = true
         }
       }
-      Ok(ExpTuple(Some(resolved), has_wc))
+      match field_err {
+        Some(e) => Err(e)
+        None => Ok(ExpTuple(Some(resolved), has_wc))
+      }
     }
     Array(None) => Ok(ExpArray(None))
     Array(Some(elem)) =>
-      match self.resolve_type_expr(elem, env, active_types) {
+      match self.resolve_type_expr(elem, cur_env, next_active) {
         Ok(exp) => Ok(ExpArray(Some(exp)))
         Err(e) => Err(e)
       }
     Func(params_opt, ret_opt) => {
+      let mut sig_err : SemanticError? = None
       let resolved_params : Array[ExpectedParamType]? = match params_opt {
         Some(params) => {
           let out : Array[ExpectedParamType] = []
           for pty in params {
-            match self.resolve_type_expr(pty, env, active_types) {
+            match self.resolve_type_expr(pty, cur_env, next_active) {
               Ok(t) => out.push(t)
-              Err(e) => return Err(e)
+              Err(e) => {
+                sig_err = Some(e)
+                break
+              }
             }
           }
           Some(out)
         }
         None => None
       }
-      let resolved_ret : ExpectedParamType? = match ret_opt {
-        Some(rty) =>
-          match self.resolve_type_expr(rty, env, active_types) {
-            Ok(t) => Some(t)
-            Err(e) => return Err(e)
+      match sig_err {
+        Some(e) => Err(e)
+        None => {
+          let resolved_ret : ExpectedParamType? = match ret_opt {
+            Some(rty) =>
+              match self.resolve_type_expr(rty, cur_env, next_active) {
+                Ok(t) => Some(t)
+                Err(e) => {
+                  sig_err = Some(e)
+                  None
+                }
+              }
+            None => None
           }
-        None => None
+          match sig_err {
+            Some(e) => Err(e)
+            None => Ok(ExpFunc(resolved_params, resolved_ret))
+          }
+        }
       }
-      Ok(ExpFunc(resolved_params, resolved_ret))
     }
+    Named(_) =>
+      Err(
+        SemanticError::new(
+          InvalidArgument,
+          "unexpected unresolved named type",
+          cur_ty.span,
+        ),
+      )
+  }
+  self.leave_eval_depth()
+  match compound_res {
+    Ok(base) => {
+      let mut acc = base
+      let mut k = chain.length() - 1
+      while k >= 0 {
+        let (cbid, cname) = chain[k]
+        acc = ExpAlias(cbid, cname, acc)
+        self.resolved_types.set(cbid, acc)
+        k -= 1
+      }
+      Ok(acc)
+    }
+    Err(e) => Err(e)
   }
 }
 
@@ -4124,6 +4905,170 @@ fn Resolver::infer_static_expr_type(
   prefer_func~ : Bool = false,
 ) -> Result[StaticExprType, SemanticError] {
   let u = strip_parens(expr)
+  match self.enter_eval_depth(u.span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let res = self.infer_static_expr_type_inner(
+    u,
+    ctx,
+    shadow,
+    visited_vars,
+    prefer_func~,
+  )
+  self.leave_eval_depth()
+  res
+}
+
+///|
+fn Resolver::infer_static_expr_type_inner(
+  self : Resolver,
+  u_init : @syntax.Expr,
+  ctx_init : EvalCtx,
+  shadow : StaticFrameShadow,
+  visited_vars : Array[Int32],
+  prefer_func~ : Bool = false,
+) -> Result[StaticExprType, SemanticError] {
+  // Iteratively unwrap pure scalar `let` alias chains in O(1) stack depth and 1 eval_depth
+  // frame, preserving lexical environments, column shadowing, `this.*`/`that.*` relation
+  // scoping, cycle detection, and step accounting.
+  let mut u = u_init
+  let mut ctx = ctx_init
+  let extra_visited : Array[Int32] = []
+  while true {
+    match u.kind {
+      Ident(parts) => {
+        if parts.is_empty() {
+          return Ok(TyUnknown)
+        }
+        if parts.length() == 1 {
+          let single = parts[0]
+          if single == "*" || single == "this" || single == "that" {
+            return Ok(TyUnknown)
+          }
+          match ctx.env.lookup(parts) {
+            Some(Param(bound)) => {
+              match self.step(u.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              let next_visited = if extra_visited.is_empty() {
+                visited_vars
+              } else {
+                let merged = visited_vars.copy()
+                for id in extra_visited {
+                  merged.push(id)
+                }
+                merged
+              }
+              let bound_ctx : EvalCtx = {
+                env: bound.env,
+                active_calls: bound.active_calls,
+                active_vars: bound.active_vars,
+              }
+              return self.infer_static_expr_type(
+                bound.expr,
+                bound_ctx,
+                shadow,
+                next_visited,
+                prefer_func~,
+              )
+            }
+            Some(CurrentRelation) => return Ok(TyRelation)
+            _ => ()
+          }
+          if shadow.shadows_single(single) {
+            return Ok(TyUnknown)
+          }
+        } else if parts[0] == "this" || parts[0] == "that" {
+          return Ok(TyUnknown)
+        }
+        match self.resolve_env_lookup(ctx.env, parts, u.span) {
+          Ok(Some(User(CurrentRelation))) => return Ok(TyRelation)
+          Ok(Some(User(Func(_, fname, pos_p, _, ret_ty, _, fenv)))) =>
+            return match
+              self.infer_func_static_sig(fname, pos_p, ret_ty, fenv, u.span) {
+              Ok(sig) => Ok(TyFunc(Some(sig)))
+              Err(e) => Err(e)
+            }
+          Ok(Some(StdBuiltin(spec))) =>
+            return if spec.min_args == 0 && spec.max_args == Some(0) {
+              Ok(
+                expected_to_static_type(
+                  std_builtin_static_sig(spec).return_type,
+                ),
+              )
+            } else {
+              Ok(TyFunc(Some(std_builtin_static_sig(spec))))
+            }
+          Ok(Some(StdTransform(tr_name))) =>
+            return Ok(TyFunc(Some(std_transform_static_sig(tr_name))))
+          Ok(Some(StdCast)) => return Ok(TyFunc(Some(std_cast_static_sig())))
+          Ok(Some(User(Var(bid, _, vexpr, vkind, venv, _)))) =>
+            if vkind == Into {
+              return Ok(TyRelation)
+            } else if visited_vars.contains(bid) || extra_visited.contains(bid) {
+              return Ok(TyUnknown)
+            } else {
+              match self.step(u.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              extra_visited.push(bid)
+              u = strip_parens(vexpr)
+              ctx = {
+                env: venv,
+                active_calls: ctx.active_calls,
+                active_vars: ctx.active_vars,
+              }
+              continue
+            }
+          Ok(Some(User(TypeDef(_, tname, _, _, _)))) =>
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "type `\{tname}` cannot be used as a value",
+                u.span,
+              ),
+            )
+          Ok(Some(StdType(_))) =>
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "type `\{join_parts(parts)}` cannot be used as a value",
+                u.span,
+              ),
+            )
+          Err(e) => return Err(e)
+          Ok(None) if parts.length() >= 2 =>
+            return match lookup_builtin(parts) {
+              Some(spec) =>
+                if spec.min_args == 0 && spec.max_args == Some(0) {
+                  Ok(
+                    expected_to_static_type(
+                      std_builtin_static_sig(spec).return_type,
+                    ),
+                  )
+                } else {
+                  Ok(TyFunc(Some(std_builtin_static_sig(spec))))
+                }
+              None => Ok(TyUnknown)
+            }
+          _ => return Ok(TyUnknown)
+        }
+      }
+      _ => break
+    }
+  }
+  let effective_visited = if extra_visited.is_empty() {
+    visited_vars
+  } else {
+    let merged = visited_vars.copy()
+    for id in extra_visited {
+      merged.push(id)
+    }
+    merged
+  }
   match u.kind {
     Literal(lit) =>
       match lit {
@@ -4150,7 +5095,8 @@ fn Resolver::infer_static_expr_type(
     Unary(op, inner) =>
       match op {
         Neg | Pos =>
-          match self.infer_static_expr_type(inner, ctx, shadow, visited_vars) {
+          match
+            self.infer_static_expr_type(inner, ctx, shadow, effective_visited) {
             Ok(TyInt) => Ok(TyInt)
             Ok(TyFloat) => Ok(TyFloat)
             Ok(_) => Ok(TyUnknown)
@@ -4174,7 +5120,7 @@ fn Resolver::infer_static_expr_type(
             br.value,
             ctx,
             shadow,
-            visited_vars,
+            effective_visited,
             prefer_func~,
           ) {
           Ok(t) => t
@@ -4199,111 +5145,7 @@ fn Resolver::infer_static_expr_type(
         None => Ok(TyNull)
       }
     }
-    Ident(parts) => {
-      if parts.length() == 1 {
-        match ctx.env.lookup(parts) {
-          Some(Param(bound)) => {
-            match self.step(u.span) {
-              Ok(_) => ()
-              Err(e) => return Err(e)
-            }
-            let bound_ctx : EvalCtx = {
-              env: bound.env,
-              active_calls: bound.active_calls,
-              active_vars: bound.active_vars,
-            }
-            return self.infer_static_expr_type(
-              bound.expr,
-              bound_ctx,
-              shadow,
-              visited_vars,
-              prefer_func~,
-            )
-          }
-          Some(CurrentRelation) => return Ok(TyRelation)
-          _ => ()
-        }
-        if shadow.shadows_single(parts[0]) {
-          return Ok(TyUnknown)
-        }
-      }
-      match self.resolve_env_lookup(ctx.env, parts, u.span) {
-        Ok(Some(User(CurrentRelation))) => Ok(TyRelation)
-        Ok(Some(User(Func(_, fname, pos_p, _, ret_ty, _, fenv)))) =>
-          match self.infer_func_static_sig(fname, pos_p, ret_ty, fenv, u.span) {
-            Ok(sig) => Ok(TyFunc(Some(sig)))
-            Err(e) => Err(e)
-          }
-        Ok(Some(StdBuiltin(spec))) =>
-          if spec.min_args == 0 && spec.max_args == Some(0) {
-            Ok(
-              expected_to_static_type(std_builtin_static_sig(spec).return_type),
-            )
-          } else {
-            Ok(TyFunc(Some(std_builtin_static_sig(spec))))
-          }
-        Ok(Some(StdTransform(tr_name))) =>
-          Ok(TyFunc(Some(std_transform_static_sig(tr_name))))
-        Ok(Some(StdCast)) => Ok(TyFunc(Some(std_cast_static_sig())))
-        Ok(Some(User(Var(bid, _, vexpr, vkind, venv, _)))) =>
-          if vkind == Into {
-            Ok(TyRelation)
-          } else if visited_vars.contains(bid) {
-            Ok(TyUnknown)
-          } else {
-            match self.step(u.span) {
-              Ok(_) => ()
-              Err(e) => return Err(e)
-            }
-            let next_visited = visited_vars.copy()
-            next_visited.push(bid)
-            let var_ctx : EvalCtx = {
-              env: venv,
-              active_calls: ctx.active_calls,
-              active_vars: ctx.active_vars,
-            }
-            self.infer_static_expr_type(
-              vexpr,
-              var_ctx,
-              shadow,
-              next_visited,
-              prefer_func~,
-            )
-          }
-        Ok(Some(User(TypeDef(_, tname, _, _, _)))) =>
-          Err(
-            SemanticError::new(
-              InvalidArgument,
-              "type `\{tname}` cannot be used as a value",
-              u.span,
-            ),
-          )
-        Ok(Some(StdType(_))) =>
-          Err(
-            SemanticError::new(
-              InvalidArgument,
-              "type `\{join_parts(parts)}` cannot be used as a value",
-              u.span,
-            ),
-          )
-        Err(e) => Err(e)
-        Ok(None) if parts.length() >= 2 =>
-          match lookup_builtin(parts) {
-            Some(spec) =>
-              if spec.min_args == 0 && spec.max_args == Some(0) {
-                Ok(
-                  expected_to_static_type(
-                    std_builtin_static_sig(spec).return_type,
-                  ),
-                )
-              } else {
-                Ok(TyFunc(Some(std_builtin_static_sig(spec))))
-              }
-            None => Ok(TyUnknown)
-          }
-        _ => Ok(TyUnknown)
-      }
-    }
+    Ident(_) => Ok(TyUnknown)
     FuncCall(callee, args, _) =>
       match self.is_relation_producer_call(callee, ctx) {
         Ok(true) => Ok(TyRelation)
@@ -4311,7 +5153,7 @@ fn Resolver::infer_static_expr_type(
           let static_ctx : EvalCtx = {
             env: ctx.env,
             active_calls: ctx.active_calls,
-            active_vars: visited_vars,
+            active_vars: effective_visited,
           }
           match self.resolve_callable_inner(callee, static_ctx, shadow, false) {
             Ok(Some(callable)) => {
@@ -4366,7 +5208,7 @@ fn Resolver::infer_static_expr_type(
                     stages[0],
                     ctx,
                     shadow,
-                    visited_vars,
+                    effective_visited,
                   ) {
                   Ok(TyRelation | TyInlineTable) => Ok(TyRelation)
                   Ok(_) => {
@@ -4380,7 +5222,7 @@ fn Resolver::infer_static_expr_type(
                     let static_ctx : EvalCtx = {
                       env: ctx.env,
                       active_calls: ctx.active_calls,
-                      active_vars: visited_vars,
+                      active_vars: effective_visited,
                     }
                     match
                       self.resolve_callable_inner(
@@ -4438,7 +5280,7 @@ fn Resolver::infer_static_expr_type(
             stages[0],
             ctx,
             shadow,
-            visited_vars,
+            effective_visited,
             prefer_func~,
           ) {
           Ok(TyRelation | TyInlineTable) => Ok(TyRelation)
@@ -4457,8 +5299,8 @@ fn Resolver::infer_static_expr_type(
 }
 
 ///|
-/// Unwrap parentheses, parameter thunks, and scalar `let` bindings for structural
-/// literal inspection during tuple/array type validation (read-only).
+/// Unwrap parentheses, parameter thunks, and scalar `let` bindings iteratively
+/// in O(1) stack depth for structural literal inspection during tuple/array type validation.
 fn Resolver::unwrap_structural_expr(
   self : Resolver,
   expr : @syntax.Expr,
@@ -4466,58 +5308,68 @@ fn Resolver::unwrap_structural_expr(
   shadow : StaticFrameShadow,
   visited_vars : Array[Int32],
 ) -> Result[(@syntax.Expr, EvalCtx), SemanticError] {
-  let u = strip_parens(expr)
-  match u.kind {
-    Ident(parts) => {
-      if parts.length() == 1 {
-        match ctx.env.lookup(parts) {
-          Some(Param(bound)) => {
-            match self.step(u.span) {
-              Ok(_) => ()
-              Err(e) => return Err(e)
-            }
-            let bound_ctx : EvalCtx = {
-              env: bound.env,
-              active_calls: bound.active_calls,
-              active_vars: bound.active_vars,
-            }
-            return self.unwrap_structural_expr(
-              bound.expr,
-              bound_ctx,
-              shadow,
-              visited_vars,
-            )
-          }
-          _ => ()
+  let mut cur_u = strip_parens(expr)
+  let mut cur_ctx = ctx
+  let extra_visited : Array[Int32] = []
+  while true {
+    match cur_u.kind {
+      Ident(parts) => {
+        if parts.is_empty() {
+          return Ok((cur_u, cur_ctx))
         }
-        if shadow.shadows_single(parts[0]) {
-          return Ok((u, ctx))
+        if parts.length() == 1 {
+          let single = parts[0]
+          if single == "*" || single == "this" || single == "that" {
+            return Ok((cur_u, cur_ctx))
+          }
+          match cur_ctx.env.lookup(parts) {
+            Some(Param(bound)) => {
+              match self.step(cur_u.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              cur_u = strip_parens(bound.expr)
+              cur_ctx = {
+                env: bound.env,
+                active_calls: bound.active_calls,
+                active_vars: bound.active_vars,
+              }
+              continue
+            }
+            _ => ()
+          }
+          if shadow.shadows_single(single) {
+            return Ok((cur_u, cur_ctx))
+          }
+        } else if parts[0] == "this" || parts[0] == "that" {
+          return Ok((cur_u, cur_ctx))
+        }
+        match self.resolve_env_lookup(cur_ctx.env, parts, cur_u.span) {
+          Ok(Some(User(Var(bid, _, vexpr, Let, venv, _)))) =>
+            if visited_vars.contains(bid) || extra_visited.contains(bid) {
+              return Ok((cur_u, cur_ctx))
+            } else {
+              match self.step(cur_u.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              extra_visited.push(bid)
+              cur_u = strip_parens(vexpr)
+              cur_ctx = {
+                env: venv,
+                active_calls: cur_ctx.active_calls,
+                active_vars: cur_ctx.active_vars,
+              }
+              continue
+            }
+          Ok(_) => return Ok((cur_u, cur_ctx))
+          Err(e) => return Err(e)
         }
       }
-      match self.resolve_env_lookup(ctx.env, parts, u.span) {
-        Ok(Some(User(Var(bid, _, vexpr, Let, venv, _)))) =>
-          if visited_vars.contains(bid) {
-            Ok((u, ctx))
-          } else {
-            match self.step(u.span) {
-              Ok(_) => ()
-              Err(e) => return Err(e)
-            }
-            let next_visited = visited_vars.copy()
-            next_visited.push(bid)
-            let var_ctx : EvalCtx = {
-              env: venv,
-              active_calls: ctx.active_calls,
-              active_vars: ctx.active_vars,
-            }
-            self.unwrap_structural_expr(vexpr, var_ctx, shadow, next_visited)
-          }
-        Ok(_) => Ok((u, ctx))
-        Err(e) => Err(e)
-      }
+      _ => return Ok((cur_u, cur_ctx))
     }
-    _ => Ok((u, ctx))
   }
+  Ok((cur_u, cur_ctx))
 }
 
 ///|
@@ -8189,6 +9041,33 @@ fn Resolver::lower_expr(
 ) -> Result[LoweredExpr, SemanticError] {
   let unwrapped = strip_parens(expr)
   let span = unwrapped.span
+  let counts_depth = match unwrapped.kind {
+    Literal(_) | Param(_) | Ident(_) => false
+    _ => true
+  }
+  if counts_depth {
+    match self.enter_eval_depth(span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  let res = self.lower_expr_inner(unwrapped, frame, transforms, mode, ctx, span)
+  if counts_depth {
+    self.leave_eval_depth()
+  }
+  res
+}
+
+///|
+fn Resolver::lower_expr_inner(
+  self : Resolver,
+  unwrapped : @syntax.Expr,
+  frame : Frame,
+  transforms : Array[@rq.Transform],
+  mode : ExprMode,
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[LoweredExpr, SemanticError] {
   match unwrapped.kind {
     Literal(lit) =>
       Ok({ expr: { kind: Literal(lit), span, }, atomic_window: None, })
@@ -8638,12 +9517,18 @@ fn Resolver::eval_bound_arg(
     Ok(_) => ()
     Err(e) => return Err(e)
   }
+  match self.enter_eval_depth(span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let bound_ctx : EvalCtx = {
     env: bound.env,
     active_calls: bound.active_calls,
     active_vars: bound.active_vars,
   }
-  self.lower_expr(bound.expr, frame, transforms, mode, bound_ctx)
+  let res = self.lower_expr(bound.expr, frame, transforms, mode, bound_ctx)
+  self.leave_eval_depth()
+  res
 }
 
 ///|
@@ -8660,36 +9545,93 @@ fn Resolver::eval_scalar_var(
   ctx : EvalCtx,
   span : @syntax.Span,
 ) -> Result[LoweredExpr, SemanticError] {
-  if vkind == Into {
-    return Err(
-      SemanticError::new(
-        InvalidArgument,
-        "relation `\{vname}` (defined with `into`) cannot be used as a scalar expression",
-        span,
-      ),
-    )
+  let mut cur_bid = bid
+  let mut cur_vname = vname
+  let mut cur_vexpr = vexpr
+  let mut cur_vkind = vkind
+  let mut cur_venv = venv
+  let mut cur_span = span
+  let cur_vars = ctx.active_vars.copy()
+  while true {
+    if cur_vkind == Into {
+      return Err(
+        SemanticError::new(
+          InvalidArgument,
+          "relation `\{cur_vname}` (defined with `into`) cannot be used as a scalar expression",
+          cur_span,
+        ),
+      )
+    }
+    if cur_vars.contains(cur_bid) {
+      return Err(
+        SemanticError::new(
+          RecursionDetected,
+          "cyclic variable reference detected for `\{cur_vname}`",
+          cur_span,
+        ),
+      )
+    }
+    match self.step(cur_span) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    cur_vars.push(cur_bid)
+    let u = strip_parens(cur_vexpr)
+    match u.kind {
+      Ident(parts) => {
+        // Pure variable alias chain (`let a = b; let b = c; ...`): unwrap iteratively
+        // in O(1) stack depth while matching `lower_ident` scoping precedence:
+        // - Single-segment: defer `*`/`this`/`that`, `Param`, and explicit `Single` frame/join columns.
+        // - Multi-segment: defer `this.*`/`that.*` exclusively to relation scope (never `module this`/`that`).
+        let can_follow_lexical_var = if parts.is_empty() {
+          false
+        } else if parts.length() == 1 {
+          let single = parts[0]
+          if single == "*" || single == "this" || single == "that" {
+            false
+          } else {
+            let is_param = cur_venv.lookup(parts) is Some(Param(_))
+            let single_lookup : FrameLookup = match mode {
+              PureScalar => NotFound
+              Join(left, right) => lookup_join_single(left, right, single)
+              _ =>
+                self.lookup_derive_input(
+                  frame,
+                  single,
+                  frame.find_single(single),
+                )
+            }
+            !is_param && single_lookup is NotFound
+          }
+        } else {
+          parts[0] != "this" && parts[0] != "that"
+        }
+        if can_follow_lexical_var {
+          match self.resolve_env_lookup(cur_venv, parts, u.span) {
+            Ok(Some(User(Var(nbid, nvname, nvexpr, nvkind, nvenv, _)))) => {
+              cur_bid = nbid
+              cur_vname = nvname
+              cur_vexpr = nvexpr
+              cur_vkind = nvkind
+              cur_venv = nvenv
+              cur_span = u.span
+              continue
+            }
+            Err(e) => return Err(e)
+            _ => break
+          }
+        }
+        break
+      }
+      _ => break
+    }
   }
-  if ctx.active_vars.contains(bid) {
-    return Err(
-      SemanticError::new(
-        RecursionDetected,
-        "cyclic variable reference detected for `\{vname}`",
-        span,
-      ),
-    )
-  }
-  match self.step(span) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  let next_vars = ctx.active_vars.copy()
-  next_vars.push(bid)
   let var_ctx : EvalCtx = {
-    env: venv,
+    env: cur_venv,
     active_calls: ctx.active_calls,
-    active_vars: next_vars,
+    active_vars: cur_vars,
   }
-  self.lower_expr(vexpr, frame, transforms, mode, var_ctx)
+  self.lower_expr(cur_vexpr, frame, transforms, mode, var_ctx)
 }
 
 ///|

@@ -70,8 +70,14 @@ def check_static_assets() -> None:
         assert " \u2013 " not in text, f"Unexpected spaced en-dash in {name}"
 
     html = (STUDIO_DIR / "index.html").read_text(encoding="utf-8")
+    i18n_js = (STUDIO_DIR / "i18n.js").read_text(encoding="utf-8")
     assert "scripts/build_web_studio.py" in html, "index.html missing initial build hint"
     assert "http.server" in html, "index.html missing initial static preview hint"
+    for stale in ("256 KiB", "默认 64", "default 64"):
+        assert stale not in html, f"index.html contains stale default limit text {stale!r}"
+        assert stale not in i18n_js, f"i18n.js contains stale default limit text {stale!r}"
+    assert "1 MiB" in html and "默认 128" in html, "index.html missing real default limits (1 MiB / 128)"
+    assert "{default}" in i18n_js, "i18n.js limit labels must be parameterized via {default}"
 
     footer_m = re.search(r"<footer\s+class=\"studio-footer\"[^>]*>(.*?)</footer>", html, re.DOTALL)
     assert footer_m is not None, "index.html missing .studio-footer legal links"
@@ -461,13 +467,77 @@ assert.equal(recRes.error.code, "recursion_detected");
 const afterBomb = JSON.parse(mod.studio_analyze("from ok_tbl | select { id }", "sql.sqlite", false, false, 0, 0, 0));
 assert.equal(afterBomb.ok, true);
 
-// 5. Direct ESM exception safety on deeply nested left-associative binary expression
+// 5. Structured parse_depth_exceeded on deeply nested left-associative binary chain & right-associative `**`
 const deepExpr = "from t | derive { x = " + "1 + ".repeat(15000) + "1 }";
 const deepRes = JSON.parse(mod.studio_analyze(deepExpr, "sql.generic", false, false, 0, 0, 0));
 assert.equal(deepRes.ok, false);
-assert.equal(deepRes.stage, "internal");
-assert.equal(deepRes.error.code, "runtime_error");
-assert.equal(deepRes.error.span, null);
+assert.equal(deepRes.stage, "parse");
+assert.equal(deepRes.error.code, "parse_depth_exceeded");
+assert.ok(deepRes.error.span && typeof deepRes.error.span.start_line === "number");
+
+const deepPow = "from t | derive { x = " + "2 ** ".repeat(300) + "2 }";
+const deepPowRes = JSON.parse(mod.studio_analyze(deepPow, "sql.generic", false, false, 0, 0, 0));
+assert.equal(deepPowRes.ok, false);
+assert.equal(deepPowRes.stage, "parse");
+assert.equal(deepPowRes.error.code, "parse_depth_exceeded");
+
+// 5b. B1: Deep scalar let expansion (300 & 1000) and 1000-level forward type alias never trigger JS RangeError
+for (const n of [300, 1000]) {
+  const letChain =
+    Array.from({ length: n }, (_, i) => `let x${i} = ${i ? `x${i - 1} + 1` : "1"}`).join("\n") +
+    `\nfrom t\nselect { x${n - 1} }`;
+  const r1 = JSON.parse(mod.studio_analyze(letChain, "sql.sqlite", false, false, 0, 0, 0));
+  assert.equal(r1.ok, false);
+  assert.equal(r1.stage, "resolve");
+  assert.equal(r1.error.code, "expansion_steps_exceeded");
+  const rAll = JSON.parse(mod.studio_compile_all_dialects(letChain, false, false, 0, 0, 0));
+  assert.equal(rAll.ok, false);
+  assert.equal(rAll.stage, "resolve");
+  assert.equal(rAll.error.code, "expansion_steps_exceeded");
+}
+const tyChain =
+  Array.from({ length: 1000 }, (_, i) => `type x${i} = ${i + 1 === 1000 ? "int" : `x${i + 1}`}`).join("\n") +
+  "\nfrom t\nselect { id }";
+const tyRes = JSON.parse(mod.studio_analyze(tyChain, "sql.sqlite", false, false, 0, 0, 0));
+assert.equal(tyRes.ok, true);
+assert.equal(tyRes.stage, "complete");
+
+// 5c. B2: Cumulative token budget across f-string interpolations catches 15,000 x 11-token bomb
+const interpBomb = 'from t | select { z = f"' + "{(((((1)))))}".repeat(15000) + '" }';
+const interpFmtRes = JSON.parse(mod.studio_format(interpBomb, 0));
+assert.equal(interpFmtRes.ok, false);
+assert.equal(interpFmtRes.error.code, "too_many_tokens");
+
+// 5d. N3: Dynamic limit label & ceiling metadata binding renders non-default metadata in both zh and en
+const fakeDom = {
+  limitSourceBytesLabel: { textContent: "" },
+  limitExpansionStepsLabel: { textContent: "" },
+  limitCteCountLabel: { textContent: "" },
+  limitSourceBytes: { max: "" },
+  limitExpansionSteps: { max: "" },
+  limitCteCount: { max: "" },
+};
+const customDef = {
+  parse: { max_source_bytes: 524288 },
+  max_expansion_steps: 3000,
+  max_cte_count: 72,
+};
+const customCeil = {
+  max_source_bytes: 1572864,
+  max_expansion_steps: 50000,
+  max_cte_count: 192,
+};
+i18n.applyLimitMetadataToDom(fakeDom, "zh", customDef, customCeil);
+assert.ok(fakeDom.limitSourceBytesLabel.textContent.includes("512 KiB"));
+assert.ok(fakeDom.limitExpansionStepsLabel.textContent.includes("3000"));
+assert.ok(fakeDom.limitCteCountLabel.textContent.includes("72"));
+assert.equal(fakeDom.limitSourceBytes.max, "1572864");
+assert.equal(fakeDom.limitExpansionSteps.max, "50000");
+assert.equal(fakeDom.limitCteCount.max, "192");
+i18n.applyLimitMetadataToDom(fakeDom, "en", customDef, customCeil);
+assert.ok(fakeDom.limitSourceBytesLabel.textContent.includes("512 KiB"));
+assert.ok(fakeDom.limitExpansionStepsLabel.textContent.includes("3000"));
+assert.ok(fakeDom.limitCteCountLabel.textContent.includes("72"));
 
 // 6. Unified limits + NaN/Infinity/float/non-string direct ESM boundary safety + partial X-Ray
 assert.equal(JSON.parse(mod.studio_analyze("from t", "sql.sqlite", false, false, -1, 0, 0)).error.span, null);

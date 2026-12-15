@@ -6,6 +6,7 @@ priv struct Lexer {
   mut idx : Int32
   mut line : Int32
   mut has_token_on_line : Bool
+  mut token_budget_used : Int32
   tokens : Array[Token]
   comments : Array[Comment]
 }
@@ -57,6 +58,8 @@ fn is_interval_unit(unit : String) -> Bool {
     | "weeks"
     | "month"
     | "months"
+    | "quarter"
+    | "quarters"
     | "year"
     | "years" => true
     _ => false
@@ -73,6 +76,7 @@ fn Lexer::from_source(
   source : String,
   limits : ParseLimits,
   base_offset : Int32,
+  initial_tokens~ : Int32 = 0,
 ) -> Result[Lexer, SyntaxError] {
   if source.length() > limits.max_source_bytes {
     return Err(
@@ -107,6 +111,7 @@ fn Lexer::from_source(
     idx: 0,
     line: 1,
     has_token_on_line: false,
+    token_budget_used: initial_tokens,
     tokens: [],
     comments: [],
   })
@@ -176,7 +181,7 @@ fn Lexer::push_token(
   tok_line : Int32,
   space_before : Bool,
 ) -> Result[Unit, SyntaxError] {
-  if self.tokens.length() >= self.limits.max_tokens {
+  if self.token_budget_used >= self.limits.max_tokens {
     return Err(
       SyntaxError::new(
         TooManyTokens,
@@ -185,6 +190,7 @@ fn Lexer::push_token(
       ),
     )
   }
+  self.token_budget_used += 1
   let space_after = self.has_space_after()
   self.tokens.push({
     kind,
@@ -544,11 +550,12 @@ fn Lexer::lex_interpolated_string(
   quote : Char,
   nested_strings : Int32,
 ) -> Result[Array[RawInterpolatePart], SyntaxError] {
-  if nested_strings > self.limits.max_parse_depth {
+  let max_depth = effective_parse_depth(self.limits.max_parse_depth)
+  if nested_strings > max_depth {
     return Err(
       SyntaxError::new(
         ParseDepthExceeded,
-        "nesting depth exceeds limit of \{self.limits.max_parse_depth}",
+        "nesting depth exceeds limit of \{max_depth}",
         Span::new(start_byte, self.current_byte()),
       ),
     )
@@ -801,7 +808,7 @@ fn Lexer::lex_number(
             InvalidNumber,
             "unknown numeric suffix or interval unit `\{unit}`",
             Span::new(start_byte, self.current_byte()),
-            hint="valid interval units include years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds",
+            hint="valid interval units include years, quarters, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds",
           ),
         )
       }
@@ -1582,13 +1589,30 @@ pub fn lex_with_limits(
 }
 
 ///|
+fn lex_at_offset_with_budget(
+  source : String,
+  limits : ParseLimits,
+  base_offset : Int32,
+  initial_tokens : Int32,
+) -> Result[(LexResult, Int32), SyntaxError] {
+  match Lexer::from_source(source, limits, base_offset, initial_tokens~) {
+    Ok(lexer) =>
+      match lexer.lex_all() {
+        Ok(res) => Ok((res, lexer.token_budget_used))
+        Err(e) => Err(e)
+      }
+    Err(e) => Err(e)
+  }
+}
+
+///|
 fn lex_at_offset(
   source : String,
   limits : ParseLimits,
   base_offset : Int32,
 ) -> Result[LexResult, SyntaxError] {
-  match Lexer::from_source(source, limits, base_offset) {
-    Ok(lexer) => lexer.lex_all()
+  match lex_at_offset_with_budget(source, limits, base_offset, 0) {
+    Ok((res, _)) => Ok(res)
     Err(e) => Err(e)
   }
 }

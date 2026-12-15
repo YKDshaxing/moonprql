@@ -570,13 +570,21 @@ python -m http.server -d examples/web-studio 8080</pre>
               </div>
               <div class="limits-grid">
                 <label class="field-group">
-                  <span class="field-label" data-i18n="lab.limitSourceBytes">
-                    最大源码字节数（0 = 默认 256 KiB）
+                  <span
+                    id="limit-source-bytes-label"
+                    class="field-label"
+                    data-i18n="lab.limitSourceBytes"
+                  >
+                    最大源码字节数（0 = 默认 1 MiB）
                   </span>
                   <input id="limit-source-bytes" class="num-input" type="number" min="0" value="0" />
                 </label>
                 <label class="field-group">
-                  <span class="field-label" data-i18n="lab.limitExpansionSteps">
+                  <span
+                    id="limit-expansion-steps-label"
+                    class="field-label"
+                    data-i18n="lab.limitExpansionSteps"
+                  >
                     最大宏展开步数（0 = 默认 4096）
                   </span>
                   <input
@@ -588,8 +596,12 @@ python -m http.server -d examples/web-studio 8080</pre>
                   />
                 </label>
                 <label class="field-group">
-                  <span class="field-label" data-i18n="lab.limitCteCount">
-                    最大 CTE 数量（0 = 默认 64）
+                  <span
+                    id="limit-cte-count-label"
+                    class="field-label"
+                    data-i18n="lab.limitCteCount"
+                  >
+                    最大 CTE 数量（0 = 默认 128）
                   </span>
                   <input id="limit-cte-count" class="num-input" type="number" min="0" value="0" />
                 </label>

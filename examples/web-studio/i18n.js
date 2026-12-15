@@ -141,9 +141,9 @@ export const MESSAGES = {
 
     "lab.limitsHeading": "编译安全护栏（CompileLimits）",
     "lab.resetLimits": "恢复默认",
-    "lab.limitSourceBytes": "最大源码字节数（0 = 默认 256 KiB）",
-    "lab.limitExpansionSteps": "最大宏展开步数（0 = 默认 4096）",
-    "lab.limitCteCount": "最大 CTE 数量（0 = 默认 64）",
+    "lab.limitSourceBytes": "最大源码字节数（0 = 默认 {default}）",
+    "lab.limitExpansionSteps": "最大宏展开步数（0 = 默认 {default}）",
+    "lab.limitCteCount": "最大 CTE 数量（0 = 默认 {default}）",
     "lab.runBench": "运行全部 6 项压测",
     "lab.benchIdle": "在隔离的浏览器 Web Worker 中运行全部 6 个标准预设，校验编译与安全拦截行为。",
     "lab.benchRunning": "正在 Web Worker 中运行全部 6 项预设…",
@@ -306,9 +306,9 @@ export const MESSAGES = {
 
     "lab.limitsHeading": "Compiler Guardrails (CompileLimits)",
     "lab.resetLimits": "Reset Defaults",
-    "lab.limitSourceBytes": "Max Source Bytes (0 = default 256 KiB)",
-    "lab.limitExpansionSteps": "Max Expansion Steps (0 = default 4096)",
-    "lab.limitCteCount": "Max CTE Count (0 = default 64)",
+    "lab.limitSourceBytes": "Max Source Bytes (0 = default {default})",
+    "lab.limitExpansionSteps": "Max Expansion Steps (0 = default {default})",
+    "lab.limitCteCount": "Max CTE Count (0 = default {default})",
     "lab.runBench": "Run All 6 Presets",
     "lab.benchIdle": "Execute all 6 canonical presets inside the isolated Web Worker to verify compilation and guardrail blocks.",
     "lab.benchRunning": "Running all 6 presets in Web Worker…",
@@ -561,4 +561,54 @@ export function localizeRole(lang, role) {
 export function localizeNodeKind(lang, kind) {
   const map = NODE_KIND_LABELS[lang] || NODE_KIND_LABELS.en;
   return map[kind] || kind || "";
+}
+
+export function formatByteLimit(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return "1 MiB";
+  }
+  if (bytes % 1048576 === 0) {
+    return `${bytes / 1048576} MiB`;
+  }
+  if (bytes % 1024 === 0) {
+    return `${bytes / 1024} KiB`;
+  }
+  return `${bytes} B`;
+}
+
+export function applyLimitMetadataToDom(domRefs, lang, limitsDefault, limitsCeiling) {
+  const def = limitsDefault || {};
+  const parseDef = def.parse || {};
+  const defBytes =
+    typeof parseDef.max_source_bytes === "number" ? parseDef.max_source_bytes : 1048576;
+  const defSteps =
+    typeof def.max_expansion_steps === "number" ? def.max_expansion_steps : 4096;
+  const defCtes = typeof def.max_cte_count === "number" ? def.max_cte_count : 128;
+
+  if (domRefs.limitSourceBytesLabel) {
+    domRefs.limitSourceBytesLabel.textContent = t(lang, "lab.limitSourceBytes", {
+      default: formatByteLimit(defBytes),
+    });
+  }
+  if (domRefs.limitExpansionStepsLabel) {
+    domRefs.limitExpansionStepsLabel.textContent = t(lang, "lab.limitExpansionSteps", {
+      default: defSteps,
+    });
+  }
+  if (domRefs.limitCteCountLabel) {
+    domRefs.limitCteCountLabel.textContent = t(lang, "lab.limitCteCount", {
+      default: defCtes,
+    });
+  }
+
+  const ceil = limitsCeiling || {};
+  if (domRefs.limitSourceBytes && typeof ceil.max_source_bytes === "number") {
+    domRefs.limitSourceBytes.max = String(ceil.max_source_bytes);
+  }
+  if (domRefs.limitExpansionSteps && typeof ceil.max_expansion_steps === "number") {
+    domRefs.limitExpansionSteps.max = String(ceil.max_expansion_steps);
+  }
+  if (domRefs.limitCteCount && typeof ceil.max_cte_count === "number") {
+    domRefs.limitCteCount.max = String(ceil.max_cte_count);
+  }
 }
