@@ -69,7 +69,19 @@ pub fn inspect_query_plan(
   query : @rq.Query,
   options~ : CompileOptions = CompileOptions::default(),
 ) -> Result[SqlPlanSummary, SqlError] {
-  let (dialect, plan, full_sql) = match compile_query_internal(query, options) {
+  inspect_query_plan_with_policy(query, options, SqlPolicy::default())
+}
+
+///|
+/// Compile a pre-resolved `@rq.Query` with explicit `CompileOptions` and `SqlPolicy`
+/// and return both `full_sql` and its Anchor-split CTE stage display fragments.
+pub fn inspect_query_plan_with_policy(
+  query : @rq.Query,
+  options : CompileOptions,
+  policy : SqlPolicy,
+) -> Result[SqlPlanSummary, SqlError] {
+  let (dialect, plan, full_sql) = match
+    compile_query_internal(query, options, policy) {
     Ok(v) => v
     Err(e) => return Err(e)
   }

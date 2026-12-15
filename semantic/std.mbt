@@ -127,6 +127,26 @@ pub fn lookup_builtin(parts : Array[String]) -> BuiltinSpec? {
       Some(make_builtin("std.math.log10", Scalar, false, 1, Some(1), false))
     ["math", "exp"] =>
       Some(make_builtin("std.math.exp", Scalar, false, 1, Some(1), false))
+    ["math", "cos"] =>
+      Some(make_builtin("std.math.cos", Scalar, false, 1, Some(1), false))
+    ["math", "sin"] =>
+      Some(make_builtin("std.math.sin", Scalar, false, 1, Some(1), false))
+    ["math", "tan"] =>
+      Some(make_builtin("std.math.tan", Scalar, false, 1, Some(1), false))
+    ["math", "acos"] =>
+      Some(make_builtin("std.math.acos", Scalar, false, 1, Some(1), false))
+    ["math", "asin"] =>
+      Some(make_builtin("std.math.asin", Scalar, false, 1, Some(1), false))
+    ["math", "atan"] =>
+      Some(make_builtin("std.math.atan", Scalar, false, 1, Some(1), false))
+    ["math", "degrees"] =>
+      Some(make_builtin("std.math.degrees", Scalar, false, 1, Some(1), false))
+    ["math", "radians"] =>
+      Some(make_builtin("std.math.radians", Scalar, false, 1, Some(1), false))
+    ["math", "pi"] =>
+      Some(make_builtin("std.math.pi", Scalar, false, 0, Some(0), false))
+    ["math", "log"] =>
+      Some(make_builtin("std.math.log", Scalar, false, 2, Some(2), false))
 
     // Date and general scalar functions
     ["date", "to_text"] =>
@@ -162,6 +182,9 @@ fn lookup_transform_name(parts : Array[String]) -> String? {
   match name {
     "from"
     | "from_text"
+    | "read_csv"
+    | "read_parquet"
+    | "read_json"
     | "filter"
     | "derive"
     | "select"

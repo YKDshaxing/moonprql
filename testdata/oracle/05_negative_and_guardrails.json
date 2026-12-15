@@ -606,6 +606,59 @@
         [3, "B", 20, 1, 11],
         [4, "C", null, 1, 11]
       ]
+    },
+    {
+      "id": "neg_093_shared_partial_named_rebind_rejected",
+      "kind": "shared_negative",
+      "prql": "let f = a b:1 -> a + b\nlet g = f b:2\nfrom employees | select { x = g b:3 id }\n",
+      "expected_code": "unknown_named_arg"
+    },
+    {
+      "id": "neg_094_shared_saturated_return_type_mismatch",
+      "kind": "shared_negative",
+      "prql": "let f = x -> <text> x\nlet g = y <int> -> y + 1\nfrom employees | select { z = g (f id) }\n",
+      "expected_code": "invalid_argument"
+    },
+    {
+      "id": "neg_095_shared_read_parquet_unknown_option",
+      "kind": "shared_negative",
+      "prql": "from (read_parquet \"a.parquet\" bogus:true) | select { id }\n",
+      "expected_code": "unknown_named_arg"
+    },
+    {
+      "id": "guard_096_moonprql_invalid_calendar_leap_year",
+      "kind": "moonprql_guardrail",
+      "subcommand": "parse",
+      "prql": "from t | select { d = @2023-02-29 }\n",
+      "expected_code": "invalid_date_time"
+    },
+    {
+      "id": "guard_097_moonprql_invalid_fractional_time_no_seconds",
+      "kind": "moonprql_guardrail",
+      "subcommand": "parse",
+      "prql": "from t | select { t = @12:30.5 }\n",
+      "expected_code": "invalid_date_time"
+    },
+    {
+      "id": "guard_098_moonprql_invalid_tz_offset_25h",
+      "kind": "moonprql_guardrail",
+      "subcommand": "parse",
+      "prql": "from t | select { ts = @2024-01-01T12:00:00+25:00 }\n",
+      "expected_code": "invalid_date_time"
+    },
+    {
+      "id": "guard_099_moonprql_sqlite_offset_15h_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.sqlite",
+      "prql": "from t | select { ts = @2024-01-01T12:00:00+15:00 }\n",
+      "expected_code": "unsupported_feature"
+    },
+    {
+      "id": "guard_100_moonprql_read_csv_empty_path_rejected",
+      "kind": "moonprql_guardrail",
+      "dialect": "sql.duckdb",
+      "prql": "from (read_csv \"\") | select { id }\n",
+      "expected_code": "invalid_argument"
     }
   ]
 }

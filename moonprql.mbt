@@ -32,10 +32,25 @@ pub type SemanticError = @semantic.SemanticError
 pub type SemanticErrorCode = @semantic.SemanticErrorCode
 
 ///|
+pub type SemanticPolicy = @semantic.SemanticPolicy
+
+///|
+pub type ResolveOptions = @semantic.ResolveOptions
+
+///|
 pub type Dialect = @sql.Dialect
 
 ///|
 pub type CompileOptions = @sql.CompileOptions
+
+///|
+pub type SqliteProfile = @sql.SqliteProfile
+
+///|
+pub type IntersectMode = @sql.IntersectMode
+
+///|
+pub type SqlPolicy = @sql.SqlPolicy
 
 ///|
 pub type SqlError = @sql.SqlError
@@ -246,6 +261,24 @@ pub fn resolve_program(
 }
 
 ///|
+/// Parse and semantically resolve PRQL 0.13 source text with explicit limits and `SemanticPolicy`.
+pub fn resolve_with_options(
+  source : String,
+  options : ResolveOptions,
+) -> Result[Query, SemanticError] {
+  @semantic.resolve_with_options(source, options)
+}
+
+///|
+/// Semantically resolve a pre-parsed PL AST with explicit limits and `SemanticPolicy`.
+pub fn resolve_program_with_options(
+  program : Program,
+  options : ResolveOptions,
+) -> Result[Query, SemanticError] {
+  @semantic.resolve_program_with_options(program, options)
+}
+
+///|
 /// Parse and resolve PRQL 0.13 source text, serializing the RQ IR into deterministic JSON.
 pub fn resolve_to_json(source : String) -> Result[String, SemanticError] {
   match @semantic.resolve(source) {
@@ -264,6 +297,16 @@ pub fn compile_query(
 }
 
 ///|
+/// Compile a pre-resolved RQ IR `Query` into SQL text with explicit `CompileOptions` and `SqlPolicy`.
+pub fn compile_query_with_policy(
+  query : Query,
+  options : CompileOptions,
+  policy : SqlPolicy,
+) -> Result[String, SqlError] {
+  @sql.compile_query_with_policy(query, options, policy)
+}
+
+///|
 /// Compile a pre-resolved RQ IR `Query` and inspect its Anchor-split CTE plan summary.
 pub fn inspect_query_plan(
   query : Query,
@@ -273,16 +316,48 @@ pub fn inspect_query_plan(
 }
 
 ///|
+/// Compile a pre-resolved RQ IR `Query` with explicit `CompileOptions` and `SqlPolicy`
+/// and inspect its Anchor-split CTE plan summary.
+pub fn inspect_query_plan_with_policy(
+  query : Query,
+  options : CompileOptions,
+  policy : SqlPolicy,
+) -> Result[SqlPlanSummary, SqlError] {
+  @sql.inspect_query_plan_with_policy(query, options, policy)
+}
+
+///|
 /// Compile PRQL 0.13 source text end-to-end and inspect its Anchor-split CTE plan summary.
 pub fn inspect_sql_plan(
   source : String,
   options~ : CompileOptions = @sql.CompileOptions::default(),
 ) -> Result[SqlPlanSummary, CompileError] {
-  let query = match @semantic.resolve_with_limits(source, options.limits) {
+  inspect_sql_plan_with_policy(
+    source,
+    options,
+    @semantic.SemanticPolicy::default(),
+    @sql.SqlPolicy::default(),
+  )
+}
+
+///|
+/// Compile PRQL 0.13 source text end-to-end with explicit `CompileOptions`, `SemanticPolicy`,
+/// and `SqlPolicy` (using `options.limits` consistently across both phases) and inspect its plan.
+pub fn inspect_sql_plan_with_policy(
+  source : String,
+  options : CompileOptions,
+  semantic_policy : SemanticPolicy,
+  sql_policy : SqlPolicy,
+) -> Result[SqlPlanSummary, CompileError] {
+  let query = match
+    @semantic.resolve_with_options(source, {
+      limits: options.limits,
+      policy: semantic_policy,
+    }) {
     Ok(q) => q
     Err(e) => return Err(Semantic(e))
   }
-  match @sql.inspect_query_plan(query, options~) {
+  match @sql.inspect_query_plan_with_policy(query, options, sql_policy) {
     Ok(summary) => Ok(summary)
     Err(e) => Err(Sql(e))
   }
@@ -301,11 +376,32 @@ pub fn compile_with_options(
   source : String,
   options : CompileOptions,
 ) -> Result[String, CompileError] {
-  let query = match @semantic.resolve_with_limits(source, options.limits) {
+  compile_with_policy(
+    source,
+    options,
+    @semantic.SemanticPolicy::default(),
+    @sql.SqlPolicy::default(),
+  )
+}
+
+///|
+/// Compile PRQL 0.13 source text end-to-end (`PRQL -> PL -> RQ -> SQL`) with explicit
+/// `CompileOptions`, `SemanticPolicy`, and `SqlPolicy` (passing `options.limits` uniformly to both phases).
+pub fn compile_with_policy(
+  source : String,
+  options : CompileOptions,
+  semantic_policy : SemanticPolicy,
+  sql_policy : SqlPolicy,
+) -> Result[String, CompileError] {
+  let query = match
+    @semantic.resolve_with_options(source, {
+      limits: options.limits,
+      policy: semantic_policy,
+    }) {
     Ok(q) => q
     Err(e) => return Err(Semantic(e))
   }
-  match @sql.compile_query(query, options~) {
+  match @sql.compile_query_with_policy(query, options, sql_policy) {
     Ok(sql) => Ok(sql)
     Err(e) => Err(Sql(e))
   }

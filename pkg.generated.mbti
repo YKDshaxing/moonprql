@@ -15,7 +15,11 @@ pub fn compile(String) -> Result[String, CompileError]
 
 pub fn compile_query(@rq.Query, options? : @sql.CompileOptions) -> Result[String, @sql.SqlError]
 
+pub fn compile_query_with_policy(@rq.Query, @sql.CompileOptions, @sql.SqlPolicy) -> Result[String, @sql.SqlError]
+
 pub fn compile_with_options(String, @sql.CompileOptions) -> Result[String, CompileError]
+
+pub fn compile_with_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy) -> Result[String, CompileError]
 
 pub fn format(String) -> Result[String, @syntax.SyntaxError]
 
@@ -23,7 +27,11 @@ pub fn format_with_limits(String, @syntax.ParseLimits) -> Result[String, @syntax
 
 pub fn inspect_query_plan(@rq.Query, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, @sql.SqlError]
 
+pub fn inspect_query_plan_with_policy(@rq.Query, @sql.CompileOptions, @sql.SqlPolicy) -> Result[@sql.SqlPlanSummary, @sql.SqlError]
+
 pub fn inspect_sql_plan(String, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, CompileError]
+
+pub fn inspect_sql_plan_with_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy) -> Result[@sql.SqlPlanSummary, CompileError]
 
 pub fn lex(String) -> Result[@syntax.LexResult, @syntax.SyntaxError]
 
@@ -47,9 +55,13 @@ pub fn resolve(String) -> Result[@rq.Query, @semantic.SemanticError]
 
 pub fn resolve_program(@syntax.Program, limits? : @rq.CompileLimits) -> Result[@rq.Query, @semantic.SemanticError]
 
+pub fn resolve_program_with_options(@syntax.Program, @semantic.ResolveOptions) -> Result[@rq.Query, @semantic.SemanticError]
+
 pub fn resolve_to_json(String) -> Result[String, @semantic.SemanticError]
 
 pub fn resolve_with_limits(String, @rq.CompileLimits) -> Result[@rq.Query, @semantic.SemanticError]
+
+pub fn resolve_with_options(String, @semantic.ResolveOptions) -> Result[@rq.Query, @semantic.SemanticError]
 
 pub fn semantic_targets() -> Array[String]
 
@@ -85,6 +97,8 @@ pub using @lineage {type DependencyRole}
 
 pub using @sql {type Dialect}
 
+pub using @sql {type IntersectMode}
+
 pub using @syntax {type LexResult}
 
 pub using @lineage {type LineageEdge}
@@ -105,9 +119,13 @@ pub using @rq {type Query}
 
 pub using @lineage {type QueryLineage}
 
+pub using @semantic {type ResolveOptions}
+
 pub using @semantic {type SemanticError}
 
 pub using @semantic {type SemanticErrorCode}
+
+pub using @semantic {type SemanticPolicy}
 
 pub using @lineage {type SourceKind}
 
@@ -122,6 +140,10 @@ pub using @sql {type SqlError}
 pub using @sql {type SqlErrorCode}
 
 pub using @sql {type SqlPlanSummary}
+
+pub using @sql {type SqlPolicy}
+
+pub using @sql {type SqliteProfile}
 
 pub using @syntax {type SyntaxError}
 

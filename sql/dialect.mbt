@@ -250,6 +250,59 @@ pub fn CompileOptions::for_dialect(dialect : Dialect) -> CompileOptions {
 }
 
 ///|
+/// Runtime capability profile declared for `sql.sqlite` SQL generation.
+///
+/// - `Minimal`: targets minimal SQLite builds compiled without `SQLITE_ENABLE_MATH_FUNCTIONS`
+///   or custom `REGEXP` extensions (rejects optional math builtins, `REGEXP`, `STDDEV`, and intervals).
+/// - `MathExtensions` (default): targets SQLite builds compiled with `SQLITE_ENABLE_MATH_FUNCTIONS`
+///   (`FLOOR`/`CEIL`/`POW`/`SQRT`/`LN`/`LOG10`/`EXP`/trig/log/pi); still rejects `REGEXP`, `STDDEV`, and intervals.
+/// - `MathAndRegexp`: additionally enables `REGEXP` for hosts registering a custom SQLite `REGEXP` function;
+///   still rejects `STDDEV` and SQL `INTERVAL` literals.
+#derive(Eq, Debug)
+pub(all) enum SqliteProfile {
+  Minimal
+  MathExtensions
+  MathAndRegexp
+}
+
+///|
+/// Lowering mode for `std.intersect`.
+///
+/// - `Upstream` (default): matches `prqlc 0.13.14` per dialect (positional equi-`INNER JOIN`
+///   on `sql.sqlite`/`sql.duckdb`/`sql.mssql`, exact multiset intersection on the other supported dialects).
+/// - `BagAll`: enforces exact SQL bag-intersection (`INTERSECT ALL`, `min(left, right)` with NULL matching)
+///   across all supported dialects, including SQLite/DuckDB/MSSQL.
+#derive(Eq, Debug)
+pub(all) enum IntersectMode {
+  Upstream
+  BagAll
+}
+
+///|
+/// Opt-in SQL lowering policy flags preserving PRQL 0.13.14-compatible defaults.
+/// Prefer constructing via `{ ..SqlPolicy::default(), ... }` for forward stability.
+#derive(Eq, Debug)
+pub(all) struct SqlPolicy {
+  /// When `true`, reject `:fmt` format specifiers in `f"..."` and `s"..."` with `UnsupportedFeature`
+  /// instead of ignoring `:fmt` per `prqlc 0.13.14`.
+  reject_format_specifiers : Bool
+  /// Runtime capability profile assumed when targeting `sql.sqlite`.
+  sqlite_profile : SqliteProfile
+  /// Lowering semantics for `std.intersect`.
+  intersect_mode : IntersectMode
+}
+
+///|
+/// Default SQL policy matching PRQL 0.13.14 compatibility defaults.
+pub fn SqlPolicy::default() -> SqlPolicy {
+  {
+    reject_format_specifiers: false,
+    sqlite_profile: MathExtensions,
+    intersect_mode: Upstream,
+  }
+}
+
+///|
 /// Compute the UTF-8 byte length of a string (not UTF-16 code units).
 fn utf8_byte_len(s : String) -> Int32 {
   let mut total : Int32 = 0

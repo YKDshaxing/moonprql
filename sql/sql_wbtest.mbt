@@ -811,6 +811,7 @@ test "Commit 5 wbtest R2-#6: validate_only validates shared long-literal DAGs wi
   let val_ctx : ExprRenderCtx = {
     query: q,
     dialect: Sqlite,
+    policy: SqlPolicy::default(),
     bindings: Map([(10, Inline(s0)), (11, Inline(s1)), (12, Inline(s2))]),
     qualify_source_cols: false,
     allow_aggregates: false,
@@ -1281,6 +1282,7 @@ test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits
       let ctx : ExprRenderCtx = {
         query: q_empty,
         dialect: d,
+        policy: SqlPolicy::default(),
         bindings: Map([]),
         qualify_source_cols: false,
         allow_aggregates: false,
@@ -1307,6 +1309,7 @@ test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits
     let ctx : ExprRenderCtx = {
       query: q_empty,
       dialect: Mysql,
+      policy: SqlPolicy::default(),
       bindings: Map([]),
       qualify_source_cols: false,
       allow_aggregates: false,

@@ -541,6 +541,137 @@
       "id": "pipe_106_case_c_open_wildcard_group_take1_closed_append",
       "ordered": true,
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nselect { id, dept, amount }\nappend (from sales | filter id == 2 | select { id, dept, amount })\nsort { id }\n"
+    },
+    {
+      "id": "pipe_107_nested_rank_lag_retained",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nderive { r = rank (lag 1 amount) }\nselect { id, amount, r }\nsort id\n"
+    },
+    {
+      "id": "pipe_108_nested_rank_dense_sum_retained",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nderive { r = rank_dense (sum amount) }\nselect { id, amount, r }\nsort id\n"
+    },
+    {
+      "id": "pipe_109_nested_rank_lag_filtered",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nderive { r = rank (lag 1 amount) }\nfilter r < 4\nselect { id, amount, r }\nsort id\n"
+    },
+    {
+      "id": "pipe_110_nested_rank_lag_dropped",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nderive { r = rank (lag 1 amount) }\nselect { id, amount }\nsort id\n"
+    },
+    {
+      "id": "pipe_111_nested_row_number_lag",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nderive { r = row_number (lag 1 amount) }\nselect { id, amount, r }\nsort id\n"
+    },
+    {
+      "id": "pipe_112_nested_rank_lag_runtime_overflow",
+      "ordered": true,
+      "expected_sqlite_error": "integer_overflow",
+      "prql": "from audit_sales\nsort id\nderive { r = rank (lag 1 (s\"ABS(-9223372036854775808)\")) }\nselect { id, r }\nsort id\n"
+    },
+    {
+      "id": "pipe_113_post_group_clears_outer_sort_ungrouped_window",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\ngroup dept (derive { r = rank amount })\nderive { g = rank amount }\nselect { id, dept, r, g }\nsort id\n"
+    },
+    {
+      "id": "pipe_114_post_group_clears_outer_sort_after_take",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\ntake 3\ngroup dept (derive { r = rank amount })\nderive { g = rank amount }\nselect { id, dept, r, g }\nsort id\n"
+    },
+    {
+      "id": "pipe_115_window_wrapping_group_preserves_outer_sort",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rows:-1..0 (\n  group dept (derive { r = rank amount })\n  derive { s = sum amount }\n)\nselect { id, dept, r, s }\n"
+    },
+    {
+      "id": "pipe_116_first_last_window_rows_default_omits_frame",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rows:-1..0 (\n  derive { f = first amount, l = last amount }\n)\nselect { id, amount, f, l }\nsort id\n"
+    },
+    {
+      "id": "pipe_117_intersect_upstream_multiplicity_cartesian",
+      "ordered": true,
+      "prql": "from [{ a = 1 }, { a = 1 }, { a = 2 }]\nintersect (from [{ a = 1 }, { a = 1 }, { a = 1 }])\nsort a\n"
+    },
+    {
+      "id": "pipe_118_intersect_upstream_swapped_cols_and_nulls",
+      "ordered": true,
+      "prql": "from [{ x = 1, y = 2 }, { x = 1, y = null }, { x = 2, y = 1 }]\nselect { x, y }\nintersect (from [{ y = 1, x = 2 }, { y = 1, x = null }] | select { y, x })\nsort { x, y }\n"
+    },
+    {
+      "id": "pipe_119_window_group_clears_post_window_rank",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rows:-1..0 (group dept (derive { s = sum amount }))\nderive { g = rank amount }\nselect { id, g }\n"
+    },
+    {
+      "id": "pipe_120_window_group_take_clears_post_window_rank",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rows:-1..0 (group dept (sort id | take 1))\nderive { g = rank amount }\nselect { id, g }\n"
+    },
+    {
+      "id": "pipe_121_window_plain_preserves_post_window_rank",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rows:-1..0 (derive { s = sum amount })\nderive { g = rank amount }\nselect { id, g }\n"
+    },
+    {
+      "id": "pipe_122_window_group_then_inner_sort_updates_post_window_rank",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rows:-1..0 (group dept (derive { s = sum amount }) | sort { amount, id })\nderive { g = rank amount }\nselect { id, g }\n"
+    },
+    {
+      "id": "pipe_123_window_group_post_rank_dense_and_lag",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rows:-1..0 (group dept (derive { s = sum amount }))\nderive { rd = rank_dense amount, prev = lag 1 amount }\nselect { id, rd, prev }\n"
+    },
+    {
+      "id": "pipe_124_window_group_then_global_take",
+      "ordered": true,
+      "prql": "from audit_sales\nsort id\nwindow rows:-1..0 (group dept (derive { s = sum amount }))\ntake 2\nselect { id, s }\n"
+    },
+    {
+      "id": "pipe_125_window_sort_then_group_restores_outer_sort_take1",
+      "ordered": true,
+      "prql": "from [{ id = 2, dept = \"b\", amount = 30 }, { id = 1, dept = \"a\", amount = 20 }, { id = 3, dept = \"a\", amount = 10 }]\nsort id\nwindow rows:-1..0 (sort amount | group dept (derive { s = sum amount }))\nderive { g = rank amount }\nselect { id, g }\ntake 1\n"
+    },
+    {
+      "id": "pipe_126_window_sort_take2_then_group_restores_outer_sort_take1",
+      "ordered": true,
+      "prql": "from [{ id = 2, dept = \"b\", amount = 30 }, { id = 1, dept = \"a\", amount = 20 }, { id = 3, dept = \"a\", amount = 10 }]\nsort id\nwindow rows:-1..0 (sort amount | take 2 | group dept (derive { s = sum amount }))\nderive { g = rank amount }\nselect { id, s, g }\ntake 1\n"
+    },
+    {
+      "id": "pipe_127_no_outer_sort_window_sort_then_group",
+      "ordered": false,
+      "prql": "from [{ id = 2, dept = \"b\", amount = 30 }, { id = 1, dept = \"a\", amount = 20 }, { id = 3, dept = \"a\", amount = 10 }]\nwindow rows:-1..0 (sort amount | group dept (derive { s = sum amount }))\nderive { g = rank amount }\nselect { id, g }\n"
+    },
+    {
+      "id": "pipe_128_no_outer_sort_window_sort_take2_then_group",
+      "ordered": false,
+      "prql": "from [{ id = 2, dept = \"b\", amount = 30 }, { id = 1, dept = \"a\", amount = 20 }, { id = 3, dept = \"a\", amount = 10 }]\nwindow rows:-1..0 (sort amount | take 2 | group dept (derive { s = sum amount }))\nderive { g = rank amount }\nselect { id, g }\n"
+    },
+    {
+      "id": "pipe_129_nested_window_mid_sort_inner_sort_group",
+      "ordered": true,
+      "prql": "from [{ id = 2, dept = \"b\", amount = 30 }, { id = 1, dept = \"a\", amount = 20 }, { id = 3, dept = \"a\", amount = 10 }]\nsort id\nwindow rows:-1..0 (sort amount | window rows:-2..0 (sort dept | group dept (derive { s = sum amount })))\nderive { g = rank amount }\nselect { id, g }\n"
+    },
+    {
+      "id": "pipe_130_window_sort_group_inner_take1",
+      "ordered": true,
+      "prql": "from [{ id = 2, dept = \"b\", amount = 30 }, { id = 1, dept = \"a\", amount = 20 }, { id = 3, dept = \"a\", amount = 10 }]\nsort id\nwindow rows:-1..0 (sort amount | group dept (derive { s = sum amount }) | take 1)\nselect { id, s }\n"
+    },
+    {
+      "id": "pipe_131_window_group_then_top_level_group_clears_sort",
+      "ordered": false,
+      "prql": "from [{ id = 2, dept = \"b\", amount = 30 }, { id = 1, dept = \"a\", amount = 20 }, { id = 3, dept = \"a\", amount = 10 }]\nsort id\nwindow rows:-1..0 (group dept (derive { s = sum amount }))\ngroup dept (derive { s2 = sum amount })\nselect { id, s2 }\n"
+    },
+    {
+      "id": "pipe_132_window_group_agg_then_sort_group_no_stale_outer_sort",
+      "ordered": false,
+      "prql": "from [{ id = 2, dept = \"b\", amount = 30 }, { id = 1, dept = \"a\", amount = 20 }, { id = 3, dept = \"a\", amount = 10 }]\nsort id\nwindow rows:-1..0 (group dept (aggregate { s = sum amount }) | sort s | group dept (derive { r = rank s }))\nselect { dept, s, r }\n"
     }
   ]
 }

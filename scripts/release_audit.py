@@ -113,6 +113,25 @@ fn main {
     Ok(lin_json) => println("LINEAGE=" + lin_json)
     Err(e) => abort("lineage failed: " + e.message)
   }
+  let strict_sem : @moonprql.SemanticPolicy = {
+    ..@moonprql.SemanticPolicy::default(),
+    strict_duplicate_aliases: true,
+  }
+  let bag_sql : @moonprql.SqlPolicy = {
+    ..@moonprql.SqlPolicy::default(),
+    sqlite_profile: @sql.SqliteProfile::Minimal,
+    intersect_mode: @sql.IntersectMode::BagAll,
+  }
+  match
+    @moonprql.compile_with_policy(
+      "from a | select { id } | intersect (from b | select { id })",
+      @sql.CompileOptions::for_dialect(@sql.Dialect::Sqlite),
+      strict_sem,
+      bag_sql,
+    ) {
+    Ok(pol_sql) => println("POLICY_SQL=" + pol_sql)
+    Err(e) => abort("policy compile failed: " + e.message())
+  }
 }
 '''
 
@@ -356,6 +375,8 @@ def audit_unpacked_and_external_consumer(zip_path: Path, pkg_name: str, version:
                 raise RuntimeError(f"Isolated consumer output missing compiled SQL for {tgt}")
         if '"kind":"query_lineage"' not in wasm_text:
             raise RuntimeError("Isolated consumer output missing lineage JSON")
+        if "POLICY_SQL=" not in wasm_text:
+            raise RuntimeError("Isolated consumer output missing policy compile output")
 
         if not (outputs["wasm-gc"] == outputs["js"] == outputs["native"]):
             if os.name == "nt" and (

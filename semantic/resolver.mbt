@@ -57,6 +57,35 @@ priv struct EvalCtx {
 }
 
 ///|
+/// Lazy named argument thunk captured during partial application of a built-in transform.
+priv struct BoundNamedArg {
+  name : String
+  expr : @syntax.Expr
+  ctx : EvalCtx
+  span : @syntax.Span
+}
+
+///|
+/// Unified internal callable value supporting curried / partially-applied user functions,
+/// lambdas, `std.*` builtins, `std.as` casts, and built-in relational transforms.
+priv enum Callable {
+  /// `(bid, fname, decl_env, bound_env, remaining_pos, remaining_named, return_ty, body)`
+  UserClosure(
+    Int32,
+    String,
+    Env,
+    Env,
+    Array[@syntax.FuncParam],
+    Array[@syntax.FuncParam],
+    String?,
+    @syntax.Expr,
+  )
+  StdBuiltinPartial(BuiltinSpec, Array[BoundExpr])
+  StdCastPartial(Array[BoundExpr])
+  StdTransformPartial(String, Array[BoundExpr], Array[BoundNamedArg])
+}
+
+///|
 /// Tracks the source behind an unknown-schema wildcard `cid` so downstream column
 /// materialization preserves exact lineage through tables, set operations, and loops.
 priv enum WildcardOrigin {
@@ -70,6 +99,11 @@ priv enum WildcardOrigin {
 priv struct PipelineState {
   transforms : Array[@rq.Transform]
   mut frame : Frame
+  mut in_window : Bool
+  mut sort_mutated_in_window : Bool
+  mut sql_sort : Array[@rq.ColumnSort]
+  mut window_entry_sql_sort : Array[@rq.ColumnSort]
+  mut reset_window_sort_anchor : Bool
 }
 
 ///|
@@ -92,9 +126,50 @@ priv struct LoweredExpr {
 }
 
 ///|
+/// Opt-in semantic resolution policy flags controlling strictness and extensions
+/// while keeping PRQL 0.13.14-compatible defaults.
+/// Prefer constructing via `{ ..SemanticPolicy::default(), ... }` for forward stability.
+#derive(Eq, Debug)
+pub(all) struct SemanticPolicy {
+  /// When `true`, reject duplicate output aliases in the same `select`, `derive`, or `aggregate` stage.
+  strict_duplicate_aliases : Bool
+  /// When `true`, reject calls whose function body has a statically known type incompatible with its declared return type.
+  strict_return_types : Bool
+  /// When `true`, preserve explicit `ROWS`/`RANGE`/`rolling`/`expanding` frames on `std.first`/`std.last`
+  /// instead of omitting them per `prqlc 0.13.14`.
+  first_last_explicit_frames : Bool
+}
+
+///|
+/// Default semantic policy matching PRQL 0.13.14 compatibility defaults.
+pub fn SemanticPolicy::default() -> SemanticPolicy {
+  {
+    strict_duplicate_aliases: false,
+    strict_return_types: false,
+    first_last_explicit_frames: false,
+  }
+}
+
+///|
+/// Combined semantic resolution limits and opt-in policy flags.
+/// Prefer constructing via `{ ..ResolveOptions::default(), ... }` for forward stability.
+#derive(Eq, Debug)
+pub(all) struct ResolveOptions {
+  limits : @rq.CompileLimits
+  policy : SemanticPolicy
+}
+
+///|
+/// Default semantic resolution options (`CompileLimits::default()` + `SemanticPolicy::default()`).
+pub fn ResolveOptions::default() -> ResolveOptions {
+  { limits: @rq.CompileLimits::default(), policy: SemanticPolicy::default(), }
+}
+
+///|
 /// Global semantic resolution state producing a single `@rq.Query`.
 priv struct Resolver {
   limits : @rq.CompileLimits
+  policy : SemanticPolicy
   tables : Array[@rq.TableDecl]
   columns : Array[@rq.ColumnMeta]
   mut next_table_ref_id : Int32
@@ -388,9 +463,13 @@ fn Resolver::resolve_env_lookup_inner(
 }
 
 ///|
-fn Resolver::new(limits : @rq.CompileLimits) -> Resolver {
+fn Resolver::new(
+  limits : @rq.CompileLimits,
+  policy : SemanticPolicy,
+) -> Resolver {
   {
     limits,
+    policy,
     tables: [],
     columns: [],
     next_table_ref_id: 0,
@@ -842,6 +921,28 @@ pub fn resolve_with_limits(
 }
 
 ///|
+/// Parse and resolve PRQL source text into a Relational Query IR using explicit limits and policy.
+pub fn resolve_with_options(
+  source : String,
+  options : ResolveOptions,
+) -> Result[@rq.Query, SemanticError] {
+  match @syntax.parse_with_limits(source, options.limits.parse) {
+    Ok(program) => resolve_program_with_options(program, options)
+    Err(err) => Err(SemanticError::from_syntax_error(err))
+  }
+}
+
+///|
+/// Resolve a parsed `@syntax.Program` AST into a Relational Query IR using explicit limits and policy.
+pub fn resolve_program_with_options(
+  program : @syntax.Program,
+  options : ResolveOptions,
+) -> Result[@rq.Query, SemanticError] {
+  let resolver = Resolver::new(options.limits, options.policy)
+  resolver.resolve_program_inner(program)
+}
+
+///|
 /// Resolve a parsed `@syntax.Program` AST into a Relational Query IR.
 pub fn resolve_program(
   program : @syntax.Program,
@@ -851,8 +952,10 @@ pub fn resolve_program(
     Some(l) => l
     None => @rq.CompileLimits::default()
   }
-  let resolver = Resolver::new(effective_limits)
-  resolver.resolve_program_inner(program)
+  resolve_program_with_options(program, {
+    limits: effective_limits,
+    policy: SemanticPolicy::default(),
+  })
 }
 
 ///|
@@ -1462,8 +1565,24 @@ fn Resolver::resolve_pipeline_state(
               Err(e) => return Err(e)
             }
           Ok(None) =>
-            match self.resolve_pipeline_start(stages[0], ctx) {
-              Ok(s) => (s, 1)
+            match self.match_piped_read_file_stage(stages[0], stages[1], ctx) {
+              Ok(Some((tr_name, named_args, rf_span))) =>
+                match
+                  self.resolve_read_file_pipeline(
+                    tr_name,
+                    [stages[0]],
+                    named_args,
+                    ctx,
+                    rf_span,
+                  ) {
+                  Ok(s) => (s, 2)
+                  Err(e) => return Err(e)
+                }
+              Ok(None) =>
+                match self.resolve_pipeline_start(stages[0], ctx) {
+                  Ok(s) => (s, 1)
+                  Err(e) => return Err(e)
+                }
               Err(e) => return Err(e)
             }
           Err(e) => return Err(e)
@@ -1500,7 +1619,7 @@ fn Resolver::resolve_pipeline_start(
       let callee_u = strip_parens(callee)
       match callee_u.kind {
         Ident(parts) => {
-          // User function or imported std transform in scope takes precedence.
+          // User function, partial application, or imported std transform in scope takes precedence.
           let resolved_transform : String? = match
             self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
             Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
@@ -1512,12 +1631,58 @@ fn Resolver::resolve_pipeline_start(
                 ret_ty,
                 body,
                 fenv,
+                fenv,
                 args,
                 named_args,
                 None,
                 ctx,
                 unwrapped.span,
               )
+            Ok(Some(User(Var(_, _, _, Let, _, _))))
+            | Ok(Some(User(Param(_)))) =>
+              match self.resolve_callable(callee_u, ctx, NoShadow) {
+                Ok(
+                  Some(
+                    UserClosure(
+                      bid,
+                      fname,
+                      decl_env,
+                      bound_env,
+                      pos_p,
+                      named_p,
+                      ret_ty,
+                      body,
+                    ),
+                  ),
+                ) =>
+                  return self.call_user_func_relation(
+                    bid,
+                    fname,
+                    pos_p,
+                    named_p,
+                    ret_ty,
+                    body,
+                    decl_env,
+                    bound_env,
+                    args,
+                    named_args,
+                    None,
+                    ctx,
+                    unwrapped.span,
+                  )
+                Ok(Some(StdTransformPartial(tr, bound_pos, bound_named))) =>
+                  return self.start_std_transform_partial(
+                    tr,
+                    bound_pos,
+                    bound_named,
+                    args,
+                    named_args,
+                    ctx,
+                    unwrapped.span,
+                  )
+                Ok(_) => None
+                Err(e) => return Err(e)
+              }
             Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
               return Err(
                 SemanticError::new(
@@ -1556,10 +1721,26 @@ fn Resolver::resolve_pipeline_start(
                 Ok(pair) => pair
                 Err(e) => return Err(e)
               }
-              return Ok({ transforms: [From(tref)], frame, })
+              return Ok({
+                transforms: [From(tref)],
+                frame,
+                in_window: false,
+                sort_mutated_in_window: false,
+                sql_sort: [],
+                window_entry_sql_sort: [],
+                reset_window_sort_anchor: false,
+              })
             }
             Some("from_text") =>
               return self.resolve_from_text_pipeline(
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
+            Some("read_csv" | "read_parquet" | "read_json" as tr_name) =>
+              return self.resolve_read_file_pipeline(
+                tr_name,
                 args,
                 named_args,
                 ctx,
@@ -1592,12 +1773,64 @@ fn Resolver::resolve_pipeline_start(
             ret_ty,
             body,
             ctx.env,
+            ctx.env,
             args,
             named_args,
             None,
             ctx,
             unwrapped.span,
           )
+        FuncCall(_, _, _) =>
+          match self.resolve_callable(callee_u, ctx, NoShadow) {
+            Ok(
+              Some(
+                UserClosure(
+                  bid,
+                  fname,
+                  decl_env,
+                  bound_env,
+                  pos_p,
+                  named_p,
+                  ret_ty,
+                  body,
+                ),
+              ),
+            ) =>
+              self.call_user_func_relation(
+                bid,
+                fname,
+                pos_p,
+                named_p,
+                ret_ty,
+                body,
+                decl_env,
+                bound_env,
+                args,
+                named_args,
+                None,
+                ctx,
+                unwrapped.span,
+              )
+            Ok(Some(StdTransformPartial(tr, bound_pos, bound_named))) =>
+              self.start_std_transform_partial(
+                tr,
+                bound_pos,
+                bound_named,
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
+            Ok(_) =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "pipeline must start with `from` or a relation",
+                  unwrapped.span,
+                ),
+              )
+            Err(e) => Err(e)
+          }
         _ =>
           Err(
             SemanticError::new(
@@ -1634,7 +1867,15 @@ fn Resolver::resolve_pipeline_start(
             Ok(pair) => pair
             Err(e) => return Err(e)
           }
-          Ok({ transforms: [From(tref)], frame, })
+          Ok({
+            transforms: [From(tref)],
+            frame,
+            in_window: false,
+            sort_mutated_in_window: false,
+            sql_sort: [],
+            window_entry_sql_sort: [],
+            reset_window_sort_anchor: false,
+          })
         }
         Ok(Some(User(Param(bound)))) => {
           let bound_ctx : EvalCtx = {
@@ -1652,6 +1893,7 @@ fn Resolver::resolve_pipeline_start(
             named_p,
             ret_ty,
             body,
+            fenv,
             fenv,
             [],
             [],
@@ -1684,7 +1926,15 @@ fn Resolver::resolve_pipeline_start(
         Ok(pair) => pair
         Err(e) => return Err(e)
       }
-      Ok({ transforms: [From(tref)], frame, })
+      Ok({
+        transforms: [From(tref)],
+        frame,
+        in_window: false,
+        sort_mutated_in_window: false,
+        sql_sort: [],
+        window_entry_sql_sort: [],
+        reset_window_sort_anchor: false,
+      })
     }
     _ =>
       Err(
@@ -1727,6 +1977,7 @@ fn Resolver::apply_pipeline_stage(
             named_p,
             ret_ty,
             body,
+            fenv,
             fenv,
             [],
             [],
@@ -1777,7 +2028,17 @@ fn Resolver::apply_pipeline_stage(
               unwrapped.span,
             ),
           )
-        Ok(Some(StdTransform("from" | "from_text"))) =>
+        Ok(
+          Some(
+            StdTransform(
+              "from"
+              | "from_text"
+              | "read_csv"
+              | "read_parquet"
+              | "read_json",
+            ),
+          ),
+        ) =>
           Err(
             SemanticError::new(
               InvalidTransform,
@@ -1788,7 +2049,13 @@ fn Resolver::apply_pipeline_stage(
         Err(e) => Err(e)
         _ =>
           match lookup_transform_name(parts) {
-            Some("from") | Some("from_text") =>
+            Some(
+              "from"
+              | "from_text"
+              | "read_csv"
+              | "read_parquet"
+              | "read_json",
+            ) =>
               Err(
                 SemanticError::new(
                   InvalidTransform,
@@ -1810,7 +2077,7 @@ fn Resolver::apply_pipeline_stage(
       let callee_u = strip_parens(callee)
       match callee_u.kind {
         Ident(parts) => {
-          // Check user-defined function or imported std transform first.
+          // Check user-defined function, partially-applied callable, or imported std transform first.
           let resolved_transform : String? = match
             self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
             Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
@@ -1822,12 +2089,60 @@ fn Resolver::apply_pipeline_stage(
                 ret_ty,
                 body,
                 fenv,
+                fenv,
                 args,
                 named_args,
                 Some(state),
                 ctx,
                 unwrapped.span,
               )
+            Ok(Some(User(Var(_, _, _, Let, _, _))))
+            | Ok(Some(User(Param(_)))) =>
+              match
+                self.resolve_callable(callee_u, ctx, SingleFrame(state.frame)) {
+                Ok(
+                  Some(
+                    UserClosure(
+                      bid,
+                      fname,
+                      decl_env,
+                      bound_env,
+                      pos_p,
+                      named_p,
+                      ret_ty,
+                      body,
+                    ),
+                  ),
+                ) =>
+                  return self.call_user_func_relation(
+                    bid,
+                    fname,
+                    pos_p,
+                    named_p,
+                    ret_ty,
+                    body,
+                    decl_env,
+                    bound_env,
+                    args,
+                    named_args,
+                    Some(state),
+                    ctx,
+                    unwrapped.span,
+                  )
+                Ok(Some(StdTransformPartial(tr, bound_pos, bound_named))) =>
+                  return self.apply_std_transform_partial(
+                    state,
+                    tr,
+                    bound_pos,
+                    bound_named,
+                    args,
+                    named_args,
+                    ctx,
+                    unwrapped.span,
+                  )
+                Ok(_) => None
+                Err(e) => return Err(e)
+              }
             Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
               return Err(
                 SemanticError::new(
@@ -1842,70 +2157,16 @@ fn Resolver::apply_pipeline_stage(
             Err(e) => return Err(e)
           }
           match resolved_transform {
-            Some("from") =>
-              Err(
-                SemanticError::new(
-                  InvalidTransform,
-                  "`from` is only allowed at the beginning of a pipeline",
-                  unwrapped.span,
-                ),
-              )
-            Some("from_text") =>
-              Err(
-                SemanticError::new(
-                  InvalidTransform,
-                  "`from_text` is only allowed at the beginning of a pipeline",
-                  unwrapped.span,
-                ),
-              )
-            Some("filter") =>
-              self.apply_filter(state, args, named_args, ctx, unwrapped.span)
-            Some("derive") =>
-              self.apply_derive(state, args, named_args, ctx, unwrapped.span)
-            Some("select") =>
-              self.apply_select(state, args, named_args, ctx, unwrapped.span)
-            Some("sort") =>
-              self.apply_sort(state, args, named_args, ctx, unwrapped.span)
-            Some("take") =>
-              self.apply_take(state, args, named_args, ctx, unwrapped.span)
-            Some("group") =>
-              self.apply_group(state, args, named_args, ctx, unwrapped.span)
-            Some("aggregate") =>
-              self.apply_aggregate(state, args, named_args, ctx, unwrapped.span)
-            Some("window") =>
-              self.apply_window(state, args, named_args, ctx, unwrapped.span)
-            Some("join") =>
-              self.apply_join(state, args, named_args, ctx, unwrapped.span)
-            Some("append") =>
-              self.apply_set_op(
+            Some(tr) =>
+              self.apply_std_transform(
                 state,
-                Append,
+                tr,
                 args,
                 named_args,
                 ctx,
                 unwrapped.span,
               )
-            Some("remove") =>
-              self.apply_set_op(
-                state,
-                Remove,
-                args,
-                named_args,
-                ctx,
-                unwrapped.span,
-              )
-            Some("intersect") =>
-              self.apply_set_op(
-                state,
-                Intersect,
-                args,
-                named_args,
-                ctx,
-                unwrapped.span,
-              )
-            Some("loop") =>
-              self.apply_loop(state, args, named_args, ctx, unwrapped.span)
-            _ =>
+            None =>
               Err(
                 SemanticError::new(
                   InvalidTransform,
@@ -1924,12 +2185,65 @@ fn Resolver::apply_pipeline_stage(
             ret_ty,
             body,
             ctx.env,
+            ctx.env,
             args,
             named_args,
             Some(state),
             ctx,
             unwrapped.span,
           )
+        FuncCall(_, _, _) =>
+          match self.resolve_callable(callee_u, ctx, SingleFrame(state.frame)) {
+            Ok(
+              Some(
+                UserClosure(
+                  bid,
+                  fname,
+                  decl_env,
+                  bound_env,
+                  pos_p,
+                  named_p,
+                  ret_ty,
+                  body,
+                ),
+              ),
+            ) =>
+              self.call_user_func_relation(
+                bid,
+                fname,
+                pos_p,
+                named_p,
+                ret_ty,
+                body,
+                decl_env,
+                bound_env,
+                args,
+                named_args,
+                Some(state),
+                ctx,
+                unwrapped.span,
+              )
+            Ok(Some(StdTransformPartial(tr, bound_pos, bound_named))) =>
+              self.apply_std_transform_partial(
+                state,
+                tr,
+                bound_pos,
+                bound_named,
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
+            Ok(_) =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "invalid pipeline stage; expected a transform or function",
+                  unwrapped.span,
+                ),
+              )
+            Err(e) => Err(e)
+          }
         _ =>
           Err(
             SemanticError::new(
@@ -1952,6 +2266,196 @@ fn Resolver::apply_pipeline_stage(
 }
 
 ///|
+/// Dispatch a built-in relational transform stage onto an active `PipelineState`.
+fn Resolver::apply_std_transform(
+  self : Resolver,
+  state : PipelineState,
+  tr : String,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  match tr {
+    "from" =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "`from` is only allowed at the beginning of a pipeline",
+          span,
+        ),
+      )
+    "from_text" | "read_csv" | "read_parquet" | "read_json" =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "`\{tr}` is only allowed at the beginning of a pipeline",
+          span,
+        ),
+      )
+    "filter" => self.apply_filter(state, args, named_args, ctx, span)
+    "derive" => self.apply_derive(state, args, named_args, ctx, span)
+    "select" => self.apply_select(state, args, named_args, ctx, span)
+    "sort" => self.apply_sort(state, args, named_args, ctx, span)
+    "take" => self.apply_take(state, args, named_args, ctx, span)
+    "group" => self.apply_group(state, args, named_args, ctx, span)
+    "aggregate" => self.apply_aggregate(state, args, named_args, ctx, span)
+    "window" => self.apply_window(state, args, named_args, ctx, span)
+    "join" => self.apply_join(state, args, named_args, ctx, span)
+    "append" => self.apply_set_op(state, Append, args, named_args, ctx, span)
+    "remove" => self.apply_set_op(state, Remove, args, named_args, ctx, span)
+    "intersect" =>
+      self.apply_set_op(state, Intersect, args, named_args, ctx, span)
+    "loop" => self.apply_loop(state, args, named_args, ctx, span)
+    _ =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "unknown pipeline transform `\{tr}`",
+          span,
+        ),
+      )
+  }
+}
+
+///|
+/// Package lazily bound positional and named arguments of a partially-applied built-in
+/// transform into a fresh child `EvalCtx` using collision-free synthetic `Param` keys
+/// so every transform preserves each argument's original lexical environment while
+/// deferring relation-frame column resolution until application time.
+fn merge_partial_transform_args(
+  bound_pos : Array[BoundExpr],
+  bound_named : Array[BoundNamedArg],
+  caller_args : Array[@syntax.Expr],
+  caller_named : Array[@syntax.NamedArg],
+  caller_ctx : EvalCtx,
+) -> (Array[@syntax.Expr], Array[@syntax.NamedArg], EvalCtx) {
+  if bound_pos.is_empty() && bound_named.is_empty() {
+    return (caller_args, caller_named, caller_ctx)
+  }
+  let merged_env = Env::new(Some(caller_ctx.env))
+  let all_args : Array[@syntax.Expr] = []
+  for i in 0..<bound_pos.length() {
+    let key = "\u{0}parg_\{i}"
+    merged_env.bindings.set(key, Param(bound_pos[i]))
+    all_args.push({ kind: Ident([key]), span: bound_pos[i].expr.span, })
+  }
+  for a in caller_args {
+    all_args.push(a)
+  }
+  let all_named : Array[@syntax.NamedArg] = []
+  for i in 0..<bound_named.length() {
+    let bna = bound_named[i]
+    let key = "\u{0}narg_\{i}"
+    merged_env.bindings.set(
+      key,
+      Param({
+        expr: bna.expr,
+        env: bna.ctx.env,
+        active_calls: bna.ctx.active_calls,
+        active_vars: bna.ctx.active_vars,
+      }),
+    )
+    all_named.push({
+      name: bna.name,
+      value: { kind: Ident([key]), span: bna.expr.span, },
+      span: bna.span,
+    })
+  }
+  for na in caller_named {
+    all_named.push(na)
+  }
+  let merged_ctx : EvalCtx = {
+    env: merged_env,
+    active_calls: caller_ctx.active_calls,
+    active_vars: caller_ctx.active_vars,
+  }
+  (all_args, all_named, merged_ctx)
+}
+
+///|
+fn Resolver::apply_std_transform_partial(
+  self : Resolver,
+  state : PipelineState,
+  tr : String,
+  bound_pos : Array[BoundExpr],
+  bound_named : Array[BoundNamedArg],
+  caller_args : Array[@syntax.Expr],
+  caller_named : Array[@syntax.NamedArg],
+  caller_ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  let (all_args, all_named, merged_ctx) = merge_partial_transform_args(
+    bound_pos, bound_named, caller_args, caller_named, caller_ctx,
+  )
+  self.apply_std_transform(state, tr, all_args, all_named, merged_ctx, span)
+}
+
+///|
+fn Resolver::start_std_transform_partial(
+  self : Resolver,
+  tr : String,
+  bound_pos : Array[BoundExpr],
+  bound_named : Array[BoundNamedArg],
+  caller_args : Array[@syntax.Expr],
+  caller_named : Array[@syntax.NamedArg],
+  caller_ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  let (all_args, all_named, merged_ctx) = merge_partial_transform_args(
+    bound_pos, bound_named, caller_args, caller_named, caller_ctx,
+  )
+  match tr {
+    "from" => {
+      if !all_named.is_empty() {
+        return Err(
+          SemanticError::new(
+            UnknownNamedArg,
+            "`from` does not accept named argument `\{all_named[0].name}`",
+            all_named[0].span,
+          ),
+        )
+      }
+      if all_args.length() != 1 {
+        return Err(
+          SemanticError::new(
+            InvalidArity,
+            "`from` expects 1 argument, got \{all_args.length()}",
+            span,
+          ),
+        )
+      }
+      let (tref, frame) = match
+        self.resolve_relation_arg(all_args[0], merged_ctx, false) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      Ok({
+        transforms: [From(tref)],
+        frame,
+        in_window: false,
+        sort_mutated_in_window: false,
+        sql_sort: [],
+        window_entry_sql_sort: [],
+        reset_window_sort_anchor: false,
+      })
+    }
+    "from_text" =>
+      self.resolve_from_text_pipeline(all_args, all_named, merged_ctx, span)
+    "read_csv" | "read_parquet" | "read_json" =>
+      self.resolve_read_file_pipeline(tr, all_args, all_named, merged_ctx, span)
+    other =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "transform `\{other}` cannot start a query pipeline; start with `from <table>`",
+          span,
+        ),
+      )
+  }
+}
+
+///|
 /// Invoke a user-defined function in relational pipeline position.
 /// If `piped_state` is `Some(state)`, it is bound to the final positional parameter
 /// as `CurrentRelation`.
@@ -1963,7 +2467,8 @@ fn Resolver::call_user_func_relation(
   named_params : Array[@syntax.FuncParam],
   return_ty : String?,
   body : @syntax.Expr,
-  closure_env : Env,
+  decl_env : Env,
+  bound_env : Env,
   raw_args : Array[@syntax.Expr],
   raw_named : Array[@syntax.NamedArg],
   piped_state : PipelineState?,
@@ -1988,7 +2493,7 @@ fn Resolver::call_user_func_relation(
     Err(e) => return Err(e)
   }
   let res = self.call_user_func_relation_body(
-    bid, fname, pos_params, named_params, return_ty, body, closure_env, raw_args,
+    bid, fname, pos_params, named_params, return_ty, body, decl_env, bound_env, raw_args,
     raw_named, piped_state, caller_ctx, span,
   )
   self.leave_call()
@@ -2274,6 +2779,39 @@ fn static_expr_types_equal_for_case(
 }
 
 ///|
+fn StaticFuncSig::as_str(self : StaticFuncSig) -> String {
+  let fmt : BoundedTypeFmt = {
+    parts: [],
+    written_bytes: 0,
+    max_bytes: 256,
+    truncated: false,
+  }
+  fmt.write("func")
+  match self.param_types {
+    Some(params) =>
+      for p in params {
+        if fmt.truncated {
+          break
+        }
+        fmt.write(" ")
+        match p {
+          Some(ty) => write_expected_type_bounded(ty, 1, 6, fmt)
+          None => fmt.write("?")
+        }
+      }
+    None => ()
+  }
+  match self.return_type {
+    Some(ret) if !fmt.truncated => {
+      fmt.write(" -> ")
+      write_expected_type_bounded(ret, 1, 6, fmt)
+    }
+    _ => ()
+  }
+  fmt.to_string()
+}
+
+///|
 fn StaticExprType::as_str(self : StaticExprType) -> String {
   match self {
     TyInt => "int"
@@ -2288,7 +2826,8 @@ fn StaticExprType::as_str(self : StaticExprType) -> String {
     TyInlineTable => "relation"
     TyRelation => "relation"
     TyRange => "range"
-    TyFunc(_) => "func"
+    TyFunc(Some(sig)) => sig.as_str()
+    TyFunc(None) => "func"
     TyTuple => "tuple"
     TyUnknown => "unknown"
   }
@@ -2555,17 +3094,567 @@ fn Resolver::validate_func_return_type(
   return_ty : String?,
   closure_env : Env,
   span : @syntax.Span,
-) -> Result[Unit, SemanticError] {
+) -> Result[ExpectedParamType?, SemanticError] {
   match return_ty {
-    None => Ok(())
+    None => Ok(None)
     Some(ty_name) =>
       match
         self.resolve_type_annotation_str(
           fname, "return type", ty_name, closure_env, span,
         ) {
-        Ok(_) => Ok(())
+        Ok(exp) => Ok(Some(exp))
         Err(e) => Err(e)
       }
+  }
+}
+
+///|
+fn expected_to_static_type(ty_opt : ExpectedParamType?) -> StaticExprType {
+  match ty_opt {
+    None => TyUnknown
+    Some(ty) =>
+      match unwrap_expected_alias(ty) {
+        ExpInt => TyInt
+        ExpFloat => TyFloat
+        ExpText => TyText
+        ExpBool => TyBool
+        ExpDate => TyDate
+        ExpTime => TyTime
+        ExpTimestamp => TyTimestamp
+        ExpArray(_) => TyArray
+        ExpRange => TyRange
+        ExpRelation => TyRelation
+        ExpTuple(_, _) => TyTuple
+        ExpFunc(params_opt, ret_opt) =>
+          match params_opt {
+            Some(ps) => {
+              let pts : Array[ExpectedParamType?] = []
+              for p in ps {
+                pts.push(Some(p))
+              }
+              TyFunc(Some(make_fixed_sig(pts, ret_opt)))
+            }
+            None =>
+              TyFunc(
+                Some({
+                  min_pos_params: 0,
+                  max_pos_params: None,
+                  param_types: None,
+                  return_type: ret_opt,
+                }),
+              )
+          }
+        ExpAlias(_, _, _) => TyUnknown
+      }
+  }
+}
+
+///|
+fn slice_static_func_sig(
+  sig : StaticFuncSig,
+  supplied : Int32,
+) -> StaticFuncSig {
+  let min_rem = if sig.min_pos_params > supplied {
+    sig.min_pos_params - supplied
+  } else {
+    0
+  }
+  let max_rem : Int32? = match sig.max_pos_params {
+    Some(m) => Some(if m > supplied { m - supplied } else { 0 })
+    None => None
+  }
+  let param_rem : Array[ExpectedParamType?]? = match sig.param_types {
+    Some(ps) => {
+      let rest : Array[ExpectedParamType?] = []
+      for i in supplied..<ps.length() {
+        rest.push(ps[i])
+      }
+      Some(rest)
+    }
+    None => None
+  }
+  {
+    min_pos_params: min_rem,
+    max_pos_params: max_rem,
+    param_types: param_rem,
+    return_type: sig.return_type,
+  }
+}
+
+///|
+fn Resolver::callable_static_sig(
+  self : Resolver,
+  callable : Callable,
+  span : @syntax.Span,
+) -> Result[StaticFuncSig, SemanticError] {
+  match callable {
+    UserClosure(_, fname, decl_env, _, rem_pos, _, ret_ty, _) =>
+      self.infer_func_static_sig(fname, rem_pos, ret_ty, decl_env, span)
+    StdBuiltinPartial(spec, bound) =>
+      Ok(slice_static_func_sig(std_builtin_static_sig(spec), bound.length()))
+    StdCastPartial(bound) =>
+      Ok(slice_static_func_sig(std_cast_static_sig(), bound.length()))
+    StdTransformPartial(tr, bound_pos, _) =>
+      Ok(
+        slice_static_func_sig(std_transform_static_sig(tr), bound_pos.length()),
+      )
+  }
+}
+
+///|
+/// Partially apply positional and named arguments onto a `UserClosure` without
+/// entering the body (so `bid` is NOT added to `active_calls` yet).
+fn Resolver::apply_partial_user_closure(
+  self : Resolver,
+  bid : Int32,
+  fname : String,
+  decl_env : Env,
+  bound_env : Env,
+  rem_pos : Array[@syntax.FuncParam],
+  rem_named : Array[@syntax.FuncParam],
+  return_ty : String?,
+  body : @syntax.Expr,
+  args : Array[BoundExpr],
+  named_args : Array[@syntax.NamedArg],
+  caller_ctx : EvalCtx,
+  shadow : StaticFrameShadow,
+  validate_types : Bool,
+  span : @syntax.Span,
+) -> Result[Callable, SemanticError] {
+  match self.step(span) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let child_env = Env::new(Some(bound_env))
+  for i in 0..<args.length() {
+    if validate_types {
+      let arg_ctx : EvalCtx = {
+        env: args[i].env,
+        active_calls: args[i].active_calls,
+        active_vars: args[i].active_vars,
+      }
+      match
+        self.validate_param_expr_type(
+          fname,
+          rem_pos[i],
+          decl_env,
+          args[i].expr,
+          arg_ctx,
+          shadow,
+        ) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    child_env.bindings.set(rem_pos[i].name, Param(args[i]))
+  }
+  let provided_named : Map[String, @syntax.Expr] = Map([])
+  for na in named_args {
+    if provided_named.contains(na.name) {
+      return Err(
+        SemanticError::new(
+          DuplicateNamedArg,
+          "duplicate named argument `\{na.name}` in call to `\{fname}`",
+          na.span,
+        ),
+      )
+    }
+    let mut matched_param : @syntax.FuncParam? = None
+    for np in rem_named {
+      if np.name == na.name {
+        matched_param = Some(np)
+        break
+      }
+    }
+    match matched_param {
+      None =>
+        return Err(
+          SemanticError::new(
+            UnknownNamedArg,
+            "unknown named argument `\{na.name}` in call to `\{fname}`",
+            na.span,
+          ),
+        )
+      Some(np) => {
+        if validate_types {
+          match
+            self.validate_param_expr_type(
+              fname,
+              np,
+              decl_env,
+              na.value,
+              caller_ctx,
+              shadow,
+            ) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+        provided_named.set(na.name, na.value)
+        child_env.bindings.set(
+          na.name,
+          Param({
+            expr: na.value,
+            env: caller_ctx.env,
+            active_calls: caller_ctx.active_calls,
+            active_vars: caller_ctx.active_vars,
+          }),
+        )
+      }
+    }
+  }
+  let next_pos : Array[@syntax.FuncParam] = []
+  for i in args.length()..<rem_pos.length() {
+    next_pos.push(rem_pos[i])
+  }
+  let next_named : Array[@syntax.FuncParam] = []
+  for np in rem_named {
+    if !provided_named.contains(np.name) {
+      next_named.push(np)
+    }
+  }
+  Ok(
+    UserClosure(
+      bid, fname, decl_env, child_env, next_pos, next_named, return_ty, body,
+    ),
+  )
+}
+
+///|
+/// Resolve an arbitrary expression (`Ident`, `Func`, `Var(Let)`, `Param`, or
+/// curried/partially-applied `FuncCall`) into a `Callable`, tracking `active_vars`
+/// and `self.step(span)` for cycle and expansion safety.
+fn Resolver::resolve_callable(
+  self : Resolver,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+  shadow : StaticFrameShadow,
+) -> Result[Callable?, SemanticError] {
+  self.resolve_callable_inner(expr, ctx, shadow, true)
+}
+
+///|
+fn Resolver::resolve_callable_inner(
+  self : Resolver,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+  shadow : StaticFrameShadow,
+  validate_types : Bool,
+) -> Result[Callable?, SemanticError] {
+  let u = strip_parens(expr)
+  match u.kind {
+    Func(pos_p, named_p, ret_ty, body) =>
+      Ok(
+        Some(
+          UserClosure(
+            -1,
+            "<lambda>",
+            ctx.env,
+            ctx.env,
+            pos_p,
+            named_p,
+            ret_ty,
+            body,
+          ),
+        ),
+      )
+    Ident(parts) => {
+      if parts.length() == 1 {
+        match ctx.env.lookup(parts) {
+          Some(Param(bound)) => {
+            match self.step(u.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let bound_ctx : EvalCtx = {
+              env: bound.env,
+              active_calls: bound.active_calls,
+              active_vars: bound.active_vars,
+            }
+            return self.resolve_callable_inner(
+              bound.expr,
+              bound_ctx,
+              shadow,
+              validate_types,
+            )
+          }
+          _ => ()
+        }
+        if !validate_types && shadow.shadows_single(parts[0]) {
+          return Ok(None)
+        }
+      }
+      match self.resolve_env_lookup(ctx.env, parts, u.span) {
+        Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
+          Ok(
+            Some(
+              UserClosure(bid, fname, fenv, fenv, pos_p, named_p, ret_ty, body),
+            ),
+          )
+        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
+          if ctx.active_vars.contains(bid) {
+            return Err(
+              SemanticError::new(
+                RecursionDetected,
+                "cyclic variable expansion detected for `\{vname}`",
+                u.span,
+              ),
+            )
+          }
+          match self.step(u.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          let next_vars = ctx.active_vars.copy()
+          next_vars.push(bid)
+          let var_ctx : EvalCtx = {
+            env: venv,
+            active_calls: ctx.active_calls,
+            active_vars: next_vars,
+          }
+          self.resolve_callable_inner(vexpr, var_ctx, shadow, validate_types)
+        }
+        Ok(Some(StdBuiltin(spec))) => Ok(Some(StdBuiltinPartial(spec, [])))
+        Ok(Some(StdCast)) => Ok(Some(StdCastPartial([])))
+        Ok(Some(StdTransform(tr))) => Ok(Some(StdTransformPartial(tr, [], [])))
+        Ok(Some(_)) => Ok(None)
+        Ok(None) =>
+          if is_cast_ident(parts) {
+            Ok(Some(StdCastPartial([])))
+          } else {
+            match lookup_builtin(parts) {
+              Some(spec) => Ok(Some(StdBuiltinPartial(spec, [])))
+              None =>
+                match lookup_transform_name(parts) {
+                  Some(tr) => Ok(Some(StdTransformPartial(tr, [], [])))
+                  None => Ok(None)
+                }
+            }
+          }
+        Err(e) => Err(e)
+      }
+    }
+    FuncCall(callee, raw_args, named_args) => {
+      match self.step(u.span) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let base = match
+        self.resolve_callable_inner(callee, ctx, shadow, validate_types) {
+        Ok(Some(c)) => c
+        Ok(None) => return Ok(None)
+        Err(e) => return Err(e)
+      }
+      let bound_args : Array[BoundExpr] = []
+      for a in raw_args {
+        bound_args.push({
+          expr: a,
+          env: ctx.env,
+          active_calls: ctx.active_calls,
+          active_vars: ctx.active_vars,
+        })
+      }
+      match base {
+        UserClosure(
+          bid,
+          fname,
+          decl_env,
+          bound_env,
+          rem_pos,
+          rem_named,
+          ret_ty,
+          body,
+        ) =>
+          if bound_args.length() < rem_pos.length() {
+            match
+              self.apply_partial_user_closure(
+                bid,
+                fname,
+                decl_env,
+                bound_env,
+                rem_pos,
+                rem_named,
+                ret_ty,
+                body,
+                bound_args,
+                named_args,
+                ctx,
+                shadow,
+                validate_types,
+                u.span,
+              ) {
+              Ok(next_c) => Ok(Some(next_c))
+              Err(e) => Err(e)
+            }
+          } else if bound_args.length() == rem_pos.length() {
+            // Saturated call in callable position: only resolves further if the body itself
+            // evaluates to a function/callable (e.g. `let mk = a -> (b -> a + b); mk 1`).
+            if !validate_types {
+              return Ok(None)
+            }
+            if bid >= 0 && ctx.active_calls.contains(bid) {
+              return Err(
+                SemanticError::new(
+                  RecursionDetected,
+                  "recursive call detected for function `\{fname}`",
+                  u.span,
+                ),
+              )
+            }
+            match self.enter_call(u.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let partial_res = self.apply_partial_user_closure(
+              bid,
+              fname,
+              decl_env,
+              bound_env,
+              rem_pos,
+              rem_named,
+              ret_ty,
+              body,
+              bound_args,
+              named_args,
+              ctx,
+              shadow,
+              true,
+              u.span,
+            )
+            let final_res = match partial_res {
+              Err(e) => Err(e)
+              Ok(
+                UserClosure(
+                  _,
+                  _,
+                  c_decl_env,
+                  c_bound_env,
+                  _,
+                  unbound_named,
+                  c_ret_ty,
+                  c_body,
+                ),
+              ) => {
+                let body_calls = ctx.active_calls.copy()
+                if bid >= 0 {
+                  body_calls.push(bid)
+                }
+                let mut def_err : SemanticError? = None
+                for np in unbound_named {
+                  match np.default_value {
+                    Some(def_expr) =>
+                      c_bound_env.bindings.set(
+                        np.name,
+                        Param({
+                          expr: def_expr,
+                          env: c_decl_env,
+                          active_calls: body_calls,
+                          active_vars: ctx.active_vars,
+                        }),
+                      )
+                    None => {
+                      def_err = Some(
+                        SemanticError::new(
+                          InvalidArgument,
+                          "missing default value for named parameter `\{np.name}`",
+                          np.span,
+                        ),
+                      )
+                      break
+                    }
+                  }
+                }
+                match def_err {
+                  Some(e) => Err(e)
+                  None =>
+                    match
+                      self.validate_func_return_type(
+                        fname,
+                        c_ret_ty,
+                        c_decl_env,
+                        u.span,
+                      ) {
+                      Err(e) => Err(e)
+                      Ok(_) => {
+                        let body_ctx : EvalCtx = {
+                          env: c_bound_env,
+                          active_calls: body_calls,
+                          active_vars: ctx.active_vars,
+                        }
+                        self.resolve_callable_inner(
+                          c_body, body_ctx, shadow, validate_types,
+                        )
+                      }
+                    }
+                }
+              }
+              Ok(_) => Ok(None)
+            }
+            self.leave_call()
+            final_res
+          } else {
+            Ok(None)
+          }
+        StdBuiltinPartial(spec, prev_bound) => {
+          if !named_args.is_empty() {
+            return Err(
+              SemanticError::new(
+                UnknownNamedArg,
+                "built-in function `\{spec.canonical}` does not accept named argument `\{named_args[0].name}`",
+                named_args[0].span,
+              ),
+            )
+          }
+          let merged = prev_bound.copy()
+          for ba in bound_args {
+            merged.push(ba)
+          }
+          match spec.max_args {
+            Some(max_n) if merged.length() < max_n =>
+              Ok(Some(StdBuiltinPartial(spec, merged)))
+            None => Ok(Some(StdBuiltinPartial(spec, merged)))
+            _ => Ok(None)
+          }
+        }
+        StdCastPartial(prev_bound) => {
+          if !named_args.is_empty() {
+            return Err(
+              SemanticError::new(
+                UnknownNamedArg,
+                "`as` does not accept named argument `\{named_args[0].name}`",
+                named_args[0].span,
+              ),
+            )
+          }
+          let merged = prev_bound.copy()
+          for ba in bound_args {
+            merged.push(ba)
+          }
+          if merged.length() < 2 {
+            Ok(Some(StdCastPartial(merged)))
+          } else {
+            Ok(None)
+          }
+        }
+        StdTransformPartial(tr, prev_pos, prev_named) => {
+          let merged_pos = prev_pos.copy()
+          for ba in bound_args {
+            merged_pos.push(ba)
+          }
+          let merged_named = prev_named.copy()
+          for na in named_args {
+            merged_named.push({
+              name: na.name,
+              expr: na.value,
+              ctx,
+              span: na.span,
+            })
+          }
+          Ok(Some(StdTransformPartial(tr, merged_pos, merged_named)))
+        }
+      }
+    }
+    _ => Ok(None)
   }
 }
 
@@ -2637,7 +3726,8 @@ fn std_transform_static_sig(name : String) -> StaticFuncSig {
   let rel_transform_ty = ExpFunc(Some([ExpRelation]), Some(ExpRelation))
   match name {
     "from" => make_fixed_sig([Some(ExpRelation)], Some(ExpRelation))
-    "from_text" => make_fixed_sig([Some(ExpText)], Some(ExpRelation))
+    "from_text" | "read_csv" | "read_parquet" | "read_json" =>
+      make_fixed_sig([Some(ExpText)], Some(ExpRelation))
     "filter" =>
       make_fixed_sig([Some(ExpBool), Some(ExpRelation)], Some(ExpRelation))
     "select" | "derive" | "sort" | "take" | "aggregate" =>
@@ -2686,9 +3776,19 @@ fn std_builtin_static_sig(spec : BuiltinSpec) -> StaticFuncSig {
     | "std.math.sqrt"
     | "std.math.ln"
     | "std.math.log10"
-    | "std.math.exp" => make_fixed_sig([None], None)
+    | "std.math.exp"
+    | "std.math.cos"
+    | "std.math.sin"
+    | "std.math.tan"
+    | "std.math.acos"
+    | "std.math.asin"
+    | "std.math.atan"
+    | "std.math.degrees"
+    | "std.math.radians" => make_fixed_sig([None], None)
+    "std.math.pi" => make_fixed_sig([], Some(ExpFloat))
     "std.math.floor" | "std.math.ceil" => make_fixed_sig([None], Some(ExpInt))
-    "std.math.round" | "std.math.pow" => make_fixed_sig([None, None], None)
+    "std.math.round" | "std.math.pow" | "std.math.log" =>
+      make_fixed_sig([None, None], None)
     "std.text.lower"
     | "std.text.upper"
     | "std.text.trim"
@@ -2983,11 +4083,27 @@ fn Resolver::is_relation_producer_call(
   match callee_u.kind {
     Ident(parts) =>
       match self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
-        Ok(Some(StdTransform("from" | "from_text"))) => Ok(true)
+        Ok(
+          Some(
+            StdTransform(
+              "from"
+              | "from_text"
+              | "read_csv"
+              | "read_parquet"
+              | "read_json",
+            ),
+          ),
+        ) => Ok(true)
         Ok(Some(_)) => Ok(false)
         Ok(None) =>
           match lookup_transform_name(parts) {
-            Some("from") | Some("from_text") => Ok(true)
+            Some(
+              "from"
+              | "from_text"
+              | "read_csv"
+              | "read_parquet"
+              | "read_json",
+            ) => Ok(true)
             _ => Ok(false)
           }
         Err(e) => Err(e)
@@ -3005,6 +4121,7 @@ fn Resolver::infer_static_expr_type(
   ctx : EvalCtx,
   shadow : StaticFrameShadow,
   visited_vars : Array[Int32],
+  prefer_func~ : Bool = false,
 ) -> Result[StaticExprType, SemanticError] {
   let u = strip_parens(expr)
   match u.kind {
@@ -3053,7 +4170,13 @@ fn Resolver::infer_static_expr_type(
       let mut common : StaticExprType? = None
       for br in branches {
         let ty = match
-          self.infer_static_expr_type(br.value, ctx, shadow, visited_vars) {
+          self.infer_static_expr_type(
+            br.value,
+            ctx,
+            shadow,
+            visited_vars,
+            prefer_func~,
+          ) {
           Ok(t) => t
           Err(e) => return Err(e)
         }
@@ -3094,6 +4217,7 @@ fn Resolver::infer_static_expr_type(
               bound_ctx,
               shadow,
               visited_vars,
+              prefer_func~,
             )
           }
           Some(CurrentRelation) => return Ok(TyRelation)
@@ -3111,7 +4235,13 @@ fn Resolver::infer_static_expr_type(
             Err(e) => Err(e)
           }
         Ok(Some(StdBuiltin(spec))) =>
-          Ok(TyFunc(Some(std_builtin_static_sig(spec))))
+          if spec.min_args == 0 && spec.max_args == Some(0) {
+            Ok(
+              expected_to_static_type(std_builtin_static_sig(spec).return_type),
+            )
+          } else {
+            Ok(TyFunc(Some(std_builtin_static_sig(spec))))
+          }
         Ok(Some(StdTransform(tr_name))) =>
           Ok(TyFunc(Some(std_transform_static_sig(tr_name))))
         Ok(Some(StdCast)) => Ok(TyFunc(Some(std_cast_static_sig())))
@@ -3132,7 +4262,13 @@ fn Resolver::infer_static_expr_type(
               active_calls: ctx.active_calls,
               active_vars: ctx.active_vars,
             }
-            self.infer_static_expr_type(vexpr, var_ctx, shadow, next_visited)
+            self.infer_static_expr_type(
+              vexpr,
+              var_ctx,
+              shadow,
+              next_visited,
+              prefer_func~,
+            )
           }
         Ok(Some(User(TypeDef(_, tname, _, _, _)))) =>
           Err(
@@ -3153,16 +4289,66 @@ fn Resolver::infer_static_expr_type(
         Err(e) => Err(e)
         Ok(None) if parts.length() >= 2 =>
           match lookup_builtin(parts) {
-            Some(spec) => Ok(TyFunc(Some(std_builtin_static_sig(spec))))
+            Some(spec) =>
+              if spec.min_args == 0 && spec.max_args == Some(0) {
+                Ok(
+                  expected_to_static_type(
+                    std_builtin_static_sig(spec).return_type,
+                  ),
+                )
+              } else {
+                Ok(TyFunc(Some(std_builtin_static_sig(spec))))
+              }
             None => Ok(TyUnknown)
           }
         _ => Ok(TyUnknown)
       }
     }
-    FuncCall(callee, _, _) =>
+    FuncCall(callee, args, _) =>
       match self.is_relation_producer_call(callee, ctx) {
         Ok(true) => Ok(TyRelation)
-        Ok(false) => Ok(TyUnknown)
+        Ok(false) => {
+          let static_ctx : EvalCtx = {
+            env: ctx.env,
+            active_calls: ctx.active_calls,
+            active_vars: visited_vars,
+          }
+          match self.resolve_callable_inner(callee, static_ctx, shadow, false) {
+            Ok(Some(callable)) => {
+              let sig = match self.callable_static_sig(callable, u.span) {
+                Ok(s) => s
+                Err(e) => return Err(e)
+              }
+              let supplied = args.length()
+              let is_partial = match callable {
+                UserClosure(_, _, _, _, rem_pos, _, _, _) =>
+                  supplied < rem_pos.length()
+                StdBuiltinPartial(spec, prev) => {
+                  let total = prev.length() + supplied
+                  let target_arity = if prefer_func {
+                    match spec.max_args {
+                      Some(max_n) => max_n
+                      None => spec.min_args
+                    }
+                  } else {
+                    spec.min_args
+                  }
+                  total < target_arity
+                }
+                StdCastPartial(prev) => prev.length() + supplied < 2
+                StdTransformPartial(_, prev_pos, _) =>
+                  prev_pos.length() + supplied < sig.min_pos_params
+              }
+              if is_partial {
+                Ok(TyFunc(Some(slice_static_func_sig(sig, supplied))))
+              } else {
+                Ok(expected_to_static_type(sig.return_type))
+              }
+            }
+            Ok(None) => Ok(TyUnknown)
+            Err(e) => Err(e)
+          }
+        }
         Err(e) => Err(e)
       }
     Pipeline(stages) =>
@@ -3172,19 +4358,91 @@ fn Resolver::infer_static_expr_type(
         match self.match_piped_from_text_stage(stages[0], stages[1], ctx) {
           Ok(Some(_)) => Ok(TyRelation)
           Ok(None) =>
-            match
-              self.infer_static_expr_type(stages[0], ctx, shadow, visited_vars) {
-              Ok(TyRelation | TyInlineTable) => Ok(TyRelation)
-              Ok(_) => Ok(TyUnknown)
+            match self.match_piped_read_file_stage(stages[0], stages[1], ctx) {
+              Ok(Some(_)) => Ok(TyRelation)
+              Ok(None) =>
+                match
+                  self.infer_static_expr_type(
+                    stages[0],
+                    ctx,
+                    shadow,
+                    visited_vars,
+                  ) {
+                  Ok(TyRelation | TyInlineTable) => Ok(TyRelation)
+                  Ok(_) => {
+                    // Scalar pipeline `a | f ...`: infer return type of the final stage.
+                    let last_u = strip_parens(stages[stages.length() - 1])
+                    let (callee, extra_args) = match last_u.kind {
+                      FuncCall(c, a, _) => (c, a.length() + 1)
+                      Ident(_) | Func(_, _, _, _) => (last_u, 1)
+                      _ => return Ok(TyUnknown)
+                    }
+                    let static_ctx : EvalCtx = {
+                      env: ctx.env,
+                      active_calls: ctx.active_calls,
+                      active_vars: visited_vars,
+                    }
+                    match
+                      self.resolve_callable_inner(
+                        callee, static_ctx, shadow, false,
+                      ) {
+                      Ok(Some(callable)) =>
+                        match self.callable_static_sig(callable, last_u.span) {
+                          Ok(sig) => {
+                            let is_partial = match callable {
+                              UserClosure(_, _, _, _, rem_pos, _, _, _) =>
+                                extra_args < rem_pos.length()
+                              StdBuiltinPartial(spec, prev) => {
+                                let total = prev.length() + extra_args
+                                let target_arity = if prefer_func {
+                                  match spec.max_args {
+                                    Some(max_n) => max_n
+                                    None => spec.min_args
+                                  }
+                                } else {
+                                  spec.min_args
+                                }
+                                total < target_arity
+                              }
+                              StdCastPartial(prev) =>
+                                prev.length() + extra_args < 2
+                              StdTransformPartial(_, prev_pos, _) =>
+                                prev_pos.length() + extra_args <
+                                sig.min_pos_params
+                            }
+                            if is_partial {
+                              Ok(
+                                TyFunc(
+                                  Some(slice_static_func_sig(sig, extra_args)),
+                                ),
+                              )
+                            } else {
+                              Ok(expected_to_static_type(sig.return_type))
+                            }
+                          }
+                          Err(e) => Err(e)
+                        }
+                      Ok(None) => Ok(TyUnknown)
+                      Err(e) => Err(e)
+                    }
+                  }
+                  Err(e) => Err(e)
+                }
               Err(e) => Err(e)
             }
           Err(e) => Err(e)
         }
       } else {
         match
-          self.infer_static_expr_type(stages[0], ctx, shadow, visited_vars) {
+          self.infer_static_expr_type(
+            stages[0],
+            ctx,
+            shadow,
+            visited_vars,
+            prefer_func~,
+          ) {
           Ok(TyRelation | TyInlineTable) => Ok(TyRelation)
-          Ok(_) => Ok(TyUnknown)
+          Ok(other) => Ok(other)
           Err(e) => Err(e)
         }
       }
@@ -3275,7 +4533,9 @@ fn Resolver::validate_expr_against_expected(
   ctx : EvalCtx,
   shadow : StaticFrameShadow,
 ) -> Result[Unit, SemanticError] {
-  let actual = match self.infer_static_expr_type(expr, ctx, shadow, []) {
+  let prefer_func = unwrap_expected_alias(expected) is ExpFunc(_)
+  let actual = match
+    self.infer_static_expr_type(expr, ctx, shadow, [], prefer_func~) {
     Ok(t) => t
     Err(e) => return Err(e)
   }
@@ -3537,6 +4797,101 @@ fn Resolver::validate_func_param_types(
 }
 
 ///|
+
+///|
+/// Match `from rel` or `from alias = rel` where `rel` resolves to `CurrentRelation`
+/// inside a piped relational user function body.
+fn Resolver::match_from_current_relation(
+  self : Resolver,
+  stage : @syntax.Expr,
+  env : Env,
+) -> Result[(Bool, String?), SemanticError] {
+  let u = strip_parens(stage)
+  match u.kind {
+    FuncCall(callee, args, named_args) if args.length() == 1 &&
+      named_args.is_empty() => {
+      let callee_u = strip_parens(callee)
+      let is_from = match callee_u.kind {
+        Ident(parts) =>
+          match self.resolve_env_lookup(env, parts, callee_u.span) {
+            Ok(Some(StdTransform("from"))) => true
+            Ok(Some(_)) => false
+            Ok(None) => lookup_transform_name(parts) == Some("from")
+            Err(e) => return Err(e)
+          }
+        _ => false
+      }
+      if !is_from {
+        return Ok((false, None))
+      }
+      let arg_u = strip_parens(args[0])
+      let (alias_opt, rel_expr) : (String?, @syntax.Expr) = match arg_u.kind {
+        Assign(a, rhs) => (Some(a), strip_parens(rhs))
+        _ => (None, arg_u)
+      }
+      match rel_expr.kind {
+        Ident(parts) =>
+          match env.lookup(parts) {
+            Some(CurrentRelation) => Ok((true, alias_opt))
+            _ => Ok((false, None))
+          }
+        _ => Ok((false, None))
+      }
+    }
+    _ => Ok((false, None))
+  }
+}
+
+///|
+/// Build a cloned, re-aliased view of an active `PipelineState` for `from x = rel`
+/// inside a piped user function, preserving all CIDs, lineage, sort, partition, and
+/// window context without mutating the caller's frame.
+fn re_alias_piped_state(
+  state : PipelineState,
+  new_alias : String,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  let cloned_frame = state.frame.clone()
+  let mut wildcard_count : Int32 = 0
+  for col in cloned_frame.columns {
+    if col is All(_, _, _, _) {
+      wildcard_count += 1
+    }
+  }
+  if wildcard_count > 1 {
+    return Err(
+      SemanticError::new(
+        InvalidTransform,
+        "cannot re-alias a piped relation with multiple open wildcards to `\{new_alias}`",
+        span,
+        hint="narrow columns with `select { ... }` before re-aliasing the joined relation",
+      ),
+    )
+  }
+  for i in 0..<cloned_frame.columns.length() {
+    match cloned_frame.columns[i] {
+      Single(name, cid, _) =>
+        cloned_frame.columns[i] = Single(name, cid, Some(new_alias))
+      All(_, tid, tref_id, wc_cid) =>
+        cloned_frame.columns[i] = All(Some(new_alias), tid, tref_id, wc_cid)
+    }
+  }
+  for i in 0..<cloned_frame.inputs.length() {
+    let inp = cloned_frame.inputs[i]
+    cloned_frame.inputs[i] = { ..inp, alias_name: Some(new_alias), }
+  }
+  Ok({
+    transforms: state.transforms,
+    frame: cloned_frame,
+    in_window: state.in_window,
+    sort_mutated_in_window: state.sort_mutated_in_window,
+    sql_sort: state.sql_sort,
+    window_entry_sql_sort: state.window_entry_sql_sort,
+    reset_window_sort_anchor: state.reset_window_sort_anchor,
+  })
+}
+
+///|
 fn Resolver::call_user_func_relation_body(
   self : Resolver,
   bid : Int32,
@@ -3545,7 +4900,8 @@ fn Resolver::call_user_func_relation_body(
   named_params : Array[@syntax.FuncParam],
   return_ty : String?,
   body : @syntax.Expr,
-  closure_env : Env,
+  decl_env : Env,
+  bound_env : Env,
   raw_args : Array[@syntax.Expr],
   raw_named : Array[@syntax.NamedArg],
   piped_state : PipelineState?,
@@ -3563,7 +4919,7 @@ fn Resolver::call_user_func_relation_body(
       ),
     )
   }
-  let child_env = Env::new(Some(closure_env))
+  let child_env = Env::new(Some(bound_env))
   // Bind explicit positional arguments as lazy call-site thunks.
   let bound_pos : Array[BoundExpr] = []
   for i in 0..<raw_args.length() {
@@ -3634,7 +4990,7 @@ fn Resolver::call_user_func_relation_body(
           Some(def_expr) => {
             let thunk : BoundExpr = {
               expr: def_expr,
-              env: closure_env,
+              env: decl_env,
               active_calls: body_calls,
               active_vars: caller_ctx.active_vars,
             }
@@ -3658,22 +5014,44 @@ fn Resolver::call_user_func_relation_body(
   match
     self.validate_func_param_types(
       fname, pos_params, bound_pos, has_piped, named_params, provided_named, caller_ctx,
-      closure_env, body_calls, rel_shadow, span,
+      decl_env, body_calls, rel_shadow, span,
     ) {
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  match self.validate_func_return_type(fname, return_ty, closure_env, span) {
-    Ok(_) => ()
+  let expected_ret = match
+    self.validate_func_return_type(fname, return_ty, decl_env, span) {
+    Ok(r) => r
     Err(e) => return Err(e)
+  }
+  if self.policy.strict_return_types {
+    match expected_ret {
+      Some(exp_r) =>
+        match self.static_type_matches(exp_r, TyRelation, span) {
+          Ok(true) => ()
+          Ok(false) => {
+            let exp_diag = format_expected_type_diag(return_ty, exp_r)
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "function `\{fname}`, return value expected type \{exp_diag}, but found type `relation`",
+                span,
+              ),
+            )
+          }
+          Err(e) => return Err(e)
+        }
+      None => ()
+    }
   }
   let body_ctx : EvalCtx = {
     env: child_env,
     active_calls: body_calls,
     active_vars: caller_ctx.active_vars,
   }
-  // If `piped_state` is present, body either starts with the `CurrentRelation` param
-  // (e.g. `rel | filter ...`) or directly lists transforms to apply onto `piped_state`.
+  // If `piped_state` is present, body either starts with `CurrentRelation`,
+  // `from rel` / `from alias = rel` (where `rel` is `CurrentRelation`),
+  // or directly lists transforms to apply onto `piped_state`.
   match piped_state {
     None => self.resolve_pipeline_state(body, body_ctx, None)
     Some(state) => {
@@ -3684,16 +5062,26 @@ fn Resolver::call_user_func_relation_body(
             return Ok(state)
           }
           let first_u = strip_parens(stages[0])
-          let starts_with_current = match first_u.kind {
+          let (cur_init, idx0) : (PipelineState, Int32) = match first_u.kind {
             Ident(parts) =>
               match child_env.lookup(parts) {
-                Some(CurrentRelation) => true
-                _ => false
+                Some(CurrentRelation) => (state, 1)
+                _ => (state, 0)
               }
-            _ => false
+            FuncCall(_, _, _) =>
+              match self.match_from_current_relation(first_u, child_env) {
+                Ok((true, Some(new_alias))) =>
+                  match re_alias_piped_state(state, new_alias, first_u.span) {
+                    Ok(realiased) => (realiased, 1)
+                    Err(e) => return Err(e)
+                  }
+                Ok((true, None)) => (state, 1)
+                Ok((false, _)) => (state, 0)
+                Err(e) => return Err(e)
+              }
+            _ => (state, 0)
           }
-          let mut cur = state
-          let idx0 = if starts_with_current { 1 } else { 0 }
+          let mut cur = cur_init
           for i in idx0..<stages.length() {
             cur = match self.apply_pipeline_stage(cur, stages[i], body_ctx) {
               Ok(next) => next
@@ -3706,6 +5094,14 @@ fn Resolver::call_user_func_relation_body(
           match child_env.lookup(parts) {
             Some(CurrentRelation) => Ok(state)
             _ => self.apply_pipeline_stage(state, body_u, body_ctx)
+          }
+        FuncCall(_, _, _) =>
+          match self.match_from_current_relation(body_u, child_env) {
+            Ok((true, Some(new_alias))) =>
+              re_alias_piped_state(state, new_alias, body_u.span)
+            Ok((true, None)) => Ok(state)
+            Ok((false, _)) => self.apply_pipeline_stage(state, body_u, body_ctx)
+            Err(e) => Err(e)
           }
         _ => self.apply_pipeline_stage(state, body_u, body_ctx)
       }
@@ -3953,7 +5349,34 @@ fn Resolver::resolve_relation_arg_with_alias(
             }
             return self.instantiate_table_ref(tid, alias_name, target_expr.span)
           }
-          Ok(None) => ()
+          Ok(None) =>
+            match self.match_piped_read_file_stage(st[0], st[1], ctx) {
+              Ok(Some((tr_name, named_args, rf_span))) => {
+                let rel = match
+                  self.resolve_read_file(
+                    tr_name,
+                    [st[0]],
+                    named_args,
+                    ctx,
+                    rf_span,
+                  ) {
+                  Ok(r) => r
+                  Err(e) => return Err(e)
+                }
+                let tid = match
+                  self.register_table(alias_name, rel, true, target_expr.span) {
+                  Ok(t) => t
+                  Err(e) => return Err(e)
+                }
+                return self.instantiate_table_ref(
+                  tid,
+                  alias_name,
+                  target_expr.span,
+                )
+              }
+              Ok(None) => ()
+              Err(e) => return Err(e)
+            }
           Err(e) => return Err(e)
         }
       }
@@ -3970,33 +5393,73 @@ fn Resolver::resolve_relation_arg_with_alias(
     }
     FuncCall(callee, args, named_args) => {
       let callee_u = strip_parens(callee)
-      let is_direct_from_text = match callee_u.kind {
+      let direct_rel_tr : String? = match callee_u.kind {
         Ident(parts) =>
           match self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
-            Ok(Some(StdTransform("from_text"))) => true
-            Ok(Some(_)) => false
-            Ok(None) => lookup_transform_name(parts) == Some("from_text")
+            Ok(
+              Some(
+                StdTransform(
+                  "from_text"
+                  | "read_csv"
+                  | "read_parquet"
+                  | "read_json" as tr,
+                ),
+              ),
+            ) => Some(tr)
+            Ok(Some(_)) => None
+            Ok(None) =>
+              match lookup_transform_name(parts) {
+                Some(
+                  "from_text"
+                  | "read_csv"
+                  | "read_parquet"
+                  | "read_json" as tr,
+                ) => Some(tr)
+                _ => None
+              }
             Err(e) => return Err(e)
           }
-        _ => false
+        _ => None
       }
-      if is_direct_from_text {
-        let rel = match
-          self.resolve_from_text(args, named_args, ctx, target_expr.span) {
-          Ok(r) => r
-          Err(e) => return Err(e)
+      match direct_rel_tr {
+        Some("from_text") => {
+          let rel = match
+            self.resolve_from_text(args, named_args, ctx, target_expr.span) {
+            Ok(r) => r
+            Err(e) => return Err(e)
+          }
+          let tid = match
+            self.register_table(
+              alias_name,
+              rel,
+              prefer_cte_subquery,
+              target_expr.span,
+            ) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+          }
+          return self.instantiate_table_ref(tid, alias_name, target_expr.span)
         }
-        let tid = match
-          self.register_table(
-            alias_name,
-            rel,
-            prefer_cte_subquery,
-            target_expr.span,
-          ) {
-          Ok(t) => t
-          Err(e) => return Err(e)
+        Some(tr_name) => {
+          let rel = match
+            self.resolve_read_file(
+              tr_name,
+              args,
+              named_args,
+              ctx,
+              target_expr.span,
+            ) {
+            Ok(r) => r
+            Err(e) => return Err(e)
+          }
+          let tid = match
+            self.register_table(alias_name, rel, true, target_expr.span) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+          }
+          return self.instantiate_table_ref(tid, alias_name, target_expr.span)
         }
-        return self.instantiate_table_ref(tid, alias_name, target_expr.span)
+        None => ()
       }
       let rel = match self.resolve_relation_expr(target_expr, ctx) {
         Ok(r) => r
@@ -4410,11 +5873,29 @@ fn Resolver::apply_derive(
   // columns visible even after an item redefines their name.
   let eval_frame = state.frame.clone()
   let wildcard_refs : Map[Int32, Bool] = Map([])
+  let seen_derive_aliases : Map[String, Bool] = Map([])
   for pair in items {
     let (item_u, item_ctx) = pair
     let (col_name, rhs) : (String?, @syntax.Expr) = match item_u.kind {
       Assign(name, val) => (Some(name), val)
       _ => (None, item_u)
+    }
+    if self.policy.strict_duplicate_aliases {
+      match col_name {
+        Some(n) => {
+          if seen_derive_aliases.contains(n) {
+            return Err(
+              SemanticError::new(
+                DuplicateColumn,
+                "duplicate column alias `\{n}` in `derive`",
+                item_u.span,
+              ),
+            )
+          }
+          seen_derive_aliases.set(n, true)
+        }
+        None => ()
+      }
     }
     let saved_refs = self.derive_wildcard_refs
     self.derive_wildcard_refs = Some(wildcard_refs)
@@ -4500,7 +5981,16 @@ fn Resolver::demote_conflicting_select_cols(
           old_tbl_alias == new_tbl_alias ||
           old_tbl_alias is None ||
           new_tbl_alias is None
-        ) =>
+        ) => {
+        if self.policy.strict_duplicate_aliases {
+          return Err(
+            SemanticError::new(
+              DuplicateColumn,
+              "duplicate column name `\{new_name}` in `select`",
+              span,
+            ),
+          )
+        }
         match local_computes.get(old_cid) {
           Some(tr_idx) => {
             match transforms[tr_idx] {
@@ -4533,6 +6023,7 @@ fn Resolver::demote_conflicting_select_cols(
             new_cols[i] = Single(None, anon_cid, None)
           }
         }
+      }
       _ => ()
     }
   }
@@ -4733,6 +6224,19 @@ fn Resolver::apply_select(
               }
             }
             if already_selected {
+              if self.policy.strict_duplicate_aliases {
+                let dup_label = match self.columns[cid].name {
+                  Some(n) => n
+                  None => join_parts(parts)
+                }
+                return Err(
+                  SemanticError::new(
+                    DuplicateColumn,
+                    "duplicate column name `\{dup_label}` in `select`",
+                    item_u.span,
+                  ),
+                )
+              }
               continue
             }
             let meta = self.columns[cid]
@@ -5088,6 +6592,10 @@ fn Resolver::apply_sort(
   state.frame.sort = sorts
   if state.frame.partition.is_empty() {
     state.transforms.push(Sort(sorts))
+    state.sql_sort = sorts.copy()
+    if state.in_window {
+      state.sort_mutated_in_window = true
+    }
   }
   Ok(state)
 }
@@ -5439,6 +6947,16 @@ fn Resolver::apply_group(
   let prev_sort = state.frame.sort.copy()
   let prev_window_frame = state.frame.window_frame
   let input_frame = state.frame.clone()
+  // Match `prqlc 0.13.14`: entering `group` outside an enclosing `window` clears
+  // any pending outer `Sort` immediately (sealing a preceding `ORDER BY ... LIMIT`
+  // inside a CTE if needed) so neither inner transforms nor post-group stages
+  // inherit or project stale outer sort keys.
+  if prev_partition.is_empty() &&
+    !state.in_window &&
+    (!state.sql_sort.is_empty() || !prev_sort.is_empty()) {
+    state.transforms.push(Sort([]))
+    state.sql_sort = []
+  }
   state.frame.partition = group_cids
   state.frame.sort = []
   let next_state = match self.apply_pipeline_stage(state, args[1], ctx) {
@@ -5448,9 +6966,23 @@ fn Resolver::apply_group(
   let did_aggregate = next_state.frame.partition != group_cids
   next_state.frame.partition = prev_partition
   if !did_aggregate {
-    next_state.frame.sort = prev_sort
+    // Match `prqlc 0.13.14`: exiting `group` clears the logical window sort context.
+    // Inside `window`, restore the enclosing window's entry physical SQL sort if an
+    // earlier `sort` inside the same `window` overrode it (sealing any consumed
+    // `sort | take` into a CTE while keeping the outer `ORDER BY` aligned with `prqlc`).
+    next_state.frame.sort = []
     next_state.frame.window_frame = prev_window_frame
     self.restore_group_keys(next_state.frame, input_frame, group_cids)
+    if prev_partition.is_empty() &&
+      next_state.in_window &&
+      next_state.sql_sort != next_state.window_entry_sql_sort {
+      let restore_sort = next_state.window_entry_sql_sort.copy()
+      next_state.transforms.push(Sort(restore_sort))
+      next_state.sql_sort = restore_sort
+    }
+  }
+  if next_state.in_window {
+    next_state.sort_mutated_in_window = true
   }
   Ok(next_state)
 }
@@ -5646,10 +7178,20 @@ fn Resolver::apply_aggregate(
             ),
           )
         }
-        // Demote any earlier aggregate item with the same alias to anonymous (`None`).
+        // Demote any earlier aggregate item with the same alias to anonymous (`None`),
+        // or reject immediately when `strict_duplicate_aliases` is enabled.
         for i in agg_start_idx..<out_cols.length() {
           match out_cols[i] {
             Single(Some(prev_n), prev_cid, _) if prev_n == n => {
+              if self.policy.strict_duplicate_aliases {
+                return Err(
+                  SemanticError::new(
+                    DuplicateColumn,
+                    "duplicate column name `\{n}` in `aggregate`",
+                    item_u.span,
+                  ),
+                )
+              }
               match local_agg_computes.get(prev_cid) {
                 Some(tr_idx) =>
                   match state.transforms[tr_idx] {
@@ -5711,6 +7253,12 @@ fn Resolver::apply_aggregate(
     sort: [],
     partition: [],
     window_frame: None,
+  }
+  state.sql_sort = []
+  state.window_entry_sql_sort = []
+  state.reset_window_sort_anchor = true
+  if state.in_window {
+    state.sort_mutated_in_window = true
   }
   Ok(state)
 }
@@ -5879,6 +7427,10 @@ fn Resolver::apply_window(
   let prev_partition = state.frame.partition.copy()
   let prev_sort = state.frame.sort.copy()
   let prev_window_frame = state.frame.window_frame
+  let prev_in_window = state.in_window
+  let prev_sort_mutated = state.sort_mutated_in_window
+  let prev_window_entry_sql_sort = state.window_entry_sql_sort.copy()
+  let prev_reset_anchor = state.reset_window_sort_anchor
   match partition_arg {
     Some(p_expr) => {
       let part_cids = match
@@ -5902,13 +7454,30 @@ fn Resolver::apply_window(
     None => ()
   }
   state.frame.window_frame = new_window_frame
+  state.in_window = true
+  state.sort_mutated_in_window = false
+  state.window_entry_sql_sort = state.sql_sort.copy()
+  state.reset_window_sort_anchor = false
   let next_state = match self.apply_pipeline_stage(state, args[0], ctx) {
     Ok(s) => s
     Err(e) => return Err(e)
   }
+  let inner_mutated_sort = next_state.sort_mutated_in_window
+  let inner_reset_anchor = next_state.reset_window_sort_anchor
   next_state.frame.partition = prev_partition
-  next_state.frame.sort = prev_sort
+  if !inner_mutated_sort {
+    next_state.frame.sort = prev_sort
+  }
   next_state.frame.window_frame = prev_window_frame
+  next_state.in_window = prev_in_window
+  next_state.sort_mutated_in_window = prev_sort_mutated || inner_mutated_sort
+  if inner_reset_anchor {
+    next_state.window_entry_sql_sort = []
+    next_state.reset_window_sort_anchor = true
+  } else {
+    next_state.window_entry_sql_sort = prev_window_entry_sql_sort
+    next_state.reset_window_sort_anchor = prev_reset_anchor
+  }
   Ok(next_state)
 }
 
@@ -5984,13 +7553,9 @@ fn Resolver::apply_join(
           )
         }
         saw_side = true
-        let side_expr = match strip_parens(na.value).kind {
-          Ident([p]) =>
-            match ctx.env.lookup([p]) {
-              Some(Param(bound)) => strip_parens(bound.expr)
-              _ => strip_parens(na.value)
-            }
-          _ => strip_parens(na.value)
+        let (side_expr, _) = match self.unwrap_syntax_arg(na.value, ctx) {
+          Ok(pair) => pair
+          Err(e) => return Err(e)
         }
         side = match side_expr.kind {
           Ident(["inner"]) => Inner
@@ -6266,6 +7831,12 @@ fn Resolver::apply_set_op(
     partition: [],
     window_frame: None,
   }
+  state.sql_sort = []
+  state.window_entry_sql_sort = []
+  state.reset_window_sort_anchor = true
+  if state.in_window {
+    state.sort_mutated_in_window = true
+  }
   Ok(state)
 }
 
@@ -6431,6 +8002,11 @@ fn Resolver::apply_loop(
       partition: [],
       window_frame: None,
     },
+    in_window: false,
+    sort_mutated_in_window: false,
+    sql_sort: [],
+    window_entry_sql_sort: [],
+    reset_window_sort_anchor: false,
   }
   // 4. Lower the recursive `step` pipeline and terminate with `Transform::Select`.
   let step_state = match
@@ -6580,6 +8156,11 @@ fn Resolver::apply_loop(
       partition: [],
       window_frame: None,
     },
+    in_window: false,
+    sort_mutated_in_window: false,
+    sql_sort: [],
+    window_entry_sql_sort: [],
+    reset_window_sort_anchor: false,
   })
 }
 
@@ -7220,13 +8801,20 @@ fn Resolver::lower_ident(
           ),
         )
       Ok(Some(StdBuiltin(spec))) =>
-        return Err(
-          SemanticError::new(
-            InvalidArity,
-            "function `\{spec.canonical}` requires arguments",
-            span,
-          ),
-        )
+        if spec.min_args == 0 && spec.max_args == Some(0) {
+          return Ok({
+            expr: { kind: BuiltinCall(spec.canonical, []), span, },
+            atomic_window: None,
+          })
+        } else {
+          return Err(
+            SemanticError::new(
+              InvalidArity,
+              "function `\{spec.canonical}` requires arguments",
+              span,
+            ),
+          )
+        }
       Ok(Some(StdCast)) =>
         return Err(
           SemanticError::new(InvalidArity, "`as` requires arguments", span),
@@ -7299,13 +8887,20 @@ fn Resolver::lower_ident(
           ),
         )
       Ok(Some(StdBuiltin(spec))) =>
-        return Err(
-          SemanticError::new(
-            InvalidArity,
-            "function `\{spec.canonical}` requires arguments",
-            span,
-          ),
-        )
+        if spec.min_args == 0 && spec.max_args == Some(0) {
+          return Ok({
+            expr: { kind: BuiltinCall(spec.canonical, []), span, },
+            atomic_window: None,
+          })
+        } else {
+          return Err(
+            SemanticError::new(
+              InvalidArity,
+              "function `\{spec.canonical}` requires arguments",
+              span,
+            ),
+          )
+        }
       Ok(Some(StdCast)) =>
         return Err(
           SemanticError::new(InvalidArity, "`as` requires arguments", span),
@@ -7327,6 +8922,14 @@ fn Resolver::lower_ident(
           ),
         )
       Err(e) => return Err(e)
+      _ => ()
+    }
+    match lookup_builtin(parts) {
+      Some(spec) if spec.min_args == 0 && spec.max_args == Some(0) =>
+        return Ok({
+          expr: { kind: BuiltinCall(spec.canonical, []), span, },
+          atomic_window: None,
+        })
       _ => ()
     }
   }
@@ -7460,7 +9063,8 @@ fn Resolver::lower_scalar_pipeline(
 }
 
 ///|
-/// Lower a scalar/window/aggregate call (`FuncCall`, user function, `as` cast, or `std.*` builtin).
+/// Lower a scalar/window/aggregate call (`FuncCall`, user function, partial application,
+/// `as` cast, or `std.*` builtin).
 fn Resolver::lower_call(
   self : Resolver,
   callee : @syntax.Expr,
@@ -7476,6 +9080,11 @@ fn Resolver::lower_call(
     Ok(pair) => pair
     Err(e) => return Err(e)
   }
+  let shadow : StaticFrameShadow = match mode {
+    PureScalar => NoShadow
+    Join(left, right) => JoinFrames(left, right)
+    _ => SingleFrame(frame)
+  }
   match callee_u.kind {
     Func(pos_p, named_p, ret_ty, body) =>
       self.call_user_func_scalar(
@@ -7486,6 +9095,7 @@ fn Resolver::lower_call(
         ret_ty,
         body,
         callee_ctx.env,
+        callee_ctx.env,
         args,
         named_args,
         frame,
@@ -7494,14 +9104,126 @@ fn Resolver::lower_call(
         ctx,
         span,
       )
+    FuncCall(_, _, _) =>
+      match self.resolve_callable(callee_u, callee_ctx, shadow) {
+        Ok(
+          Some(
+            UserClosure(
+              bid,
+              fname,
+              decl_env,
+              bound_env,
+              pos_p,
+              named_p,
+              ret_ty,
+              body,
+            ),
+          ),
+        ) =>
+          self.call_user_func_scalar(
+            bid, fname, pos_p, named_p, ret_ty, body, decl_env, bound_env, args,
+            named_args, frame, transforms, mode, ctx, span,
+          )
+        Ok(Some(StdBuiltinPartial(spec, prev_bound))) => {
+          let merged = prev_bound.copy()
+          for a in args {
+            merged.push(a)
+          }
+          self.lower_builtin_call(
+            spec, merged, named_args, frame, transforms, mode, ctx, span,
+          )
+        }
+        Ok(Some(StdCastPartial(prev_bound))) => {
+          let merged = prev_bound.copy()
+          for a in args {
+            merged.push(a)
+          }
+          self.lower_cast_call(
+            merged, named_args, frame, transforms, mode, ctx, span,
+          )
+        }
+        Ok(Some(StdTransformPartial(tname, _, _))) =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "relational transform `\{tname}` cannot be called in scalar context",
+              callee_u.span,
+            ),
+          )
+        Ok(None) =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "expression is not callable",
+              callee_u.span,
+            ),
+          )
+        Err(e) => Err(e)
+      }
     Ident(parts) => {
-      // 1. User-defined function, imported `std.*` builtin/cast, or lexical binding.
+      // 1. User-defined function, partially-applied `let`, imported `std.*` builtin/cast, or lexical binding.
       match self.resolve_env_lookup(callee_ctx.env, parts, callee_u.span) {
         Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
           return self.call_user_func_scalar(
-            bid, fname, pos_p, named_p, ret_ty, body, fenv, args, named_args, frame,
-            transforms, mode, ctx, span,
+            bid, fname, pos_p, named_p, ret_ty, body, fenv, fenv, args, named_args,
+            frame, transforms, mode, ctx, span,
           )
+        Ok(Some(User(Var(_, _, _, Let, _, _)))) =>
+          match self.resolve_callable(callee_u, callee_ctx, shadow) {
+            Ok(
+              Some(
+                UserClosure(
+                  bid,
+                  fname,
+                  decl_env,
+                  bound_env,
+                  pos_p,
+                  named_p,
+                  ret_ty,
+                  body,
+                ),
+              ),
+            ) =>
+              return self.call_user_func_scalar(
+                bid, fname, pos_p, named_p, ret_ty, body, decl_env, bound_env, args,
+                named_args, frame, transforms, mode, ctx, span,
+              )
+            Ok(Some(StdBuiltinPartial(spec, prev_bound))) => {
+              let merged = prev_bound.copy()
+              for a in args {
+                merged.push(a)
+              }
+              return self.lower_builtin_call(
+                spec, merged, named_args, frame, transforms, mode, ctx, span,
+              )
+            }
+            Ok(Some(StdCastPartial(prev_bound))) => {
+              let merged = prev_bound.copy()
+              for a in args {
+                merged.push(a)
+              }
+              return self.lower_cast_call(
+                merged, named_args, frame, transforms, mode, ctx, span,
+              )
+            }
+            Ok(Some(StdTransformPartial(tname, _, _))) =>
+              return Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "relational transform `\{tname}` cannot be called in scalar context",
+                  callee_u.span,
+                ),
+              )
+            Ok(None) =>
+              return Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "binding `\{join_parts(parts)}` is not callable",
+                  callee_u.span,
+                ),
+              )
+            Err(e) => return Err(e)
+          }
         Ok(Some(StdCast)) =>
           return self.lower_cast_call(
             args, named_args, frame, transforms, mode, ctx, span,
@@ -7588,7 +9310,8 @@ fn Resolver::call_user_func_scalar(
   named_params : Array[@syntax.FuncParam],
   return_ty : String?,
   body : @syntax.Expr,
-  closure_env : Env,
+  decl_env : Env,
+  bound_env : Env,
   args : Array[BoundExpr],
   named_args : Array[@syntax.NamedArg],
   frame : Frame,
@@ -7615,8 +9338,8 @@ fn Resolver::call_user_func_scalar(
     Err(e) => return Err(e)
   }
   let res = self.call_user_func_scalar_body(
-    bid, fname, pos_params, named_params, return_ty, body, closure_env, args, named_args,
-    frame, transforms, mode, caller_ctx, span,
+    bid, fname, pos_params, named_params, return_ty, body, decl_env, bound_env, args,
+    named_args, frame, transforms, mode, caller_ctx, span,
   )
   self.leave_call()
   res
@@ -7631,7 +9354,8 @@ fn Resolver::call_user_func_scalar_body(
   named_params : Array[@syntax.FuncParam],
   return_ty : String?,
   body : @syntax.Expr,
-  closure_env : Env,
+  decl_env : Env,
+  bound_env : Env,
   args : Array[BoundExpr],
   named_args : Array[@syntax.NamedArg],
   frame : Frame,
@@ -7649,7 +9373,7 @@ fn Resolver::call_user_func_scalar_body(
       ),
     )
   }
-  let child_env = Env::new(Some(closure_env))
+  let child_env = Env::new(Some(bound_env))
   for i in 0..<pos_params.length() {
     child_env.bindings.set(pos_params[i].name, Param(args[i]))
   }
@@ -7702,7 +9426,7 @@ fn Resolver::call_user_func_scalar_body(
           Some(def_expr) => {
             let thunk : BoundExpr = {
               expr: def_expr,
-              env: closure_env,
+              env: decl_env,
               active_calls: body_calls,
               active_vars: caller_ctx.active_vars,
             }
@@ -7726,20 +9450,34 @@ fn Resolver::call_user_func_scalar_body(
   }
   match
     self.validate_func_param_types(
-      fname, pos_params, args, false, named_params, provided_named, caller_ctx, closure_env,
+      fname, pos_params, args, false, named_params, provided_named, caller_ctx, decl_env,
       body_calls, shadow, span,
     ) {
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  match self.validate_func_return_type(fname, return_ty, closure_env, span) {
-    Ok(_) => ()
+  let expected_ret = match
+    self.validate_func_return_type(fname, return_ty, decl_env, span) {
+    Ok(r) => r
     Err(e) => return Err(e)
   }
   let body_ctx : EvalCtx = {
     env: child_env,
     active_calls: body_calls,
     active_vars: caller_ctx.active_vars,
+  }
+  if self.policy.strict_return_types {
+    match expected_ret {
+      Some(exp_r) =>
+        match
+          self.validate_expr_against_expected(
+            fname, "return value", return_ty, exp_r, body, body_ctx, shadow,
+          ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      None => ()
+    }
   }
   self.lower_expr(body, frame, transforms, mode, body_ctx)
 }
@@ -8048,13 +9786,10 @@ fn Resolver::lower_builtin_call(
     Window =>
       match mode {
         Row(true, top_level_atomic_ok) => {
-          // Ranking arguments are checked but never evaluated by SQL. Reject
-          // nested window and aggregate calls before they can hoist a Compute.
-          let arg_mode = match spec.canonical {
-            "std.rank" | "std.rank_dense" | "std.row_number" =>
-              Row(false, false)
-            _ => Row(true, false)
-          }
+          // Allow nested window and promoted aggregate expressions inside
+          // `rank` / `rank_dense` / `row_number` arguments per PRQL 0.13.14;
+          // the SQL planner handles CTE execution retention vs pruning.
+          let arg_mode = Row(true, false)
           let lowered_args = match
             self.lower_builtin_args_with_placeholder(
               spec, args, frame, transforms, arg_mode, span,
@@ -8136,7 +9871,11 @@ fn Resolver::emit_or_return_atomic_window(
   top_level_atomic_ok : Bool,
   span : @syntax.Span,
 ) -> Result[LoweredExpr, SemanticError] {
-  let win_frame : @rq.WindowFrame? = if spec.frameable {
+  let apply_frame = match spec.canonical {
+    "std.first" | "std.last" => self.policy.first_last_explicit_frames
+    _ => spec.frameable
+  }
+  let win_frame : @rq.WindowFrame? = if apply_frame {
     frame.window_frame
   } else {
     None

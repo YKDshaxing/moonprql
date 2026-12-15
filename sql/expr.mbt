@@ -152,6 +152,7 @@ priv enum ExprContext {
 priv struct ExprRenderCtx {
   query : @rq.Query
   dialect : Dialect
+  policy : SqlPolicy
   bindings : Map[Int32, ColBinding]
   /// When `true`, always qualify every `Source(phys_name, qual)` as `qual.col` (multi-table `JOIN` stages).
   qualify_source_cols : Bool
@@ -835,7 +836,17 @@ fn classify_oracle_static_type(
         | "std.math.ln"
         | "std.math.log10"
         | "std.math.exp"
-        | "std.math.pow" => Some(Numeric)
+        | "std.math.pow"
+        | "std.math.cos"
+        | "std.math.sin"
+        | "std.math.tan"
+        | "std.math.acos"
+        | "std.math.asin"
+        | "std.math.atan"
+        | "std.math.degrees"
+        | "std.math.radians"
+        | "std.math.pi"
+        | "std.math.log" => Some(Numeric)
         "std.min" | "std.max" | "std.first" | "std.last" =>
           if args.length() == 1 {
             classify_oracle_static_type(
@@ -2646,10 +2657,11 @@ fn render_literal(
             ),
           )
         Sqlite => {
-          let nq = quote_simple_sql_string_for_dialect(
-            normalize_sqlite_temporal(s),
-            ctx.dialect,
-          )
+          let norm = match validate_sqlite_temporal(s, false, span) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let nq = quote_simple_sql_string_for_dialect(norm, ctx.dialect)
           atom_expr("TIME(" + nq + ")")
         }
         Clickhouse => atom_expr(q)
@@ -2680,10 +2692,11 @@ fn render_literal(
       let q = quote_simple_sql_string_for_dialect(s, ctx.dialect)
       match ctx.dialect {
         Sqlite => {
-          let nq = quote_simple_sql_string_for_dialect(
-            normalize_sqlite_temporal(s),
-            ctx.dialect,
-          )
+          let norm = match validate_sqlite_temporal(s, true, span) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let nq = quote_simple_sql_string_for_dialect(norm, ctx.dialect)
           atom_expr("DATETIME(" + nq + ")")
         }
         Clickhouse => {
@@ -2779,6 +2792,82 @@ fn normalize_oracle_timestamp(s : String) -> String {
     }
   }
   sb.to_string()
+}
+
+///|
+/// Validate and normalize a PRQL time/timestamp literal for SQLite `TIME()`/`DATETIME()`:
+/// - uppercases `'t'`/`'z'` and inserts `':'` into trailing 4-digit offsets (`+0800` -> `+08:00`);
+/// - rejects fractional seconds without explicit `:SS` (e.g. `12:30.5`) and timezone offsets outside
+///   SQLite's supported `-14:59..+14:59` range, which SQLite would otherwise silently evaluate to `NULL`.
+fn validate_sqlite_temporal(
+  s : String,
+  is_timestamp : Bool,
+  span : @syntax.Span,
+) -> Result[String, SqlError] {
+  let norm = normalize_sqlite_temporal(s)
+  let chars : Array[Char] = []
+  for ch in norm {
+    chars.push(ch)
+  }
+  let n = chars.length()
+  let mut time_start = 0
+  if is_timestamp {
+    let mut found_t = -1
+    for i in 0..<n {
+      if chars[i] == 'T' || chars[i] == ' ' {
+        found_t = i
+        break
+      }
+    }
+    if found_t >= 0 {
+      time_start = found_t + 1
+    }
+  }
+  // Check whether fractional seconds appear without `:SS`.
+  let mut colon_count = 0
+  for i in time_start..<n {
+    let ch = chars[i]
+    if ch == '+' || ch == '-' || ch == 'Z' {
+      break
+    }
+    if ch == ':' {
+      colon_count += 1
+    } else if ch == '.' && colon_count < 2 {
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "temporal literal `\{s}` has fractional seconds without explicit seconds component, which evaluates to NULL in `sql.sqlite`",
+          span,
+          hint="include explicit seconds before fractional digits (e.g. `12:30:00.5`)",
+        ),
+      )
+    }
+  }
+  // Check SQLite timezone offset limit: `[-14:59, +14:59]` (offsets >= 15:00 evaluate to NULL).
+  if n >= 6 &&
+    (chars[n - 6] == '+' || chars[n - 6] == '-') &&
+    is_ascii_digit(chars[n - 5]) &&
+    is_ascii_digit(chars[n - 4]) &&
+    chars[n - 3] == ':' &&
+    is_ascii_digit(chars[n - 2]) &&
+    is_ascii_digit(chars[n - 1]) {
+    let oh = (chars[n - 5].to_int() - '0'.to_int()) * 10 +
+      (chars[n - 4].to_int() - '0'.to_int())
+    let om = (chars[n - 2].to_int() - '0'.to_int()) * 10 +
+      (chars[n - 1].to_int() - '0'.to_int())
+    if oh > 14 || om > 59 {
+      let kind_label = if is_timestamp { "timestamp" } else { "time" }
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "\{kind_label} literal `\{s}` has timezone offset outside `sql.sqlite` supported range `-14:59`..`+14:59`",
+          span,
+          hint="use an offset within `-14:59`..`+14:59` or convert the literal to UTC (`Z`)",
+        ),
+      )
+    }
+  }
+  Ok(norm)
 }
 
 ///|
@@ -2956,6 +3045,16 @@ fn expr_is_statically_float(
         | "std.math.log10"
         | "std.math.exp"
         | "std.math.pow"
+        | "std.math.cos"
+        | "std.math.sin"
+        | "std.math.tan"
+        | "std.math.acos"
+        | "std.math.asin"
+        | "std.math.atan"
+        | "std.math.degrees"
+        | "std.math.radians"
+        | "std.math.pi"
+        | "std.math.log"
         | "std.average"
         | "std.stddev" => true
         "std.math.floor" | "std.math.ceil" =>
@@ -4479,13 +4578,13 @@ fn render_binary(
       }
     Pow =>
       match ctx.dialect {
-        Sqlite =>
+        Sqlite if ctx.policy.sqlite_profile == Minimal =>
           Err(
             SqlError::new(
               UnsupportedFeature,
-              "power operator `**` is not supported in `sql.sqlite` (default SQLite builds omit math extensions)",
+              "power operator `**` is not supported in `sql.sqlite` under `SqliteProfile::Minimal`",
               span,
-              hint="use `sql.generic` or rewrite small integer powers via multiplication",
+              hint="use `SqliteProfile::MathExtensions` (default) for SQLite builds with SQLITE_ENABLE_MATH_FUNCTIONS, or rewrite small integer powers via multiplication",
             ),
           )
         _ =>
@@ -4593,14 +4692,40 @@ fn render_regex(
   let scalar_ctx = with_scalar_ctx(ctx)
   match ctx.dialect {
     Sqlite =>
-      Err(
-        SqlError::new(
-          UnsupportedFeature,
-          "regex match (`~=` / `std.regex`) is not supported in `sql.sqlite` (default SQLite builds do not register `REGEXP`)",
-          span,
-          hint="use `sql.generic` or `std.text.contains` / `starts_with` / `ends_with`",
-        ),
-      )
+      if ctx.policy.sqlite_profile != MathAndRegexp {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "regex match (`~=` / `std.regex`) is not supported in `sql.sqlite` unless `SqliteProfile::MathAndRegexp` is enabled (standard SQLite builds do not register `REGEXP`)",
+            span,
+            hint="use `SqliteProfile::MathAndRegexp` if your SQLite host registers a `REGEXP` function, or use `std.text.contains` / `starts_with` / `ends_with`",
+          ),
+        )
+      } else {
+        let t = match render_expr(text_expr, scalar_ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        let p = match render_expr(pat_expr, scalar_ctx) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        if ctx.validate_only {
+          return Ok(atom_expr("0"))
+        }
+        let t_sql = if t.prec <= PREC_CMP { "(" + t.sql + ")" } else { t.sql }
+        let p_sql = if p.prec <= PREC_CMP { "(" + p.sql + ")" } else { p.sql }
+        match ctx.budget.charge_bytes(12, span) {
+          Ok(_) =>
+            Ok({
+              sql: t_sql + " REGEXP " + p_sql,
+              prec: PREC_CMP,
+              starts_with_minus: false,
+              starts_with_plus: false,
+            })
+          Err(e) => Err(e)
+        }
+      }
     Mssql =>
       Err(
         SqlError::new(
@@ -5968,16 +6093,285 @@ fn render_builtin_call(
         _ => generic_only_math_1("LOG10", name, args, span, ctx)
       }
     "std.math.exp" => generic_only_math_1("EXP", name, args, span, ctx)
+    "std.math.cos" => generic_only_math_1("COS", name, args, span, ctx)
+    "std.math.sin" => generic_only_math_1("SIN", name, args, span, ctx)
+    "std.math.tan" => generic_only_math_1("TAN", name, args, span, ctx)
+    "std.math.acos" => generic_only_math_1("ACOS", name, args, span, ctx)
+    "std.math.asin" => generic_only_math_1("ASIN", name, args, span, ctx)
+    "std.math.atan" => generic_only_math_1("ATAN", name, args, span, ctx)
+    "std.math.degrees" =>
+      if ctx.dialect == Sqlite && ctx.policy.sqlite_profile == Minimal {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`std.math.degrees` is not supported in `sql.sqlite` under `SqliteProfile::Minimal`",
+            span,
+            hint="use `SqliteProfile::MathExtensions` (default) for SQLite builds with SQLITE_ENABLE_MATH_FUNCTIONS",
+          ),
+        )
+      } else {
+        match ctx.dialect {
+          Bigquery | Oracle =>
+            match args {
+              [a] => {
+                let a_r = match render_expr(a, scalar_ctx) {
+                  Ok(v) => v
+                  Err(e) => return Err(e)
+                }
+                if ctx.validate_only {
+                  return Ok(atom_expr("0"))
+                }
+                let a_sql = if a_r.prec < PREC_MUL {
+                  "(" + a_r.sql + ")"
+                } else {
+                  a_r.sql
+                }
+                let sql = "(" + a_sql + " * (180.0 / ACOS(-1)))"
+                match ctx.budget.charge_bytes(28, span) {
+                  Ok(_) => finish_scalar_expr(atom_expr(sql), span, ctx)
+                  Err(e) => Err(e)
+                }
+              }
+              _ =>
+                Err(
+                  SqlError::new(
+                    InvalidIr,
+                    "`std.math.degrees` expects 1 argument, got \{args.length()}",
+                    span,
+                  ),
+                )
+            }
+          Mssql =>
+            match args {
+              [a] => {
+                let a_r = match render_expr(a, scalar_ctx) {
+                  Ok(v) => v
+                  Err(e) => return Err(e)
+                }
+                if ctx.validate_only {
+                  return Ok(atom_expr("0"))
+                }
+                let sql = "DEGREES(CAST(" + a_r.sql + " AS FLOAT))"
+                match ctx.budget.charge_bytes(25, span) {
+                  Ok(_) => finish_scalar_expr(atom_expr(sql), span, ctx)
+                  Err(e) => Err(e)
+                }
+              }
+              _ =>
+                Err(
+                  SqlError::new(
+                    InvalidIr,
+                    "`std.math.degrees` expects 1 argument, got \{args.length()}",
+                    span,
+                  ),
+                )
+            }
+          _ => expect_1_func("DEGREES", name, args, span, ctx)
+        }
+      }
+    "std.math.radians" =>
+      if ctx.dialect == Sqlite && ctx.policy.sqlite_profile == Minimal {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`std.math.radians` is not supported in `sql.sqlite` under `SqliteProfile::Minimal`",
+            span,
+            hint="use `SqliteProfile::MathExtensions` (default) for SQLite builds with SQLITE_ENABLE_MATH_FUNCTIONS",
+          ),
+        )
+      } else {
+        match ctx.dialect {
+          Bigquery | Oracle =>
+            match args {
+              [a] => {
+                let a_r = match render_expr(a, scalar_ctx) {
+                  Ok(v) => v
+                  Err(e) => return Err(e)
+                }
+                if ctx.validate_only {
+                  return Ok(atom_expr("0"))
+                }
+                let a_sql = if a_r.prec < PREC_MUL {
+                  "(" + a_r.sql + ")"
+                } else {
+                  a_r.sql
+                }
+                let sql = "(" + a_sql + " * (ACOS(-1) / 180.0))"
+                match ctx.budget.charge_bytes(28, span) {
+                  Ok(_) => finish_scalar_expr(atom_expr(sql), span, ctx)
+                  Err(e) => Err(e)
+                }
+              }
+              _ =>
+                Err(
+                  SqlError::new(
+                    InvalidIr,
+                    "`std.math.radians` expects 1 argument, got \{args.length()}",
+                    span,
+                  ),
+                )
+            }
+          Mssql =>
+            match args {
+              [a] => {
+                let a_r = match render_expr(a, scalar_ctx) {
+                  Ok(v) => v
+                  Err(e) => return Err(e)
+                }
+                if ctx.validate_only {
+                  return Ok(atom_expr("0"))
+                }
+                let sql = "RADIANS(CAST(" + a_r.sql + " AS FLOAT))"
+                match ctx.budget.charge_bytes(25, span) {
+                  Ok(_) => finish_scalar_expr(atom_expr(sql), span, ctx)
+                  Err(e) => Err(e)
+                }
+              }
+              _ =>
+                Err(
+                  SqlError::new(
+                    InvalidIr,
+                    "`std.math.radians` expects 1 argument, got \{args.length()}",
+                    span,
+                  ),
+                )
+            }
+          _ => expect_1_func("RADIANS", name, args, span, ctx)
+        }
+      }
+    "std.math.pi" =>
+      if ctx.dialect == Sqlite && ctx.policy.sqlite_profile == Minimal {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`std.math.pi` is not supported in `sql.sqlite` under `SqliteProfile::Minimal`",
+            span,
+            hint="use `SqliteProfile::MathExtensions` (default) for SQLite builds with SQLITE_ENABLE_MATH_FUNCTIONS",
+          ),
+        )
+      } else {
+        match args {
+          [] =>
+            if ctx.validate_only {
+              Ok(atom_expr("0"))
+            } else {
+              let sql = match ctx.dialect {
+                Oracle | Bigquery => "ACOS(-1)"
+                _ => "PI()"
+              }
+              match ctx.budget.charge_bytes(utf8_byte_len(sql), span) {
+                Ok(_) => finish_scalar_expr(atom_expr(sql), span, ctx)
+                Err(e) => Err(e)
+              }
+            }
+          _ =>
+            Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.math.pi` expects 0 arguments, got \{args.length()}",
+                span,
+              ),
+            )
+        }
+      }
+    "std.math.log" =>
+      // RQ order: [base, col] -> Oracle/Snowflake `LOG(base, col)`; Redshift `LOG(col) / LOG(base)`;
+      // all other dialects `LOG10(col) / LOG10(base)` (each operand evaluated once).
+      if ctx.dialect == Sqlite && ctx.policy.sqlite_profile == Minimal {
+        Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`std.math.log` is not supported in `sql.sqlite` under `SqliteProfile::Minimal`",
+            span,
+            hint="use `SqliteProfile::MathExtensions` (default) for SQLite builds with SQLITE_ENABLE_MATH_FUNCTIONS",
+          ),
+        )
+      } else {
+        match args {
+          [base, col] =>
+            match ctx.dialect {
+              Oracle | Snowflake =>
+                match render_sql_func("LOG", [base, col], span, scalar_ctx) {
+                  Ok(r) => finish_scalar_expr(r, span, ctx)
+                  Err(e) => Err(e)
+                }
+              Redshift => {
+                let col_r = match render_expr(col, scalar_ctx) {
+                  Ok(v) => v
+                  Err(e) => return Err(e)
+                }
+                let base_r = match render_expr(base, scalar_ctx) {
+                  Ok(v) => v
+                  Err(e) => return Err(e)
+                }
+                if ctx.validate_only {
+                  return Ok(atom_expr("0"))
+                }
+                let sql = "LOG(" + col_r.sql + ") / LOG(" + base_r.sql + ")"
+                match ctx.budget.charge_bytes(16, span) {
+                  Ok(_) =>
+                    finish_scalar_expr(
+                      {
+                        sql,
+                        prec: PREC_MUL,
+                        starts_with_minus: false,
+                        starts_with_plus: false,
+                      },
+                      span,
+                      ctx,
+                    )
+                  Err(e) => Err(e)
+                }
+              }
+              _ => {
+                let col_r = match render_expr(col, scalar_ctx) {
+                  Ok(v) => v
+                  Err(e) => return Err(e)
+                }
+                let base_r = match render_expr(base, scalar_ctx) {
+                  Ok(v) => v
+                  Err(e) => return Err(e)
+                }
+                if ctx.validate_only {
+                  return Ok(atom_expr("0"))
+                }
+                let sql = "LOG10(" + col_r.sql + ") / LOG10(" + base_r.sql + ")"
+                match ctx.budget.charge_bytes(20, span) {
+                  Ok(_) =>
+                    finish_scalar_expr(
+                      {
+                        sql,
+                        prec: PREC_MUL,
+                        starts_with_minus: false,
+                        starts_with_plus: false,
+                      },
+                      span,
+                      ctx,
+                    )
+                  Err(e) => Err(e)
+                }
+              }
+            }
+          _ =>
+            Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.math.log` expects 2 arguments `[base, value]`, got \{args.length()}",
+                span,
+              ),
+            )
+        }
+      }
     "std.math.pow" =>
       // RQ order: [exp, base] -> SQL: POWER(base, exp)
       match ctx.dialect {
-        Sqlite =>
+        Sqlite if ctx.policy.sqlite_profile == Minimal =>
           Err(
             SqlError::new(
               UnsupportedFeature,
-              "`std.math.pow` is not supported in `sql.sqlite` (default SQLite builds omit math extensions)",
+              "`std.math.pow` is not supported in `sql.sqlite` under `SqliteProfile::Minimal`",
               span,
-              hint="use `sql.generic`",
+              hint="use `SqliteProfile::MathExtensions` (default) for SQLite builds with SQLITE_ENABLE_MATH_FUNCTIONS",
             ),
           )
         _ =>
@@ -7372,6 +7766,23 @@ fn render_window_compute(
       Some({ kind: Rows, start: None, end: None, })
     ("std.lag" | "std.lead", _) if ctx.dialect == Clickhouse =>
       Some({ kind: Rows, start: None, end: None, })
+    ("std.first", None) if ctx.dialect == Redshift && !win.sort.is_empty() =>
+      // Amazon Redshift requires an explicit frame clause for `FIRST_VALUE` with `ORDER BY`;
+      // `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` preserves first-in-partition semantics.
+      Some({
+        kind: Rows,
+        start: None,
+        end: Some({ kind: Literal(Int("0")), span: comp.span, }),
+      })
+    ("std.last", None) if ctx.dialect == Redshift && !win.sort.is_empty() =>
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "`std.last` (`LAST_VALUE`) with `ORDER BY` and no explicit window frame is not safely supported in `sql.redshift` (Redshift requires an explicit frame and does not support SQL `RANGE` peer semantics)",
+          comp.span,
+          hint="enable `SemanticPolicy.first_last_explicit_frames` with an explicit `window rows:...` frame, or reverse the sort order and use `first`",
+        ),
+      )
     _ => win.frame
   }
   let ph_order = if win.sort.is_empty() {
@@ -7432,13 +7843,13 @@ fn generic_only_math_1(
   ctx : ExprRenderCtx,
 ) -> Result[RenderedExpr, SqlError] {
   match ctx.dialect {
-    Sqlite =>
+    Sqlite if ctx.policy.sqlite_profile == Minimal =>
       Err(
         SqlError::new(
           UnsupportedFeature,
-          "`\{prql_name}` is not supported in `sql.sqlite` (default SQLite builds omit math extensions)",
+          "`\{prql_name}` is not supported in `sql.sqlite` under `SqliteProfile::Minimal`",
           span,
-          hint="use `sql.generic`",
+          hint="use `SqliteProfile::MathExtensions` (default) for SQLite builds with SQLITE_ENABLE_MATH_FUNCTIONS",
         ),
       )
     _ => expect_1_func(sql_name, prql_name, args, span, ctx)
@@ -7554,14 +7965,22 @@ fn render_sstring_parts(
           Err(e) => return Err(e)
         }
       }
-      Expr(e, Some(fmt)) =>
-        return Err(
-          SqlError::new(
-            UnsupportedFeature,
-            "format specifier `:\{fmt}` in s-string interpolation is not supported",
-            e.span,
-          ),
-        )
+      Expr(e, Some(fmt)) => {
+        if ctx.policy.reject_format_specifiers {
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "format specifier `:\{fmt}` in s-string interpolation is not supported",
+              e.span,
+            ),
+          )
+        }
+        let r = match render_expr(e, scalar_ctx) {
+          Ok(v) => v
+          Err(err) => return Err(err)
+        }
+        sb.write_string(r.sql)
+      }
       Expr(e, None) => {
         let r = match render_expr(e, scalar_ctx) {
           Ok(v) => v
@@ -7599,14 +8018,22 @@ fn render_sstring_expr(
             has_non_ws = true
           }
         }
-        Expr(e, Some(fmt)) =>
-          return Err(
-            SqlError::new(
-              UnsupportedFeature,
-              "format specifier `:\{fmt}` in s-string interpolation is not supported",
-              e.span,
-            ),
-          )
+        Expr(e, Some(fmt)) => {
+          if ctx.policy.reject_format_specifiers {
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "format specifier `:\{fmt}` in s-string interpolation is not supported",
+                e.span,
+              ),
+            )
+          }
+          match render_expr(e, scalar_ctx) {
+            Ok(_) => ()
+            Err(err) => return Err(err)
+          }
+          has_non_ws = true
+        }
         Expr(e, None) => {
           match render_expr(e, scalar_ctx) {
             Ok(_) => ()
@@ -7663,14 +8090,21 @@ fn render_fstring_expr(
               ),
             )
           }
-        Expr(e, Some(fmt)) =>
-          return Err(
-            SqlError::new(
-              UnsupportedFeature,
-              "format specifier `:\{fmt}` in f-string interpolation is not supported",
-              e.span,
-            ),
-          )
+        Expr(e, Some(fmt)) => {
+          if ctx.policy.reject_format_specifiers {
+            return Err(
+              SqlError::new(
+                UnsupportedFeature,
+                "format specifier `:\{fmt}` in f-string interpolation is not supported",
+                e.span,
+              ),
+            )
+          }
+          match render_expr(e, scalar_ctx) {
+            Ok(_) => ()
+            Err(err) => return Err(err)
+          }
+        }
         Expr(e, None) =>
           match render_expr(e, scalar_ctx) {
             Ok(_) => ()
@@ -7705,14 +8139,22 @@ fn render_fstring_expr(
             Err(e) => return Err(e)
           }
         }
-      Expr(e, Some(fmt)) =>
-        return Err(
-          SqlError::new(
-            UnsupportedFeature,
-            "format specifier `:\{fmt}` in f-string interpolation is not supported",
-            e.span,
-          ),
-        )
+      Expr(e, Some(fmt)) => {
+        if ctx.policy.reject_format_specifiers {
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "format specifier `:\{fmt}` in f-string interpolation is not supported",
+              e.span,
+            ),
+          )
+        }
+        let r = match render_expr(e, scalar_ctx) {
+          Ok(v) => v
+          Err(err) => return Err(err)
+        }
+        pieces.push(r)
+      }
       Expr(e, None) => {
         let r = match render_expr(e, scalar_ctx) {
           Ok(v) => v

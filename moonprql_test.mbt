@@ -433,36 +433,52 @@ test "compile PRQL rank with a column and a compatible placeholder" {
 }
 
 ///|
-test "rank arguments cannot hoist windows even when the rank is unused" {
-  for name in ["rank", "rank_dense"] {
-    for output in ["r", "id"] {
-      for
-        (arg, builtin) in [
-          ("lag 1 (s\"tick()\")", "std.lag"),
-          ("sum x", "std.sum"),
-        ] {
-        let source = "from t | derive { r = \{name} (\{arg}) } | select { \{output} }"
-        guard @moonprql.compile(source) is Err(Semantic(err)) else {
-          fail("expected a semantic error for \{source}")
-        }
-        assert_eq(err.code.as_str(), "invalid_argument")
-        assert_true(err.message.contains(builtin))
-        guard @moonprql.lineage(source) is Err(lineage_err) else {
-          fail("expected lineage to reject \{source}")
-        }
-        assert_eq(lineage_err.code, err.code)
-        assert_eq(lineage_err.span, err.span)
+test "nested ranking operands match PRQL 0.13.14 CTE retention, pruning, and pure lineage" {
+  for (name, sql_fn) in [("rank", "RANK()"), ("rank_dense", "DENSE_RANK()")] {
+    for (arg, inner_sql) in [("lag 1 (s\"tick()\")", "LAG("), ("sum x", "SUM(")] {
+      let retained_src = "from t | sort id | derive { r = \{name} (\{arg}) } | select { id, r }"
+      guard @moonprql.compile(retained_src) is Ok(sql) else {
+        fail("expected compile Ok for \{retained_src}")
       }
+      assert_true(sql.contains("WITH table_0 AS ("))
+      assert_true(sql.contains(inner_sql))
+      assert_true(sql.contains("\{sql_fn} OVER (ORDER BY id) AS r"))
+      // Lineage of `r` must depend on sort key `id`, NOT on the validation-only operand `x`/`tick()`.
+      guard @moonprql.lineage(retained_src) is Ok(lin) else {
+        fail("expected lineage Ok for \{retained_src}")
+      }
+      assert_eq(lin.columns.length(), 2)
+      assert_eq(lin.columns[1].name, Some("r"))
+      assert_true(
+        lin.columns[1].sources.iter().any(fn(s) { s.column == Some("id") }),
+      )
+      assert_false(
+        lin.columns[1].sources.iter().any(fn(s) { s.column == Some("x") }),
+      )
+      let dropped_src = "from t | sort id | derive { r = \{name} (\{arg}) } | select { id }"
+      guard @moonprql.compile(dropped_src) is Ok(dropped_sql) else {
+        fail("expected compile Ok for \{dropped_src}")
+      }
+      assert_false(dropped_sql.contains(inner_sql))
+      assert_false(dropped_sql.contains(sql_fn))
     }
   }
-  let macro_source = "let hidden = value -> lag 1 value\nfrom t | derive { r = rank (1 + (hidden (s\"tick()\"))) } | select { r }"
-  guard @moonprql.compile(macro_source) is Err(Semantic(err)) else {
-    fail(
-      "expected a semantic error for a nested window expanded through a macro",
+  // `row_number` discards its nested window operand completely (matching `prqlc 0.13.14`).
+  guard @moonprql.compile(
+      "from t | sort id | derive { r = row_number (lag 1 x) } | select { id, r }",
     )
+    is Ok(rn_sql) else {
+    fail("expected compile Ok for row_number (lag 1 x)")
   }
-  assert_eq(err.code.as_str(), "invalid_argument")
-  assert_true(err.message.contains("std.lag"))
+  assert_true(rn_sql.contains("ROW_NUMBER() OVER (ORDER BY id) AS r"))
+  assert_false(rn_sql.contains("LAG("))
+  // Macro-expanded nested window operand retains CTE when live.
+  let macro_source = "let hidden = value -> lag 1 value\nfrom t | derive { r = rank (1 + (hidden (s\"tick()\"))) } | select { r }"
+  guard @moonprql.compile(macro_source) is Ok(macro_sql) else {
+    fail("expected macro-expanded nested rank operand to compile")
+  }
+  assert_true(macro_sql.contains("LAG(tick(), 1) OVER ()"))
+  assert_true(macro_sql.contains("RANK() OVER () AS r"))
 }
 
 ///|
@@ -482,10 +498,22 @@ test "root facade Commit 6 set operations (Generic and SQLite)" {
   guard s_res is Ok(s_sql) else {
     fail("expected SQLite closed intersect compilation to succeed")
   }
-  assert_true(s_sql.contains("AS MATERIALIZED ("))
   assert_true(s_sql.contains("INNER JOIN"))
   assert_true(!s_sql.contains("INTERSECT ALL"))
   assert_true(s_sql.contains("ORDER BY"))
+  // Opt-in `IntersectMode::BagAll` preserves exact SQLite multiset `AS MATERIALIZED` + `ROW_NUMBER()` lowering
+  let s_bag_res = @moonprql.compile_with_policy(
+    "prql target:sql.sqlite\nfrom a | select { id, name } | intersect (from b | select { id, name }) | sort id",
+    @moonprql.CompileOptions::default(),
+    @moonprql.SemanticPolicy::default(),
+    { ..@moonprql.SqlPolicy::default(), intersect_mode: BagAll, },
+  )
+  guard s_bag_res is Ok(s_bag_sql) else {
+    fail("expected SQLite BagAll intersect compilation to succeed")
+  }
+  assert_true(s_bag_sql.contains("AS MATERIALIZED ("))
+  assert_true(s_bag_sql.contains("ROW_NUMBER() OVER ()"))
+  assert_true(s_bag_sql.contains("ORDER BY"))
 }
 
 ///|
@@ -789,4 +817,73 @@ test "M2A root facade: type declarations, imports, fmt round-trip, and Case C op
   assert_true(kw_fmt.contains("`import`"))
   assert_eq(@moonprql.format(kw_fmt), Ok(kw_fmt))
   assert_eq(@moonprql.compile(kw_fmt), @moonprql.compile(kw_src))
+}
+
+///|
+test "M2C root facade: additive policy APIs, unified options.limits, and zero cross-request leakage" {
+  let base_opts = @moonprql.CompileOptions::for_dialect(Sqlite)
+  // 1. `compile_with_policy` & `inspect_sql_plan_with_policy` honor both SemanticPolicy and SqlPolicy
+  let dup_src = "from t | select { z = id, z = amount }"
+  assert_true(@moonprql.compile_with_options(dup_src, base_opts) is Ok(_))
+  guard @moonprql.compile_with_policy(
+      dup_src,
+      base_opts,
+      { ..@moonprql.SemanticPolicy::default(), strict_duplicate_aliases: true, },
+      @moonprql.SqlPolicy::default(),
+    )
+    is Err(Semantic(dup_err)) else {
+    fail("expected strict_duplicate_aliases error via root compile_with_policy")
+  }
+  assert_eq(dup_err.code.as_str(), "duplicate_column")
+  // Subsequent default call must NOT leak strict policy from previous call
+  assert_true(@moonprql.compile_with_options(dup_src, base_opts) is Ok(_))
+
+  // 2. `resolve_with_options` / `resolve_program_with_options` / `compile_query_with_policy` / `inspect_query_plan_with_policy`
+  guard @moonprql.parse("from t | select { x = math.floor amount }") is Ok(prog) else {
+    fail("expected parse Ok")
+  }
+  guard @moonprql.resolve_program_with_options(
+      prog,
+      @moonprql.ResolveOptions::default(),
+    )
+    is Ok(rq_q) else {
+    fail("expected resolve_program_with_options Ok")
+  }
+  guard @moonprql.compile_query_with_policy(rq_q, base_opts, {
+      ..@moonprql.SqlPolicy::default(),
+      sqlite_profile: Minimal,
+    })
+    is Err(min_err) else {
+    fail(
+      "expected Minimal SQLite profile rejection via compile_query_with_policy",
+    )
+  }
+  assert_eq(min_err.code.as_str(), "unsupported_feature")
+  guard @moonprql.inspect_query_plan_with_policy(
+      rq_q,
+      base_opts,
+      @moonprql.SqlPolicy::default(),
+    )
+    is Ok(plan_ok) else {
+    fail(
+      "expected inspect_query_plan_with_policy Ok under default MathExtensions",
+    )
+  }
+  assert_true(plan_ok.full_sql.contains("FLOOR(amount)"))
+
+  // 3. `inspect_sql_plan_with_policy` propagates `options.limits` uniformly across semantic & SQL
+  let tight_opts : @moonprql.CompileOptions = {
+    ..base_opts,
+    limits: { ..@moonprql.CompileLimits::default(), max_output_bytes: 5, },
+  }
+  guard @moonprql.inspect_sql_plan_with_policy(
+      "from t | select { id }",
+      tight_opts,
+      @moonprql.SemanticPolicy::default(),
+      @moonprql.SqlPolicy::default(),
+    )
+    is Err(Sql(lim_err)) else {
+    fail("expected OutputTooLarge from unified options.limits")
+  }
+  assert_eq(lim_err.code.as_str(), "output_too_large")
 }

@@ -306,6 +306,45 @@ def compare_result_sets(
     return None
 
 
+class SqliteRuntimeError(Exception):
+    """Structured SQLite runtime execution error (excluding budget/syntax/missing-func bugs)."""
+
+    def __init__(self, message: str, raw_error: str) -> None:
+        super().__init__(message)
+        self.raw_error = raw_error
+
+
+FORBIDDEN_EXPECTED_ERROR_MARKERS = (
+    "interrupted",
+    "no such function",
+    "syntax error",
+    "no such column",
+    "no such table",
+    "exceeded max row limit",
+    "exceeded vm instruction budget",
+)
+
+
+def probe_sqlite_math_functions() -> bool:
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("SELECT FLOOR(1.5), SQRT(4.0), PI()")
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
+def matches_expected_sqlite_error(expected_kind: str, raw_error: str) -> bool:
+    low = raw_error.lower()
+    if any(marker in low for marker in FORBIDDEN_EXPECTED_ERROR_MARKERS):
+        return False
+    if expected_kind == "integer_overflow":
+        return "integer overflow" in low
+    return False
+
+
 def execute_sqlite_bounded(
     schema_sql: str,
     query_sql: str,
@@ -350,11 +389,15 @@ def execute_sqlite_bounded(
             )
         return cols, rows
     except sqlite3.OperationalError as exc:
-        if "interrupted" in str(exc).lower():
+        raw_msg = str(exc)
+        if "interrupted" in raw_msg.lower():
             raise RuntimeError(
                 f"[{case_id}] SQLite execution exceeded VM instruction budget (~{step_budget} steps)"
             ) from exc
-        raise
+        raise SqliteRuntimeError(f"[{case_id}] SQLite OperationalError: {raw_msg}", raw_msg) from exc
+    except (sqlite3.DataError, sqlite3.IntegrityError) as exc:
+        raw_msg = str(exc)
+        raise SqliteRuntimeError(f"[{case_id}] SQLite {type(exc).__name__}: {raw_msg}", raw_msg) from exc
     finally:
         conn.set_progress_handler(None, 0)
         conn.close()
@@ -462,7 +505,11 @@ def main() -> int:
     guardrail_passed = 0
     failures: list[str] = []
 
-    print(f"Oracle binaries: moonprql={moonprql_bin} | prqlc={prqlc_ver} ({prqlc_bin}) | sqlite3={sqlite_ver}")
+    sqlite_math_available = probe_sqlite_math_functions()
+    print(
+        f"Oracle binaries: moonprql={moonprql_bin} | prqlc={prqlc_ver} ({prqlc_bin}) | "
+        f"sqlite3={sqlite_ver} (math_funcs={'yes' if sqlite_math_available else 'no'})"
+    )
 
     for path, doc in suite_files:
         suite_kind = doc.get("suite")
@@ -481,6 +528,7 @@ def main() -> int:
                 ordered = bool(case["ordered"])
                 check_names = bool(case.get("check_column_names", True))
                 is_recursive = bool(case.get("recursive", False))
+                expected_sqlite_error = case.get("expected_sqlite_error")
 
                 rc_m, sql_m, err_m = compile_moonprql(moonprql_bin, prql, "sql.sqlite")
                 if rc_m != 0:
@@ -489,6 +537,54 @@ def main() -> int:
                 rc_p, sql_p, err_p = compile_prqlc(prqlc_bin, prql, "sql.sqlite")
                 if rc_p != 0:
                     failures.append(f"[{cid}] prqlc compile failed (rc={rc_p}): {err_p.strip()}")
+                    continue
+
+                if expected_sqlite_error is not None:
+                    err_m_raw: str | None = None
+                    err_p_raw: str | None = None
+                    try:
+                        cols_m, rows_m = execute_sqlite_bounded(
+                            schema_sql, sql_m, f"{cid}:moonprql", is_recursive=is_recursive
+                        )
+                        failures.append(
+                            f"[{cid}] moonprql expected SQLite runtime error {expected_sqlite_error!r}, "
+                            f"but succeeded with {len(rows_m)} row(s)\nSQL:\n{sql_m}"
+                        )
+                        continue
+                    except SqliteRuntimeError as exc:
+                        err_m_raw = exc.raw_error
+                    except Exception as exc:
+                        failures.append(
+                            f"[{cid}] moonprql raised non-runtime exception instead of {expected_sqlite_error!r}: {exc}\nSQL:\n{sql_m}"
+                        )
+                        continue
+                    try:
+                        cols_p, rows_p = execute_sqlite_bounded(
+                            schema_sql, sql_p, f"{cid}:prqlc", is_recursive=is_recursive
+                        )
+                        failures.append(
+                            f"[{cid}] prqlc expected SQLite runtime error {expected_sqlite_error!r}, "
+                            f"but succeeded with {len(rows_p)} row(s)\nSQL:\n{sql_p}"
+                        )
+                        continue
+                    except SqliteRuntimeError as exc:
+                        err_p_raw = exc.raw_error
+                    except Exception as exc:
+                        failures.append(
+                            f"[{cid}] prqlc raised non-runtime exception instead of {expected_sqlite_error!r}: {exc}\nSQL:\n{sql_p}"
+                        )
+                        continue
+                    if not matches_expected_sqlite_error(expected_sqlite_error, err_m_raw):
+                        failures.append(
+                            f"[{cid}] moonprql SQLite error {err_m_raw!r} did not match expected class {expected_sqlite_error!r}\nSQL:\n{sql_m}"
+                        )
+                        continue
+                    if not matches_expected_sqlite_error(expected_sqlite_error, err_p_raw):
+                        failures.append(
+                            f"[{cid}] prqlc SQLite error {err_p_raw!r} did not match expected class {expected_sqlite_error!r}\nSQL:\n{sql_p}"
+                        )
+                        continue
+                    sqlite_dual_passed += 1
                     continue
 
                 try:

@@ -14,7 +14,11 @@ pub fn resolve(String) -> Result[@rq.Query, SemanticError]
 
 pub fn resolve_program(@syntax.Program, limits? : @rq.CompileLimits) -> Result[@rq.Query, SemanticError]
 
+pub fn resolve_program_with_options(@syntax.Program, ResolveOptions) -> Result[@rq.Query, SemanticError]
+
 pub fn resolve_with_limits(String, @rq.CompileLimits) -> Result[@rq.Query, SemanticError]
+
+pub fn resolve_with_options(String, ResolveOptions) -> Result[@rq.Query, SemanticError]
 
 pub fn supported_targets() -> Array[String]
 
@@ -61,6 +65,13 @@ pub(all) struct FrameInput {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct ResolveOptions {
+  limits : @rq.CompileLimits
+  policy : SemanticPolicy
+}
+pub fn ResolveOptions::default() -> Self
+
+#derive(Eq, @debug.Debug)
 pub(all) struct SemanticError {
   code : SemanticErrorCode
   message : String
@@ -101,6 +112,14 @@ pub(all) enum SemanticErrorCode {
   UnknownTarget
 }
 pub fn SemanticErrorCode::as_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SemanticPolicy {
+  strict_duplicate_aliases : Bool
+  strict_return_types : Bool
+  first_last_explicit_frames : Bool
+}
+pub fn SemanticPolicy::default() -> Self
 
 // Type aliases
 pub using @rq {type CompileLimits}

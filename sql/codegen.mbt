@@ -26,12 +26,13 @@ fn resolve_dialect(
 fn compile_query_internal(
   query : @rq.Query,
   options : CompileOptions,
+  policy : SqlPolicy,
 ) -> Result[(Dialect, SqlPlan, String), SqlError] {
   let dialect = match resolve_dialect(query, options) {
     Ok(d) => d
     Err(e) => return Err(e)
   }
-  let planner = Planner::new(query, dialect, options.limits)
+  let planner = Planner::new(query, dialect, options.limits, policy~)
   let plan = match planner.plan_query() {
     Ok(p) => p
     Err(e) => return Err(e)
@@ -66,7 +67,17 @@ pub fn compile_query(
   query : @rq.Query,
   options~ : CompileOptions = CompileOptions::default(),
 ) -> Result[String, SqlError] {
-  match compile_query_internal(query, options) {
+  compile_query_with_policy(query, options, SqlPolicy::default())
+}
+
+///|
+/// Compile a database-independent `@rq.Query` into SQL text with explicit `CompileOptions` and `SqlPolicy`.
+pub fn compile_query_with_policy(
+  query : @rq.Query,
+  options : CompileOptions,
+  policy : SqlPolicy,
+) -> Result[String, SqlError] {
+  match compile_query_internal(query, options, policy) {
     Ok((_, _, final_sql)) => Ok(final_sql)
     Err(e) => Err(e)
   }

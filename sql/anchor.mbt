@@ -466,6 +466,7 @@ priv struct Planner {
   query : @rq.Query
   dialect : Dialect
   limits : @rq.CompileLimits
+  policy : SqlPolicy
   budget : RenderBudget
   /// Lowercased last segments of all `ExternRef` tables to prevent SQLite `circular reference`.
   reserved_table_names : Map[String, Bool]
@@ -499,6 +500,10 @@ priv struct Planner {
   /// Track ClickHouse query-level `SETTINGS join_use_nulls = 1` vs cross-table non-equi `INNER JOIN` conflicts.
   mut has_ch_outer_join : Bool
   mut ch_non_equi_join_span : @syntax.Span?
+  /// Private planner execution dependencies for live `std.rank`/`std.rank_dense` computes:
+  /// `rank_cid -> window_cids` that must execute in a preceding SQL CTE stage (preserving
+  /// inner window runtime errors while never leaking into SQL `RANK()` args or lineage).
+  rank_exec_deps : Map[Int32, Array[Int32]]
 }
 
 ///|
@@ -1307,6 +1312,7 @@ fn Planner::new(
   query : @rq.Query,
   dialect : Dialect,
   limits : @rq.CompileLimits,
+  policy~ : SqlPolicy = SqlPolicy::default(),
 ) -> Planner {
   let reserved : Map[String, Bool] = Map([])
   for decl in query.tables {
@@ -1323,6 +1329,7 @@ fn Planner::new(
     query,
     dialect,
     limits,
+    policy,
     budget: RenderBudget::new(limits),
     reserved_table_names: reserved,
     ctes: [],
@@ -1341,6 +1348,7 @@ fn Planner::new(
     non_numeric_cids: compute_non_numeric_cids(query),
     has_ch_outer_join: false,
     ch_non_equi_join_span: None,
+    rank_exec_deps: Map([]),
   }
 }
 
@@ -1851,6 +1859,7 @@ fn Planner::build_literal_union_all_with_names(
   let empty_ctx : ExprRenderCtx = {
     query: self.query,
     dialect: self.dialect,
+    policy: self.policy,
     bindings: Map([]),
     qualify_source_cols: false,
     allow_aggregates: false,
@@ -1941,15 +1950,332 @@ fn Planner::build_literal_union_all(
 }
 
 ///|
+/// Render a structured `std.read_csv` / `std.read_parquet` / `std.read_json` relation
+/// encoded inside `RelationKind::SString([Expr(BuiltinCall(...), None)])`.
+/// Re-validates all arguments (including for hand-constructed RQ IR) and escapes paths
+/// strictly via target-dialect string quoting.
+fn Planner::build_read_file_body(
+  self : Planner,
+  name : String,
+  args : Array[@rq.Expr],
+  span : @syntax.Span,
+) -> Result[SqlBody, SqlError] {
+  let validate_path = fn(arg : @rq.Expr) -> Result[String, SqlError] {
+    match arg.kind {
+      Literal(String(path)) | Literal(RawString(path)) => {
+        if path.is_empty() {
+          return Err(
+            SqlError::new(InvalidIr, "`\{name}` path cannot be empty", arg.span),
+          )
+        }
+        if contains_nul(path) {
+          return Err(
+            SqlError::new(
+              UnsupportedExpression,
+              "`\{name}` path cannot contain NUL byte (\\u0000)",
+              arg.span,
+            ),
+          )
+        }
+        Ok(path)
+      }
+      _ =>
+        Err(
+          SqlError::new(
+            InvalidIr,
+            "`\{name}` expects a static string literal path",
+            arg.span,
+          ),
+        )
+    }
+  }
+  let (
+    path,
+    binary_as_string,
+    file_row_number,
+    hive_partitioning,
+    union_by_name,
+    has_explicit_opts,
+  ) : (String, Bool, Bool, Bool?, Bool, Bool) = if name == "std.read_parquet" {
+    match args {
+      [path_arg] => {
+        let p = match validate_path(path_arg) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        (p, false, false, None, false, false)
+      }
+      [path_arg, b_arg, f_arg, h_arg, u_arg] => {
+        let p = match validate_path(path_arg) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        let b = match b_arg.kind {
+          Literal(Bool(v)) => v
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` `binary_as_string` must be a boolean literal",
+                b_arg.span,
+              ),
+            )
+        }
+        let f = match f_arg.kind {
+          Literal(Bool(v)) => v
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` `file_row_number` must be a boolean literal",
+                f_arg.span,
+              ),
+            )
+        }
+        let h : Bool? = match h_arg.kind {
+          Literal(Bool(v)) => Some(v)
+          Literal(Null) => None
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` `hive_partitioning` must be a boolean or null literal",
+                h_arg.span,
+              ),
+            )
+        }
+        let u = match u_arg.kind {
+          Literal(Bool(v)) => v
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` `union_by_name` must be a boolean literal",
+                u_arg.span,
+              ),
+            )
+        }
+        let explicit = b || f || h is Some(_) || u
+        (p, b, f, h, u, explicit)
+      }
+      [path_arg, b_arg, f_arg, h_arg, u_arg, exp_arg] => {
+        let p = match validate_path(path_arg) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        let b = match b_arg.kind {
+          Literal(Bool(v)) => v
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` `binary_as_string` must be a boolean literal",
+                b_arg.span,
+              ),
+            )
+        }
+        let f = match f_arg.kind {
+          Literal(Bool(v)) => v
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` `file_row_number` must be a boolean literal",
+                f_arg.span,
+              ),
+            )
+        }
+        let h : Bool? = match h_arg.kind {
+          Literal(Bool(v)) => Some(v)
+          Literal(Null) => None
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` `hive_partitioning` must be a boolean or null literal",
+                h_arg.span,
+              ),
+            )
+        }
+        let u = match u_arg.kind {
+          Literal(Bool(v)) => v
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` `union_by_name` must be a boolean literal",
+                u_arg.span,
+              ),
+            )
+        }
+        let explicit = match exp_arg.kind {
+          Literal(Bool(v)) => v
+          _ =>
+            return Err(
+              SqlError::new(
+                InvalidIr,
+                "`std.read_parquet` options flag must be a boolean literal",
+                exp_arg.span,
+              ),
+            )
+        }
+        let has_non_default = b || f || h is Some(_) || u
+        if !explicit && has_non_default {
+          return Err(
+            SqlError::new(
+              InvalidIr,
+              "`std.read_parquet` options flag is false while non-default parquet options are set",
+              exp_arg.span,
+            ),
+          )
+        }
+        (p, b, f, h, u, explicit)
+      }
+      _ =>
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "`std.read_parquet` expects 1, 5, or 6 structured arguments, got \{args.length()}",
+            span,
+          ),
+        )
+    }
+  } else {
+    match args {
+      [path_arg] => {
+        let p = match validate_path(path_arg) {
+          Ok(v) => v
+          Err(e) => return Err(e)
+        }
+        (p, false, false, None, false, false)
+      }
+      _ =>
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "`\{name}` expects 1 structured path argument, got \{args.length()}",
+            span,
+          ),
+        )
+    }
+  }
+  let (q_path, _) = match quote_string_literal(path, self.dialect, span) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
+  let table_expr_sql : String = match (name, self.dialect) {
+    ("std.read_csv", Duckdb) => "read_csv_auto(" + q_path + ")"
+    ("std.read_json", Duckdb) => "read_json_auto(" + q_path + ")"
+    ("std.read_parquet", Duckdb) => {
+      let b_str = if binary_as_string { "true" } else { "false" }
+      let f_str = if file_row_number { "true" } else { "false" }
+      let h_str = match hive_partitioning {
+        Some(true) => "true"
+        Some(false) => "false"
+        None => "NULL"
+      }
+      let u_str = if union_by_name { "true" } else { "false" }
+      "read_parquet(" +
+      q_path +
+      ", binary_as_string = " +
+      b_str +
+      ", file_row_number = " +
+      f_str +
+      ", hive_partitioning = " +
+      h_str +
+      ", union_by_name = " +
+      u_str +
+      ")"
+    }
+    ("std.read_csv", Clickhouse) => "file(" + q_path + ", 'CSV')"
+    ("std.read_parquet", Clickhouse) =>
+      if has_explicit_opts {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`std.read_parquet` DuckDB-specific named options are not supported in `sql.clickhouse`",
+            span,
+            hint="omit DuckDB parquet options or target `sql.duckdb`",
+          ),
+        )
+      } else {
+        "file(" + q_path + ", 'Parquet')"
+      }
+    ("std.read_json", Clickhouse) => "file(" + q_path + ", 'JSONEachRow')"
+    ("std.read_csv", Glaredb) => "csv_scan(" + q_path + ")"
+    ("std.read_parquet", Glaredb) =>
+      if has_explicit_opts {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`std.read_parquet` DuckDB-specific named options are not supported in `sql.glaredb`",
+            span,
+            hint="omit DuckDB parquet options or target `sql.duckdb`",
+          ),
+        )
+      } else {
+        "parquet_scan(" + q_path + ")"
+      }
+    ("std.read_csv", Generic) => "read_csv(" + q_path + ")"
+    ("std.read_parquet", Generic) =>
+      if has_explicit_opts {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "`std.read_parquet` named options are only supported in `sql.duckdb`",
+            span,
+            hint="omit parquet options or target `sql.duckdb`",
+          ),
+        )
+      } else {
+        "read_parquet(" + q_path + ")"
+      }
+    ("std.read_json", Generic) => "read_json(" + q_path + ")"
+    _ =>
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "`\{name}` is not supported in `\{self.dialect.as_str()}` (target engine has no built-in file table function)",
+          span,
+          hint="use `sql.duckdb`, `sql.clickhouse`, `sql.glaredb`, or `sql.generic`",
+        ),
+      )
+  }
+  let full_sql = "SELECT * FROM " + table_expr_sql
+  match self.budget.charge_bytes(utf8_byte_len(full_sql), span) {
+    Ok(_) => Ok(RawSql(full_sql))
+    Err(e) => Err(e)
+  }
+}
+
+///|
 /// Render a `RelationKind::SString` into `SqlBody::RawSql`.
 fn Planner::build_sstring_body(
   self : Planner,
   parts : Array[@rq.InterpolatePart],
   span : @syntax.Span,
 ) -> Result[SqlBody, SqlError] {
+  match parts {
+    [
+      Expr(
+        {
+          kind: BuiltinCall(
+            "std.read_csv"
+            | "std.read_parquet"
+            | "std.read_json" as rf_name,
+            rf_args,
+          ),
+          span: rf_span,
+        },
+        None,
+      ),
+    ] => return self.build_read_file_body(rf_name, rf_args, rf_span)
+    _ => ()
+  }
   let empty_ctx : ExprRenderCtx = {
     query: self.query,
     dialect: self.dialect,
+    policy: self.policy,
     bindings: Map([]),
     qualify_source_cols: false,
     allow_aggregates: false,
@@ -2324,6 +2650,13 @@ fn Planner::collect_live_cids(
         for cid in refs {
           add_if_live(cid)
         }
+        match self.rank_exec_deps.get(comp.id) {
+          Some(win_deps) =>
+            for dep_cid in win_deps {
+              add_if_live(dep_cid)
+            }
+          None => ()
+        }
       }
       Join(_, _, cond, _) => {
         let refs : Array[Int32] = []
@@ -2490,6 +2823,7 @@ fn Planner::rank_validation_ctx(
   {
     query: self.query,
     dialect: self.dialect,
+    policy: self.policy,
     bindings,
     qualify_source_cols: false,
     allow_aggregates: false,
@@ -2509,8 +2843,15 @@ fn Planner::rank_validation_ctx(
 
 ///|
 /// Validate rank operands in the logical pipeline, then release their column
-/// references before planning runtime CTEs. Validate dead operand computes too
-/// so discarding them cannot hide diagnostics such as invalid window offsets.
+/// references before planning runtime CTEs.
+/// - For live `std.rank` / `std.rank_dense` outputs (reachable from `Select`,
+///   `Filter`, `Sort`, `Take`, `Aggregate`, `Join`, or `SetOp`), retain any window
+///   `Compute`s reachable from their operand in `self.rank_exec_deps` so those
+///   windows execute in a preceding CTE stage (matching `prqlc 0.13.14` and
+///   preserving inner runtime errors such as `ABS(INT64_MIN)` overflow).
+/// - For dropped `rank`/`rank_dense` outputs, plain scalar operands, and all
+///   `std.row_number` operands, prune dead operand computes while still running
+///   full static validation (`validate_only`) so invalid expressions are never hidden.
 fn Planner::prepare_rank_pipeline(
   self : Planner,
   transforms : Array[@rq.Transform],
@@ -2529,31 +2870,70 @@ fn Planner::prepare_rank_pipeline(
     return Ok(transforms)
   }
   let computes : Map[Int32, @rq.Compute] = Map([])
-  if !rank_refs.is_empty() {
-    for transform in transforms {
-      if transform is Compute(comp) {
-        computes.set(comp.id, comp)
+  for transform in transforms {
+    if transform is Compute(comp) {
+      computes.set(comp.id, comp)
+    }
+  }
+  // Map each `std.rank` / `std.rank_dense` compute to window computes reachable from its operand.
+  let rank_win_deps_local : Map[Int32, Array[Int32]] = Map([])
+  for transform in transforms {
+    if transform is Compute(comp) &&
+      rank_validation_arg(comp) is Some((name, arg)) &&
+      (name == "std.rank" || name == "std.rank_dense") {
+      let arg_refs : Array[Int32] = []
+      collect_expr_cids(arg, arg_refs, Map([]))
+      let arg_deps = collect_compute_dependencies(arg_refs, computes)
+      let win_deps : Array[Int32] = []
+      for dep_cid, _ in arg_deps {
+        if dep_cid != comp.id &&
+          computes.get(dep_cid) is Some(dep_comp) &&
+          dep_comp.window is Some(_) {
+          win_deps.push(dep_cid)
+        }
+      }
+      if !win_deps.is_empty() {
+        rank_win_deps_local.set(comp.id, win_deps)
       }
     }
   }
   let candidates = collect_compute_dependencies(rank_refs, computes)
-  let live = if candidates.is_empty() {
-    Map([])
-  } else {
-    // Treat candidate computes as inputs when scanning for genuine consumers.
-    // Their dependencies only stay live if a runtime consumer reaches them.
-    let roots : Array[@rq.Transform] = []
-    let candidate_computes : Map[Int32, @rq.Compute] = Map([])
-    for transform in transforms {
-      match transform {
-        Compute(comp) if candidates.contains(comp.id) && !comp.is_aggregation =>
-          candidate_computes.set(comp.id, comp)
-        _ => roots.push(transform)
+  // Backward runtime reachability from all non-Compute consumers (`Select`, `Filter`,
+  // `Sort`, `Take`, `Aggregate`, `Join`, `SetOp`) over ALL computes + `rank_win_deps_local`.
+  let non_compute_roots : Array[@rq.Transform] = []
+  for transform in transforms {
+    match transform {
+      Compute(_) => ()
+      _ => non_compute_roots.push(transform)
+    }
+  }
+  let root_refs = self.collect_live_cids(non_compute_roots, 0, [])
+  let live_all : Map[Int32, Bool] = Map([])
+  let queue : Array[Int32] = root_refs.copy()
+  let mut qi = 0
+  while qi < queue.length() {
+    let cid = queue[qi]
+    qi += 1
+    if !live_all.contains(cid) && computes.get(cid) is Some(comp) {
+      live_all.set(cid, true)
+      collect_compute_cids(comp, queue, Map([]))
+      match rank_win_deps_local.get(cid) {
+        Some(win_deps) =>
+          for wcid in win_deps {
+            queue.push(wcid)
+          }
+        None => ()
       }
     }
-    let runtime_refs = self.collect_live_cids(roots, 0, [])
-    collect_compute_dependencies(runtime_refs, candidate_computes)
   }
+  // Persist `rank_exec_deps` ONLY for live `rank`/`rank_dense` computes so dropped
+  // rank outputs never force CTE materialization downstream.
+  for rank_cid, win_deps in rank_win_deps_local {
+    if live_all.contains(rank_cid) {
+      self.rank_exec_deps.set(rank_cid, win_deps)
+    }
+  }
+  let live = live_all
   let mut visible : Map[Int32, Bool] = Map([])
   let runtime : Array[@rq.Transform] = []
   for transform in transforms {
@@ -3202,8 +3582,8 @@ fn Planner::table_decl_has_trailing_untaken_sort_inner(
       let last_idx = trs.length() - 1
       for i in 1..<last_idx {
         match trs[i] {
-          Sort(_) => {
-            has_active_sort = true
+          Sort(sorts) => {
+            has_active_sort = !sorts.is_empty()
             stage_has_take = false
           }
           Take(take) =>
@@ -4155,7 +4535,7 @@ fn Planner::plan_pipeline(
               cur.has_aggregate ||
               !cur.distinct_on.is_empty() ||
               !cur.qualifies.is_empty() ||
-              window_compute_depends_on_window(cur, comp, win) ||
+              self.window_compute_depends_on_window(cur, comp, win) ||
               (
                 !open_after &&
                 window_compute_uses_sstring_stage_compute(cur, comp, win)
@@ -4414,32 +4794,56 @@ fn Planner::plan_pipeline(
           Ok(_) => ()
           Err(e) => return Err(e)
         }
-        let open_after = self.stage_has_live_wildcard_before(
-          transforms,
-          i,
-          cur.order_by,
-        )
-        let sort_needs_win_split = self.window_sort_needs_pre_split(
-          cur,
-          sorts,
-          transforms,
-          i + 1,
-          open_after,
-          false,
-          i,
-          span,
-        )
-        if cur.has_take || !cur.distinct_on.is_empty() || sort_needs_win_split {
-          cur = match
-            self.split_stage_into_cte(
-              cur, transforms, i, open_after, true, span,
-            ) {
-            Ok(next) => next
-            Err(e) => return Err(e)
+        if sorts.is_empty() {
+          // Clear-sort instruction (e.g. exiting `group`):
+          // If the current stage already has a `Take` or `DISTINCT ON` bound to
+          // `cur.order_by`, seal it into a CTE with `carry_sort = false` so the
+          // consumed `ORDER BY ... LIMIT` is preserved inside the CTE while the
+          // outer stage continues unsorted. Otherwise just clear `cur.order_by`.
+          if cur.has_take || !cur.distinct_on.is_empty() {
+            let open_after = self.stage_has_live_wildcard_before(
+              transforms,
+              i,
+              [],
+            )
+            cur = match
+              self.split_stage_into_cte(
+                cur, transforms, i, open_after, false, span,
+              ) {
+              Ok(next) => next
+              Err(e) => return Err(e)
+            }
           }
+          cur.order_by = []
+          cur.has_local_order = false
+        } else {
+          let open_after = self.stage_has_live_wildcard_before(
+            transforms,
+            i,
+            cur.order_by,
+          )
+          let sort_needs_win_split = self.window_sort_needs_pre_split(
+            cur,
+            sorts,
+            transforms,
+            i + 1,
+            open_after,
+            false,
+            i,
+            span,
+          )
+          if cur.has_take || !cur.distinct_on.is_empty() || sort_needs_win_split {
+            cur = match
+              self.split_stage_into_cte(
+                cur, transforms, i, open_after, true, span,
+              ) {
+              Ok(next) => next
+              Err(e) => return Err(e)
+            }
+          }
+          cur.order_by = sorts
+          cur.has_local_order = true
         }
-        cur.order_by = sorts
-        cur.has_local_order = true
       }
       Take(take) => {
         match ensure_no_pending_agg(span) {
@@ -6676,9 +7080,11 @@ fn expr_depends_on_window(stage : StageState, expr : @rq.Expr) -> Bool {
 }
 
 ///|
-/// Check whether a new window `Compute` (its function expression, `partition`, `sort`, or `frame`)
-/// directly or indirectly references any existing window in `stage.window_computes`.
-fn window_compute_depends_on_window(
+/// Check whether a new window `Compute` (its function expression, `partition`, `sort`,
+/// `frame`, or private `rank_exec_deps`) directly or indirectly references any existing
+/// window in `stage.window_computes`.
+fn Planner::window_compute_depends_on_window(
+  self : Planner,
   stage : StageState,
   comp : @rq.Compute,
   win : @rq.Window,
@@ -6688,6 +7094,15 @@ fn window_compute_depends_on_window(
   }
   if expr_depends_on_window(stage, comp.expr) {
     return true
+  }
+  match self.rank_exec_deps.get(comp.id) {
+    Some(win_deps) =>
+      for dep_cid in win_deps {
+        if depends_on_window(stage, dep_cid) {
+          return true
+        }
+      }
+    None => ()
   }
   for pcid in win.partition {
     if depends_on_window(stage, pcid) {
@@ -7575,6 +7990,7 @@ fn Planner::build_stage_expr_ctx(
   {
     query: self.query,
     dialect: self.dialect,
+    policy: self.policy,
     bindings,
     qualify_source_cols,
     allow_aggregates,
@@ -11540,6 +11956,18 @@ fn Planner::apply_setop_transform(
         ),
       )
     }
+    if self.dialect == Duckdb &&
+      kind == Intersect &&
+      self.policy.intersect_mode == Upstream {
+      return Err(
+        SqlError::new(
+          UnsupportedFeature,
+          "`sql.duckdb` does not support `intersect` on open-wildcard relations under `IntersectMode::Upstream`",
+          sspan,
+          hint="close both inputs with an explicit `select { ... }`, or enable `IntersectMode::BagAll`",
+        ),
+      )
+    }
   } else {
     return Err(
       SqlError::new(
@@ -11562,8 +11990,20 @@ fn Planner::apply_setop_transform(
       ),
     )
   }
-  // 2. Route SQLite closed `remove` / `intersect` to the unified tagged-stream + `_lid` join-back lowering,
-  //    and ClickHouse / BigQuery closed `remove` / `intersect` to the 2-CTE no-`_lid` window-count lowering.
+  // 2. Under `IntersectMode::Upstream` (default), `sql.sqlite`, `sql.duckdb`, and `sql.mssql`
+  //    follow `prqlc 0.13.14` positional equi-`INNER JOIN` lowering for closed `intersect`
+  //    (plain `=`, left-only projection, no DISTINCT). Under `IntersectMode::BagAll`,
+  //    fall through to exact multiset `INTERSECT ALL` / window-count lowering.
+  if kind == Intersect &&
+    self.policy.intersect_mode == Upstream &&
+    (self.dialect == Sqlite || self.dialect == Duckdb || self.dialect == Mssql) {
+    return self.apply_upstream_join_intersect(
+      stage, bottom_tref, bottom_decl, out_cids, left_cids, right_cids, transforms,
+      setop_idx, last_idx, is_cte, sspan,
+    )
+  }
+  // 3. Route SQLite closed `remove` / `BagAll intersect` to the unified tagged-stream + `_lid` join-back lowering,
+  //    and ClickHouse / BigQuery / MSSQL / Snowflake / Oracle / Redshift to the 2-CTE no-`_lid` window-count lowering.
   if self.dialect == Sqlite && (kind == Remove || kind == Intersect) {
     return self.apply_sqlite_multiset_setop(
       stage, kind, bottom_tref, bottom_decl, out_cids, left_cids, right_cids, transforms,
@@ -11584,10 +12024,322 @@ fn Planner::apply_setop_transform(
       setop_idx, last_idx, is_cte, sspan,
     )
   }
-  // 3. Plan `Append` (all 7 dialects) and `Remove`/`Intersect` (Generic/Postgres/Mysql/Duckdb) via compound SQL.
+  // 4. Plan `Append` (all dialects) and `Remove`/`Intersect` (Generic/Postgres/Mysql/Duckdb/Ansi) via compound SQL.
   self.apply_compound_setop(
     stage, kind, bottom_tref, bottom_decl, out_cids, left_cids, right_cids, is_open_wildcard,
     transforms, setop_idx, last_idx, is_cte, sspan,
+  )
+}
+
+///|
+/// Upstream `prqlc 0.13.14` positional equi-`INNER JOIN` lowering for closed `std.intersect`
+/// on `Sqlite`, `Duckdb`, and `Mssql` (`IntersectMode::Upstream`):
+/// - Matches columns strictly by position in `mapping` (`left[i] = right[i]`), never by name.
+/// - Uses plain SQL `=` (multiplicity `left * right`, NULL != NULL, no `DISTINCT`).
+/// - Projects only left columns preserving left output names, order, and SQLite provenance.
+/// - Preserves preceding `take`/global-agg/volatile `SString` barriers and CTE budget limits.
+fn Planner::apply_upstream_join_intersect(
+  self : Planner,
+  stage : StageState,
+  bottom_tref : @rq.TableRef,
+  bottom_decl : @rq.TableDecl,
+  out_cids : Array[Int32],
+  left_cids : Array[Int32],
+  right_cids : Array[Int32],
+  transforms : Array[@rq.Transform],
+  setop_idx : Int32,
+  last_idx : Int32,
+  is_cte : Bool,
+  sspan : @syntax.Span,
+) -> Result[SetOpOutcome, SqlError] {
+  let k = out_cids.length()
+  let reserved = self.collect_reserved_internal_names()
+  // 1. Materialize right branch first and map positional `right_cids` -> physical columns.
+  let mat_r = match self.materialize_table_decl(bottom_decl, false, sspan) {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  let r_pcols = match
+    map_closed_right_cids_to_pos_cols(bottom_tref, mat_r, right_cids, sspan) {
+    Ok(cols) => cols
+    Err(e) => return Err(e)
+  }
+  let left_provs : Array[(SqliteAffinityProv, SqliteCollationProv, Bool)] = []
+  for idx in 0..<k {
+    left_provs.push(self.stage_col_provenance(stage, left_cids[idx], sspan))
+  }
+  // 2. Prepare and materialize left branch into its own CTE so preceding `LIMIT`/windows/
+  //    self-joins/duplicate aliases never collide with the right branch.
+  let stage = match
+    self.prepare_closed_left_setop_stage(stage, left_cids, sspan) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let (l_sel, l_pcols, _) = match
+    self.render_stage_select(
+      stage,
+      left_cids,
+      stage.has_take,
+      true,
+      false,
+      true,
+      None,
+      sspan,
+    ) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  let l_cte_name = match self.alloc_cte_name(sspan) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let q_l_cte = match self.quote_ident(l_cte_name, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  let l_mat = self.dialect == Sqlite &&
+    self.cte_needs_sqlite_materialized(stage, left_cids, sspan)
+  match self.push_cte(l_cte_name, Select(l_sel), l_mat, sspan) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let l_phys_names : Array[String] = []
+  let l_q_names : Array[String] = []
+  for idx in 0..<k {
+    match l_pcols[idx] {
+      Some(pcol) => {
+        l_phys_names.push(pcol.phys_name)
+        let qn = match self.quote_ident(pcol.phys_name, sspan) {
+          Ok(q) => q
+          Err(e) => return Err(e)
+        }
+        l_q_names.push(qn)
+      }
+      None =>
+        return Err(
+          SqlError::new(
+            InvalidIr,
+            "missing physical CTE column name for left `intersect` column \{idx}",
+            sspan,
+          ),
+        )
+    }
+  }
+  // 3. On SQLite, pin a branch-local `AS MATERIALIZED` barrier for an unmaterialized right
+  //    `SString` source so nested-loop `INNER JOIN` never re-evaluates volatile expressions.
+  let mut r_cte_name = mat_r.cte_name
+  let r_q_names : Array[String] = []
+  if self.dialect == Sqlite && mat_r.unmat_sstring != NoUnmatSString {
+    let r_used : Map[String, Bool] = Map([])
+    let r_proj_items : Array[SqlSelectItem] = []
+    for idx in 0..<k {
+      let src_phys = r_pcols[idx].phys_name
+      let q_src = match self.quote_ident(src_phys, sspan) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      let out_phys = if !r_used.contains(ascii_to_lower(src_phys)) {
+        r_used.set(ascii_to_lower(src_phys), true)
+        src_phys
+      } else {
+        self.alloc_internal_col_name(r_used, reserved)
+      }
+      let q_out = match self.quote_ident(out_phys, sspan) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      if out_phys == src_phys {
+        r_proj_items.push(Expr(q_src, None))
+      } else {
+        r_proj_items.push(Expr(q_src, Some(q_out)))
+      }
+      r_q_names.push(q_out)
+    }
+    let q_mat_r = match self.quote_ident(mat_r.cte_name, sspan) {
+      Ok(q) => q
+      Err(e) => return Err(e)
+    }
+    let r_mat_cte = match self.alloc_cte_name(sspan) {
+      Ok(n) => n
+      Err(e) => return Err(e)
+    }
+    match
+      self.push_cte(
+        r_mat_cte,
+        Select({
+          distinct_on: [],
+          items: r_proj_items,
+          from: Some(q_mat_r),
+          joins: [],
+          wheres: [],
+          group_by: [],
+          havings: [],
+          qualifies: [],
+          order_by: [],
+          pagination: NoPagination,
+        }),
+        true,
+        sspan,
+      ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    r_cte_name = r_mat_cte
+  } else {
+    for idx in 0..<k {
+      let qn = match self.quote_ident(r_pcols[idx].phys_name, sspan) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      r_q_names.push(qn)
+    }
+  }
+  let q_r_cte = match self.quote_ident(r_cte_name, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  // 4. Build positional `ON l.c_i = r.c_i` equi-join predicate (plain `=`, no NULL matching).
+  let on_sb = StringBuilder()
+  for idx in 0..<k {
+    if idx > 0 {
+      on_sb.write_string(" AND ")
+    }
+    on_sb.write_string(q_l_cte)
+    on_sb.write_char('.')
+    on_sb.write_string(l_q_names[idx])
+    on_sb.write_string(" = ")
+    on_sb.write_string(q_r_cte)
+    on_sb.write_char('.')
+    on_sb.write_string(r_q_names[idx])
+  }
+  let is_terminal_identity = if setop_idx + 1 == last_idx {
+    match transforms[last_idx] {
+      Select(final_cids) => final_cids == out_cids
+      _ => false
+    }
+  } else {
+    false
+  }
+  let emit_as_cte = !is_terminal_identity || is_cte
+  let out_items : Array[SqlSelectItem] = []
+  let out_pos_cols : Array[CtePosCol?] = []
+  let used_out_names : Map[String, Bool] = Map([])
+  for idx in 0..<k {
+    let out_meta = match self.require_column_meta(out_cids[idx], sspan) {
+      Ok(m) => m
+      Err(e) => return Err(e)
+    }
+    let (l_aff, l_coll, l_lost) = left_provs[idx]
+    let expr_sql = q_l_cte + "." + l_q_names[idx]
+    if emit_as_cte {
+      let desired = match out_meta.name {
+        Some(n) if !n.is_empty() && !used_out_names.contains(ascii_to_lower(n)) => {
+          used_out_names.set(ascii_to_lower(n), true)
+          n
+        }
+        _ => self.alloc_internal_col_name(used_out_names, reserved)
+      }
+      let q_out = match self.quote_ident(desired, out_meta.span) {
+        Ok(q) => q
+        Err(e) => return Err(e)
+      }
+      if desired == l_phys_names[idx] {
+        out_items.push(Expr(expr_sql, None))
+      } else {
+        out_items.push(Expr(expr_sql, Some(q_out)))
+      }
+      out_pos_cols.push(
+        Some({
+          phys_name: desired,
+          projected_with_wildcard_same_name: false,
+          lost_affinity: l_lost,
+          affinity_prov: l_aff,
+          collation_prov: l_coll,
+        }),
+      )
+    } else {
+      match out_meta.name {
+        Some(n) if !n.is_empty() => {
+          let q_out = match self.quote_ident(n, out_meta.span) {
+            Ok(q) => q
+            Err(e) => return Err(e)
+          }
+          if n == l_phys_names[idx] {
+            out_items.push(Expr(expr_sql, None))
+          } else {
+            out_items.push(Expr(expr_sql, Some(q_out)))
+          }
+        }
+        _ => out_items.push(Expr(expr_sql, None))
+      }
+      out_pos_cols.push(None)
+    }
+  }
+  let join_sel : SqlSelect = {
+    distinct_on: [],
+    items: out_items,
+    from: Some(q_l_cte),
+    joins: [
+      {
+        side: Inner,
+        is_cross: false,
+        table_sql: q_r_cte,
+        on_sql: on_sb.to_string(),
+      },
+    ],
+    wheres: [],
+    group_by: [],
+    havings: [],
+    qualifies: [],
+    order_by: [],
+    pagination: NoPagination,
+  }
+  if is_terminal_identity {
+    return Ok(Done(Select(join_sel), out_pos_cols, false, NoUnmatSString))
+  }
+  let res_cte = match self.alloc_cte_name(sspan) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let q_res = match self.quote_ident(res_cte, sspan) {
+    Ok(q) => q
+    Err(e) => return Err(e)
+  }
+  match self.push_cte(res_cte, Select(join_sel), false, sspan) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let next_src : Map[Int32, SourceColInfo] = Map([])
+  for idx in 0..<k {
+    match out_pos_cols[idx] {
+      Some(pcol) =>
+        next_src.set(out_cids[idx], {
+          phys_name: pcol.phys_name,
+          table_qualifier: q_res,
+          skip_when_wildcard_selected: false,
+          owner_tref_id: None,
+          lost_affinity: pcol.lost_affinity,
+          affinity_prov: pcol.affinity_prov,
+          collation_prov: pcol.collation_prov,
+        })
+      None => ()
+    }
+  }
+  Ok(
+    Continue(
+      StageState::new_from_cte(
+        res_cte,
+        q_res,
+        next_src,
+        Map([]),
+        Map([]),
+        Map([]),
+        Map([]),
+        Map([]),
+        [],
+        inlined_setop_trefs=stage.inlined_setop_trefs,
+      ),
+    ),
   )
 }
 
@@ -13993,15 +14745,17 @@ fn Planner::materialize_loop_table_decl(
             span,
           ),
         )
-      Sort(_) =>
-        return Err(
-          SqlError::new(
-            UnsupportedFeature,
-            "`sort` inside `loop` step is not supported in SQL `WITH RECURSIVE`",
-            span,
-            hint="apply `sort` after `loop`",
-          ),
-        )
+      Sort(sorts) =>
+        if !sorts.is_empty() {
+          return Err(
+            SqlError::new(
+              UnsupportedFeature,
+              "`sort` inside `loop` step is not supported in SQL `WITH RECURSIVE`",
+              span,
+              hint="apply `sort` after `loop`",
+            ),
+          )
+        }
       Take(_) =>
         return Err(
           SqlError::new(
@@ -14530,6 +15284,7 @@ fn Planner::plan_loop_base(
       let empty_ctx : ExprRenderCtx = {
         query: self.query,
         dialect: self.dialect,
+        policy: self.policy,
         bindings: Map([]),
         qualify_source_cols: false,
         allow_aggregates: false,

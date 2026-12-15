@@ -586,6 +586,31 @@
       "id": "core_117_import_module_relation_alias",
       "ordered": true,
       "prql": "module report {\n  let top_depts = (from departments | filter id <= 20 | select { id, name })\n}\nimport r = report.top_depts\nfrom r\nsort { id }\n"
+    },
+    {
+      "id": "core_118_partial_app_chain_and_named_defaults",
+      "ordered": true,
+      "prql": "let f = a b c d:10 -> a * 1000 + b * 100 + c * 10 + d\nlet f1 = f 1\nlet f2 = f1 2\nlet f3 = f d:7 3\nfrom departments\nsort { id }\nselect { id, v1 = f2 4, v2 = f3 4 5, v3 = (id | f2) }\n"
+    },
+    {
+      "id": "core_119_partial_app_hof_and_std_partial",
+      "ordered": true,
+      "prql": "type UnaryInt = func int -> int\nlet apply_u = g <UnaryInt> x -> g x\nlet add = a <int> b <int> -> a + b\nlet add10 = add 10\nlet top2 = take 2\nfrom employees\nsort { id }\ntop2\nselect { id, y = apply_u add10 id, r = (salary | std.math.round 0) }\n"
+    },
+    {
+      "id": "core_120_from_rel_and_from_alias_rel",
+      "ordered": true,
+      "prql": "let top_n = n rel -> (from x = rel | sort { x.id } | take n | select { x.id, x.name })\nlet id_rel = rel -> from rel\nlet top3 = top_n 3\nfrom employees\nid_rel\ntop3\n"
+    },
+    {
+      "id": "core_121_fmt_specifiers_fstring_and_sstring",
+      "ordered": true,
+      "prql": "from departments\nsort { id }\nselect { id, lbl = f\"{name}:{id:04d}\", raw = s\"({id:.2f} + 1)\" }\n"
+    },
+    {
+      "id": "core_122_calendar_proleptic_and_sqlite_tz_bounds",
+      "ordered": true,
+      "prql": "from [{ id = 1 }]\nselect {\n  leap0 = @0000-02-29,\n  leap2000 = @2000-02-29,\n  leap2024 = @2024-02-29,\n  max_pos = @2024-01-01T12:00:00+14:59,\n  max_neg = @2024-01-01T12:00:00-14:59,\n  t_pos = @12:00:00+14:59,\n  t_neg = @12:00:00-14:59,\n}\n"
     }
   ]
 }

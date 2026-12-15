@@ -216,7 +216,343 @@ fn Resolver::resolve_from_text_pipeline(
     Ok(pair) => pair
     Err(e) => return Err(e)
   }
-  Ok({ transforms: [From(tref)], frame, })
+  Ok({
+    transforms: [From(tref)],
+    frame,
+    in_window: false,
+    sort_mutated_in_window: false,
+    sql_sort: [],
+    window_entry_sql_sort: [],
+    reset_window_sort_anchor: false,
+  })
+}
+
+///|
+/// Match a piped file-reader stage: `"a.csv" | read_csv`, `"a.parquet" | read_parquet ...`,
+/// or `"a.json" | read_json`.
+fn Resolver::match_piped_read_file_stage(
+  self : Resolver,
+  first_stage : @syntax.Expr,
+  second_stage : @syntax.Expr,
+  ctx : EvalCtx,
+) -> Result[(String, Array[@syntax.NamedArg], @syntax.Span)?, SemanticError] {
+  let first_u = strip_parens(first_stage)
+  match first_u.kind {
+    FuncCall(callee, _, _) =>
+      match self.is_relation_producer_call(callee, ctx) {
+        Ok(true) => return Ok(None)
+        Ok(false) => ()
+        Err(e) => return Err(e)
+      }
+    _ => ()
+  }
+  let u = strip_parens(second_stage)
+  match u.kind {
+    Ident(parts) =>
+      match self.resolve_env_lookup(ctx.env, parts, u.span) {
+        Ok(Some(StdTransform("read_csv" | "read_parquet" | "read_json" as tr))) =>
+          Ok(Some((tr, [], u.span)))
+        Ok(Some(_)) => Ok(None)
+        Ok(None) =>
+          match lookup_transform_name(parts) {
+            Some("read_csv" | "read_parquet" | "read_json" as tr) =>
+              Ok(Some((tr, [], u.span)))
+            _ => Ok(None)
+          }
+        Err(e) => Err(e)
+      }
+    FuncCall(callee, args, named_args) => {
+      if !args.is_empty() {
+        return Ok(None)
+      }
+      let callee_u = strip_parens(callee)
+      match callee_u.kind {
+        Ident(parts) =>
+          match self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+            Ok(
+              Some(
+                StdTransform("read_csv" | "read_parquet" | "read_json" as tr),
+              ),
+            ) => Ok(Some((tr, named_args, u.span)))
+            Ok(Some(_)) => Ok(None)
+            Ok(None) =>
+              match lookup_transform_name(parts) {
+                Some("read_csv" | "read_parquet" | "read_json" as tr) =>
+                  Ok(Some((tr, named_args, u.span)))
+                _ => Ok(None)
+              }
+            Err(e) => Err(e)
+          }
+        _ => Ok(None)
+      }
+    }
+    _ => Ok(None)
+  }
+}
+
+///|
+/// Resolve a constant boolean (or optional null) argument for `read_parquet` named options.
+fn Resolver::resolve_const_bool_option(
+  self : Resolver,
+  opt_name : String,
+  expr : @syntax.Expr,
+  allow_null : Bool,
+  ctx : EvalCtx,
+) -> Result[Bool?, SemanticError] {
+  let (u, u_ctx) = match self.unwrap_syntax_arg(expr, ctx) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
+  match u.kind {
+    Literal(Bool(b)) => Ok(Some(b))
+    Literal(Null) if allow_null => Ok(None)
+    Ident(parts) =>
+      match self.resolve_env_lookup(u_ctx.env, parts, u.span) {
+        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
+          if u_ctx.active_vars.contains(bid) {
+            return Err(
+              SemanticError::new(
+                RecursionDetected,
+                "cyclic variable reference detected for `\{vname}`",
+                u.span,
+              ),
+            )
+          }
+          match self.step(u.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          let next_vars = u_ctx.active_vars.copy()
+          next_vars.push(bid)
+          let var_ctx : EvalCtx = {
+            env: venv,
+            active_calls: u_ctx.active_calls,
+            active_vars: next_vars,
+          }
+          self.resolve_const_bool_option(opt_name, vexpr, allow_null, var_ctx)
+        }
+        Err(e) => Err(e)
+        _ => {
+          let exp_desc = if allow_null {
+            "a boolean literal or `null`"
+          } else {
+            "a boolean literal (`true` or `false`)"
+          }
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "`read_parquet` option `\{opt_name}` expects \{exp_desc}",
+              u.span,
+            ),
+          )
+        }
+      }
+    _ => {
+      let exp_desc = if allow_null {
+        "a boolean literal or `null`"
+      } else {
+        "a boolean literal (`true` or `false`)"
+      }
+      Err(
+        SemanticError::new(
+          InvalidArgument,
+          "`read_parquet` option `\{opt_name}` expects \{exp_desc}",
+          u.span,
+        ),
+      )
+    }
+  }
+}
+
+///|
+/// Parse and validate `read_csv`, `read_parquet`, or `read_json` into a structured
+/// `RelationKind::SString([Expr(BuiltinCall("std.read_*", ...), None)])` with zero
+/// raw SQL string concatenation during semantic resolution.
+fn Resolver::resolve_read_file(
+  self : Resolver,
+  tr_name : String,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[@rq.Relation, SemanticError] {
+  if args.length() != 1 {
+    return Err(
+      SemanticError::new(
+        InvalidArity,
+        "`\{tr_name}` expects 1 positional path argument, got \{args.length()}",
+        span,
+      ),
+    )
+  }
+  let path = match self.resolve_const_string_arg(args[0], ctx) {
+    Ok(s) => s
+    Err(_) =>
+      return Err(
+        SemanticError::new(
+          InvalidArgument,
+          "`\{tr_name}` expects a constant string path literal",
+          args[0].span,
+        ),
+      )
+  }
+  if path.is_empty() {
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "`\{tr_name}` path cannot be empty",
+        args[0].span,
+      ),
+    )
+  }
+  for ch in path {
+    if ch == '\u{0}' {
+      return Err(
+        SemanticError::new(
+          InvalidArgument,
+          "`\{tr_name}` path cannot contain NUL byte (\\u0000)",
+          args[0].span,
+        ),
+      )
+    }
+  }
+  let path_expr : @rq.Expr = {
+    kind: Literal(String(path)),
+    span: args[0].span,
+  }
+  let call_args : Array[@rq.Expr] = if tr_name == "read_parquet" {
+    let mut binary_as_string = false
+    let mut file_row_number = false
+    let mut hive_partitioning : Bool? = None
+    let mut union_by_name = false
+    let seen : Map[String, Bool] = Map([])
+    let has_explicit_opts = !named_args.is_empty()
+    for na in named_args {
+      if seen.contains(na.name) {
+        return Err(
+          SemanticError::new(
+            DuplicateNamedArg,
+            "duplicate named argument `\{na.name}` in `read_parquet`",
+            na.span,
+          ),
+        )
+      }
+      seen.set(na.name, true)
+      match na.name {
+        "binary_as_string" =>
+          match
+            self.resolve_const_bool_option(
+              "binary_as_string",
+              na.value,
+              false,
+              ctx,
+            ) {
+            Ok(Some(b)) => binary_as_string = b
+            Ok(None) => ()
+            Err(e) => return Err(e)
+          }
+        "file_row_number" =>
+          match
+            self.resolve_const_bool_option(
+              "file_row_number",
+              na.value,
+              false,
+              ctx,
+            ) {
+            Ok(Some(b)) => file_row_number = b
+            Ok(None) => ()
+            Err(e) => return Err(e)
+          }
+        "hive_partitioning" =>
+          match
+            self.resolve_const_bool_option(
+              "hive_partitioning",
+              na.value,
+              true,
+              ctx,
+            ) {
+            Ok(opt_b) => hive_partitioning = opt_b
+            Err(e) => return Err(e)
+          }
+        "union_by_name" =>
+          match
+            self.resolve_const_bool_option(
+              "union_by_name",
+              na.value,
+              false,
+              ctx,
+            ) {
+            Ok(Some(b)) => union_by_name = b
+            Ok(None) => ()
+            Err(e) => return Err(e)
+          }
+        other =>
+          return Err(
+            SemanticError::new(
+              UnknownNamedArg,
+              "unknown named argument `\{other}` in `read_parquet`",
+              na.span,
+              hint="valid options are `binary_as_string`, `file_row_number`, `hive_partitioning`, `union_by_name`",
+            ),
+          )
+      }
+    }
+    let hp_expr : @rq.Expr = match hive_partitioning {
+      Some(b) => { kind: Literal(Bool(b)), span, }
+      None => { kind: Literal(Null), span, }
+    }
+    [
+      path_expr,
+      { kind: Literal(Bool(binary_as_string)), span, },
+      { kind: Literal(Bool(file_row_number)), span, },
+      hp_expr,
+      { kind: Literal(Bool(union_by_name)), span, },
+      { kind: Literal(Bool(has_explicit_opts)), span, },
+    ]
+  } else {
+    match reject_named_args(tr_name, named_args) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    [path_expr]
+  }
+  let call_expr : @rq.Expr = {
+    kind: BuiltinCall("std." + tr_name, call_args),
+    span,
+  }
+  Ok({ kind: SString([Expr(call_expr, None)]), columns: [Wildcard], span, })
+}
+
+///|
+fn Resolver::resolve_read_file_pipeline(
+  self : Resolver,
+  tr_name : String,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  let rel = match self.resolve_read_file(tr_name, args, named_args, ctx, span) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let tid = match self.register_table(None, rel, true, span) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  let (tref, frame) = match self.instantiate_table_ref(tid, None, span) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
+  Ok({
+    transforms: [From(tref)],
+    frame,
+    in_window: false,
+    sort_mutated_in_window: false,
+    sql_sort: [],
+    window_entry_sql_sort: [],
+    reset_window_sort_anchor: false,
+  })
 }
 
 ///|

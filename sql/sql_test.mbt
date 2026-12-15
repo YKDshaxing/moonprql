@@ -915,15 +915,67 @@ test "std.* argument reordering and Generic vs SQLite dialect matrix" {
   assert_true(gen_ok.contains("INTERVAL 3 DAY AS iv"))
 
   let sqlite_opts = @sql.CompileOptions::for_dialect(Sqlite)
-  let sqlite_rejected = [
+  let sqlite_minimal : @sql.SqlPolicy = {
+    ..@sql.SqlPolicy::default(),
+    sqlite_profile: Minimal,
+  }
+  let sqlite_math_regexp : @sql.SqlPolicy = {
+    ..@sql.SqlPolicy::default(),
+    sqlite_profile: MathAndRegexp,
+  }
+  // Under default `SqliteProfile::MathExtensions`, optional SQLite math functions compile cleanly
+  // while `INTERVAL` and `REGEXP` remain rejected.
+  let sqlite_math_ok = compile_prql_ok(
+    "from t | select { p = a ** 2, mp = math.pow 2 a, fl = math.floor a, cl = math.ceil a, sq = math.sqrt a, l1 = math.ln a, l2 = math.log10 a, ex = math.exp a }",
+    options=sqlite_opts,
+  )
+  assert_true(sqlite_math_ok.contains("POWER(a, 2) AS p"))
+  assert_true(sqlite_math_ok.contains("FLOOR(a) AS fl"))
+  assert_true(sqlite_math_ok.contains("CEIL(a) AS cl"))
+  assert_true(sqlite_math_ok.contains("SQRT(a) AS sq"))
+  assert_true(sqlite_math_ok.contains("LN(a) AS l1"))
+  assert_true(sqlite_math_ok.contains("LOG10(a) AS l2"))
+  assert_true(sqlite_math_ok.contains("EXP(a) AS ex"))
+  let _ = compile_prql_err(
+    "from t | select { x = 3days }",
+    UnsupportedFeature,
+    options=sqlite_opts,
+  )
+  let _ = compile_prql_err(
+    "from t | filter name ~= \"^a\" | select { name }",
+    UnsupportedFeature,
+    options=sqlite_opts,
+  )
+  // Under opt-in `SqliteProfile::Minimal`, all optional math functions + intervals + REGEXP are rejected.
+  let sqlite_minimal_rejected = [
     "from t | select { x = a ** 2 }", "from t | select { x = math.pow 2 a }", "from t | select { x = math.floor a }",
     "from t | select { x = math.ceil a }", "from t | select { x = math.sqrt a }",
     "from t | select { x = math.ln a }", "from t | select { x = math.log10 a }",
-    "from t | select { x = math.exp a }", "from t | select { x = 3days }", "from t | filter name ~= \"^a\" | select { name }",
+    "from t | select { x = math.exp a }", "from t | select { x = math.cos a }", "from t | select { x = math.pi }",
+    "from t | select { x = math.log 2 a }", "from t | select { x = 3days }", "from t | filter name ~= \"^a\" | select { name }",
   ]
-  for bad_sq in sqlite_rejected {
-    let _ = compile_prql_err(bad_sq, UnsupportedFeature, options=sqlite_opts)
+  for bad_sq in sqlite_minimal_rejected {
+    let q_min = match @semantic.resolve(bad_sq) {
+      Ok(q) => q
+      Err(e) => fail("unexpected resolve error for \{bad_sq}: \{e.message}")
+    }
+    guard @sql.compile_query_with_policy(q_min, sqlite_opts, sqlite_minimal)
+      is Err(err) else {
+      fail("expected Minimal SQLite rejection for \{bad_sq}")
+    }
+    assert_eq(err.code, UnsupportedFeature)
   }
+  // Under `SqliteProfile::MathAndRegexp`, `REGEXP` compiles while `STDDEV` and intervals stay rejected.
+  let q_rx = match
+    @semantic.resolve("from t | filter name ~= \"^a\" | select { name }") {
+    Ok(q) => q
+    Err(e) => fail("unexpected resolve error: \{e.message}")
+  }
+  guard @sql.compile_query_with_policy(q_rx, sqlite_opts, sqlite_math_regexp)
+    is Ok(sq_rx) else {
+    fail("expected MathAndRegexp SQLite REGEXP compilation to succeed")
+  }
+  assert_true(sq_rx.contains("name REGEXP '^a'"))
 }
 
 ///|
@@ -993,11 +1045,24 @@ test "Explicit rejection of unsupported transforms and features (never silently 
     UnsupportedFeature,
     options=@sql.CompileOptions::for_dialect(Sqlite),
   )
-  // FString format specifier
-  let _ = compile_prql_err(
-    "from e | select { x = f\"{salary:.2f}\" }",
-    UnsupportedFeature,
+  // FString format specifier: ignored by default (PRQL 0.13.14), rejected under strict `reject_format_specifiers`
+  assert_eq(
+    compile_prql_ok("from e | select { x = f\"{salary:.2f}\" }"),
+    "SELECT\n  salary AS x\nFROM\n  e",
   )
+  let q_fmt = match
+    @semantic.resolve("from e | select { x = f\"{salary:.2f}\" }") {
+    Ok(q) => q
+    Err(e) => fail("unexpected resolve error: \{e.message}")
+  }
+  guard @sql.compile_query_with_policy(q_fmt, @sql.CompileOptions::default(), {
+      ..@sql.SqlPolicy::default(),
+      reject_format_specifiers: true,
+    })
+    is Err(fmt_err) else {
+    fail("expected strict format specifier error")
+  }
+  assert_eq(fmt_err.code, UnsupportedFeature)
   // std.in with Param container
   let _ = compile_prql_err(
     "from e | filter id in $ids | select { id }",
@@ -2951,15 +3016,15 @@ test "Commit 4 regression: PRQL 0.13.14 std.count NULL-row counting semantics ac
     NestedAggregation,
   )
 
-  // 5b. Fail-closed dialect argument check on SQLite (`math.floor` rejected inside `count (...)` on SQLite, allowed on Generic)
+  // 5b. Fail-closed dialect argument check on SQLite (`~=` rejected inside `count (...)` on SQLite default profile, allowed on Generic)
   let _ = compile_prql_err(
-    "from employees | aggregate { n = count (math.floor salary) }",
+    "from employees | aggregate { n = count (name ~= \"^a\") }",
     UnsupportedFeature,
     options=sq_opts,
   )
   assert_eq(
     compile_prql_ok(
-      "from employees | aggregate { n = count (math.floor salary) }",
+      "from employees | aggregate { n = count (name ~= \"^a\") }",
       options=gen_opts,
     ),
     "SELECT\n  COUNT(*) AS n\nFROM\n  employees",
@@ -3326,7 +3391,26 @@ test "Commit 5: window functions, OVER frames, default vs ROWS/RANGE, and promot
       ),
     )
     assert_true(
-      out.contains(
+      out.contains("LAST_VALUE(amt) OVER (ORDER BY seq, id) AS rg_all"),
+    )
+    // Opt-in `first_last_explicit_frames` extension preserves explicit frames on `first`/`last`.
+    let q_ext = match
+      @semantic.resolve_with_options(frames_src, {
+        ..@semantic.ResolveOptions::default(),
+        policy: {
+          ..@semantic.SemanticPolicy::default(),
+          first_last_explicit_frames: true,
+        },
+      }) {
+      Ok(q) => q
+      Err(e) => fail("unexpected resolve error: \{e.message}")
+    }
+    let ext_out = match @sql.compile_query(q_ext, options=opts) {
+      Ok(s) => s
+      Err(e) => fail("unexpected compile error: \{e.message}")
+    }
+    assert_true(
+      ext_out.contains(
         "LAST_VALUE(amt) OVER (ORDER BY seq, id RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS rg_all",
       ),
     )
@@ -3440,13 +3524,13 @@ test "Commit 5: window functions, OVER frames, default vs ROWS/RANGE, and promot
     options=sq_opts,
   )
   let _ = compile_prql_err(
-    "from e | window partition:dept (derive { c = count (math.floor salary) }) | select { c }",
+    "from e | window partition:dept (derive { c = count (name ~= \"^a\") }) | select { c }",
     UnsupportedFeature,
     options=sq_opts,
   )
   assert_eq(
     compile_prql_ok(
-      "from e | window partition:dept (derive { c = count (math.floor salary) }) | select { c }",
+      "from e | window partition:dept (derive { c = count (name ~= \"^a\") }) | select { c }",
       options=gen_opts,
     ),
     "SELECT\n  COUNT(*) OVER (PARTITION BY dept) AS c\nFROM\n  e",
@@ -4008,7 +4092,7 @@ test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" 
   // Blocking #4: dead/unselected invalid windows MUST produce identical diagnostics as selected ones
   let bad_windows : Array[(String, @sql.CompileOptions, @sql.SqlErrorCode)] = [
     (
-      "from e | window sort:id (derive { r = rank (math.floor salary) })",
+      "from e | window sort:id (derive { r = rank (name ~= \"^a\") })",
       sq_opts,
       UnsupportedFeature,
     ),
@@ -4038,7 +4122,7 @@ test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" 
       UnsupportedFeature,
     ),
     (
-      "from e | window sort:id (derive { r = sum (math.floor salary) })",
+      "from e | window sort:id (derive { r = sum (name ~= \"^a\") })",
       sq_opts,
       UnsupportedFeature,
     ),
@@ -4058,7 +4142,7 @@ test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" 
   }
   // Dead invalid window inside `let` dropped by `select !{r}` is still rejected!
   let _ = compile_prql_err(
-    "let bad = (from e | window sort:id (derive { r = rank (math.floor salary) }))\nfrom bad | select !{r}",
+    "let bad = (from e | window sort:id (derive { r = rank (name ~= \"^a\") }))\nfrom bad | select !{r}",
     UnsupportedFeature,
     options=sq_opts,
   )
@@ -4143,7 +4227,7 @@ test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" 
     noop_by_win_col, "SELECT\n  id,\n  ROW_NUMBER() OVER (ORDER BY id) AS r\nFROM\n  e",
   )
   let _ = compile_prql_err(
-    "from e | window sort:id (derive { r = row_number this }) | group dept (sort (math.floor salary) | take 1..) | select { id, r }",
+    "from e | window sort:id (derive { r = row_number this }) | group dept (sort (name ~= \"^a\") | take 1..) | select { id, r }",
     UnsupportedFeature,
     options=lim0_sq,
   )
@@ -4366,7 +4450,7 @@ test "Commit 5 acceptance patch: Codex 5 Blocking + 2 Non-blocking regressions" 
     options=lim0_sq,
   )
   let _ = compile_prql_err(
-    "from e | group d (aggregate { a = sum salary }) | derive { b = math.floor a } | group d (sort b | take 1..) | select { d }",
+    "from e | group d (aggregate { a = sum salary }) | derive { b = (a | as text) ~= \"^1\" } | group d (sort b | take 1..) | select { d }",
     UnsupportedFeature,
     options=lim0_sq,
   )
@@ -4465,13 +4549,13 @@ test "Commit 5: partitioned take (B5 + Rec 3: ranges, open-*, consecutive, JOIN,
   )
   assert_eq(r1open, "SELECT\n  dept,\n  name\nFROM\n  e")
   let _ = compile_prql_err(
-    "from e | group dept (sort (math.floor salary) | take 1..) | select { dept, name }",
+    "from e | group dept (sort (name ~= \"^a\") | take 1..) | select { dept, name }",
     UnsupportedFeature,
     options=sq_opts,
   )
   assert_eq(
     compile_prql_ok(
-      "from e | group dept (sort (math.floor salary) | take 1..) | select { dept, name }",
+      "from e | group dept (sort (name ~= \"^a\") | take 1..) | select { dept, name }",
       options=gen_opts,
     ),
     "SELECT\n  dept,\n  name\nFROM\n  e",
@@ -4595,12 +4679,20 @@ test "Commit 5: partitioned take (B5 + Rec 3: ranges, open-*, consecutive, JOIN,
   assert_eq(ptake_empty_live, ptake_empty_expected)
   assert_true(!ptake_empty_live.contains("1 AS "))
 
-  // 6. Outer `sort` preserved across partitioned `take`
+  // 6. Outer `sort` before `group` is cleared per PRQL 0.13.14 (post-group `sort` orders output)
   let ptake_outer_sort = compile_prql_ok(
     "from e | sort name | group dept (sort {-salary, id} | take 2) | select { dept, name }",
   )
   assert_true(
     ptake_outer_sort.has_suffix(
+      "SELECT\n  dept,\n  name\nFROM\n  table_0\nWHERE\n  _expr_0 <= 2",
+    ),
+  )
+  let ptake_post_sort = compile_prql_ok(
+    "from e | group dept (sort {-salary, id} | take 2) | sort name | select { dept, name }",
+  )
+  assert_true(
+    ptake_post_sort.has_suffix(
       "SELECT\n  dept,\n  name\nFROM\n  table_0\nWHERE\n  _expr_0 <= 2\nORDER BY\n  name",
     ),
   )
@@ -4637,11 +4729,28 @@ test "Commit 5: partitioned take (B5 + Rec 3: ranges, open-*, consecutive, JOIN,
     let_ptake_join_sql.contains("INNER JOIN table_1 AS t ON d.id = t.dept_id"),
   )
 
-  let let_sorted_ptake_from =
-    #|let sorted_top = (
+  // Pre-group `sort` is cleared by `group` per PRQL 0.13.14 (so `sorted_top` has no trailing sort and joins cleanly).
+  let let_pre_group_sort_cleared =
+    #|let cleared_top = (
     #|  from employees
     #|  sort name
     #|  group dept_id (sort {-salary, id} | take 2)
+    #|  select { dept_id, name }
+    #|)
+    #|from d=departments
+    #|join t=cleared_top (d.id == t.dept_id)
+    #|select { d.id, t.name }
+  let cleared_join_sql = compile_prql_ok(let_pre_group_sort_cleared)
+  assert_true(
+    cleared_join_sql.contains("INNER JOIN table_1 AS t ON d.id = t.dept_id"),
+  )
+
+  // Post-group `sort` IS preserved in `from` and still rejected as unconsumed trailing sort in `join`.
+  let let_sorted_ptake_from =
+    #|let sorted_top = (
+    #|  from employees
+    #|  group dept_id (sort {-salary, id} | take 2)
+    #|  sort name
     #|  select { dept_id, name }
     #|)
     #|from sorted_top
@@ -4651,8 +4760,8 @@ test "Commit 5: partitioned take (B5 + Rec 3: ranges, open-*, consecutive, JOIN,
   let let_sorted_ptake_join =
     #|let sorted_top = (
     #|  from employees
-    #|  sort name
     #|  group dept_id (sort {-salary, id} | take 2)
+    #|  sort name
     #|  select { dept_id, name }
     #|)
     #|from d=departments
@@ -4764,25 +4873,51 @@ test "ordered aggregate window defaults apply at every level and preserve explic
 }
 
 ///|
-test "rank validation columns do not force runtime window or CTE dependencies" {
+test "rank validation columns match PRQL 0.13.14 window retention vs pruning" {
   let sqlite = @sql.CompileOptions::for_dialect(Sqlite)
+  // `row_number` discards its operand window completely (no LAG/ABS CTE).
+  for
+    source in [
+      "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), r = row_number x} | select {r}",
+      "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\")} | take 1 | derive {r = row_number x} | select {r}",
+      "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), y = x + 1, r = row_number y} | select {r}",
+      "from [{id=1}] | derive {r = row_number (lag 1 (s\"ABS(-9223372036854775808)\"))} | select {r}",
+    ] {
+    let sql = compile_prql_ok(source, options=sqlite)
+    assert_true(sql.contains("ROW_NUMBER() OVER () AS r"))
+    assert_false(sql.contains("LAG("))
+    assert_false(sql.contains("ABS("))
+  }
+  // Live `rank`/`rank_dense` outputs retain reachable window operands in a prior CTE (matching `prqlc 0.13.14`),
+  // while dropped `rank`/`rank_dense` outputs prune the operand window completely.
+  for (rank, sql_name) in [("rank", "RANK()"), ("rank_dense", "DENSE_RANK()")] {
+    for
+      source in [
+        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), r = \{rank} x} | select {r}",
+        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\")} | take 1 | derive {r = \{rank} x} | select {r}",
+        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), y = x + 1, r = \{rank} y} | select {r}",
+        "from [{id=1}] | derive {r = \{rank} (lag 1 (s\"ABS(-9223372036854775808)\"))} | select {r}",
+        "from [{id=1}] | derive {r = \{rank} (lag 1 (s\"ABS(-9223372036854775808)\"))} | filter r < 4 | select {id}",
+      ] {
+      let sql = compile_prql_ok(source, options=sqlite)
+      assert_true(sql.contains("\{sql_name} OVER ()"))
+      assert_true(sql.contains("LAG("))
+      assert_true(sql.contains("ABS("))
+    }
+    let dropped = compile_prql_ok(
+      "from [{id=1}] | derive {r = \{rank} (lag 1 (s\"ABS(-9223372036854775808)\"))} | select {id}",
+      options=sqlite,
+    )
+    assert_false(dropped.contains("LAG("))
+    assert_false(dropped.contains("ABS("))
+    assert_false(dropped.contains(sql_name))
+  }
   for
     (rank, sql_name) in [
       ("rank", "RANK()"),
       ("rank_dense", "DENSE_RANK()"),
       ("row_number", "ROW_NUMBER()"),
     ] {
-    for
-      source in [
-        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), r = \{rank} x} | select {r}",
-        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\")} | take 1 | derive {r = \{rank} x} | select {r}",
-        "from [{id=1}] | derive {x = lag 1 (s\"ABS(-9223372036854775808)\"), y = x + 1, r = \{rank} y} | select {r}",
-      ] {
-      let sql = compile_prql_ok(source, options=sqlite)
-      assert_true(sql.contains("\{sql_name} OVER () AS r"))
-      assert_false(sql.contains("LAG("))
-      assert_false(sql.contains("ABS("))
-    }
     for
       (suffix, expected) in [
         ("derive {r = \{rank} x} | select {r, x}", "\{sql_name} OVER ()"),
@@ -6041,24 +6176,51 @@ test "Commit 6: SQLite multiset remove/intersect, affinity/collation guards, bud
   assert_true(sq_rem.contains("SUM("))
   assert_true(sq_rem.contains("INNER JOIN"))
   assert_true(!sq_rem.contains("EXCEPT"))
-  // Single-column left `NoCollation` (`text.upper x`) vs right `HasCollation` (`r_nc.x`) emits 0-row header!
-  let sq_hdr = compile_prql_ok(
+  let bag_policy : @sql.SqlPolicy = {
+    ..@sql.SqlPolicy::default(),
+    intersect_mode: BagAll,
+  }
+  let compile_bag_ok = fn(src : String) -> String {
+    let q = match @semantic.resolve(src) {
+      Ok(v) => v
+      Err(e) => abort("resolve err: \{e.message}")
+    }
+    match @sql.compile_query_with_policy(q, s_opts, bag_policy) {
+      Ok(s) => s
+      Err(e) => abort("compile err: \{e.message}")
+    }
+  }
+  // Single-column left `NoCollation` (`text.upper x`) vs right `HasCollation` (`r_nc.x`) emits 0-row header under BagAll!
+  let sq_hdr = compile_bag_ok(
     "from l_u | select { x = text.upper x } | intersect (from r_nc | select { x })",
-    options=s_opts,
   )
   assert_true(sq_hdr.contains("WHERE\n    0"))
-  // Left `CAST(l_nc.x AS TEXT)` inherits `HasCollation` -> no 0-row right header!
-  let sq_cast_coll = compile_prql_ok(
+  // Left `CAST(l_nc.x AS TEXT)` inherits `HasCollation` -> no 0-row right header under BagAll!
+  let sq_cast_coll = compile_bag_ok(
     "from l_nc | select { x = (x | as text) } | intersect (from r_bin | select { x })",
-    options=s_opts,
   )
   assert_true(!sq_cast_coll.contains("WHERE\n    0"))
-  // Ambiguous scalar `SString` vs table column collation on SQLite `intersect` -> UnsupportedFeature
-  let _ = compile_prql_err(
-    "from a | select { x = s\"tick()\" } | intersect (from r_nc | select { x })",
-    UnsupportedFeature,
+  // Ambiguous scalar `SString` vs table column collation on SQLite BagAll `intersect` -> UnsupportedFeature
+  let q_amb_coll = match
+    @semantic.resolve(
+      "from a | select { x = s\"tick()\" } | intersect (from r_nc | select { x })",
+    ) {
+    Ok(v) => v
+    Err(e) => fail("unexpected resolve err: \{e.message}")
+  }
+  guard @sql.compile_query_with_policy(q_amb_coll, s_opts, bag_policy)
+    is Err(amb_err) else {
+    fail("expected BagAll ambiguous collation error")
+  }
+  assert_eq(amb_err.code, UnsupportedFeature)
+  // Default `IntersectMode::Upstream` on SQLite uses positional equi-INNER JOIN (column swap: t.x = r.y AND t.y = r.x)
+  let sq_up_int = compile_prql_ok(
+    "from t | select { x, y } | intersect (from b | select { y, x })",
     options=s_opts,
   )
+  assert_true(sq_up_int.contains("INNER JOIN"))
+  assert_true(sq_up_int.contains(".x = ") && sq_up_int.contains(".y"))
+  assert_false(sq_up_int.contains("DISTINCT"))
   // Ordinary `RelationKind::SString` consumer (`from raw | take 1`) stays non-MATERIALIZED
   let raw_take = compile_prql_ok(
     "let raw = (from s\"SELECT tick() AS x FROM a\")\nfrom raw | take 1",
@@ -6160,14 +6322,25 @@ test "Commit 6 Codex Stage 2 Round 1 fixes (#1-#9): literal mixed CAST, COALESCE
   )
 
   // #2: Explicit `COLLATE` inside `COALESCE` / `CASE` (`SString` subexpression) returns `UnsupportedFeature`
-  //     when paired with a collated table column on SQLite `intersect` / `remove`.
+  //     when paired with a collated table column on SQLite `remove` and `BagAll intersect`.
+  let bag_pol : @sql.SqlPolicy = {
+    ..@sql.SqlPolicy::default(),
+    intersect_mode: BagAll,
+  }
   let coll_rejected = [
     "from l | select { x = s\"{x} COLLATE NOCASE\" ?? \"z\" } | intersect (from r | select { x })",
     "from l | select { x = case [true => s\"{x} COLLATE NOCASE\", true => \"z\"] } | intersect (from r | select { x })",
     "from l | select { x = case [true => \"a\", true => s\"{x} COLLATE NOCASE\"] } | remove (from r | select { x })",
   ]
   for q in coll_rejected {
-    let _ = compile_prql_err(q, UnsupportedFeature, options=s_opts)
+    let rq_q = match @semantic.resolve(q) {
+      Ok(v) => v
+      Err(e) => fail("unexpected resolve err: \{e.message}")
+    }
+    guard @sql.compile_query_with_policy(rq_q, s_opts, bag_pol) is Err(ce) else {
+      fail("expected UnsupportedFeature for \{q}")
+    }
+    assert_eq(ce.code, UnsupportedFeature)
   }
   // When right side is a literal (`NoCollation`), `COALESCE(s"{x} COLLATE NOCASE", 'z')` is unambiguous.
   let coll_vs_lit = compile_prql_ok(
@@ -8958,13 +9131,31 @@ test "Commit 8: PostgreSQL DISTINCT ON (open/closed, follow-up transforms, prior
     ),
   )
 
-  // 4. Prior outer `sort` preserved via CTE while DISTINCT ON runs inside CTE
+  // 4. Prior outer `sort` before `group` is cleared per PRQL 0.13.14 (zero CTE for DISTINCT ON),
+  //    while a post-`group` `sort` wraps DISTINCT ON in a CTE to preserve outer ordering.
   let prior_sort = compile_prql_ok(
     "from employees | sort id | group dept (sort {-salary} | take 1) | select { dept, name }",
     options=pg,
   )
   assert_eq(
     prior_sort,
+    (
+      #|SELECT DISTINCT ON (dept)
+      #|  dept,
+      #|  name
+      #|FROM
+      #|  employees
+      #|ORDER BY
+      #|  dept,
+      #|  salary DESC
+    ),
+  )
+  let post_sort = compile_prql_ok(
+    "from employees | group dept (sort {-salary} | take 1) | sort id | select { dept, name }",
+    options=pg,
+  )
+  assert_eq(
+    post_sort,
     (
       #|WITH table_0 AS (
       #|  SELECT DISTINCT ON (dept)
@@ -9281,14 +9472,34 @@ test "Commit 8: 7-dialect set operations (native EXCEPT/INTERSECT ALL vs ClickHo
   let rem_src = "from a | select { id, name } | remove (from b | select { id, name })"
   let int_src = "from a | select { id, name } | intersect (from b | select { id, name })"
 
-  // Native EXCEPT ALL / INTERSECT ALL on Generic, Postgres, MySQL, DuckDB
-  for d in [@sql.Dialect::Generic, Postgres, Mysql, Duckdb] {
+  // Native EXCEPT ALL / INTERSECT ALL on Generic, Postgres, MySQL (and DuckDB EXCEPT ALL + BagAll INTERSECT ALL)
+  for d in [@sql.Dialect::Generic, Postgres, Mysql] {
     let opts = @sql.CompileOptions::for_dialect(d)
     assert_true(compile_prql_ok(rem_src, options=opts).contains("EXCEPT ALL"))
     assert_true(
       compile_prql_ok(int_src, options=opts).contains("INTERSECT ALL"),
     )
   }
+  let duck_opts = @sql.CompileOptions::for_dialect(Duckdb)
+  assert_true(
+    compile_prql_ok(rem_src, options=duck_opts).contains("EXCEPT ALL"),
+  )
+  // Under default `IntersectMode::Upstream`, DuckDB emits positional equi-INNER JOIN; under `BagAll` it emits `INTERSECT ALL`.
+  let duck_up = compile_prql_ok(int_src, options=duck_opts)
+  assert_true(duck_up.contains("INNER JOIN"))
+  assert_false(duck_up.contains("INTERSECT ALL"))
+  let q_duck_int = match @semantic.resolve(int_src) {
+    Ok(q) => q
+    Err(e) => fail("unexpected resolve err: \{e.message}")
+  }
+  guard @sql.compile_query_with_policy(q_duck_int, duck_opts, {
+      ..@sql.SqlPolicy::default(),
+      intersect_mode: BagAll,
+    })
+    is Ok(duck_bag) else {
+    fail("expected DuckDB BagAll intersect to succeed")
+  }
+  assert_true(duck_bag.contains("INTERSECT ALL"))
 
   // ClickHouse & BigQuery: exact 2-CTE no-_lid window-count lowering for closed remove & intersect
   let expected_ch_rem =
@@ -11042,4 +11253,625 @@ test "M2B Codex Stage 2 regressions: B1-B7 & N1" {
     UnsupportedFeature,
     options=ora,
   )
+}
+
+///|
+test "M2C: SQLite offset bounds, group clear-sort + take CTE, Redshift first/last, Upstream vs BagAll intersect, :fmt, std.math 13 dialects, and std.read_*" {
+  let sq = @sql.CompileOptions::for_dialect(Sqlite)
+  let dk = @sql.CompileOptions::for_dialect(Duckdb)
+  let ms = @sql.CompileOptions::for_dialect(Mssql)
+  let rs = @sql.CompileOptions::for_dialect(Redshift)
+  let ora = @sql.CompileOptions::for_dialect(Oracle)
+  let bq = @sql.CompileOptions::for_dialect(Bigquery)
+  let ch = @sql.CompileOptions::for_dialect(Clickhouse)
+  let gl = @sql.CompileOptions::for_dialect(Glaredb)
+  let sf = @sql.CompileOptions::for_dialect(Snowflake)
+  let gen = @sql.CompileOptions::for_dialect(Generic)
+
+  // 1. C1 Layer 2: SQLite temporal offset bounds (`±14:59` ok, `±15:00..±23:59` rejected)
+  assert_true(
+    compile_prql_ok(
+      "from t | select { a = @2024-01-01T12:00:00+14:59, b = @12:00:00-14:59, c = @0000-02-29 }",
+      options=sq,
+    ).contains("DATETIME('2024-01-01T12:00:00+14:59')"),
+  )
+  let _ = compile_prql_err(
+    "from t | select { a = @2024-01-01T12:00:00+15:00 }",
+    UnsupportedFeature,
+    options=sq,
+  )
+  let _ = compile_prql_err(
+    "from t | select { a = @12:00:00-15:00 }",
+    UnsupportedFeature,
+    options=sq,
+  )
+  // Valid ISO offsets > 14:59 remain allowed on dialects supporting full ±23:59 offsets (e.g. Postgres/Generic)
+  assert_true(
+    compile_prql_ok(
+      "from t | select { a = @2024-01-01T12:00:00+15:00 }",
+      options=@sql.CompileOptions::for_dialect(Postgres),
+    ).contains("TIMESTAMP WITH TIME ZONE '2024-01-01T12:00:00+15:00'"),
+  )
+
+  // 2. A4: `sort | take 3 | group ...` seals `ORDER BY id LIMIT 3` in CTE while clearing outer `ORDER BY`
+  let take_then_group = compile_prql_ok(
+    "from t | sort id | take 3 | group dept (derive { x = amount + 1 }) | select { id, x }",
+    options=sq,
+  )
+  assert_true(take_then_group.contains("ORDER BY\n    id\n  LIMIT 3"))
+  assert_false(take_then_group.has_suffix("ORDER BY\n  id"))
+  // `sort | window (group ...)` preserves outer `ORDER BY id` while clearing inner post-group sort
+  let win_wrap_group = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (group dept (derive { r = rank amount }) | derive { s = sum amount }) | select { id, r, s }",
+    options=sq,
+  )
+  assert_true(win_wrap_group.contains("RANK() OVER (PARTITION BY dept) AS r"))
+  assert_true(
+    win_wrap_group.contains(
+      "SUM(amount) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s",
+    ),
+  )
+  assert_true(win_wrap_group.has_suffix("ORDER BY\n  id"))
+
+  // 3. A5: Redshift `first` emits equivalent ROWS frame; `last` with ORDER BY and no explicit frame rejects safely
+  let rs_first = compile_prql_ok(
+    "from t | sort id | derive { f = first amount } | select { id, f }",
+    options=rs,
+  )
+  assert_true(
+    rs_first.contains(
+      "FIRST_VALUE(amount) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS f",
+    ),
+  )
+  let _ = compile_prql_err(
+    "from t | sort id | derive { l = last amount } | select { id, l }",
+    UnsupportedFeature,
+    options=rs,
+  )
+  // Opt-in `first_last_explicit_frames` with explicit `rows:-1..0` succeeds on Redshift
+  let q_rs_last = match
+    @semantic.resolve_with_options(
+      "from t | sort id | window rows:-1..0 (derive { l = last amount }) | select { id, l }",
+      {
+        ..@semantic.ResolveOptions::default(),
+        policy: {
+          ..@semantic.SemanticPolicy::default(),
+          first_last_explicit_frames: true,
+        },
+      },
+    ) {
+    Ok(q) => q
+    Err(e) => fail("unexpected resolve err: \{e.message}")
+  }
+  guard @sql.compile_query(q_rs_last, options=rs) is Ok(rs_last_sql) else {
+    fail("expected Redshift explicit-frame LAST_VALUE to succeed")
+  }
+  assert_true(
+    rs_last_sql.contains(
+      "LAST_VALUE(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS l",
+    ),
+  )
+
+  // 4. E2: `IntersectMode::Upstream` on SQLite/DuckDB/MSSQL uses positional equi-INNER JOIN & rejects open wildcards
+  for opts in [sq, dk, ms] {
+    let swap_sql = compile_prql_ok(
+      "from a | select { x, y } | intersect (from b | select { y, x })",
+      options=opts,
+    )
+    assert_true(swap_sql.contains("INNER JOIN"))
+    assert_false(swap_sql.contains("INTERSECT ALL"))
+    assert_false(swap_sql.contains("DISTINCT"))
+    let _ = compile_prql_err(
+      "from a | intersect b",
+      UnsupportedFeature,
+      options=opts,
+    )
+  }
+
+  // 5. D1: `:fmt` ignored by default, rejected under `reject_format_specifiers` across f"", s"", raw relation, and rank validation arg
+  assert_true(
+    compile_prql_ok(
+      "from t | select { a = f\"v={x:.2f}\", b = s\"ROUND({x:.2f})\" }",
+      options=sq,
+    ).contains("ROUND(x) AS b"),
+  )
+  let strict_fmt : @sql.SqlPolicy = {
+    ..@sql.SqlPolicy::default(),
+    reject_format_specifiers: true,
+  }
+  for
+    fmt_src in [
+      "from t | select { a = f\"{x:.2f}\" }", "from t | select { a = s\"ROUND({x:.2f})\" }",
+      "from t | derive { r = rank (f\"{x:.2f}\") } | select { id }", "from s\"SELECT {1:.2f} AS x\" | select { x }",
+    ] {
+    let q_f = match @semantic.resolve(fmt_src) {
+      Ok(q) => q
+      Err(e) => fail("unexpected resolve err for \{fmt_src}: \{e.message}")
+    }
+    guard @sql.compile_query_with_policy(q_f, sq, strict_fmt) is Err(fe) else {
+      fail("expected strict reject_format_specifiers failure for \{fmt_src}")
+    }
+    assert_eq(fe.code, UnsupportedFeature)
+  }
+
+  // 6. D3: `std.math.{cos, sin, tan, acos, asin, atan, degrees, radians, pi, log}` across dialects
+  let math_src = "from t | select { a = math.cos x, b = math.sin x, c = math.tan x, d = math.acos x, e = math.asin x, f = math.atan x, g = math.degrees x, h = math.radians x, i = math.pi, j = math.log 2 x, k = 1 / (math.log 2 x) }"
+  let gen_m = compile_prql_ok(math_src, options=gen)
+  assert_true(gen_m.contains("COS(x) AS a"))
+  assert_true(gen_m.contains("DEGREES(x) AS g"))
+  assert_true(gen_m.contains("PI() AS i"))
+  assert_true(gen_m.contains("LOG10(x) / LOG10(2) AS j"))
+  assert_true(gen_m.contains("1 / (LOG10(x) / LOG10(2)) AS k"))
+  let bq_m = compile_prql_ok(math_src, options=bq)
+  assert_true(bq_m.contains("(x * (180.0 / ACOS(-1))) AS g"))
+  assert_true(bq_m.contains("(x * (ACOS(-1) / 180.0)) AS h"))
+  assert_true(bq_m.contains("ACOS(-1) AS i"))
+  assert_false(bq_m.contains("PI()"))
+  let ora_m = compile_prql_ok(math_src, options=ora)
+  assert_true(ora_m.contains("ACOS(-1) AS \"i\""))
+  assert_true(ora_m.contains("LOG(2, \"x\") AS \"j\""))
+  assert_true(ora_m.contains("(\"x\" * (180.0 / ACOS(-1))) AS \"g\""))
+  assert_true(ora_m.contains("(\"x\" * (ACOS(-1) / 180.0)) AS \"h\""))
+  let ms_m = compile_prql_ok(
+    "from t | select { a = math.radians 90, b = math.degrees 1, c = math.radians (-90), d = math.degrees x, e = math.radians null, f = (math.radians 90) / 2 }",
+    options=ms,
+  )
+  assert_true(ms_m.contains("RADIANS(CAST(90 AS FLOAT)) AS a"))
+  assert_true(ms_m.contains("DEGREES(CAST(1 AS FLOAT)) AS b"))
+  assert_true(ms_m.contains("RADIANS(CAST(-90 AS FLOAT)) AS c"))
+  assert_true(ms_m.contains("DEGREES(CAST(x AS FLOAT)) AS d"))
+  assert_true(ms_m.contains("RADIANS(CAST(NULL AS FLOAT)) AS e"))
+  assert_true(
+    ms_m.contains("CAST(RADIANS(CAST(90 AS FLOAT)) AS FLOAT) / 2 AS f"),
+  )
+  let sf_m = compile_prql_ok(math_src, options=sf)
+  assert_true(sf_m.contains("LOG(2, \"x\") AS \"j\""))
+  let rs_m = compile_prql_ok(math_src, options=rs)
+  assert_true(rs_m.contains("LOG(x) / LOG(2) AS j"))
+
+  // 7. D2: `std.read_csv`, `std.read_parquet`, `std.read_json` structured rendering & safety guardrails
+  let dk_csv = compile_prql_ok(
+    "from (read_csv \"o'reilly.csv\") | select { id }",
+    options=dk,
+  )
+  assert_true(dk_csv.contains("SELECT * FROM read_csv_auto('o''reilly.csv')"))
+  let dk_pq = compile_prql_ok(
+    "from (read_parquet \"a.parquet\" union_by_name:true hive_partitioning:false) | select { id }",
+    options=dk,
+  )
+  assert_true(
+    dk_pq.contains(
+      "read_parquet('a.parquet', binary_as_string = false, file_row_number = false, hive_partitioning = false, union_by_name = true)",
+    ),
+  )
+  let dk_json = compile_prql_ok(
+    "\"a.json\" | read_json | select { id }",
+    options=dk,
+  )
+  assert_true(dk_json.contains("read_json_auto('a.json')"))
+  let ch_csv = compile_prql_ok(
+    "from (read_csv \"a.csv\") | select { id }",
+    options=ch,
+  )
+  assert_true(ch_csv.contains("file('a.csv', 'CSV')"))
+  let ch_pq = compile_prql_ok(
+    "from (read_parquet \"a.parquet\") | select { id }",
+    options=ch,
+  )
+  assert_true(ch_pq.contains("file('a.parquet', 'Parquet')"))
+  let gl_csv = compile_prql_ok(
+    "from (read_csv \"a.csv\") | select { id }",
+    options=gl,
+  )
+  assert_true(gl_csv.contains("csv_scan('a.csv')"))
+  let gl_pq = compile_prql_ok(
+    "from (read_parquet \"a.parquet\") | select { id }",
+    options=gl,
+  )
+  assert_true(gl_pq.contains("parquet_scan('a.parquet')"))
+  let gen_csv = compile_prql_ok(
+    "from (read_csv \"a.csv\") | select { id }",
+    options=gen,
+  )
+  assert_true(gen_csv.contains("read_csv('a.csv')"))
+  // Non-DuckDB dialects reject explicit DuckDB-only parquet options; engines without file table funcs reject read_*
+  let _ = compile_prql_err(
+    "from (read_parquet \"a.parquet\" union_by_name:true) | select { id }",
+    UnsupportedFeature,
+    options=ch,
+  )
+  let _ = compile_prql_err(
+    "from (read_json \"a.json\") | select { id }",
+    UnsupportedFeature,
+    options=gl,
+  )
+  for unsupported_d in [sq, ms, ora, rs, sf, bq] {
+    let _ = compile_prql_err(
+      "from (read_csv \"a.csv\") | select { id }",
+      UnsupportedFeature,
+      options=unsupported_d,
+    )
+  }
+
+  // 8. SqliteProfile::{Minimal, MathExtensions, MathAndRegexp} matrix
+  let q_sq_math = match
+    @semantic.resolve(
+      "from t | select { a = math.floor x, b = math.pi, c = math.log 2 x }",
+    ) {
+    Ok(q) => q
+    Err(e) => fail("unexpected resolve err: \{e.message}")
+  }
+  let q_sq_re = match
+    @semantic.resolve("from t | filter (name ~= \"^a\") | select { id }") {
+    Ok(q) => q
+    Err(e) => fail("unexpected resolve err: \{e.message}")
+  }
+  let sq_min : @sql.SqlPolicy = {
+    ..@sql.SqlPolicy::default(),
+    sqlite_profile: Minimal,
+  }
+  let sq_ext : @sql.SqlPolicy = {
+    ..@sql.SqlPolicy::default(),
+    sqlite_profile: MathExtensions,
+  }
+  let sq_re : @sql.SqlPolicy = {
+    ..@sql.SqlPolicy::default(),
+    sqlite_profile: MathAndRegexp,
+  }
+  guard @sql.compile_query_with_policy(q_sq_math, sq, sq_min) is Err(em1) else {
+    fail("expected Minimal SQLite to reject math extensions")
+  }
+  assert_eq(em1.code, UnsupportedFeature)
+  guard @sql.compile_query_with_policy(q_sq_math, sq, sq_ext) is Ok(sql_ext_m) else {
+    fail("expected MathExtensions SQLite to compile math extensions")
+  }
+  assert_true(sql_ext_m.contains("FLOOR(x)"))
+  assert_true(sql_ext_m.contains("PI()"))
+  guard @sql.compile_query_with_policy(q_sq_re, sq, sq_ext) is Err(em2) else {
+    fail("expected MathExtensions SQLite to reject REGEXP")
+  }
+  assert_eq(em2.code, UnsupportedFeature)
+  guard @sql.compile_query_with_policy(q_sq_re, sq, sq_re) is Ok(sql_re_m) else {
+    fail("expected MathAndRegexp SQLite to compile REGEXP")
+  }
+  assert_true(sql_re_m.contains("REGEXP"))
+
+  // 9. SQLite Upstream intersect volatile SString branch materialization barrier (`AS MATERIALIZED`)
+  let sq_vol_intersect = compile_prql_ok(
+    "from a | select { x = s\"RANDOM()\" } | intersect (from b | select { x })",
+    options=sq,
+  )
+  assert_true(sq_vol_intersect.contains("AS MATERIALIZED"))
+  assert_true(sq_vol_intersect.contains("INNER JOIN"))
+
+  // 10. Hand-constructed RQ re-validation for C1 Layer-2 SQLite `12:30.5` and D2 malformed `std.read_*`
+  let z = @syntax.Span::empty(0)
+  let base_t : @rq.TableDecl = {
+    id: 0,
+    name: Some("t"),
+    relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let base_tr : @rq.TableRef = {
+    id: 0,
+    source: 0,
+    columns: [(Single(Some("id")), 0)],
+    name: Some("t"),
+  }
+  let base_c : Array[@rq.ColumnMeta] = [
+    { id: 0, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+    {
+      id: 1,
+      name: Some("bad_t"),
+      origin: Computed({ kind: Literal(Time("12:30.5")), span: z, }, Derived),
+      span: z,
+    },
+  ]
+  let q_bad_sq_time : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [base_t],
+    columns: base_c,
+    relation: {
+      kind: Pipeline([
+        From(base_tr),
+        Compute({
+          id: 1,
+          expr: { kind: Literal(Time("12:30.5")), span: z, },
+          window: None,
+          is_aggregation: false,
+          name: Some("bad_t"),
+          span: z,
+        }),
+        Select([1]),
+      ]),
+      columns: [Single(Some("bad_t"))],
+      span: z,
+    },
+  }
+  guard @sql.compile_query(q_bad_sq_time, options=sq) is Err(ebt) else {
+    fail("expected SQLite Layer-2 check to reject hand-constructed 12:30.5")
+  }
+  assert_eq(ebt.code, UnsupportedFeature)
+
+  // Hand-constructed malformed `std.read_*` in RelationKind::SString
+  let bad_read_exprs : Array[@rq.Expr] = [
+    // Empty path
+    {
+      kind: BuiltinCall("std.read_csv", [
+        { kind: Literal(String("")), span: z, },
+      ]),
+      span: z,
+    },
+    // NUL byte in path
+    {
+      kind: BuiltinCall("std.read_csv", [
+        { kind: Literal(String("a\u{0}b.csv")), span: z, },
+      ]),
+      span: z,
+    },
+    // Wrong arity for read_parquet (0 args and 2 args are invalid; valid are 1, 5, or 6)
+    { kind: BuiltinCall("std.read_parquet", []), span: z, },
+    {
+      kind: BuiltinCall("std.read_parquet", [
+        { kind: Literal(String("a.parquet")), span: z, },
+        { kind: Literal(Bool(true)), span: z, },
+      ]),
+      span: z,
+    },
+    // Non-bool option in read_parquet
+    {
+      kind: BuiltinCall("std.read_parquet", [
+        { kind: Literal(String("a.parquet")), span: z, },
+        { kind: Literal(Int("1")), span: z, },
+        { kind: Literal(Bool(false)), span: z, },
+        { kind: Literal(Bool(false)), span: z, },
+        { kind: Literal(Bool(false)), span: z, },
+      ]),
+      span: z,
+    },
+  ]
+  for bad_re in bad_read_exprs {
+    let bad_td : @rq.TableDecl = {
+      id: 0,
+      name: None,
+      relation: {
+        kind: SString([Expr(bad_re, None)]),
+        columns: [Wildcard],
+        span: z,
+      },
+      prefer_cte: false,
+    }
+    let bad_tr : @rq.TableRef = {
+      id: 0,
+      source: 0,
+      columns: [(Wildcard, 0), (Single(Some("id")), 1)],
+      name: None,
+    }
+    let q_bad_read : @rq.Query = {
+      def: @rq.QueryDef::empty(),
+      tables: [bad_td],
+      columns: [
+        { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+        { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      ],
+      relation: {
+        kind: Pipeline([From(bad_tr), Select([1])]),
+        columns: [Single(Some("id"))],
+        span: z,
+      },
+    }
+    guard @sql.compile_query(q_bad_read, options=dk) is Err(_) else {
+      fail(
+        "expected SQL re-validation error for malformed hand-constructed std.read_*",
+      )
+    }
+  }
+
+  // 11. Codex Stage 2 B1: `window (group ...)` clears post-window logical sort while keeping outer `ORDER BY`,
+  //     ordinary `window (derive ...)` restores sort, and `window (group ... | sort amount)` keeps inner sort.
+  let b1_w_grp = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (group dept (derive { s = sum amount })) | derive { g = rank amount } | select { id, g }",
+    options=sq,
+  )
+  assert_true(b1_w_grp.contains("RANK() OVER () AS g"))
+  assert_true(b1_w_grp.has_suffix("ORDER BY\n  id"))
+  let b1_w_grp_take = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (group dept (take 1)) | derive { g = rank amount } | select { id, g }",
+    options=sq,
+  )
+  assert_true(b1_w_grp_take.contains("RANK() OVER () AS g"))
+  assert_true(b1_w_grp_take.has_suffix("ORDER BY\n  id"))
+  let b1_w_plain = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (derive { s = sum amount }) | derive { g = rank amount } | select { id, g }",
+    options=sq,
+  )
+  assert_true(b1_w_plain.contains("RANK() OVER (ORDER BY id) AS g"))
+  assert_true(b1_w_plain.has_suffix("ORDER BY\n  id"))
+  let b1_w_grp_sort = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (group dept (derive { s = sum amount }) | sort amount) | derive { g = rank amount } | select { id, g }",
+    options=sq,
+  )
+  assert_true(b1_w_grp_sort.contains("RANK() OVER (ORDER BY amount) AS g"))
+  assert_true(b1_w_grp_sort.has_suffix("ORDER BY\n  amount"))
+  let b1_nested_w = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (window rows:-2..0 (group dept (derive { s = sum amount })) | derive { s2 = rank amount }) | derive { g = rank amount } | select { id, s2, g }",
+    options=sq,
+  )
+  assert_true(b1_nested_w.contains("RANK() OVER () AS s2"))
+  assert_true(b1_nested_w.contains("RANK() OVER () AS g"))
+  assert_true(b1_nested_w.has_suffix("ORDER BY\n  id"))
+
+  // 11b. Codex Stage 2 B1-R1: `window (sort ... | group ...)` restores window-entry physical SQL sort
+  //      while keeping logical window sort empty, preserving inner `sort | take` CTEs, handling no-outer-sort,
+  //      nested windows, inner aggregate, and subsequent top-level `group`.
+  let b1r1_repro = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (sort amount | group dept (derive { s = sum amount })) | derive { g = rank amount } | select { id, g } | take 1",
+    options=sq,
+  )
+  assert_true(b1r1_repro.contains("RANK() OVER () AS g"))
+  assert_true(b1r1_repro.has_suffix("ORDER BY\n  id\nLIMIT 1"))
+  let b1r1_inner_take = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (sort amount | take 2 | group dept (derive { s = sum amount })) | derive { g = rank amount } | select { id, g } | take 1",
+    options=sq,
+  )
+  assert_true(b1r1_inner_take.contains("ORDER BY\n    amount\n  LIMIT 2"))
+  assert_true(b1r1_inner_take.contains("RANK() OVER () AS g"))
+  assert_true(b1r1_inner_take.has_suffix("ORDER BY\n  id\nLIMIT 1"))
+  let b1r1_no_outer = compile_prql_ok(
+    "from t | window rows:-1..0 (sort amount | group dept (derive { s = sum amount })) | derive { g = rank amount } | select { id, g }",
+    options=sq,
+  )
+  assert_true(b1r1_no_outer.contains("RANK() OVER () AS g"))
+  assert_false(b1r1_no_outer.contains("ORDER BY"))
+  let b1r1_no_outer_take = compile_prql_ok(
+    "from t | window rows:-1..0 (sort amount | take 2 | group dept (derive { s = sum amount })) | derive { g = rank amount } | select { id, g }",
+    options=sq,
+  )
+  assert_true(b1r1_no_outer_take.contains("ORDER BY\n    amount\n  LIMIT 2"))
+  assert_false(b1r1_no_outer_take.has_suffix("ORDER BY\n  amount"))
+  let b1r1_nested_mid_sort = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (sort amount | window rows:-2..0 (sort dept | group dept (derive { s = sum amount }))) | derive { g = rank amount } | select { id, g }",
+    options=sq,
+  )
+  assert_true(b1r1_nested_mid_sort.contains("RANK() OVER () AS g"))
+  assert_true(b1r1_nested_mid_sort.has_suffix("ORDER BY\n  amount"))
+  let b1r1_after_top_group = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (group dept (derive { s = sum amount })) | group dept (derive { s2 = sum amount }) | select { id, s2 }",
+    options=sq,
+  )
+  assert_false(b1r1_after_top_group.contains("ORDER BY"))
+  let b1r1_agg_then_group = compile_prql_ok(
+    "from t | sort id | window rows:-1..0 (group dept (aggregate { s = sum amount }) | sort s | group dept (derive { r = rank s })) | select { dept, s, r }",
+    options=sq,
+  )
+  assert_false(b1r1_agg_then_group.contains("ORDER BY"))
+
+  // 12. Codex Stage 2 B5: hand-constructed `std.read_parquet` 5-arg compat, 6-arg spoofed explicit flag,
+  //     explicit `false`/`null` options, and consistency between `compile_query_with_policy` & `inspect_query_plan_with_policy`.
+  let make_pq_query = fn(pq_args : Array[@rq.Expr]) -> @rq.Query {
+    let pq_td : @rq.TableDecl = {
+      id: 0,
+      name: None,
+      relation: {
+        kind: SString([
+          Expr(
+            { kind: BuiltinCall("std.read_parquet", pq_args), span: z, },
+            None,
+          ),
+        ]),
+        columns: [Wildcard],
+        span: z,
+      },
+      prefer_cte: false,
+    }
+    let pq_tr : @rq.TableRef = {
+      id: 0,
+      source: 0,
+      columns: [(Wildcard, 0), (Single(Some("id")), 1)],
+      name: None,
+    }
+    {
+      def: @rq.QueryDef::empty(),
+      tables: [pq_td],
+      columns: [
+        { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+        { id: 1, name: Some("id"), origin: TableColumn(0, 0, "id"), span: z, },
+      ],
+      relation: {
+        kind: Pipeline([From(pq_tr), Select([1])]),
+        columns: [Single(Some("id"))],
+        span: z,
+      },
+    }
+  }
+  let default_pol = @sql.SqlPolicy::default()
+  // 5-arg compat with defaults succeeds on ClickHouse; 5-arg with non-default fails on ClickHouse
+  let q_pq5_default = make_pq_query([
+    { kind: Literal(String("a.parquet")), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+    { kind: Literal(Null), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+  ])
+  guard @sql.compile_query_with_policy(q_pq5_default, ch, default_pol)
+    is Ok(ch_pq5) else {
+    fail("expected 5-arg default read_parquet to succeed on ClickHouse")
+  }
+  assert_true(ch_pq5.contains("file('a.parquet', 'Parquet')"))
+  let q_pq5_opt = make_pq_query([
+    { kind: Literal(String("a.parquet")), span: z, },
+    { kind: Literal(Bool(true)), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+    { kind: Literal(Null), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+  ])
+  guard @sql.compile_query_with_policy(q_pq5_opt, ch, default_pol) is Err(epq5) else {
+    fail("expected 5-arg non-default read_parquet to fail on ClickHouse")
+  }
+  assert_eq(epq5.code, UnsupportedFeature)
+  // 6-arg spoofed `explicit=false` while options are set -> InvalidIr on EVERY target for both compile & plan inspect
+  let q_pq6_spoof = make_pq_query([
+    { kind: Literal(String("a.parquet")), span: z, },
+    { kind: Literal(Bool(true)), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+    { kind: Literal(Null), span: z, },
+    { kind: Literal(Bool(true)), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+  ])
+  for d_opt in [dk, ch, gl, gen] {
+    guard @sql.compile_query_with_policy(q_pq6_spoof, d_opt, default_pol)
+      is Err(esp1) else {
+      fail(
+        "expected spoofed 6-arg read_parquet to fail compile_query_with_policy",
+      )
+    }
+    assert_eq(esp1.code, InvalidIr)
+    guard @sql.inspect_query_plan_with_policy(q_pq6_spoof, d_opt, default_pol)
+      is Err(esp2) else {
+      fail(
+        "expected spoofed 6-arg read_parquet to fail inspect_query_plan_with_policy",
+      )
+    }
+    assert_eq(esp2.code, InvalidIr)
+  }
+  // 6-arg explicit `false` / `null` options (`explicit=true`) -> succeeds on DuckDB, rejected on ClickHouse/GlareDB/Generic
+  let q_pq6_exp_false = make_pq_query([
+    { kind: Literal(String("a.parquet")), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+    { kind: Literal(Null), span: z, },
+    { kind: Literal(Bool(false)), span: z, },
+    { kind: Literal(Bool(true)), span: z, },
+  ])
+  guard @sql.compile_query_with_policy(q_pq6_exp_false, dk, default_pol)
+    is Ok(dk_pq6) else {
+    fail("expected explicit-false/null 6-arg read_parquet to succeed on DuckDB")
+  }
+  assert_true(
+    dk_pq6.contains("read_parquet('a.parquet', binary_as_string = false"),
+  )
+  guard @sql.inspect_query_plan_with_policy(q_pq6_exp_false, dk, default_pol)
+    is Ok(_) else {
+    fail(
+      "expected explicit-false/null 6-arg read_parquet plan inspect to succeed on DuckDB",
+    )
+  }
+  for non_dk in [ch, gl, gen] {
+    guard @sql.compile_query_with_policy(q_pq6_exp_false, non_dk, default_pol)
+      is Err(en1) else {
+      fail(
+        "expected explicit-false/null 6-arg read_parquet to fail on non-DuckDB",
+      )
+    }
+    assert_eq(en1.code, UnsupportedFeature)
+    guard @sql.inspect_query_plan_with_policy(
+        q_pq6_exp_false, non_dk, default_pol,
+      )
+      is Err(en2) else {
+      fail(
+        "expected explicit-false/null 6-arg read_parquet plan inspect to fail on non-DuckDB",
+      )
+    }
+    assert_eq(en2.code, UnsupportedFeature)
+  }
 }

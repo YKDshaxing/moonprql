@@ -698,8 +698,10 @@ test "window specs, atomic window splitting, non-frameable enforcement, and prom
           nested_windowed_over_colref = true
         }
         if c.name == Some("first_sal") {
-          guard c.window is Some({ frame: Some({ kind: Rows, .. }), .. }) else {
-            fail("expected `first` to preserve window frame")
+          guard c.window is Some({ frame: None, .. }) else {
+            fail(
+              "expected `first` to omit explicit window frame by default per PRQL 0.13.14",
+            )
           }
           first_has_frame = true
         }
@@ -1371,7 +1373,7 @@ test "regression: apply_loop preserves preceding select/select! and backfills Lo
 }
 
 ///|
-test "group starts without the outer sort and restores it after a row pipeline" {
+test "group starts without the outer sort and clears it on exit per PRQL 0.13.14" {
   let q = assert_ok_resolve(
     "from sales | sort id | group dept (derive {r = rank amount, d = rank_dense amount}) | derive {after = lag 1 amount} | select {id, r, d, after}",
   )
@@ -1380,6 +1382,7 @@ test "group starts without the outer sort and restores it after a row pipeline" 
   }
   let mut group_windows = 0
   let mut outer_windows = 0
+  let mut saw_clear_sort = false
   for transform in transforms {
     match transform {
       Compute({ name: Some("r" | "d"), window: Some(win), .. }) => {
@@ -1389,15 +1392,16 @@ test "group starts without the outer sort and restores it after a row pipeline" 
       }
       Compute({ name: Some("after"), window: Some(win), .. }) => {
         assert_true(win.partition.is_empty())
-        assert_eq(win.sort.length(), 1)
-        assert_eq(q.columns[win.sort[0].column].name, Some("id"))
+        assert_true(win.sort.is_empty())
         outer_windows += 1
       }
+      Sort(sorts) if sorts.is_empty() => saw_clear_sort = true
       _ => ()
     }
   }
   assert_eq(group_windows, 2)
   assert_eq(outer_windows, 1)
+  assert_true(saw_clear_sort)
 }
 
 ///|
@@ -2718,4 +2722,254 @@ test "M2A review R3: B6 fail-closed tuple compatibility (1021/1022/1024 + step l
       assert_true(b_exp.has_suffix("..."))
     }
   }
+}
+
+///|
+test "M2C: partial application, HOF signatures, return-type propagation, strict_return_types, strict_duplicate_aliases, from rel, std.math, and std.read_*" {
+  // 1. Scalar partial application chains, named defaults, and non-recursive nested calls `inc (inc id)`
+  let q_inc = assert_ok_resolve(
+    "let add = a b -> a + b\nlet inc = add 1\nfrom t | select { a = inc id, b = inc (inc id) }",
+  )
+  guard q_inc.relation.kind is Pipeline(trs_inc) else {
+    fail("expected Pipeline")
+  }
+  assert_true(trs_inc.length() >= 3)
+
+  let _ = assert_ok_resolve(
+    "let mul_add = a b c -> a * b + c\nlet f = mul_add 2\nlet g = f 3\nfrom t | select { a = g id, b = (id | f 3) }",
+  )
+  let _ = assert_ok_resolve(
+    "let f = a b:10 c -> a + b + c\nlet g = f 1 b:2\nfrom t | select { a = g id }",
+  )
+  let _ = assert_ok_resolve(
+    "let f = a:1 b:2 c -> a + b + c\nlet g = f b:20\nfrom t | select { a = g id }",
+  )
+  let _ = assert_ok_resolve(
+    "let f = a:1 b:2 -> a + b\nlet g = f a:10\nfrom t | select { a = g }",
+  )
+  // Re-binding an already-bound named parameter in a partial application must fail (`UnknownNamedArg`, matching prqlc 0.13.14)
+  let _ = assert_err_resolve(
+    "let f = a:1 b -> a + b\nlet g = f a:2\nfrom t | select { a = g a:3 id }",
+    UnknownNamedArg,
+  )
+  // True recursion through partial application must still trigger `RecursionDetected`
+  let _ = assert_err_resolve(
+    "let f = a b -> f a b\nlet g = f 1\nfrom t | select { a = g id }",
+    RecursionDetected,
+  )
+  // Builtin and transform partial application + preserving 1-arg `math.round` shorthand
+  let _ = assert_ok_resolve(
+    "let abs_fn = math.abs\nlet round2 = math.round 2\nlet top3 = take 3\nlet pos = filter amount > 0\nfrom t | pos | top3 | select { a = abs_fn amount, b = round2 amount, c = math.round amount }",
+  )
+  // HOF with partially applied argument & full signature formatting on mismatch
+  let _ = assert_ok_resolve(
+    "let add = a <int> b <int> -> <int> (a + b)\nlet apply = g <func int -> int> x -> g x\nfrom t | select { a = apply (add 1) id }",
+  )
+  let hof_err = assert_err_resolve(
+    "let add = a <int> b <int> -> <text> (a + b)\nlet apply = g <func int -> int> x -> g x\nfrom t | select { a = apply (add 1) id }",
+    InvalidArgument,
+  )
+  assert_true(hof_err.message.contains("func int -> text"))
+  // Saturated return-type propagation (`g (f id)` matches prqlc 0.13.14)
+  let ret_prop_err = assert_err_resolve(
+    "let f = x <int> -> <int> \"abc\"\nlet g = y <text> -> y\nfrom t | select { a = g (f id) }",
+    InvalidArgument,
+  )
+  assert_true(
+    ret_prop_err.message.contains("expected type `text`, but found type `int`"),
+  )
+  // Direct call `f id` succeeds by default (Decision 1A), fails under `strict_return_types: true`
+  let _ = assert_ok_resolve(
+    "let f = x <int> -> <int> \"abc\"\nfrom t | select { a = f id }",
+  )
+  guard @semantic.resolve_with_options(
+      "let f = x <int> -> <int> \"abc\"\nfrom t | select { a = f id }",
+      {
+        ..@semantic.ResolveOptions::default(),
+        policy: {
+          ..@semantic.SemanticPolicy::default(),
+          strict_return_types: true,
+        },
+      },
+    )
+    is Err(strict_ret_err) else {
+    fail("expected strict_return_types to reject static body mismatch")
+  }
+  assert_eq(strict_ret_err.code, InvalidArgument)
+  assert_true(strict_ret_err.message.contains("return value"))
+  // Relation-function `strict_return_types` check
+  guard @semantic.resolve_with_options(
+      "let bad_rel = rel -> <int> (from rel | take 1)\nfrom t | bad_rel | select { id }",
+      {
+        ..@semantic.ResolveOptions::default(),
+        policy: {
+          ..@semantic.SemanticPolicy::default(),
+          strict_return_types: true,
+        },
+      },
+    )
+    is Err(strict_rel_err) else {
+    fail("expected strict_return_types to reject <int> on relation function")
+  }
+  assert_eq(strict_rel_err.code, InvalidArgument)
+
+  // 2. `from rel` and `from x = rel` inside piped functions (Codex A2)
+  let _ = assert_ok_resolve(
+    "let top_n = n rel -> (from rel | take n)\nlet top3 = top_n 3\nfrom t | top3 | select { id }",
+  )
+  let _ = assert_ok_resolve(
+    "let top_n = n rel -> (from x = rel | take n | select { x.id })\nlet top3 = top_n 3\nfrom t | top3",
+  )
+  let _ = assert_ok_resolve(
+    "let id_rel = rel -> from rel\nfrom t | id_rel | select { id }",
+  )
+  // Post-join narrowed relation can be re-aliased cleanly, whereas multi-open-wildcard join rejects re-aliasing
+  let _ = assert_ok_resolve(
+    "let wrap = rel -> (from x = rel | select { x.id, x.name })\nfrom e=employees | join d=departments (==dept_id) | select { e.id, d.name } | wrap",
+  )
+  let _ = assert_err_resolve(
+    "let wrap = rel -> (from x = rel | take 1)\nfrom e=employees | join d=departments (==dept_id) | wrap",
+    InvalidTransform,
+  )
+
+  // 3. Opt-in `strict_duplicate_aliases` policy
+  let strict_dup_opts : @semantic.ResolveOptions = {
+    ..@semantic.ResolveOptions::default(),
+    policy: {
+      ..@semantic.SemanticPolicy::default(),
+      strict_duplicate_aliases: true,
+    },
+  }
+  for
+    dup_src in [
+      "from t | select { z = id, z = amount }", "from t | select { id, id }", "from t | select { id = amount, id }",
+      "from t | derive { x = 1, x = 2 } | select { x }", "from t | aggregate { s = sum a, s = sum b }",
+    ] {
+    guard @semantic.resolve_with_options(dup_src, strict_dup_opts) is Err(e) else {
+      fail("expected strict_duplicate_aliases rejection for \{dup_src}")
+    }
+    assert_eq(e.code, DuplicateColumn)
+  }
+  // Sequential `derive` overwrites and distinct table-qualified `select { e.name, d.name }` stay allowed!
+  guard @semantic.resolve_with_options(
+      "from t | derive { x = 1 } | derive { x = x + 1 } | select { x }", strict_dup_opts,
+    )
+    is Ok(_) else {
+    fail(
+      "expected sequential derive overwrite to succeed under strict_duplicate_aliases",
+    )
+  }
+  guard @semantic.resolve_with_options(
+      "from e=employees | join d=departments (==dept_id) | select { e.name, d.name }",
+      strict_dup_opts,
+    )
+    is Ok(_) else {
+    fail(
+      "expected distinct qualified join columns to succeed under strict_duplicate_aliases",
+    )
+  }
+
+  // 4. `std.math.pi` 0-arg identifier resolution & type inference + new `std.math.*`
+  let _ = assert_ok_resolve(
+    "import std.math.pi\nfrom t | select { a = math.pi, b = std.math.pi, c = pi, d = math.cos x, e = math.log 2 x }",
+  )
+  let _ = assert_ok_resolve(
+    "let f = v <float> -> v\nfrom t | select { p = f math.pi }",
+  )
+  let _ = assert_err_resolve(
+    "let f = v <int> -> v\nfrom t | select { p = f math.pi }",
+    InvalidArgument,
+  )
+
+  // 5. `std.read_csv`, `std.read_parquet`, `std.read_json` (both `from (...)` and piped, plus strict arg/option checks)
+  for
+    ok_read in [
+      "from (read_csv \"a.csv\") | select { id }", "\"a.csv\" | read_csv | select { id }",
+      "from (read_json \"a.json\") | select { id }", "\"a.json\" | read_json | select { id }",
+      "from (read_parquet \"a.parquet\" binary_as_string:true file_row_number:false hive_partitioning:null union_by_name:true) | select { id }",
+      "\"a.parquet\" | read_parquet hive_partitioning:true | select { id }",
+    ] {
+    let _ = assert_ok_resolve(ok_read)
+  }
+  let _ = assert_err_resolve(
+    "from (read_csv \"\") | select { id }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "from (read_csv 123) | select { id }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "from (read_csv \"a.csv\" unknown:true) | select { id }",
+    UnknownNamedArg,
+  )
+  let _ = assert_err_resolve(
+    "from (read_parquet \"a.parquet\" bad_opt:true) | select { id }",
+    UnknownNamedArg,
+  )
+  let _ = assert_err_resolve(
+    "from (read_parquet \"a.parquet\" union_by_name:1) | select { id }",
+    InvalidArgument,
+  )
+  let _ = assert_err_resolve(
+    "from (read_parquet \"a.parquet\" union_by_name:true union_by_name:false) | select { id }",
+    DuplicateNamedArg,
+  )
+  let _ = assert_err_resolve("from t | read_csv \"a.csv\"", InvalidTransform)
+
+  // 6. Codex Stage 2 B4 & S1: 1-arg scalar shorthands (`math.round`, `lag`, `lead`) vs HOF partial application,
+  //    plus tight-budget & cyclic-var error propagation in `infer_static_expr_type`.
+  let _ = assert_ok_resolve(
+    "from t | select { a = math.round id, b = lag id, c = lead id }",
+  )
+  let _ = assert_ok_resolve(
+    "let f = x <int> -> x\nfrom t | sort id | select { a = f (math.round id), b = f (lag id), c = f (lead id), d = f (id | math.round), e = f (id | lag) }",
+  )
+  let _ = assert_ok_resolve(
+    "let apply = g <func> x -> g x\nlet round2 = math.round 2\nlet lag1 = lag 1\nfrom t | sort id | select { a = apply (math.round 2) id, b = apply round2 id, c = apply (lag 1) id, d = apply lag1 id }",
+  )
+  let _ = assert_ok_resolve(
+    "type RoundFn = func int -> float\ntype LagFn = func array -> int\nlet use_r = g <RoundFn> x -> g x\nlet use_l = g <LagFn> x -> g x\nfrom t | sort id | select { a = use_r (math.round 2) id, b = use_l (lag 1) id }",
+  )
+  let _ = assert_err_resolve(
+    "type BadFn = func text -> int\nlet use_bad = g <BadFn> x -> g x\nfrom t | sort id | select { a = use_bad (lag 1) id }",
+    InvalidArgument,
+  )
+  let strict_ret_opts : @semantic.ResolveOptions = {
+    ..@semantic.ResolveOptions::default(),
+    policy: {
+      ..@semantic.SemanticPolicy::default(),
+      strict_return_types: true,
+    },
+  }
+  guard @semantic.resolve_with_options(
+      "let r_int = x -> <int> (math.round x)\nlet r_fn = x -> <func> (math.round 2)\nfrom t | select { a = r_int id, b = (r_fn 0) id }",
+      strict_ret_opts,
+    )
+    is Ok(_) else {
+    fail(
+      "expected 1-arg scalar shorthand and HOF partial return to succeed under strict_return_types",
+    )
+  }
+  // S1: Tight-budget HOF & lazy unused cyclic arg must propagate RecursionDetected / ExpansionStepsExceeded
+  let _ = assert_err_resolve(
+    "let cyc = cyc\nlet ignore = g <func> -> 1\nfrom t | select { a = ignore (cyc 1) }",
+    RecursionDetected,
+  )
+  let tight_limits : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 4,
+  }
+  let tight_src =
+    #|let f1 = x -> x
+    #|let f2 = f1
+    #|let f3 = f2
+    #|let f4 = f3
+    #|let f5 = f4
+    #|let ignore = g <func> -> 1
+    #|from t | select { a = ignore (f5 1) }
+  guard @semantic.resolve_with_limits(tight_src, tight_limits) is Err(tight_err) else {
+    fail("expected tight budget error in unused HOF static check")
+  }
+  assert_eq(tight_err.code, ExpansionStepsExceeded)
 }

@@ -1007,3 +1007,37 @@ test "M2A: parse, format roundtrip, JSON, and negatives for type, import, and st
     }
   }
 }
+
+///|
+test "M2C: proleptic Gregorian calendar, time bounds, fractional-without-seconds, and TZ offset validation" {
+  // Valid proleptic Gregorian dates (including leap years 0000, 2000, 2024), times, and TZ offsets up to ±23:59
+  let valid_sources : Array[String] = [
+    "from t | select { a = @0000-02-29, b = @2000-02-29, c = @2024-02-29, d = @9999-12-31 }",
+    "from t | select { a = @00:00:00, b = @23:59:59, c = @12:30:45.123456, d = @12:30 }",
+    "from t | select { a = @2024-01-01T12:00:00Z, b = @2024-01-01t12:00:00z, c = @2024-01-01T12:00:00+0800, d = @2024-01-01T12:00:00+23:59, e = @2024-01-01T12:00:00-23:59 }",
+    "from t | select { a = @12:00:00+00:00, b = @12:00:00-14:59, c = @12:00:00+2359 }",
+  ]
+  for ok_src in valid_sources {
+    let _ = assert_ok_parse(ok_src)
+  }
+
+  // Invalid calendar dates, out-of-range times, fractional seconds without `:SS`, and out-of-range TZ offsets
+  let invalid_sources : Array[String] = [
+    "from t | select { d = @2023-02-29 }", "from t | select { d = @1900-02-29 }",
+    "from t | select { d = @2024-02-30 }", "from t | select { d = @2024-00-10 }",
+    "from t | select { d = @2024-13-01 }", "from t | select { d = @2024-04-31 }",
+    "from t | select { d = @2024-06-31 }", "from t | select { d = @2024-09-31 }",
+    "from t | select { d = @2024-11-31 }", "from t | select { d = @2024-01-00 }",
+    "from t | select { t1 = @24:00:00 }", "from t | select { t1 = @25:00:00 }", "from t | select { t1 = @12:60:00 }",
+    "from t | select { t1 = @12:00:60 }", "from t | select { t1 = @12:30.5 }", "from t | select { t1 = @2024-01-01T12:30.5Z }",
+    "from t | select { t1 = @2024-01-01T12:00:00+24:00 }", "from t | select { t1 = @2024-01-01T12:00:00+25:00 }",
+    "from t | select { t1 = @2024-01-01T12:00:00-24:00 }", "from t | select { t1 = @2024-01-01T12:00:00+12:60 }",
+    "from t | select { t1 = @12:00:00+2400 }",
+  ]
+  for bad_src in invalid_sources {
+    guard @syntax.parse(bad_src) is Err(err) else {
+      fail("expected syntax error for temporal literal:\n" + bad_src)
+    }
+    assert_eq(err.code, InvalidDateTime)
+  }
+}

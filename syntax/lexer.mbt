@@ -841,22 +841,62 @@ fn is_datetime_body_char(ch : Char) -> Bool {
 }
 
 ///|
+fn parse_ascii_2digits(c0 : Char, c1 : Char) -> Int32? {
+  if !is_ascii_digit(c0) || !is_ascii_digit(c1) {
+    return None
+  }
+  let d0 = c0.to_int() - '0'.to_int()
+  let d1 = c1.to_int() - '0'.to_int()
+  Some(d0 * 10 + d1)
+}
+
+///|
+fn parse_ascii_4digits(c0 : Char, c1 : Char, c2 : Char, c3 : Char) -> Int32? {
+  match (parse_ascii_2digits(c0, c1), parse_ascii_2digits(c2, c3)) {
+    (Some(hi), Some(lo)) => Some(hi * 100 + lo)
+    _ => None
+  }
+}
+
+///|
+fn is_gregorian_leap_year(year : Int32) -> Bool {
+  (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+///|
+fn gregorian_days_in_month(year : Int32, month : Int32) -> Int32 {
+  match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+    4 | 6 | 9 | 11 => 30
+    2 => if is_gregorian_leap_year(year) { 29 } else { 28 }
+    _ => 0
+  }
+}
+
+///|
 fn is_valid_date_part(s : String) -> Bool {
   let chars : Array[Char] = []
   for ch in s {
     chars.push(ch)
   }
-  chars.length() == 10 &&
-  is_ascii_digit(chars[0]) &&
-  is_ascii_digit(chars[1]) &&
-  is_ascii_digit(chars[2]) &&
-  is_ascii_digit(chars[3]) &&
-  chars[4] == '-' &&
-  is_ascii_digit(chars[5]) &&
-  is_ascii_digit(chars[6]) &&
-  chars[7] == '-' &&
-  is_ascii_digit(chars[8]) &&
-  is_ascii_digit(chars[9])
+  if chars.length() != 10 || chars[4] != '-' || chars[7] != '-' {
+    return false
+  }
+  match
+    (
+      parse_ascii_4digits(chars[0], chars[1], chars[2], chars[3]),
+      parse_ascii_2digits(chars[5], chars[6]),
+      parse_ascii_2digits(chars[8], chars[9]),
+    ) {
+    (Some(year), Some(month), Some(day)) =>
+      year >= 0 &&
+      year <= 9999 &&
+      month >= 1 &&
+      month <= 12 &&
+      day >= 1 &&
+      day <= gregorian_days_in_month(year, month)
+    _ => false
+  }
 }
 
 ///|
@@ -866,26 +906,38 @@ fn is_valid_time_part(s : String) -> Bool {
     chars.push(ch)
   }
   let n = chars.length()
-  if n < 5 {
+  if n < 5 || chars[2] != ':' {
     return false
   }
-  if !(is_ascii_digit(chars[0]) &&
-    is_ascii_digit(chars[1]) &&
-    chars[2] == ':' &&
-    is_ascii_digit(chars[3]) &&
-    is_ascii_digit(chars[4])) {
-    return false
+  match
+    (
+      parse_ascii_2digits(chars[0], chars[1]),
+      parse_ascii_2digits(chars[3], chars[4]),
+    ) {
+    (Some(hour), Some(minute)) if hour >= 0 &&
+      hour <= 23 &&
+      minute >= 0 &&
+      minute <= 59 => ()
+    _ => return false
   }
   let mut i = 5
+  let mut has_seconds = false
   if i < n && chars[i] == ':' {
-    if i + 2 >= n ||
-      !is_ascii_digit(chars[i + 1]) ||
-      !is_ascii_digit(chars[i + 2]) {
+    if i + 2 >= n {
       return false
     }
+    match parse_ascii_2digits(chars[i + 1], chars[i + 2]) {
+      Some(sec) if sec >= 0 && sec <= 59 => ()
+      _ => return false
+    }
+    has_seconds = true
     i += 3
   }
   if i < n && chars[i] == '.' {
+    // Fractional seconds require an explicit `:SS` component (reject `@12:30.5`).
+    if !has_seconds {
+      return false
+    }
     i += 1
     let frac_start = i
     while i < n && is_ascii_digit(chars[i]) {
@@ -904,20 +956,29 @@ fn is_valid_time_part(s : String) -> Bool {
   if chars[i] == '+' || chars[i] == '-' {
     let rem = n - (i + 1)
     if rem == 4 {
-      return is_ascii_digit(chars[i + 1]) &&
-        is_ascii_digit(chars[i + 2]) &&
-        is_ascii_digit(chars[i + 3]) &&
-        is_ascii_digit(chars[i + 4])
-    } else if rem == 5 {
-      return is_ascii_digit(chars[i + 1]) &&
-        is_ascii_digit(chars[i + 2]) &&
-        chars[i + 3] == ':' &&
-        is_ascii_digit(chars[i + 4]) &&
-        is_ascii_digit(chars[i + 5])
+      match
+        (
+          parse_ascii_2digits(chars[i + 1], chars[i + 2]),
+          parse_ascii_2digits(chars[i + 3], chars[i + 4]),
+        ) {
+        (Some(oh), Some(om)) => oh >= 0 && oh <= 23 && om >= 0 && om <= 59
+        _ => false
+      }
+    } else if rem == 5 && chars[i + 3] == ':' {
+      match
+        (
+          parse_ascii_2digits(chars[i + 1], chars[i + 2]),
+          parse_ascii_2digits(chars[i + 4], chars[i + 5]),
+        ) {
+        (Some(oh), Some(om)) => oh >= 0 && oh <= 23 && om >= 0 && om <= 59
+        _ => false
+      }
+    } else {
+      false
     }
-    return false
+  } else {
+    false
   }
-  false
 }
 
 ///|
