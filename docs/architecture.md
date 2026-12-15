@@ -20,7 +20,7 @@ PRQL Source (UTF-8)
   ├──► lineage/  Static Output Column Lineage & Dependency Graph (QueryLineage)
   │
   ▼
-4. sql/          Anchor-Split CTE Planner + 7-Dialect Safe SQL Code Generator
+4. sql/          Anchor-Split CTE Planner + 13-Dialect Safe SQL Code Generator
   │
   ├──► moonprql.mbt  Root Facade Package (YKDshaxing/moonprql)
   ├──► cli/          Pure 3-Target CLI Dispatcher + cmd/moonprql Native Executable
@@ -35,11 +35,11 @@ PRQL Source (UTF-8)
 |---|---|---|
 | `syntax` | `wasm-gc`, `js`, `native` | Lexer, Pratt/pipeline parser for the implemented PRQL 0.13 syntax, UTF-8 byte `Span` & `position_at`, caret diagnostics, PL JSON serializer, and comment-preserving canonical formatter (`format`). |
 | `rq` | `wasm-gc`, `js`, `native` | Database-independent Relational Query IR (`Query`, `TableDecl`, `TableRef`, `Relation`, `Transform`, `Compute`, `ColumnMeta`, `ColumnOrigin`), deterministic JSON serializer, and `CompileLimits`. |
-| `semantic` | `wasm-gc`, `js`, `native` | Lexical scope management, `let` scalar/CTE/function evaluation with recursion & expansion-step bounds, relational `Frame` tracking, `std.*` builtin validation, and PL -> RQ lowering. |
-| `sql` | `wasm-gc`, `js`, `native` | Anchor-split CTE materialization (`anchor.mbt`), expression lowering (`expr.mbt`), 7-dialect quoting/escaping/type-cast rules (`dialect.mbt`), SQL rendering (`codegen.mbt`), and CTE plan inspection (`plan_inspect.mbt`). |
+| `semantic` | `wasm-gc`, `js`, `native` | Lexical scope, module `import`, `type` declarations, `let` scalar/CTE/function expansion with chained partial application & HOF type checks, `from_text` (CSV/JSON), `std.read_*`, `std.math.*`, `SemanticPolicy`, relational `Frame` tracking, and PL -> RQ lowering. |
+| `sql` | `wasm-gc`, `js`, `native` | Anchor-split CTE materialization (`anchor.mbt`), expression lowering (`expr.mbt`), 13-dialect (+ `sql.any`) quoting/escaping/type-cast & `SqlPolicy` rules (`dialect.mbt`), SQL rendering (`codegen.mbt`), and CTE plan inspection (`plan_inspect.mbt`). |
 | `lineage` | `wasm-gc`, `js`, `native` | Static dataflow analysis over `rq.Query`, producing `QueryLineage` with output column provenance, source tables, dependency roles, transform tags, `$param` refs, opaque flags, and graph nodes/edges. |
 | `cli` | `wasm-gc`, `js`, `native` | Pure functional CLI argument parser (`args.mbt`), command dispatcher (`dispatch.mbt`), NDJSON diagnostic formatting, and abstract `CliIo` boundary. |
-| `.` (`moonprql.mbt`) | `wasm-gc`, `js`, `native` | Unified root public API re-exporting key types and top-level helpers (`compile`, `compile_with_options`, `format`, `parse`, `resolve`, `lineage`, `inspect_sql_plan`). |
+| `.` (`moonprql.mbt`) | `wasm-gc`, `js`, `native` | Unified root public API re-exporting key types and top-level helpers (`compile`, `compile_with_options`, `compile_with_policy`, `format`, `parse`, `resolve`, `resolve_with_options`, `lineage`, `inspect_sql_plan`, `inspect_sql_plan_with_policy`). |
 | `cmd/moonprql` | `native` | Thin native entrypoint binding `cli.run` to cross-platform C-IO (`io_bridge.c`) with strict UTF-8 validation, size caps, and atomic file replacement for `fmt --write`. |
 | `cmd/studio` | `js` | JS ESM bridge powering the offline zero-CDN browser studio in `examples/web-studio`. |
 
@@ -51,7 +51,7 @@ Relational pipelines in PRQL allow flexible ordering of transforms (`derive` -> 
 
 MoonPRQL's Anchor planner splits supported pipelines into deterministic CTE stages (`table_0`, `table_1`, ...) whenever a subsequent transform cannot safely share the same `SELECT` block:
 
-- `filter` referencing newly derived columns or window results (except dialects supporting `QUALIFY` such as DuckDB and BigQuery where direct `QUALIFY` applies)
+- `filter` referencing newly derived columns or window results (except dialects supporting `QUALIFY` such as DuckDB, BigQuery, and Snowflake where direct `QUALIFY` applies)
 - `derive` referencing window outputs or post-aggregation expressions
 - Multi-stage `group` / `aggregate` pipelines or `take` followed by `filter` / `take` / `group`
 - Subpipelines feeding `join`, `append`, `remove`, `intersect`, or recursive `loop` (`WITH RECURSIVE`)

@@ -9,9 +9,9 @@
 · [**Apache-2.0**](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE)
 · [**NOTICE**](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)
 
-MoonPRQL is a MoonBit compiler and tooling suite for **PRQL 0.13** (*Pipelined Relational Query Language*). The `v0.1.1` / `v0.1.2` stage implements a PRQL 0.13 subset, seven SQL targets, static column lineage, a comment-preserving formatter, a native CLI, and a bilingual, zero-backend Web Studio.
+MoonPRQL is a MoonBit compiler and tooling suite for **PRQL 0.13** (*Pipelined Relational Query Language*). Release **`v0.2.0`** implements all **13 concrete `prqlc 0.13.14` SQL targets** plus the `sql.any` target wildcard, PRQL 0.13 language & standard-library milestones M1–M2C (`type` declarations, module `import`, chained partial application & higher-order type checking, RFC 4180 CSV/JSON `from_text`, `std.read_*`, `std.math.*`, nested ranking dependencies, opt-in strict `SemanticPolicy`/`SqlPolicy` APIs), static column lineage, a comment-preserving formatter, a four-platform native CLI, and a bilingual, zero-backend Web Studio.
 
-The MoonBit library has no additional Mooncakes package dependencies. The local `v0.1.2` candidate passed **173 `wasm-gc`**, **177 `js`**, and **173 `native`** tests, plus **330 Oracle checks** against `prqlc 0.13.14` and for MoonPRQL guardrails. The project's final delivery target is complete PRQL 0.13 compatibility. [Compatibility roadmap](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)
+The MoonBit library has no additional Mooncakes package dependencies. `v0.2.0` passes **198 `wasm-gc`**, **202 `js`**, and **198 `native`** unit tests (`--frozen --deny-warn`), plus **532 Oracle checks** against `prqlc 0.13.14` and SQLite 3.53.2. [Compatibility & verification details](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)
 
 [中文文档 (README.zh-CN.md)](https://github.com/YKDshaxing/moonprql/blob/main/README.zh-CN.md) · [Architecture](https://github.com/YKDshaxing/moonprql/blob/main/docs/architecture.md) · [SQL Dialects](https://github.com/YKDshaxing/moonprql/blob/main/docs/dialects.md) · [Column Lineage](https://github.com/YKDshaxing/moonprql/blob/main/docs/lineage.md) · [CLI Reference](https://github.com/YKDshaxing/moonprql/blob/main/docs/cli.md) · [Upstream & Compatibility](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) · [Changelog](https://github.com/YKDshaxing/moonprql/blob/main/CHANGELOG.md)
 
@@ -20,13 +20,13 @@ The MoonBit library has no additional Mooncakes package dependencies. The local 
 ## Highlights
 
 - **Three-Stage Compiler Pipeline (`PRQL -> PL -> RQ -> SQL`)**:
-  - `syntax`: Lexer, Pratt/pipeline parser, UTF-8 byte spans, caret diagnostics, and comment-preserving idempotent formatter (`format`) for the implemented PRQL 0.13 syntax.
-  - `semantic` + `rq`: Lexical scope & `let` constant/CTE/function expansion, column frames, implemented `std.*` built-ins, and database-independent Relational Query (RQ) IR with deterministic JSON output.
-  - `sql`: Anchor-split CTE planner (`WITH table_0 AS (...), ...`) and dialect-safe code generator for **7 SQL targets**: `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`.
+  - `syntax`: Lexer (with proleptic Gregorian calendar, time, and TZ offset validation), Pratt/pipeline parser (`type`, `import`, annotations, ranges, tuples), UTF-8 byte spans, caret diagnostics, and comment-preserving idempotent formatter (`format`).
+  - `semantic` + `rq`: Lexical scope, module `import` (re-exports, forward imports, `std.*`), `let` scalar/CTE/function expansion with chained positional/named partial application & HOF type checking, `from_text` (CSV/JSON), `std.read_*`, `std.math.*`, `SemanticPolicy`, and database-independent Relational Query (RQ) IR with deterministic JSON output.
+  - `sql`: Anchor-split CTE planner (`WITH table_0 AS (...), ...`) with `_mp_expr_*` open-wildcard CTE isolation, `SqlPolicy` (`SqliteProfile`, `IntersectMode`, `reject_format_specifiers`), and dialect-safe code generator for **all 13 concrete `prqlc 0.13.14` SQL targets**: `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`, `sql.ansi`, `sql.mssql`, `sql.snowflake`, `sql.redshift`, `sql.glaredb`, `sql.oracle` (plus `sql.any` target selection).
 - **Static Column Lineage Analyzer (`lineage`)**: traces known output columns, joins, aggregations, window partition/sort contexts, set operations, recursive loops, and `$param` bindings into deterministic JSON graphs; unknown wildcard columns and raw `s"..."` SQL fragments are explicitly marked incomplete or opaque.
 - **Defensive Guardrails (`ParseLimits` & `CompileLimits`)**: resource limits against oversized inputs, deep nesting, recursive macro loops (`recursion_detected`), exponential macro expansion (`expansion_steps_exceeded`), excessive CTE materialization, plus SQL identifier quoting, cast-type whitelist validation, and dialect-aware string escaping.
-- **Dual-Execution & Compatibility Oracle** compares MoonPRQL and official `prqlc 0.13.14` on **254 queries run in SQLite 3** and includes **47** seven-target compile or diagnostic checks, **21** shared negative tests, and **8** guardrail checks.
-- **Native CLI & Live Bilingual Web Studio**: zero-dependency native `moonprql` executable (`compile`, `parse`, `resolve`, `lineage`, `fmt`, `targets`) and live zero-backend **中文 / EN** browser studio at [**ykdshaxing.github.io/moonprql**](https://ykdshaxing.github.io/moonprql/?lang=en) (source in [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio)) with shareable `#s=` URLs, keyboard shortcuts, and `.sql`/`.json`/`.svg` exports.
+- **Dual-Execution & Compatibility Oracle** compares MoonPRQL and official `prqlc 0.13.14` on **328 queries run in SQLite 3** (including expected runtime error verification) and includes **104** 13-target compile/diagnostic checks, **63** shared negative tests, and **37** guardrail checks (**532 total**).
+- **Native CLI & Bilingual Web Studio**: zero-dependency native `moonprql` executable (`compile`, `parse`, `resolve`, `lineage`, `fmt`, `targets`) and zero-backend **中文 / EN** browser studio in [`examples/web-studio`](https://github.com/YKDshaxing/moonprql/tree/main/examples/web-studio) supporting all 13 concrete SQL dialects (+ `sql.any` auto target selection), shareable `#s=` URLs, keyboard shortcuts, and `.sql`/`.json`/`.svg` exports ([hosted deployment](https://ykdshaxing.github.io/moonprql/?lang=en) reflects the currently deployed Pages release).
 
 ---
 
@@ -34,13 +34,13 @@ The MoonBit library has no additional Mooncakes package dependencies. The local 
 
 > Note: `YKDshaxing/moonprql` targets `moonc >= 1.0.0-rc1` (verification records are available for `moonc v1.0.0-rc1` and `v1.0.0-rc2`).
 
-The following command installs the latest published Mooncakes version, currently `0.1.1`. [Mooncakes package](https://mooncakes.io/docs/YKDshaxing/moonprql)
+The following command installs the latest published Mooncakes version ([Mooncakes package](https://mooncakes.io/docs/YKDshaxing/moonprql)):
 
 ```bash
 moon add YKDshaxing/moonprql
 ```
 
-To try the local `0.1.2` candidate, use a source checkout in a `moon.work` workspace. The examples include a workspace pointing to the checkout. [Basic compile](https://github.com/YKDshaxing/moonprql/tree/main/examples/basic-compile) · [Lineage audit](https://github.com/YKDshaxing/moonprql/tree/main/examples/lineage-audit)
+To build directly against a local checkout, use a `moon.work` workspace as shown in [`examples/basic-compile`](https://github.com/YKDshaxing/moonprql/tree/main/examples/basic-compile) and [`examples/lineage-audit`](https://github.com/YKDshaxing/moonprql/tree/main/examples/lineage-audit).
 
 ---
 
@@ -74,13 +74,13 @@ Core root-package entry points (see [`moonprql.mbt`](https://github.com/YKDshaxi
 
 | Function | Purpose |
 |---|---|
-| `compile(source)` / `compile_with_options(source, options)` | End-to-end `PRQL -> PL -> RQ -> SQL` compilation |
+| `compile(source)` / `compile_with_options(source, options)` / `compile_with_policy(source, options, sem_policy, sql_policy)` | End-to-end `PRQL -> PL -> RQ -> SQL` compilation (with optional opt-in strict `SemanticPolicy` / `SqlPolicy`) |
 | `format(source)` / `format_with_limits(source, limits)` | Comment-preserving canonical PRQL formatting (idempotent) |
 | `parse(source)` / `parse_to_json(source)` | Parse PRQL source into PL AST / deterministic JSON |
-| `resolve(source)` / `resolve_to_json(source)` | Semantic resolution into database-independent RQ IR |
+| `resolve(source)` / `resolve_with_options(source, options)` / `resolve_to_json(source)` | Semantic resolution into database-independent RQ IR |
 | `lineage(source)` / `lineage_to_json(source)` | Output column lineage & dependency graph extraction |
-| `inspect_sql_plan(source, options~)` | Inspect Anchor-split CTE stages, `is_recursive`, and final SQL |
-| `sql_targets()` / `supported_targets()` / `version()` | Inspect implemented SQL dialects and package version |
+| `inspect_sql_plan(source, options~)` / `inspect_sql_plan_with_policy(...)` | Inspect Anchor-split CTE stages, `is_recursive`, and final SQL |
+| `sql_targets()` / `supported_targets()` / `version()` | Inspect all 13 implemented SQL dialects (+ `sql.any`) and package version |
 
 ---
 
@@ -162,6 +162,6 @@ Use `prqlc 0.13.14`. You can set `PRQLC_BIN` instead of passing `--prqlc`. The r
 
 ## License & Upstream Attribution
 
-MoonPRQL uses Apache-2.0. Local `v0.1.2` verification checked the 58-file Mooncakes source package, the five-file Windows CLI archive, and the staged Web Studio site. Each carried the repository `LICENSE` and the **19,344-byte** `NOTICE` with third-party attributions and license terms for `moonbitlang/core`, `libbacktrace`, `simdutf`, and `mimalloc`. The Web Studio JS bundle also includes an attribution header. [LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) · [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)
+MoonPRQL uses Apache-2.0. `v0.2.0` verification checks the **59-file** Mooncakes source package, the 5-file native CLI archives, and the staged Web Studio site. Each carries the repository `LICENSE` and the **19,344-byte** `NOTICE` with third-party attributions and license terms for `moonbitlang/core`, `libbacktrace`, `simdutf`, and `mimalloc`. The Web Studio JS bundle also includes an attribution header. [LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) · [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)
 
 MoonPRQL targets complete compatibility with the public PRQL 0.13 language specification pioneered by [PRQL/prql](https://github.com/PRQL/prql) (Apache-2.0, pinned baseline `0.13.14`). See [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) for the compatibility target and current stage behavior.

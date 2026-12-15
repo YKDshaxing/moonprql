@@ -74,7 +74,13 @@ jobs:
         run: python3 scripts/build_cli.py
 
       - name: Run dual-oracle SQLite 3 differential suite
-        run: python3 scripts/oracle_diff.py --prqlc /tmp/prqlc-bin/prqlc
+        run: |
+          python3 scripts/oracle_diff.py \
+            --prqlc /tmp/prqlc-bin/prqlc \
+            --min-sqlite-dual 328 \
+            --min-dialect-matrix 104 \
+            --min-shared-negatives 63 \
+            --min-guardrails 37
 
       - name: Verify Web Studio and clean-source Mooncakes package audit
         run: |
@@ -345,14 +351,14 @@ jobs:
           notes_lines = [
               f"# MoonPRQL `{tag}`",
               "",
-              "MoonBit (`moonc >= 1.0.0-rc1`) compiler and tooling suite for **PRQL 0.13** (*Pipelined Relational Query Language*), implementing a verified PRQL 0.13 subset, seven SQL targets, static column lineage, comment-preserving formatting, four-platform native CLI archives, and an offline bilingual Web Studio toward complete PRQL 0.13 compatibility.",
+              "MoonBit (`moonc >= 1.0.0-rc1`) compiler and tooling suite for **PRQL 0.13** (*Pipelined Relational Query Language*), implementing all 13 concrete `prqlc 0.13.14` SQL targets plus `sql.any`, complete PRQL 0.13 Milestones M1–M2C (`type`, `import`, partial application, `from_text`, `std.read_*`, `std.math.*`, nested ranking dependencies, opt-in strict policies), static column lineage, comment-preserving formatting, four-platform native CLI archives, and an offline bilingual Web Studio.",
               "",
               "## Highlights",
-              "- **Three-Stage Compiler Pipeline (`PRQL -> PL -> RQ -> SQL`)**: `syntax` (lexer, parser, UTF-8 byte spans, idempotent comment-preserving `format` for implemented syntax), `semantic` + `rq` (scoping, `let`/function expansion, implemented `std.*` built-ins, `CompileLimits`), and `sql` (Anchor-split CTE planner, `inspect_sql_plan`, and 7 SQL targets: `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`).",
+              "- **Three-Stage Compiler Pipeline (`PRQL -> PL -> RQ -> SQL`)**: `syntax` (lexer with Gregorian/TZ validation, parser for `type`/`import`, UTF-8 byte spans, idempotent comment-preserving `format`), `semantic` + `rq` (scoping, module imports, partial application & HOF type checking, `from_text`, `std.read_*`, `std.math.*`, `SemanticPolicy` & `CompileLimits`), and `sql` (Anchor-split CTE planner with `_mp_expr_*` open-wildcard isolation, `SqlPolicy`, `inspect_sql_plan`, and all **13 concrete SQL targets**: `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`, `sql.ansi`, `sql.mssql`, `sql.snowflake`, `sql.redshift`, `sql.glaredb`, `sql.oracle`, plus `sql.any`).",
               "- **Static Column Lineage (`lineage`)**: Traces known output columns, source tables, dependency roles, transform tags, `$param` refs, and marks unknown wildcards or `s-string` fragments as incomplete/opaque in deterministic JSON graphs.",
               "- **Native CLI (`moonprql`)**: Prebuilt archives for Windows (`x86_64`), Linux (`x86_64`, `arm64`), and macOS (`arm64`), with `compile`, `parse`, `resolve`, `lineage`, atomic `fmt --write`, `targets`, and `--error-format json`.",
-              "- **Offline Bilingual Web Studio (`examples/web-studio`)**: MoonBit JS ESM engine (`cmd/studio`) running in a browser Module Web Worker with visible `Apache-2.0` and `NOTICE` links.",
-              "- **Verified Quality & Compatibility Target**: Tested across `wasm-gc` / `js` / `native` (173 / 177 / 173 unit tests), with 330 Oracle checks (254 SQLite 3 dual-execution cases against `prqlc 0.13.14`, 47 seven-target compile/diagnostic checks, 21 shared negatives, and 8 guardrail checks) and a clean-source Mooncakes package audit. See `docs/upstream.md` for the full PRQL 0.13 compatibility roadmap.",
+              "- **Offline Bilingual Web Studio (`examples/web-studio`)**: MoonBit JS ESM engine (`cmd/studio`) running in a browser Module Web Worker across all 13 SQL dialects with visible `Apache-2.0` and `NOTICE` links.",
+              "- **Verified Quality & Compatibility**: Tested across `wasm-gc` / `js` / `native` (198 / 202 / 198 unit tests), with **532 Oracle checks** (328 SQLite 3 dual-execution cases against `prqlc 0.13.14` including expected runtime overflow matching, 104 13-dialect compile/diagnostic checks, 63 shared negatives, and 37 guardrail checks) and a 59-file clean-source Mooncakes package audit. See `docs/upstream.md` and `CHANGELOG.md` for full M1–M2C notes and migration guidance.",
               "",
               "## Installation",
               "",

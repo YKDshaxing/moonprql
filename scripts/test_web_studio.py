@@ -270,7 +270,7 @@ assert.equal(share.sanitizeFilenameSegment("dept_label / 1", "col"), "dept_label
 // 1. studio_info contract
 const info = JSON.parse(mod.studio_info());
 assert.equal(info.ok, true);
-assert.equal(info.version, "0.1.2");
+assert.equal(info.version, "0.2.0");
 assert.deepEqual(info.dialects, [
   "sql.generic",
   "sql.sqlite",

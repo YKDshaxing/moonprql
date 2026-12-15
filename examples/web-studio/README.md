@@ -6,7 +6,7 @@ Live online deployment: https://ykdshaxing.github.io/moonprql/
 
 ## Views & Capabilities
 
-1. **Live Compiler (`实时编译`)**: Write PRQL 0.13 on the left and switch across all 7 SQL dialects (`generic`, `sqlite`, `postgres`, `mysql`, `duckdb`, `clickhouse`, `bigquery`) with caret diagnostics, UTF-16 span jump, copy full SQL, export `.sql`, and side-by-side 7-dialect comparison.
+1. **Live Compiler (`实时编译`)**: Write PRQL 0.13 on the left and switch across all 13 concrete SQL dialects (`generic`, `sqlite`, `postgres`, `mysql`, `duckdb`, `clickhouse`, `bigquery`, `ansi`, `mssql`, `snowflake`, `redshift`, `glaredb`, `oracle`) plus `sql.any` auto target selection (deferring to the query's `prql target:...` header or `sql.generic`), with caret diagnostics, UTF-16 span jump, copy full SQL, export `.sql`, and side-by-side 13-dialect comparison (covering the 13 concrete SQL dialects).
 2. **Pipeline X-Ray (`编译透视`)**: Inspect the 3 real compiler stages:
    - **PL AST** (collapsible tree + budgeted raw JSON)
    - **RQ Relational Graph** (SVG showing `TableRef.source -> TableDecl.id` references and `Loop` recursive back-edges)
