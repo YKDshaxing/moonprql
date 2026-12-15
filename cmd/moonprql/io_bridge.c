@@ -2891,13 +2891,13 @@ win_cleanup:
       }
       orig_st = ver_st;
     }
-#if defined(__linux__)
 #if defined(MOONPRQL_IO_BRIDGE_TEST)
     if (g_test_hooks.fail_get_acl) {
       set_status(out_status, MP_IO_FAILURE, MP_DETAIL_ACL_FAILED);
       goto posix_cleanup;
     }
 #endif
+#if defined(__linux__)
     ssize_t alen = fgetxattr(orig_fd, "system.posix_acl_access", NULL, 0);
     if (alen > 0) {
       orig_acl_buf = (unsigned char *)malloc((size_t)alen);

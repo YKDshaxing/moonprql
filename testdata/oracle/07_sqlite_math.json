@@ -1,0 +1,116 @@
+{
+  "suite": "sqlite_math_execution",
+  "description": "SQLite 3 math extension (`-DSQLITE_ENABLE_MATH_FUNCTIONS`) dual-execution equivalence suite comparing MoonPRQL against prqlc 0.13.14.",
+  "cases": [
+    {
+      "id": "sqmath_001_floor_basic",
+      "ordered": true,
+      "prql": "from employees | sort id | select { id, f = std.math.floor rating }\n"
+    },
+    {
+      "id": "sqmath_002_ceil_basic",
+      "ordered": true,
+      "prql": "from employees | sort id | select { id, c = std.math.ceil rating }\n"
+    },
+    {
+      "id": "sqmath_003_floor_ceil_negative",
+      "ordered": true,
+      "prql": "from [{id = 1, x = -2.3}, {id = 2, x = -2.0}, {id = 3, x = 2.7}, {id = 4, x = null}] | sort id | select { id, fl = std.math.floor x, ce = std.math.ceil x }\n"
+    },
+    {
+      "id": "sqmath_004_sqrt_positive_and_null",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 0.0}, {id = 2, x = 4.0}, {id = 3, x = 2.25}, {id = 4, x = null}] | sort id | select { id, s = std.math.sqrt x }\n"
+    },
+    {
+      "id": "sqmath_005_pow_fn",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 2.0, p = 3.0}, {id = 2, x = 9.0, p = 0.5}, {id = 3, x = 5.0, p = 0.0}] | sort id | select { id, r = std.math.pow p x }\n"
+    },
+    {
+      "id": "sqmath_006_pow_operator",
+      "ordered": true,
+      "prql": "from t | sort id | select { id, sq = x ** 2, cb = x ** 3 }\n"
+    },
+    {
+      "id": "sqmath_007_ln_basic",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 1.0}, {id = 2, x = 2.718281828459045}, {id = 3, x = 10.0}] | sort id | select { id, l = std.math.ln x }\n"
+    },
+    {
+      "id": "sqmath_008_log10_basic",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 1.0}, {id = 2, x = 10.0}, {id = 3, x = 1000.0}] | sort id | select { id, l = std.math.log10 x }\n"
+    },
+    {
+      "id": "sqmath_009_log_custom_base",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 8.0}, {id = 2, x = 16.0}, {id = 3, x = 1.0}] | sort id | select { id, l2 = std.math.log 2.0 x }\n"
+    },
+    {
+      "id": "sqmath_010_exp_basic",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 0.0}, {id = 2, x = 1.0}, {id = 3, x = -1.0}] | sort id | select { id, e = std.math.exp x }\n"
+    },
+    {
+      "id": "sqmath_011_sin_cos_tan",
+      "ordered": true,
+      "prql": "from [{id = 1, a = 0.0}, {id = 2, a = 0.5}, {id = 3, a = 1.0}] | sort id | select { id, s = std.math.sin a, c = std.math.cos a, tn = std.math.tan a }\n"
+    },
+    {
+      "id": "sqmath_012_asin_acos_atan",
+      "ordered": true,
+      "prql": "from [{id = 1, a = 0.0}, {id = 2, a = 0.5}, {id = 3, a = -0.5}] | sort id | select { id, s = std.math.asin a, c = std.math.acos a, tn = std.math.atan a }\n"
+    },
+    {
+      "id": "sqmath_013_pi_and_degrees_radians",
+      "ordered": true,
+      "prql": "from [{id = 1, deg = 180.0}, {id = 2, deg = 90.0}, {id = 3, deg = 0.0}] | sort id | select { id, p = std.math.pi, rad = std.math.radians deg, back = std.math.degrees (std.math.radians deg) }\n"
+    },
+    {
+      "id": "sqmath_014_abs_and_round_with_math",
+      "ordered": true,
+      "prql": "from events | sort id | select { id, a = std.math.abs amount, r = std.math.round 0 amount, fl = std.math.floor amount }\n"
+    },
+    {
+      "id": "sqmath_015_math_in_filter_and_sort",
+      "ordered": true,
+      "prql": "from employees | filter rating != null | derive { fl = std.math.floor rating } | filter fl >= 4 | sort { -fl, id } | select { id, fl }\n"
+    },
+    {
+      "id": "sqmath_016_math_in_group_aggregate",
+      "ordered": true,
+      "prql": "from employees | filter rating != null | group dept (aggregate { avg_fl = average (std.math.floor rating), max_sq = max (std.math.sqrt salary) }) | sort dept\n"
+    },
+    {
+      "id": "sqmath_017_math_in_window_derive",
+      "ordered": true,
+      "prql": "from employees | filter rating != null | group dept (sort id | derive { cum_fl = sum (std.math.floor rating) }) | sort id | select { id, dept, cum_fl }\n"
+    },
+    {
+      "id": "sqmath_018_composed_trig_identity",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 0.25}, {id = 2, x = 1.2}] | sort id | select { id, one = (std.math.sin x) ** 2 + (std.math.cos x) ** 2 }\n"
+    },
+    {
+      "id": "sqmath_019_exp_ln_inverse",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 2.5}, {id = 2, x = 7.0}] | sort id | select { id, back = std.math.exp (std.math.ln x) }\n"
+    },
+    {
+      "id": "sqmath_020_math_with_null_coalesce",
+      "ordered": true,
+      "prql": "from employees | sort id | select { id, score = std.math.ceil (rating ?? 0.0) }\n"
+    },
+    {
+      "id": "sqmath_021_math_in_case_branches",
+      "ordered": true,
+      "prql": "from events | sort id | select { id, adj = case [amount == null => null, amount < 0 => std.math.ceil amount, true => std.math.floor amount] }\n"
+    },
+    {
+      "id": "sqmath_022_math_pipe_chaining",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 16.0}, {id = 2, x = 81.0}] | sort id | select { id, v = (x | std.math.sqrt | std.math.sqrt | std.math.round 2) }\n"
+    }
+  ]
+}

@@ -38,11 +38,13 @@ FORBIDDEN_PACKAGE_PREFIXES = (
     "PLAN.md",
     ".agents/",
     ".github/",
+    ".toolchain/",
     "cmd/",
     "docs/",
     "examples/",
     "scripts/",
     "testdata/",
+    "tests/",
     "_build/",
     ".mooncakes/",
 )
@@ -168,7 +170,7 @@ def check_metadata_and_lf(repo_root: Path) -> tuple[str, str]:
     print(f"[audit] NOTICE verified ({len(notice_bytes)} bytes, {paragraphs} active core NOTICE paragraphs).")
 
     crlf_files: list[str] = []
-    skip_dirs = {".git", "_build", ".mooncakes", ".agents", "dist"}
+    skip_dirs = {".git", "_build", ".mooncakes", ".agents", ".toolchain", "dist"}
     for root, dirs, files in os.walk(repo_root):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for fname in files:
@@ -232,24 +234,11 @@ def expected_library_files(repo_root: Path) -> set[str]:
     return expected
 
 
-def audit_moon_package(repo_root: Path, pkg_name: str, version: str) -> Path:
-    zip_basename = f"{pkg_name.replace('/', '-')}-{version}.zip"
-    publish_dir = repo_root / "_build" / "publish"
-    zip_path = publish_dir / zip_basename
-
-    # Delete any stale archive BEFORE running moon package so stale files cannot mask failures.
-    if zip_path.exists():
-        zip_path.unlink()
-
-    res = run_cmd(["moon", "package", "--frozen"], repo_root)
-    if res.returncode != 0:
-        raise RuntimeError(f"moon package --frozen failed:\n{res.stdout}\n{res.stderr}")
-    if not zip_path.is_file():
-        raise RuntimeError(f"Expected fresh package zip not found at {zip_path}")
-
+def validate_package_zip_inventory(zip_path: Path, repo_root: Path) -> int:
+    zip_basename = zip_path.name
     seen_keys: set[str] = set()
     actual_files: list[str] = []
-    dummy_root = publish_dir / "__audit_root__"
+    dummy_root = zip_path.parent / "__audit_root__"
     with zipfile.ZipFile(zip_path, "r") as zf:
         for zi in zf.infolist():
             name = zi.filename
@@ -296,8 +285,27 @@ def audit_moon_package(repo_root: Path, pkg_name: str, version: str) -> Path:
             if zf.read(legal_name) != (repo_root / legal_name).read_bytes():
                 raise RuntimeError(f"Package zip {zip_basename} member {legal_name} differs from repository original")
 
-    print(f"[audit] Fresh moon package verified: {zip_basename} ({len(actual_files)} files, exact inventory match, 0 duplicates, LICENSE/NOTICE byte-identical).")
-    return zip_path
+    return len(actual_files)
+
+
+def audit_moon_package(repo_root: Path, pkg_name: str, version: str) -> tuple[Path, int]:
+    zip_basename = f"{pkg_name.replace('/', '-')}-{version}.zip"
+    publish_dir = repo_root / "_build" / "publish"
+    zip_path = publish_dir / zip_basename
+
+    # Delete any stale archive BEFORE running moon package so stale files cannot mask failures.
+    if zip_path.exists():
+        zip_path.unlink()
+
+    res = run_cmd(["moon", "package", "--frozen"], repo_root)
+    if res.returncode != 0:
+        raise RuntimeError(f"moon package --frozen failed:\n{res.stdout}\n{res.stderr}")
+    if not zip_path.is_file():
+        raise RuntimeError(f"Expected fresh package zip not found at {zip_path}")
+
+    file_count = validate_package_zip_inventory(zip_path, repo_root)
+    print(f"[audit] Fresh moon package verified: {zip_basename} ({file_count} files, exact inventory match, 0 duplicates, LICENSE/NOTICE byte-identical).")
+    return zip_path, file_count
 
 
 def audit_unpacked_and_external_consumer(zip_path: Path, pkg_name: str, version: str) -> None:
@@ -501,14 +509,154 @@ def export_git_ref(repo_root: Path, git_ref: str, dest: Path) -> None:
     archive_tar.unlink()
 
 
-def run_audit(target_root: Path, skip_web_studio: bool) -> None:
+def run_audit(target_root: Path, skip_web_studio: bool) -> dict[str, object]:
     pkg_name, version = check_metadata_and_lf(target_root)
     print(f"[audit] Metadata & pure-LF checks passed ({pkg_name}@{version}).")
     check_readme_links(target_root)
-    zip_path = audit_moon_package(target_root, pkg_name, version)
+    zip_path, pkg_file_count = audit_moon_package(target_root, pkg_name, version)
     audit_unpacked_and_external_consumer(zip_path, pkg_name, version)
     audit_examples(target_root, skip_web_studio=skip_web_studio)
     print(f"ALL RELEASE AUDIT CHECKS PASSED FOR {pkg_name}@{version}!")
+    return {
+        "kind": "release_audit_report",
+        "ok": True,
+        "package": pkg_name,
+        "version": version,
+        "package_archive": zip_path.name,
+        "package_file_count": pkg_file_count,
+        "web_studio_verified": not skip_web_studio,
+    }
+
+
+def run_self_test(repo_root: Path) -> int:
+    """Isolated temp-dir fault-injection self-test proving release_audit.py passes a valid
+    baseline copy and rejects each targeted single-fault mutation with the exact expected error."""
+    import shutil
+
+    def make_minimal_copy(dst: Path) -> None:
+        dst.mkdir(parents=True, exist_ok=True)
+        for fname in ("LICENSE", "NOTICE", "README.md", "README.zh-CN.md", "CHANGELOG.md", "SECURITY.md", "moon.mod", "moon.pkg", "moonprql.mbt"):
+            shutil.copy2(repo_root / fname, dst / fname)
+        (dst / "sql").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo_root / "sql" / "codegen.mbt", dst / "sql" / "codegen.mbt")
+
+    def expect_fail(label: str, expected_substr: str, fn) -> None:
+        try:
+            fn()
+        except Exception as exc:
+            msg = str(exc)
+            if expected_substr.lower() not in msg.lower():
+                raise AssertionError(
+                    f"[self-test FAIL] {label}: raised unexpected error {msg!r} "
+                    f"(expected substring {expected_substr!r})"
+                ) from exc
+            print(f"[self-test PASS] caught fault: {label}")
+            return
+        raise AssertionError(f"[self-test FAIL] release_audit did NOT catch fault: {label}")
+
+    with tempfile.TemporaryDirectory(prefix="moonprql_audit_st_") as td:
+        tmp = Path(td).resolve()
+
+        # 0. Positive control: unmodified minimal copy MUST pass metadata/LF check
+        c0 = tmp / "f0_valid_baseline"
+        make_minimal_copy(c0)
+        check_metadata_and_lf(c0)
+        print("[self-test PASS] positive baseline copy passed check_metadata_and_lf")
+
+        # 1. Missing LICENSE
+        c1 = tmp / "f1_no_license"
+        make_minimal_copy(c1)
+        (c1 / "LICENSE").unlink()
+        expect_fail("missing LICENSE", "LICENSE", lambda: check_metadata_and_lf(c1))
+
+        # 2. Missing NOTICE
+        c2 = tmp / "f2_no_notice"
+        make_minimal_copy(c2)
+        (c2 / "NOTICE").unlink()
+        expect_fail("missing NOTICE", "NOTICE", lambda: check_metadata_and_lf(c2))
+
+        # 3a. Missing moonbitlang/core IDEA attribution paragraph ONLY
+        c3a = tmp / "f3a_missing_core_idea"
+        make_minimal_copy(c3a)
+        notice_txt = (c3a / "NOTICE").read_text(encoding="utf-8")
+        core_idea_block = (
+            "This product includes software developed at\n"
+            "International Digital Economy Academy (https://www.idea.edu.cn/)."
+        )
+        assert core_idea_block in notice_txt
+        (c3a / "NOTICE").write_bytes(notice_txt.replace(core_idea_block, "REDACTED_CORE_IDEA", 1).encode("utf-8"))
+        expect_fail(
+            "missing moonbitlang/core IDEA attribution",
+            "moonbitlang/core IDEA attribution",
+            lambda: check_metadata_and_lf(c3a),
+        )
+
+        # 3b. Missing MoonBit Native Runtime IDEA attribution block ONLY
+        c3b = tmp / "f3b_missing_runtime_idea"
+        make_minimal_copy(c3b)
+        runtime_idea_block = (
+            "Copyright 2025-2026 International Digital Economy Academy\n"
+            "Licensed under the Apache License, Version 2.0."
+        )
+        assert runtime_idea_block in notice_txt
+        (c3b / "NOTICE").write_bytes(
+            notice_txt.replace(runtime_idea_block, "REDACTED_RUNTIME_IDEA", 1).encode("utf-8")
+        )
+        expect_fail(
+            "missing MoonBit Native Runtime IDEA attribution",
+            "MoonBit Native Runtime IDEA attribution",
+            lambda: check_metadata_and_lf(c3b),
+        )
+
+        # 4. Truncated simdutf / mimalloc MIT license block
+        c4 = tmp / "f4_truncated_mit"
+        make_minimal_copy(c4)
+        (c4 / "NOTICE").write_bytes(
+            notice_txt.replace("Copyright 2021 The simdutf authors", "TRUNCATED").encode("utf-8")
+        )
+        expect_fail("truncated simdutf MIT block", "simdutf", lambda: check_metadata_and_lf(c4))
+
+        # 5. Version mismatch between moon.mod and moonprql.mbt
+        c5 = tmp / "f5_version_drift"
+        make_minimal_copy(c5)
+        mod_txt = (c5 / "moon.mod").read_text(encoding="utf-8")
+        (c5 / "moon.mod").write_bytes(mod_txt.replace('version = "', 'version = "99.', 1).encode("utf-8"))
+        expect_fail("version drift between moon.mod and moonprql.mbt", "version", lambda: check_metadata_and_lf(c5))
+
+        # 6. CRLF regression in text file
+        c6 = tmp / "f6_crlf"
+        make_minimal_copy(c6)
+        (c6 / "SECURITY.md").write_bytes(b"line1\r\nline2\r\n")
+        expect_fail("CRLF line ending in text file", "carriage returns", lambda: check_metadata_and_lf(c6))
+
+        # 7. Real production `validate_package_zip_inventory`: passes clean ZIP, rejects leaked `tests/native/moon.pkg`
+        clean_zip = tmp / "clean_pkg.zip"
+        expected_files = sorted(expected_library_files(repo_root))
+        with zipfile.ZipFile(clean_zip, "w") as zf:
+            for rel in expected_files:
+                zf.writestr(rel, (repo_root / rel).read_bytes())
+        assert validate_package_zip_inventory(clean_zip, repo_root) == len(expected_files)
+        print("[self-test PASS] positive synthetic package ZIP passed validate_package_zip_inventory")
+
+        leaked_zip = tmp / "leaked_tests_pkg.zip"
+        with zipfile.ZipFile(leaked_zip, "w") as zf:
+            for rel in expected_files:
+                zf.writestr(rel, (repo_root / rel).read_bytes())
+            zf.writestr("tests/native/moon.pkg", b'supported_targets = "-all+native"\n')
+        expect_fail(
+            "leaked tests/native/moon.pkg in package ZIP",
+            "tests/native/moon.pkg",
+            lambda: validate_package_zip_inventory(leaked_zip, repo_root),
+        )
+
+        # 8. Relative link in README.md rejected (mooncakes.io compatibility)
+        c8 = tmp / "f8_rel_link"
+        make_minimal_copy(c8)
+        (c8 / "README.md").write_bytes(b"# MoonPRQL\nSee [local](docs/dialects.md).\n")
+        expect_fail("relative link in README.md", "relative links", lambda: check_readme_links(c8))
+
+    print("ALL RELEASE_AUDIT SELF-TESTS PASSED (2 positive controls + 9 targeted single-fault checks)!")
+    return 0
 
 
 def main() -> int:
@@ -520,17 +668,29 @@ def main() -> int:
         help="Optional git ref (e.g. HEAD) to export into a completely clean temp checkout before auditing.",
     )
     parser.add_argument("--skip-web-studio", action="store_true", help="Skip running scripts/test_web_studio.py.")
+    parser.add_argument("--json-report", type=Path, default=None, help="Optional JSON evidence output path.")
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run isolated single-fault self-tests proving release_audit catches compliance regressions.",
+    )
     args = parser.parse_args()
 
     repo_root = args.repo_root.resolve()
+    if args.self_test:
+        return run_self_test(repo_root)
     if args.from_git_ref:
         with tempfile.TemporaryDirectory(prefix="moonprql_git_export_") as tmpdir:
             tmp = Path(tmpdir).resolve()
             export_git_ref(repo_root, args.from_git_ref, tmp)
             print(f"[audit] Exported clean git archive for ref `{args.from_git_ref}` into {tmp / 'checkout'}")
-            run_audit(tmp / "checkout", skip_web_studio=args.skip_web_studio)
+            report = run_audit(tmp / "checkout", skip_web_studio=args.skip_web_studio)
+            report["from_git_ref"] = args.from_git_ref
     else:
-        run_audit(repo_root, skip_web_studio=args.skip_web_studio)
+        report = run_audit(repo_root, skip_web_studio=args.skip_web_studio)
+    if args.json_report is not None:
+        args.json_report.parent.mkdir(parents=True, exist_ok=True)
+        args.json_report.write_bytes((json.dumps(report, indent=2) + "\n").encode("utf-8"))
     return 0
 
 

@@ -1,0 +1,18 @@
+{
+  "description": "Shared canonical dataset metadata mirrored across testdata/sqlite_datasets/schema.sql, testdata/engine_datasets/duckdb.sql, and testdata/engine_datasets/postgres.sql.",
+  "tables": [
+    "departments",
+    "employees",
+    "orders",
+    "events",
+    "audit_sales",
+    "t",
+    "sales",
+    "typed_events"
+  ],
+  "timezone": "UTC",
+  "notes": [
+    "Core 7 tables match testdata/sqlite_datasets/schema.sql row-for-row.",
+    "`typed_events` adds real SQL DATE, TIMESTAMP, BOOLEAN, DOUBLE/NUMERIC, and backslash/newline/CJK strings for DuckDB & PostgreSQL live engine testing."
+  ]
+}

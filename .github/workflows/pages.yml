@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - ".github/workflows/pages.yml"
+      - ".github/workflows/verify-reusable.yml"
       - "moon.mod"
       - "moon.pkg"
       - "moonprql.mbt"
@@ -18,6 +19,8 @@ on:
       - "cmd/studio/**"
       - "examples/web-studio/**"
       - "scripts/build_web_studio.py"
+      - "scripts/install_toolchain.py"
+      - "scripts/toolchain-lock.json"
       - "scripts/package_cli.py"
       - "scripts/test_web_studio.py"
       - "LICENSE"
@@ -33,19 +36,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-same-sha:
+    uses: ./.github/workflows/verify-reusable.yml
+    with:
+      report_artifact_prefix: pages-verify
+
   build:
-    name: build & verify Web Studio
+    name: build & stage Web Studio
+    needs: verify-same-sha
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MoonBit toolchain
-        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+      - uses: actions/setup-python@v5
         with:
-          version: latest
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install hash-locked MoonBit toolchain
+        run: python3 scripts/install_toolchain.py --write-github-env
 
       - name: Show MoonBit & Node.js versions
+        shell: bash
         run: |
+          set -euo pipefail
           moon version --all
           node -v
 
@@ -53,7 +70,9 @@ jobs:
         run: python3 scripts/test_web_studio.py
 
       - name: Stage static site bundle
+        shell: bash
         run: |
+          set -euo pipefail
           rm -rf /tmp/pages-site
           mkdir -p /tmp/pages-site/dist
           cp \

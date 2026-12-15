@@ -8,12 +8,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   verify-tag:
     name: verify tag & version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Verify tag matches moon.mod, moonprql.mbt, and SIGNATURE_COMMENT
         env:
@@ -36,56 +44,10 @@ jobs:
           PY
 
   verify-suite:
-    name: verify tagged SHA (3-target tests, Oracle, Studio, clean-source audit)
     needs: verify-tag
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install MoonBit toolchain
-        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
-        with:
-          version: latest
-
-      - name: Verify format, interfaces, and 3-target check & test
-        run: |
-          moon version --all
-          moon fmt --check
-          moon info --frozen
-          git diff --exit-code
-          for t in wasm-gc js native; do
-            moon check --frozen --deny-warn --target "$t"
-            moon test --frozen --deny-warn --target "$t"
-          done
-
-      - name: Download & verify official prqlc 0.13.14
-        run: |
-          set -euo pipefail
-          URL="https://github.com/PRQL/prql/releases/download/0.13.14/prqlc-0.13.14-x86_64-unknown-linux-musl.tar.gz"
-          EXPECTED_SHA="3eef70514df6e13cf157225bb549c651ed32de05e5379b43d5d1c4c02248d53b"
-          mkdir -p /tmp/prqlc-bin
-          curl -fsSL "$URL" -o /tmp/prqlc.tar.gz
-          echo "$EXPECTED_SHA  /tmp/prqlc.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/prqlc.tar.gz -C /tmp/prqlc-bin
-          chmod +x /tmp/prqlc-bin/prqlc
-          /tmp/prqlc-bin/prqlc --version
-
-      - name: Build release CLI
-        run: python3 scripts/build_cli.py
-
-      - name: Run dual-oracle SQLite 3 differential suite
-        run: |
-          python3 scripts/oracle_diff.py \
-            --prqlc /tmp/prqlc-bin/prqlc \
-            --min-sqlite-dual 328 \
-            --min-dialect-matrix 104 \
-            --min-shared-negatives 63 \
-            --min-guardrails 37
-
-      - name: Verify Web Studio and clean-source Mooncakes package audit
-        run: |
-          python3 scripts/test_web_studio.py
-          python3 scripts/release_audit.py --skip-web-studio
+    uses: ./.github/workflows/verify-reusable.yml
+    with:
+      report_artifact_prefix: release-verify
 
   package-cli:
     name: package-cli (${{ matrix.platform }})
@@ -110,10 +72,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MoonBit toolchain
-        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+      - uses: actions/setup-python@v5
         with:
-          version: latest
+          python-version: "3.12"
+
+      - name: Install hash-locked MoonBit toolchain
+        run: ${{ matrix.python }} scripts/install_toolchain.py --platform ${{ matrix.platform }} --write-github-env
 
       - name: Show MoonBit version
         run: moon version --all
@@ -121,7 +85,7 @@ jobs:
       - name: Build, package, and verify reproducible CLI archive
         run: ${{ matrix.python }} scripts/package_cli.py --platform ${{ matrix.platform }} --verify --require-clean-git
 
-      - name: Inspect CLI dependencies and verify toolchain attributions
+      - name: Verify extracted release archive binary & mandatory dynamic dependencies
         shell: bash
         env:
           RELEASE_PLATFORM: ${{ matrix.platform }}
@@ -133,48 +97,91 @@ jobs:
           import shutil
           import subprocess
           import sys
+          import tarfile
+          import tempfile
+          import zipfile
           from pathlib import Path
 
           sys.dont_write_bytecode = True
           sys.path.insert(0, "scripts")
-          from package_cli import validate_notice_bytes
+          from build_cli import native_binary_filename, read_moon_mod_metadata
+          from package_cli import safe_extract_tar, safe_extract_zip, validate_notice_bytes
 
           paragraphs = validate_notice_bytes(Path("NOTICE").read_bytes())
-          print(f"Repository NOTICE covers all {paragraphs} paragraphs in the active toolchain core NOTICE", flush=True)
+          print(f"Repository NOTICE covers all {paragraphs} paragraphs in active core NOTICE", flush=True)
 
-          platform = os.environ["RELEASE_PLATFORM"]
-          system = platform.split("-", 1)[0]
-          binary = Path("_build/cli-stage") / platform / (
-              "moonprql.exe" if system == "windows" else "moonprql"
-          )
-          tool, *args = {
-              "linux": ["ldd"],
-              "macos": ["otool", "-L"],
-              "windows": ["llvm-objdump", "-p"],
-          }[system]
-          print(f"Dynamic library dependencies for {binary}", flush=True)
-          inspector = shutil.which(tool)
-          if inspector:
-              result = subprocess.run([inspector, *args, str(binary)], check=False)
-              if result.returncode:
-                  print(f"{tool} exited with {result.returncode}; see diagnostics above.")
-          else:
-              print(f"{tool} unavailable; skipping dynamic library diagnostics.")
+          plat = os.environ["RELEASE_PLATFORM"]
+          system = plat.split("-", 1)[0]
+          _, ver = read_moon_mod_metadata(Path.cwd())
+          is_win = system == "windows"
+          ext = "zip" if is_win else "tar.gz"
+          archive = Path("_build/dist") / plat / f"moonprql-v{ver}-{plat}.{ext}"
+          prefix = f"moonprql-v{ver}-{plat}"
+          bin_name = native_binary_filename(is_windows=is_win)
 
-          data = binary.read_bytes()
-          copyright_strings = {
-              match.group().decode("ascii")
-              for match in re.finditer(rb"[\x20-\x7e]{4,}", data)
-              if b"copyright" in match.group().lower()
-          }
-          if system == "windows":
-              for match in re.finditer(rb"(?:[\x20-\x7e]\x00){4,}", data):
-                  value = match.group().decode("utf-16-le")
-                  if "copyright" in value.lower():
-                      copyright_strings.add(value)
-          print(f"Embedded copyright strings ({len(copyright_strings)} unique)")
-          for value in sorted(copyright_strings):
-              print(f"  {value}")
+          with tempfile.TemporaryDirectory(prefix=f"rel_verify_{plat}_") as td:
+              td_p = Path(td)
+              if is_win:
+                  with zipfile.ZipFile(archive, "r") as zf:
+                      safe_extract_zip(zf, td_p)
+              else:
+                  with tarfile.open(archive, "r:gz") as tf:
+                      safe_extract_tar(tf, td_p, require_normalized_headers=True)
+              binary = td_p / prefix / bin_name
+
+              # 1. Run real native CLI integration & red-team suite against extracted release binary
+              report_dir = Path("_build/cli-reports") / plat
+              report_dir.mkdir(parents=True, exist_ok=True)
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "scripts/test_cli_native.py",
+                      "--cli",
+                      str(binary),
+                      "--json-report",
+                      str(report_dir / "cli_native.json"),
+                  ],
+                  check=True,
+              )
+
+              # 2. Mandatory dynamic library inspection (fail-closed)
+              candidates = {
+                  "linux": [["ldd"]],
+                  "macos": [["otool", "-L"]],
+                  "windows": [["llvm-objdump", "-p"], ["objdump", "-p"], ["dumpbin", "/dependents"]],
+              }[system]
+              ran_cmd = None
+              dep_out = ""
+              for cmd in candidates:
+                  exe = shutil.which(cmd[0])
+                  if exe:
+                      res = subprocess.run([exe, *cmd[1:], str(binary)], capture_output=True, text=True, check=False)
+                      if res.returncode != 0:
+                          raise SystemExit(f"Dynamic dependency inspector {cmd} failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}")
+                      ran_cmd = cmd
+                      dep_out = res.stdout
+                      break
+              if ran_cmd is None:
+                  raise SystemExit(f"No dynamic library inspector available on {plat} (tried {candidates}); fail-closed.")
+              print(f"Dynamic library dependencies for {binary} (via {ran_cmd}):", flush=True)
+              print(dep_out)
+              if "not found" in dep_out.lower():
+                  raise SystemExit(f"Unresolved shared library detected on {plat}!")
+
+              data = binary.read_bytes()
+              copyright_strings = {
+                  match.group().decode("ascii")
+                  for match in re.finditer(rb"[\x20-\x7e]{4,}", data)
+                  if b"copyright" in match.group().lower()
+              }
+              if is_win:
+                  for match in re.finditer(rb"(?:[\x20-\x7e]\x00){4,}", data):
+                      value = match.group().decode("utf-16-le")
+                      if "copyright" in value.lower():
+                          copyright_strings.add(value)
+              print(f"Embedded copyright strings ({len(copyright_strings)} unique)")
+              for value in sorted(copyright_strings):
+                  print(f"  {value}")
           PY
 
       - name: Upload platform CLI release artifact
@@ -184,21 +191,34 @@ jobs:
           path: _build/dist/${{ matrix.platform }}/*
           if-no-files-found: error
 
-  publish-release:
-    name: verify 4-platform archives & publish GitHub Release
+      - name: Upload platform extracted CLI test report
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cli-report-${{ matrix.platform }}
+          path: _build/cli-reports/${{ matrix.platform }}/cli_native.json
+          if-no-files-found: error
+
+  stage-release:
+    name: verify 4-platform archives & stage private GitHub Release draft
     needs:
       - package-cli
       - verify-suite
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
+    outputs:
+      draft_release_id: ${{ steps.publish_guard.outputs.draft_release_id }}
+      manifest_sha256: ${{ steps.publish_guard.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MoonBit toolchain for archive NOTICE verification
-        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+      - uses: actions/setup-python@v5
         with:
-          version: latest
+          python-version: "3.12"
+
+      - name: Install hash-locked MoonBit toolchain for archive NOTICE verification
+        run: python3 scripts/install_toolchain.py --write-github-env
 
       - name: Download all 4 platform CLI artifacts
         uses: actions/download-artifact@v4
@@ -206,7 +226,19 @@ jobs:
           pattern: release-cli-*
           path: /tmp/release-artifacts
 
-      - name: Verify inner archives, SHA256SUMS, build-info.json, and PE/ELF/Mach-O headers
+      - name: Download verification JSON evidence reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-verify-*
+          path: /tmp/release-reports
+
+      - name: Download per-platform extracted CLI test reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-cli-report-*
+          path: /tmp/release-cli-reports
+
+      - name: Verify inner archives, SHA256SUMS, build-info.json, and generate evidence-backed Release Notes
         env:
           TAG_NAME: ${{ github.ref_name }}
           EXPECTED_SHA: ${{ github.sha }}
@@ -240,6 +272,25 @@ jobs:
           run_id = os.environ["RUN_ID"]
           if tag != f"v{version}":
               raise SystemExit(f"Tag mismatch: {tag!r} != v{version!r}")
+
+          reports_root = Path("/tmp/release-reports")
+          cli_reports_root = Path("/tmp/release-cli-reports")
+          linux_tests = json.loads((reports_root / "release-verify-check-ubuntu-24.04" / "moon_tests.json").read_text(encoding="utf-8"))
+          oracle_diff = json.loads((reports_root / "release-verify-oracle" / "oracle_diff.json").read_text(encoding="utf-8"))
+          oracle_eng = json.loads((reports_root / "release-verify-oracle" / "oracle_engines.json").read_text(encoding="utf-8"))
+          audit_rep = json.loads((reports_root / "release-verify-audit" / "release_audit.json").read_text(encoding="utf-8"))
+          io_lin = json.loads((reports_root / "release-verify-check-ubuntu-24.04" / "io_bridge.json").read_text(encoding="utf-8"))
+          io_mac = json.loads((reports_root / "release-verify-check-macos-15" / "io_bridge.json").read_text(encoding="utf-8"))
+          io_win = json.loads((reports_root / "release-verify-check-windows-2025" / "io_bridge.json").read_text(encoding="utf-8"))
+          per_plat_cli = {}
+          for plat in sorted(SUPPORTED_PLATFORMS):
+              rep_path = cli_reports_root / f"release-cli-report-{plat}" / "cli_native.json"
+              if not rep_path.is_file():
+                  raise SystemExit(f"Missing extracted CLI test report for {plat}: {rep_path}")
+              rep = json.loads(rep_path.read_text(encoding="utf-8"))
+              if not rep.get("ok"):
+                  raise SystemExit(f"Extracted CLI test report for {plat} is not ok: {rep}")
+              per_plat_cli[plat] = rep["passed"]
 
           artifacts_root = Path("/tmp/release-artifacts")
           upload_dir = Path("/tmp/release-upload")
@@ -348,17 +399,24 @@ jobs:
           sums_content = "".join(f"{sha}  {fname}\n" for fname, sha in combined_sums)
           (upload_dir / "SHA256SUMS").write_bytes(sums_content.encode("utf-8"))
 
+          t_counts = linux_tests["targets"]
+          o_counts = oracle_diff["counts"]
+          duck_res = oracle_eng["engines"]["duckdb"]
+          pg_res = oracle_eng["engines"]["postgres"]
+          total_oracle = o_counts["total_passed"] + duck_res["passed"] + pg_res["passed"]
+
+          cli_summary = ", ".join(f"`{p}`: {per_plat_cli[p]}" for p in sorted(per_plat_cli))
           notes_lines = [
               f"# MoonPRQL `{tag}`",
               "",
-              "MoonBit (`moonc >= 1.0.0-rc1`) compiler and tooling suite for **PRQL 0.13** (*Pipelined Relational Query Language*), implementing all 13 concrete `prqlc 0.13.14` SQL targets plus `sql.any`, complete PRQL 0.13 Milestones M1–M2C (`type`, `import`, partial application, `from_text`, `std.read_*`, `std.math.*`, nested ranking dependencies, opt-in strict policies), static column lineage, comment-preserving formatting, four-platform native CLI archives, and an offline bilingual Web Studio.",
+              "MoonBit (`moonc >= 1.0.0-rc1`) compiler and tooling suite for **PRQL 0.13** (*Pipelined Relational Query Language*), implementing all 13 concrete `prqlc 0.13.14` SQL targets plus `sql.any`, static column lineage, comment-preserving formatting, four-platform native CLI archives, and an offline bilingual Web Studio.",
               "",
               "## Highlights",
-              "- **Three-Stage Compiler Pipeline (`PRQL -> PL -> RQ -> SQL`)**: `syntax` (lexer with Gregorian/TZ validation, parser for `type`/`import`, UTF-8 byte spans, idempotent comment-preserving `format`), `semantic` + `rq` (scoping, module imports, partial application & HOF type checking, `from_text`, `std.read_*`, `std.math.*`, `SemanticPolicy` & `CompileLimits`), and `sql` (Anchor-split CTE planner with `_mp_expr_*` open-wildcard isolation, `SqlPolicy`, `inspect_sql_plan`, and all **13 concrete SQL targets**: `sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`, `sql.ansi`, `sql.mssql`, `sql.snowflake`, `sql.redshift`, `sql.glaredb`, `sql.oracle`, plus `sql.any`).",
-              "- **Static Column Lineage (`lineage`)**: Traces known output columns, source tables, dependency roles, transform tags, `$param` refs, and marks unknown wildcards or `s-string` fragments as incomplete/opaque in deterministic JSON graphs.",
+              "- **Three-Stage Compiler Pipeline (`PRQL -> PL -> RQ -> SQL`)**: `syntax` (lexer, parser, UTF-8 byte spans, comment-preserving `format`), `semantic` + `rq`, and `sql` (Anchor-split CTE planner across all **13 concrete SQL targets** plus `sql.any`).",
+              "- **Static Column Lineage (`lineage`)**: Deterministic JSON lineage graphs with source tables, dependency roles, transform tags, `$param` refs, and explicit opacity/incompleteness flags.",
               "- **Native CLI (`moonprql`)**: Prebuilt archives for Windows (`x86_64`), Linux (`x86_64`, `arm64`), and macOS (`arm64`), with `compile`, `parse`, `resolve`, `lineage`, atomic `fmt --write`, `targets`, and `--error-format json`.",
               "- **Offline Bilingual Web Studio (`examples/web-studio`)**: MoonBit JS ESM engine (`cmd/studio`) running in a browser Module Web Worker across all 13 SQL dialects with visible `Apache-2.0` and `NOTICE` links.",
-              "- **Verified Quality & Compatibility**: Tested across `wasm-gc` / `js` / `native` (198 / 202 / 198 unit tests), with **532 Oracle checks** (328 SQLite 3 dual-execution cases against `prqlc 0.13.14` including expected runtime overflow matching, 104 13-dialect compile/diagnostic checks, 63 shared negatives, and 37 guardrail checks) and a 59-file clean-source Mooncakes package audit. See `docs/upstream.md` and `CHANGELOG.md` for full M1–M2C notes and migration guidance.",
+              f"- **Evidence-Backed Verification (same-SHA CI)**: `wasm-gc` / `js` / `native` unit tests ({t_counts['wasm-gc']} / {t_counts['js']} / {t_counts['native']}), **{total_oracle} Oracle checks** ({o_counts['sqlite_dual_passed']} SQLite 3 dual-execution + {o_counts['sqlite_math_passed']} SQLite math extension + {duck_res['passed']} live DuckDB + {pg_res['passed']} live PostgreSQL + {o_counts['dialect_matrix_passed']} 13-dialect compile checks + {o_counts['shared_negative_passed']} shared negatives + {o_counts['guardrail_passed']} guardrails), extracted release CLI suites ({cli_summary}), C I/O bridge fault-injection harness (Linux {io_lin['passed']}, macOS {io_mac['passed']}, Windows {io_win['passed']}), and a {audit_rep['package_file_count']}-file clean-source Mooncakes package audit.",
               "",
               "## Installation",
               "",
@@ -396,15 +454,73 @@ jobs:
           print(sums_content, end="")
           PY
 
-      - name: Create GitHub Release
+      - name: Stage verified private GitHub Release draft (ruleset-checked, immutable, zero auto-publish)
+        id: publish_guard
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
-        run: |
-          gh release create "$TAG_NAME" \
-            /tmp/release-upload/moonprql-v* \
-            /tmp/release-upload/SHA256SUMS \
-            --title "MoonPRQL $TAG_NAME" \
-            --notes-file /tmp/release-notes.md \
-            --latest \
-            --verify-tag
+          EXPECTED_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: >-
+          python3 scripts/publish_release.py
+          --mode stage-draft
+          --repo "$GITHUB_REPOSITORY"
+          --tag "$TAG_NAME"
+          --expected-sha "$EXPECTED_SHA"
+          --run-id "$RUN_ID"
+          --title "MoonPRQL ${TAG_NAME}"
+          --notes-file /tmp/release-notes.md
+          --assets-dir /tmp/release-upload
+          --manifest-out /tmp/staged-release-manifest.json
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload run-bound staged release asset manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-release-manifest-${{ github.run_id }}
+          path: /tmp/staged-release-manifest.json
+          if-no-files-found: error
+
+  verify-staged-release:
+    name: manual approval & read-only verification of manifest, ruleset and tag SHA
+    needs:
+      - stage-release
+    runs-on: ubuntu-24.04
+    environment: release-approval
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download run-bound staged release asset manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: staged-release-manifest-${{ github.run_id }}
+          path: /tmp/staged-manifest
+
+      - name: Re-verify manual approval, manifest SHA-256, ruleset & tag SHA (read-only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          DRAFT_ID: ${{ needs.stage-release.outputs.draft_release_id }}
+          MANIFEST_SHA256: ${{ needs.stage-release.outputs.manifest_sha256 }}
+          RUN_ID: ${{ github.run_id }}
+        run: >-
+          python3 scripts/publish_release.py
+          --mode verify-approval
+          --repo "$GITHUB_REPOSITORY"
+          --tag "$TAG_NAME"
+          --expected-sha "$EXPECTED_SHA"
+          --draft-id "$DRAFT_ID"
+          --run-id "$RUN_ID"
+          --approval-environment release-approval
+          --manifest-file /tmp/staged-manifest/staged-release-manifest.json
+          --manifest-sha256 "$MANIFEST_SHA256"

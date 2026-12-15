@@ -4,306 +4,50 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
 from decimal import Decimal
 import json
-import math
 import os
-import shutil
 import sqlite3
-import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-ORACLE_DIR = REPO_ROOT / "testdata" / "oracle"
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from oracle_common import (  # noqa: E402
+    ALLOWED_SKIP_REASONS,
+    BASELINE_PATH,
+    ORACLE_DIR,
+    REPO_ROOT,
+    compare_result_sets,
+    compile_moonprql,
+    compile_prqlc,
+    load_baseline,
+    match_unordered_rows,
+    normalize_expected_value,
+    normalize_rows,
+    resolve_moonprql,
+    resolve_prqlc,
+    rows_equal,
+    validate_numeric_spec,
+    values_equal,
+    verify_prqlc_version,
+)
+
 SCHEMA_SQL_PATH = REPO_ROOT / "testdata" / "sqlite_datasets" / "schema.sql"
 
-DEFAULT_MIN_SQLITE_DUAL = 200
-DEFAULT_MIN_DIALECT_MATRIX = 35
-DEFAULT_MIN_SHARED_NEGATIVES = 10
-DEFAULT_MIN_GUARDRAILS = 8
-
-FLOAT_ABS_TOL = Decimal("1e-9")
 SQLITE_PROGRESS_INTERVAL = 1_000
 DEFAULT_SQLITE_MAX_VM_STEPS = 500_000
 RECURSIVE_SQLITE_MAX_VM_STEPS = 200_000
 DEFAULT_SQLITE_MAX_ROWS = 1_000
-COMPILE_TIMEOUT_SECS = 15
-
-REQUIRED_ORACLE_FILES = (
-    "01_sqlite_core.json",
-    "02_sqlite_join_agg.json",
-    "03_sqlite_window_set_loop.json",
-    "04_dialects_matrix.json",
-    "05_negative_and_guardrails.json",
-)
-REQUIRED_SUITES = (
-    "sqlite_dual_execution",
-    "dialect_matrix",
-    "negative_and_guardrails",
-)
-REQUIRED_DIALECTS = (
-    "sql.generic",
-    "sql.sqlite",
-    "sql.postgres",
-    "sql.mysql",
-    "sql.duckdb",
-    "sql.clickhouse",
-    "sql.bigquery",
-    "sql.ansi",
-    "sql.mssql",
-    "sql.snowflake",
-    "sql.redshift",
-    "sql.glaredb",
-    "sql.oracle",
-)
-REQUIRED_GUARDRAIL_IDS = (
-    "guard_011_moonprql_strict_duplicate_column",
-    "guard_012_moonprql_cli_input_too_large",
-    "guard_013_moonprql_direct_recursion_detected",
-    "guard_014_moonprql_mutual_recursion_detected",
-    "guard_015_moonprql_expansion_steps_exceeded",
-    "guard_016_moonprql_parse_depth_exceeded",
-    "guard_017_moonprql_invalid_cast_type_injection_blocked",
-    "guard_018_moonprql_identifier_sqlite_safety",
-)
 
 
 def parse_sqlite_version(ver: str) -> tuple[int, ...]:
     return tuple(int(part) for part in ver.split(".")[:3])
-
-
-def resolve_prqlc(explicit: str | None) -> Path:
-    source = "--prqlc" if explicit is not None else "PRQLC_BIN"
-    configured = explicit if explicit is not None else os.environ.get("PRQLC_BIN")
-    if configured is not None:
-        path = Path(configured).resolve()
-        if not path.is_file() or not os.access(path, os.X_OK):
-            raise FileNotFoundError(f"{source} does not point to an executable prqlc file: {configured!r}")
-        return path
-    which = shutil.which("prqlc")
-    if which:
-        return Path(which).resolve()
-    raise FileNotFoundError(
-        "Could not locate prqlc on PATH. Pass --prqlc <path> or set PRQLC_BIN."
-    )
-
-
-def resolve_moonprql(explicit: str | None) -> Path:
-    if explicit:
-        p = Path(explicit).resolve()
-        if not p.is_file():
-            raise FileNotFoundError(f"moonprql binary not found: {p}")
-        return p
-    stage_name = "moonprql.exe" if os.name == "nt" else "moonprql"
-    for cand in [
-        REPO_ROOT / "_build" / "cli-stage" / stage_name,
-        REPO_ROOT / "_build" / "native" / "release" / "build" / "cmd" / "moonprql" / "moonprql.exe",
-        REPO_ROOT / "_build" / "native" / "release" / "build" / "cmd" / "moonprql" / "moonprql",
-    ]:
-        if cand.is_file():
-            return cand.resolve()
-    raise FileNotFoundError(
-        "moonprql release binary not found. Run `python scripts/build_cli.py` first or pass --moonprql."
-    )
-
-
-def run_compiler(
-    cmd: list[str],
-    prql_bytes: bytes,
-    timeout: int = COMPILE_TIMEOUT_SECS,
-) -> tuple[int, str, str]:
-    res = subprocess.run(
-        cmd,
-        input=prql_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        check=False,
-    )
-    return (
-        res.returncode,
-        res.stdout.decode("utf-8", errors="replace"),
-        res.stderr.decode("utf-8", errors="replace"),
-    )
-
-
-def compile_moonprql(
-    bin_path: Path,
-    source: str,
-    dialect: str,
-    error_json: bool = False,
-    subcommand: str = "compile",
-) -> tuple[int, str, str]:
-    if subcommand == "compile":
-        cmd = [str(bin_path), "compile", "--no-signature", "-t", dialect]
-    else:
-        cmd = [str(bin_path), subcommand]
-    if error_json:
-        cmd.extend(["--error-format", "json"])
-    return run_compiler(cmd, source.encode("utf-8"))
-
-
-def compile_prqlc(bin_path: Path, source: str, dialect: str) -> tuple[int, str, str]:
-    cmd = [str(bin_path), "compile", "--hide-signature-comment", "-t", dialect]
-    return run_compiler(cmd, source.encode("utf-8"))
-
-
-def values_exact_equal(a: Any, b: Any) -> bool:
-    if a is None or b is None:
-        return a is None and b is None
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, int) and isinstance(b, int):
-        return a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        if (isinstance(a, float) and (math.isnan(a) or math.isinf(a))) or (
-            isinstance(b, float) and (math.isnan(b) or math.isinf(b))
-        ):
-            return False
-        # Exact mathematical equality preserving large integer precision without float rounding.
-        return Decimal(a) == Decimal(b)
-    if isinstance(a, bytes) and isinstance(b, bytes):
-        return a == b
-    return type(a) is type(b) and a == b
-
-
-def values_equal(a: Any, b: Any) -> bool:
-    if a is None or b is None:
-        return a is None and b is None
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, int) and isinstance(b, int):
-        return a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        if (isinstance(a, float) and (math.isnan(a) or math.isinf(a))) or (
-            isinstance(b, float) and (math.isnan(b) or math.isinf(b))
-        ):
-            return False
-        # Use Decimal(a) / Decimal(b) so large ints like 2**53+1 are NEVER rounded to float before diffing.
-        return abs(Decimal(a) - Decimal(b)) <= FLOAT_ABS_TOL
-    if isinstance(a, bytes) and isinstance(b, bytes):
-        return a == b
-    return type(a) is type(b) and a == b
-
-
-def rows_exact_equal(r1: tuple[Any, ...], r2: tuple[Any, ...]) -> bool:
-    return len(r1) == len(r2) and all(values_exact_equal(x, y) for x, y in zip(r1, r2))
-
-
-def rows_equal(r1: tuple[Any, ...], r2: tuple[Any, ...]) -> bool:
-    return len(r1) == len(r2) and all(values_equal(x, y) for x, y in zip(r1, r2))
-
-
-def match_unordered_rows(
-    rows_m: list[tuple[Any, ...]],
-    rows_p: list[tuple[Any, ...]],
-) -> int | None:
-    """Order-independent, non-recursive maximum bipartite matching (iterative BFS augmenting paths).
-    Warm-starts with exact matches for speed while allowing augmenting paths to reassign any
-    exact match when tolerance-based cross-pairing is required (e.g. [0, 7.5e-10] vs [0, -7.5e-10]).
-    Handles up to MAX_ROWS (1000+) without recursion. Returns `None` if a perfect 1-to-1 matching
-    exists, or the index of an unmatched row in `rows_m`."""
-    n = len(rows_m)
-    if n == 0:
-        return None
-
-    pair_m = [-1] * n
-    pair_p = [-1] * n
-
-    # Fast exact-match warm start (never locked — BFS augmenting paths may freely reassign!)
-    exact_buckets: dict[tuple[Any, ...], deque[int]] = {}
-    for j, rp in enumerate(rows_p):
-        try:
-            key = tuple((type(v), v) for v in rp)
-            exact_buckets.setdefault(key, deque()).append(j)
-        except TypeError:
-            pass
-    for i, rm in enumerate(rows_m):
-        try:
-            key = tuple((type(v), v) for v in rm)
-            q = exact_buckets.get(key)
-            if q:
-                j = q.popleft()
-                if rows_exact_equal(rm, rows_p[j]):
-                    pair_m[i] = j
-                    pair_p[j] = i
-        except TypeError:
-            pass
-
-    if all(p != -1 for p in pair_m):
-        return None
-
-    # Build adjacency list only when exact warm start did not match every row
-    adj: list[list[int]] = [
-        [j for j in range(n) if rows_equal(rows_m[i], rows_p[j])]
-        for i in range(n)
-    ]
-
-    # Iterative BFS augmenting path (Edmonds-Karp / unit-capacity Dinic style, zero recursion)
-    for start in range(n):
-        if pair_m[start] != -1:
-            continue
-        parent_m = [-1] * n  # parent_m[v_right] = u_left that reached v_right
-        visited_p = [False] * n
-        queue: deque[int] = deque([start])
-        found_p = -1
-        while queue and found_p == -1:
-            u = queue.popleft()
-            for v in adj[u]:
-                if visited_p[v]:
-                    continue
-                visited_p[v] = True
-                parent_m[v] = u
-                if pair_p[v] == -1:
-                    found_p = v
-                    break
-                queue.append(pair_p[v])
-        if found_p == -1:
-            return start
-        # Flip edges along the augmenting path iteratively
-        cur_p = found_p
-        while cur_p != -1:
-            u = parent_m[cur_p]
-            prev_p = pair_m[u]
-            pair_m[u] = cur_p
-            pair_p[cur_p] = u
-            cur_p = prev_p
-
-    return None
-
-
-def compare_result_sets(
-    case_id: str,
-    cols_m: list[str],
-    rows_m: list[tuple[Any, ...]],
-    cols_p: list[str],
-    rows_p: list[tuple[Any, ...]],
-    ordered: bool,
-    check_column_names: bool,
-) -> str | None:
-    if len(cols_m) != len(cols_p):
-        return f"column count mismatch: moonprql={len(cols_m)} ({cols_m}) vs prqlc={len(cols_p)} ({cols_p})"
-    if check_column_names and cols_m != cols_p:
-        return f"column names mismatch: moonprql={cols_m} vs prqlc={cols_p}"
-    if len(rows_m) != len(rows_p):
-        return f"row count mismatch: moonprql={len(rows_m)} vs prqlc={len(rows_p)}\n  moonprql={rows_m[:5]}\n  prqlc={rows_p[:5]}"
-
-    if ordered:
-        for idx, (rm, rp) in enumerate(zip(rows_m, rows_p)):
-            if not rows_equal(rm, rp):
-                return f"ordered row #{idx} mismatch: moonprql={rm!r} vs prqlc={rp!r}"
-        return None
-
-    bad_idx = match_unordered_rows(rows_m, rows_p)
-    if bad_idx is not None:
-        return (
-            f"unordered row #{bad_idx} from moonprql has no valid 1-to-1 match in prqlc: "
-            f"row={rows_m[bad_idx]!r}\n  moonprql={rows_m[:8]}\n  prqlc={rows_p[:8]}"
-        )
-    return None
 
 
 class SqliteRuntimeError(Exception):
@@ -387,7 +131,7 @@ def execute_sqlite_bounded(
             raise RuntimeError(
                 f"[{case_id}] SQLite result exceeded max row limit ({max_rows} rows)"
             )
-        return cols, rows
+        return cols, normalize_rows(rows)
     except sqlite3.OperationalError as exc:
         raw_msg = str(exc)
         if "interrupted" in raw_msg.lower():
@@ -403,13 +147,18 @@ def execute_sqlite_bounded(
         conn.close()
 
 
-def load_oracle_files(oracle_dir: Path, *, require_standard_files: bool = True) -> list[tuple[Path, dict[str, Any]]]:
+def load_oracle_files(
+    oracle_dir: Path,
+    required_files: tuple[str, ...],
+    *,
+    require_standard_files: bool = True,
+) -> list[tuple[Path, dict[str, Any]]]:
     files = sorted(oracle_dir.glob("*.json"))
     if not files:
         raise FileNotFoundError(f"No oracle JSON files found in {oracle_dir}")
     if require_standard_files:
         present = {f.name for f in files}
-        missing = [name for name in REQUIRED_ORACLE_FILES if name not in present]
+        missing = [name for name in required_files if name not in present]
         if missing:
             raise RuntimeError(f"Missing required oracle suite files in {oracle_dir}: {missing}")
     loaded: list[tuple[Path, dict[str, Any]]] = []
@@ -417,21 +166,14 @@ def load_oracle_files(oracle_dir: Path, *, require_standard_files: bool = True) 
         doc = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(doc, dict):
             raise RuntimeError(f"Oracle suite {path.name} root must be a JSON object")
+        if doc.get("suite") == "live_engines":
+            # Handled by scripts/oracle_engines.py
+            continue
         cases = doc.get("cases")
         if not isinstance(cases, list) or not cases:
             raise RuntimeError(f"Oracle suite {path.name} must define a non-empty `cases` list")
         loaded.append((path, doc))
     return loaded
-
-
-def verify_prqlc_version(prqlc_path: Path, expected_prefix: str = "prqlc 0.13.14") -> str:
-    res = subprocess.run([str(prqlc_path), "--version"], capture_output=True, text=True, check=False)
-    ver_out = (res.stdout or res.stderr).strip()
-    if res.returncode != 0 or not ver_out.startswith(expected_prefix):
-        raise RuntimeError(
-            f"Unexpected prqlc version at {prqlc_path}: rc={res.returncode} output={ver_out!r} (expected {expected_prefix!r})"
-        )
-    return ver_out
 
 
 def verify_identifier_sqlite_safety(moonprql_bin: Path) -> None:
@@ -469,17 +211,277 @@ def verify_identifier_sqlite_safety(moonprql_bin: Path) -> None:
         conn.close()
 
 
+def validate_skip_reason(case: dict[str, Any], allowed_reasons: tuple[str, ...]) -> str | None:
+    if case.get("prqlc_expect") != "skip":
+        return None
+    reason = case.get("skip_reason")
+    if not isinstance(reason, str) or reason not in allowed_reasons:
+        return (
+            f"[{case.get('id', '?')}] prqlc_expect='skip' requires valid `skip_reason` in "
+            f"{list(allowed_reasons)}, got {reason!r}"
+        )
+    return None
+
+
+def run_self_test() -> int:
+    """Negative/fault-injection self-tests verifying comparator strictness and gate enforcement."""
+    # 1. Strict numeric mode rejects int vs float and bool vs int
+    assert values_equal(1, 1, numeric_mode="strict")
+    assert not values_equal(1, 1.0, numeric_mode="strict"), "strict mode MUST reject int == float"
+    assert not values_equal(True, 1, numeric_mode="strict"), "strict mode MUST reject bool == int"
+    assert not values_equal(False, 0, numeric_mode="compatible"), "compatible mode MUST still reject bool == int"
+    assert values_equal(1, 1.0, numeric_mode="compatible"), "compatible mode should allow int == float"
+    assert values_equal(1, Decimal("1"), numeric_mode="compatible")
+    assert not values_equal(1, Decimal("1"), numeric_mode="strict"), "strict mode MUST reject int == Decimal"
+    assert not values_equal(float("nan"), float("nan"), numeric_mode="compatible")
+    assert not values_equal(float("inf"), float("inf"), numeric_mode="compatible")
+    assert not values_equal(Decimal("NaN"), Decimal("NaN"), numeric_mode="compatible")
+    # Large integer precision preserved without float64 rounding
+    assert not values_equal(9007199254740993, 9007199254740992, numeric_mode="compatible")
+    assert not values_equal(9007199254740993, float(9007199254740992), numeric_mode="compatible")
+
+    # 2. Unordered matching must reassign exact warm-start matches when needed for tolerance pairing
+    rm = [(0.0,), (7.5e-10,)]
+    rp = [(0.0,), (-7.5e-10,)]
+    assert match_unordered_rows(rm, rp, numeric_mode="strict") is None
+    # Mismatch in strict mode when int vs float differs
+    diff = compare_result_sets("st_type", ["a"], [(1,)], ["a"], [(1.0,)], True, True, numeric_mode="strict")
+    assert diff is not None and "numeric=strict" in diff
+    # Structured mapping values MUST NOT treat bool == int (ordered AND unordered!)
+    assert not values_equal({"flag": True}, {"flag": 1}, numeric_mode="strict")
+    assert not values_equal({"flag": True}, {"flag": 1}, numeric_mode="compatible")
+    assert not values_equal({True: "x"}, {1: "x"}, numeric_mode="strict")
+    assert values_equal({"flag": True, "n": 1}, {"n": 1, "flag": True}, numeric_mode="strict")
+    assert compare_result_sets("st_map_ord", ["m"], [({"flag": True},)], ["m"], [({"flag": 1},)], True, True) is not None
+    assert compare_result_sets("st_map_unord", ["m"], [({"flag": True},)], ["m"], [({"flag": 1},)], False, True) is not None
+    assert compare_result_sets("st_map_ok", ["m"], [({"flag": True},)], ["m"], [({"flag": True},)], False, True) is None
+    # Tolerant dict key matching MUST be independent of right-hand dict insertion order (ordered AND unordered!)
+    d_lhs = {0.0: "a", 7.5e-10: "b"}
+    d_rhs_1 = {0.0: "b", -7.5e-10: "a"}
+    d_rhs_2 = {-7.5e-10: "a", 0.0: "b"}
+    assert values_equal(d_lhs, d_rhs_1, numeric_mode="strict")
+    assert values_equal(d_lhs, d_rhs_2, numeric_mode="strict")
+    assert compare_result_sets("st_map_tol_ord1", ["m"], [(d_lhs,)], ["m"], [(d_rhs_1,)], True, True) is None
+    assert compare_result_sets("st_map_tol_ord2", ["m"], [(d_lhs,)], ["m"], [(d_rhs_2,)], True, True) is None
+    assert compare_result_sets("st_map_tol_unord1", ["m"], [(d_lhs,)], ["m"], [(d_rhs_1,)], False, True) is None
+    assert compare_result_sets("st_map_tol_unord2", ["m"], [(d_lhs,)], ["m"], [(d_rhs_2,)], False, True) is None
+    # Missing reason for numeric=compatible must fail validation
+    try:
+        validate_numeric_spec({"id": "bad_compat", "numeric": "compatible"})
+        raise AssertionError("expected ValueError when numeric='compatible' lacks reason")
+    except ValueError:
+        pass
+    assert validate_numeric_spec({"id": "ok_compat", "numeric": "compatible", "reason": "documented"}) == "compatible"
+
+    # 3. skip_reason gate rejects missing or invalid skip_reason
+    err_missing = validate_skip_reason({"id": "s1", "prqlc_expect": "skip"}, ALLOWED_SKIP_REASONS)
+    assert err_missing is not None
+    err_bad = validate_skip_reason(
+        {"id": "s2", "prqlc_expect": "skip", "skip_reason": "arbitrary"}, ALLOWED_SKIP_REASONS
+    )
+    assert err_bad is not None
+    assert (
+        validate_skip_reason(
+            {"id": "s3", "prqlc_expect": "skip", "skip_reason": "moonprql_stricter_reject"},
+            ALLOWED_SKIP_REASONS,
+        )
+        is None
+    )
+
+    # 4. Bounded SQLite execution catches VM budget exhaustion & max-row overflow
+    try:
+        execute_sqlite_bounded(
+            "",
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100000) SELECT n FROM c",
+            "st_rows",
+            max_rows=50,
+        )
+        raise AssertionError("expected max_rows overflow failure")
+    except RuntimeError as exc:
+        assert "max row limit" in str(exc)
+
+    # 5. Baseline JSON integrity: every required guardrail ID in baseline exists in 05_negative_and_guardrails.json
+    baseline = load_baseline(BASELINE_PATH)
+    oracle_cfg = baseline["oracle"]
+    neg_doc = json.loads((ORACLE_DIR / "05_negative_and_guardrails.json").read_text(encoding="utf-8"))
+    neg_ids = {c["id"] for c in neg_doc["cases"] if c["kind"] != "shared_negative"}
+    missing_base = [gid for gid in oracle_cfg["required_guardrail_ids"] if gid not in neg_ids]
+    assert not missing_base, f"Baseline references non-existent guardrail IDs: {missing_base}"
+    # Every skip in 04_dialects_matrix.json has a valid skip_reason
+    dia_doc = json.loads((ORACLE_DIR / "04_dialects_matrix.json").read_text(encoding="utf-8"))
+    allowed = tuple(oracle_cfg["allowed_skip_reasons"])
+    for c in dia_doc["cases"]:
+        serr = validate_skip_reason(c, allowed)
+        assert serr is None, serr
+
+    # 6. Isolated temp-dir check: missing required oracle file must fail loader
+    with tempfile.TemporaryDirectory(prefix="moonprql_oracle_st_") as td:
+        td_p = Path(td)
+        (td_p / "01_sqlite_core.json").write_text('{"suite":"sqlite_dual_execution","cases":[{"id":"x"}]}', encoding="utf-8")
+        try:
+            load_oracle_files(td_p, tuple(oracle_cfg["required_oracle_files"]), require_standard_files=True)
+            raise AssertionError("expected missing required oracle files error")
+        except RuntimeError as exc:
+            assert "Missing required oracle suite files" in str(exc)
+
+    print("ALL ORACLE_DIFF SELF-TESTS PASSED (6 fault-injection & strictness checks)!")
+    return 0
+
+
+def run_sqlite_dual_case(
+    cid: str,
+    case: dict[str, Any],
+    moonprql_bin: Path,
+    prqlc_bin: Path,
+    schema_sql: str,
+) -> str | None:
+    prql = case["prql"]
+    ordered = bool(case["ordered"])
+    check_names = bool(case.get("check_column_names", True))
+    is_recursive = bool(case.get("recursive", False))
+    expected_sqlite_error = case.get("expected_sqlite_error")
+    try:
+        numeric_mode = validate_numeric_spec(case)
+    except ValueError as exc:
+        return f"[{cid}] {exc}"
+
+    rc_m, sql_m, err_m = compile_moonprql(moonprql_bin, prql, "sql.sqlite")
+    if rc_m != 0:
+        return f"[{cid}] moonprql compile failed (rc={rc_m}): {err_m.strip()}"
+    rc_p, sql_p, err_p = compile_prqlc(prqlc_bin, prql, "sql.sqlite")
+    if rc_p != 0:
+        return f"[{cid}] prqlc compile failed (rc={rc_p}): {err_p.strip()}"
+
+    if expected_sqlite_error is not None:
+        err_m_raw: str | None = None
+        err_p_raw: str | None = None
+        try:
+            _, rows_m = execute_sqlite_bounded(
+                schema_sql, sql_m, f"{cid}:moonprql", is_recursive=is_recursive
+            )
+            return (
+                f"[{cid}] moonprql expected SQLite runtime error {expected_sqlite_error!r}, "
+                f"but succeeded with {len(rows_m)} row(s)\nSQL:\n{sql_m}"
+            )
+        except SqliteRuntimeError as exc:
+            err_m_raw = exc.raw_error
+        except Exception as exc:
+            return (
+                f"[{cid}] moonprql raised non-runtime exception instead of "
+                f"{expected_sqlite_error!r}: {exc}\nSQL:\n{sql_m}"
+            )
+        try:
+            _, rows_p = execute_sqlite_bounded(
+                schema_sql, sql_p, f"{cid}:prqlc", is_recursive=is_recursive
+            )
+            return (
+                f"[{cid}] prqlc expected SQLite runtime error {expected_sqlite_error!r}, "
+                f"but succeeded with {len(rows_p)} row(s)\nSQL:\n{sql_p}"
+            )
+        except SqliteRuntimeError as exc:
+            err_p_raw = exc.raw_error
+        except Exception as exc:
+            return (
+                f"[{cid}] prqlc raised non-runtime exception instead of "
+                f"{expected_sqlite_error!r}: {exc}\nSQL:\n{sql_p}"
+            )
+        if not matches_expected_sqlite_error(expected_sqlite_error, err_m_raw):
+            return (
+                f"[{cid}] moonprql SQLite error {err_m_raw!r} did not match expected class "
+                f"{expected_sqlite_error!r}\nSQL:\n{sql_m}"
+            )
+        if not matches_expected_sqlite_error(expected_sqlite_error, err_p_raw):
+            return (
+                f"[{cid}] prqlc SQLite error {err_p_raw!r} did not match expected class "
+                f"{expected_sqlite_error!r}\nSQL:\n{sql_p}"
+            )
+        return None
+
+    try:
+        cols_m, rows_m = execute_sqlite_bounded(
+            schema_sql, sql_m, f"{cid}:moonprql", is_recursive=is_recursive
+        )
+    except Exception as exc:
+        return f"[{cid}] moonprql SQLite exec failed: {exc}\nSQL:\n{sql_m}"
+    try:
+        cols_p, rows_p = execute_sqlite_bounded(
+            schema_sql, sql_p, f"{cid}:prqlc", is_recursive=is_recursive
+        )
+    except Exception as exc:
+        return f"[{cid}] prqlc SQLite exec failed: {exc}\nSQL:\n{sql_p}"
+
+    diff = compare_result_sets(
+        cid, cols_m, rows_m, cols_p, rows_p, ordered, check_names, numeric_mode=numeric_mode
+    )
+    if diff is not None:
+        return (
+            f"[{cid}] SQLite result mismatch: {diff}\n"
+            f"--- moonprql SQL ---\n{sql_m}\n--- prqlc SQL ---\n{sql_p}"
+        )
+    return None
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run MoonPRQL vs prqlc 0.13.14 dual-oracle & SQLite 3 test suite.")
+    baseline = load_baseline(BASELINE_PATH)
+    oracle_cfg = baseline["oracle"]
+
+    parser = argparse.ArgumentParser(
+        description="Run MoonPRQL vs prqlc 0.13.14 dual-oracle & SQLite 3 test suite."
+    )
     parser.add_argument("--moonprql", default=None, help="Path to release moonprql CLI binary.")
     parser.add_argument("--prqlc", default=None, help="Path to official prqlc 0.13.14 binary.")
     parser.add_argument("--oracle-dir", type=Path, default=ORACLE_DIR)
     parser.add_argument("--schema", type=Path, default=SCHEMA_SQL_PATH)
-    parser.add_argument("--min-sqlite-dual", type=int, default=DEFAULT_MIN_SQLITE_DUAL)
-    parser.add_argument("--min-dialect-matrix", type=int, default=DEFAULT_MIN_DIALECT_MATRIX)
-    parser.add_argument("--min-shared-negatives", type=int, default=DEFAULT_MIN_SHARED_NEGATIVES)
-    parser.add_argument("--min-guardrails", type=int, default=DEFAULT_MIN_GUARDRAILS)
+    parser.add_argument("--baseline", type=Path, default=BASELINE_PATH)
+    parser.add_argument("--min-sqlite-dual", type=int, default=None)
+    parser.add_argument("--min-sqlite-math", type=int, default=None)
+    parser.add_argument("--min-dialect-matrix", type=int, default=None)
+    parser.add_argument("--min-shared-negatives", type=int, default=None)
+    parser.add_argument("--min-guardrails", type=int, default=None)
+    parser.add_argument(
+        "--require-sqlite-math",
+        action="store_true",
+        help="Fail hard if SQLite lacks -DSQLITE_ENABLE_MATH_FUNCTIONS or math suite falls below threshold.",
+    )
+    parser.add_argument("--json-report", type=Path, default=None, help="Optional JSON evidence output path.")
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run negative/fault-injection self-tests on comparator and gate logic, then exit.",
+    )
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.baseline != BASELINE_PATH:
+        baseline = load_baseline(args.baseline)
+        oracle_cfg = baseline["oracle"]
+
+    min_sqlite_dual = (
+        args.min_sqlite_dual if args.min_sqlite_dual is not None else int(oracle_cfg["min_sqlite_dual"])
+    )
+    min_sqlite_math = (
+        args.min_sqlite_math if args.min_sqlite_math is not None else int(oracle_cfg["min_sqlite_math"])
+    )
+    min_dialect_matrix = (
+        args.min_dialect_matrix
+        if args.min_dialect_matrix is not None
+        else int(oracle_cfg["min_dialect_matrix"])
+    )
+    min_shared_negatives = (
+        args.min_shared_negatives
+        if args.min_shared_negatives is not None
+        else int(oracle_cfg["min_shared_negatives"])
+    )
+    min_guardrails = (
+        args.min_guardrails if args.min_guardrails is not None else int(oracle_cfg["min_guardrails"])
+    )
+    required_oracle_files = tuple(oracle_cfg["required_oracle_files"])
+    required_suites = tuple(oracle_cfg["required_suites"])
+    required_dialects = tuple(oracle_cfg["required_dialects"])
+    required_guardrail_ids = tuple(oracle_cfg["required_guardrail_ids"])
+    allowed_skip_reasons = tuple(oracle_cfg["allowed_skip_reasons"])
 
     try:
         prqlc_bin = resolve_prqlc(args.prqlc)
@@ -490,17 +492,22 @@ def main() -> int:
     sqlite_ver = sqlite3.sqlite_version
     sqlite_ver_tuple = parse_sqlite_version(sqlite_ver)
     if sqlite_ver_tuple < (3, 39, 0):
-        raise RuntimeError(f"SQLite >= 3.39.0 required for RIGHT/FULL JOIN oracle cases, found {sqlite_ver}")
+        raise RuntimeError(
+            f"SQLite >= 3.39.0 required for RIGHT/FULL JOIN oracle cases, found {sqlite_ver}"
+        )
 
     schema_sql = args.schema.read_text(encoding="utf-8")
-    suite_files = load_oracle_files(args.oracle_dir, require_standard_files=True)
+    suite_files = load_oracle_files(args.oracle_dir, required_oracle_files, require_standard_files=True)
 
     seen_ids: set[str] = set()
     seen_suites: set[str] = set()
     seen_dialects: set[str] = set()
     passed_guardrail_ids: set[str] = set()
     sqlite_dual_passed = 0
+    sqlite_math_passed = 0
+    sqlite_math_skipped = 0
     dialect_matrix_passed = 0
+    dialect_skip_reasons: dict[str, int] = {}
     shared_negative_passed = 0
     guardrail_passed = 0
     failures: list[str] = []
@@ -510,6 +517,11 @@ def main() -> int:
         f"Oracle binaries: moonprql={moonprql_bin} | prqlc={prqlc_ver} ({prqlc_bin}) | "
         f"sqlite3={sqlite_ver} (math_funcs={'yes' if sqlite_math_available else 'no'})"
     )
+    if args.require_sqlite_math and not sqlite_math_available:
+        failures.append(
+            "SQLite math extension functions (`FLOOR`/`SQRT`/`PI`) are NOT available in this "
+            f"SQLite build ({sqlite_ver}), but `--require-sqlite-math` was requested."
+        )
 
     for path, doc in suite_files:
         suite_kind = doc.get("suite")
@@ -524,89 +536,21 @@ def main() -> int:
             seen_ids.add(cid)
 
             if suite_kind == "sqlite_dual_execution":
-                prql = case["prql"]
-                ordered = bool(case["ordered"])
-                check_names = bool(case.get("check_column_names", True))
-                is_recursive = bool(case.get("recursive", False))
-                expected_sqlite_error = case.get("expected_sqlite_error")
-
-                rc_m, sql_m, err_m = compile_moonprql(moonprql_bin, prql, "sql.sqlite")
-                if rc_m != 0:
-                    failures.append(f"[{cid}] moonprql compile failed (rc={rc_m}): {err_m.strip()}")
-                    continue
-                rc_p, sql_p, err_p = compile_prqlc(prqlc_bin, prql, "sql.sqlite")
-                if rc_p != 0:
-                    failures.append(f"[{cid}] prqlc compile failed (rc={rc_p}): {err_p.strip()}")
-                    continue
-
-                if expected_sqlite_error is not None:
-                    err_m_raw: str | None = None
-                    err_p_raw: str | None = None
-                    try:
-                        cols_m, rows_m = execute_sqlite_bounded(
-                            schema_sql, sql_m, f"{cid}:moonprql", is_recursive=is_recursive
-                        )
-                        failures.append(
-                            f"[{cid}] moonprql expected SQLite runtime error {expected_sqlite_error!r}, "
-                            f"but succeeded with {len(rows_m)} row(s)\nSQL:\n{sql_m}"
-                        )
-                        continue
-                    except SqliteRuntimeError as exc:
-                        err_m_raw = exc.raw_error
-                    except Exception as exc:
-                        failures.append(
-                            f"[{cid}] moonprql raised non-runtime exception instead of {expected_sqlite_error!r}: {exc}\nSQL:\n{sql_m}"
-                        )
-                        continue
-                    try:
-                        cols_p, rows_p = execute_sqlite_bounded(
-                            schema_sql, sql_p, f"{cid}:prqlc", is_recursive=is_recursive
-                        )
-                        failures.append(
-                            f"[{cid}] prqlc expected SQLite runtime error {expected_sqlite_error!r}, "
-                            f"but succeeded with {len(rows_p)} row(s)\nSQL:\n{sql_p}"
-                        )
-                        continue
-                    except SqliteRuntimeError as exc:
-                        err_p_raw = exc.raw_error
-                    except Exception as exc:
-                        failures.append(
-                            f"[{cid}] prqlc raised non-runtime exception instead of {expected_sqlite_error!r}: {exc}\nSQL:\n{sql_p}"
-                        )
-                        continue
-                    if not matches_expected_sqlite_error(expected_sqlite_error, err_m_raw):
-                        failures.append(
-                            f"[{cid}] moonprql SQLite error {err_m_raw!r} did not match expected class {expected_sqlite_error!r}\nSQL:\n{sql_m}"
-                        )
-                        continue
-                    if not matches_expected_sqlite_error(expected_sqlite_error, err_p_raw):
-                        failures.append(
-                            f"[{cid}] prqlc SQLite error {err_p_raw!r} did not match expected class {expected_sqlite_error!r}\nSQL:\n{sql_p}"
-                        )
-                        continue
+                err = run_sqlite_dual_case(cid, case, moonprql_bin, prqlc_bin, schema_sql)
+                if err is not None:
+                    failures.append(err)
+                else:
                     sqlite_dual_passed += 1
-                    continue
 
-                try:
-                    cols_m, rows_m = execute_sqlite_bounded(
-                        schema_sql, sql_m, f"{cid}:moonprql", is_recursive=is_recursive
-                    )
-                except Exception as exc:
-                    failures.append(f"[{cid}] moonprql SQLite exec failed: {exc}\nSQL:\n{sql_m}")
+            elif suite_kind == "sqlite_math_execution":
+                if not sqlite_math_available:
+                    sqlite_math_skipped += 1
                     continue
-                try:
-                    cols_p, rows_p = execute_sqlite_bounded(
-                        schema_sql, sql_p, f"{cid}:prqlc", is_recursive=is_recursive
-                    )
-                except Exception as exc:
-                    failures.append(f"[{cid}] prqlc SQLite exec failed: {exc}\nSQL:\n{sql_p}")
-                    continue
-
-                diff = compare_result_sets(cid, cols_m, rows_m, cols_p, rows_p, ordered, check_names)
-                if diff is not None:
-                    failures.append(f"[{cid}] SQLite result mismatch: {diff}\n--- moonprql SQL ---\n{sql_m}\n--- prqlc SQL ---\n{sql_p}")
-                    continue
-                sqlite_dual_passed += 1
+                err = run_sqlite_dual_case(cid, case, moonprql_bin, prqlc_bin, schema_sql)
+                if err is not None:
+                    failures.append(err)
+                else:
+                    sqlite_math_passed += 1
 
             elif suite_kind == "dialect_matrix":
                 prql = case["prql"]
@@ -620,36 +564,56 @@ def main() -> int:
                 if p_exp not in ("ok", "err", "skip"):
                     failures.append(f"[{cid}] invalid prqlc_expect value: {p_exp!r}")
                     continue
-                case_ok = True
+                skip_err = validate_skip_reason(case, allowed_skip_reasons)
+                if skip_err is not None:
+                    failures.append(skip_err)
+                    continue
+                if p_exp == "skip":
+                    sr = case["skip_reason"]
+                    dialect_skip_reasons[sr] = dialect_skip_reasons.get(sr, 0) + 1
 
-                rc_m, sql_m, err_m = compile_moonprql(moonprql_bin, prql, dialect, error_json=(m_exp != "ok"))
+                case_ok = True
+                rc_m, sql_m, err_m = compile_moonprql(
+                    moonprql_bin, prql, dialect, error_json=(m_exp != "ok")
+                )
                 if m_exp == "ok":
                     if rc_m != 0:
-                        failures.append(f"[{cid}] moonprql expected ok on {dialect}, got rc={rc_m}: {err_m.strip()}")
+                        failures.append(
+                            f"[{cid}] moonprql expected ok on {dialect}, got rc={rc_m}: {err_m.strip()}"
+                        )
                         case_ok = False
                     else:
                         for sub in case.get("moonprql_contains", []):
                             if sub not in sql_m:
-                                failures.append(f"[{cid}] moonprql SQL on {dialect} missing {sub!r}:\n{sql_m}")
+                                failures.append(
+                                    f"[{cid}] moonprql SQL on {dialect} missing {sub!r}:\n{sql_m}"
+                                )
                                 case_ok = False
                         for sub in case.get("moonprql_not_contains", []):
                             if sub in sql_m:
-                                failures.append(f"[{cid}] moonprql SQL on {dialect} unexpectedly contains {sub!r}:\n{sql_m}")
+                                failures.append(
+                                    f"[{cid}] moonprql SQL on {dialect} unexpectedly contains {sub!r}:\n{sql_m}"
+                                )
                                 case_ok = False
                 else:
                     if rc_m != 1:
-                        failures.append(f"[{cid}] moonprql expected compile error rc=1 on {dialect}, got rc={rc_m}")
+                        failures.append(
+                            f"[{cid}] moonprql expected compile error rc=1 on {dialect}, got rc={rc_m}"
+                        )
                         case_ok = False
                     elif "moonprql_error_code" in case:
                         try:
                             diag = json.loads(err_m.strip().splitlines()[0])
                         except Exception as exc:
-                            failures.append(f"[{cid}] moonprql did not emit valid JSON diagnostic on {dialect}: {exc}")
+                            failures.append(
+                                f"[{cid}] moonprql did not emit valid JSON diagnostic on {dialect}: {exc}"
+                            )
                             case_ok = False
                         else:
                             if diag.get("code") != case["moonprql_error_code"]:
                                 failures.append(
-                                    f"[{cid}] moonprql error code mismatch: got {diag.get('code')!r}, expected {case['moonprql_error_code']!r}"
+                                    f"[{cid}] moonprql error code mismatch: got {diag.get('code')!r}, "
+                                    f"expected {case['moonprql_error_code']!r}"
                                 )
                                 case_ok = False
 
@@ -657,12 +621,16 @@ def main() -> int:
                     rc_p, sql_p, err_p = compile_prqlc(prqlc_bin, prql, dialect)
                     if p_exp == "ok":
                         if rc_p != 0:
-                            failures.append(f"[{cid}] prqlc expected ok on {dialect}, got rc={rc_p}: {err_p.strip()}")
+                            failures.append(
+                                f"[{cid}] prqlc expected ok on {dialect}, got rc={rc_p}: {err_p.strip()}"
+                            )
                             case_ok = False
                         else:
                             for sub in case.get("prqlc_contains", []):
                                 if sub not in sql_p:
-                                    failures.append(f"[{cid}] prqlc SQL on {dialect} missing {sub!r}:\n{sql_p}")
+                                    failures.append(
+                                        f"[{cid}] prqlc SQL on {dialect} missing {sub!r}:\n{sql_p}"
+                                    )
                                     case_ok = False
                     elif rc_p == 0:
                         failures.append(f"[{cid}] prqlc expected error on {dialect}, got rc=0")
@@ -679,25 +647,34 @@ def main() -> int:
                     rc_m, _, err_m = compile_moonprql(moonprql_bin, prql, dialect, error_json=True)
                     rc_p, _, err_p = compile_prqlc(prqlc_bin, prql, dialect)
                     if rc_m != 1:
-                        failures.append(f"[{cid}] moonprql expected compile diagnostic rc=1, got rc={rc_m}: {err_m.strip()}")
+                        failures.append(
+                            f"[{cid}] moonprql expected compile diagnostic rc=1, got rc={rc_m}: {err_m.strip()}"
+                        )
                         continue
                     try:
                         diag = json.loads(err_m.strip().splitlines()[0])
                     except Exception as exc:
-                        failures.append(f"[{cid}] moonprql did not emit valid JSON diagnostic: {exc} ({err_m!r})")
+                        failures.append(
+                            f"[{cid}] moonprql did not emit valid JSON diagnostic: {exc} ({err_m!r})"
+                        )
                         continue
                     code = diag.get("code")
                     expected_code = case.get("expected_code")
                     if expected_code is not None and code != expected_code:
-                        failures.append(f"[{cid}] moonprql error code mismatch: got {code!r}, expected {expected_code!r}")
+                        failures.append(
+                            f"[{cid}] moonprql error code mismatch: got {code!r}, expected {expected_code!r}"
+                        )
                         continue
-                    # The CLI also uses invalid_argument for usage errors.
-                    is_usage_error = code == "invalid_argument" and (expected_code is None or not diag.get("span"))
+                    is_usage_error = code == "invalid_argument" and (
+                        expected_code is None or not diag.get("span")
+                    )
                     if not code or is_usage_error:
                         failures.append(f"[{cid}] moonprql emitted non-compile error code: {diag}")
                         continue
                     if rc_p != 1 or not err_p.strip():
-                        failures.append(f"[{cid}] prqlc expected compile diagnostic rc=1 with stderr, got rc={rc_p}: {err_p!r}")
+                        failures.append(
+                            f"[{cid}] prqlc expected compile diagnostic rc=1 with stderr, got rc={rc_p}: {err_p!r}"
+                        )
                         continue
                     shared_negative_passed += 1
 
@@ -716,7 +693,9 @@ def main() -> int:
                     try:
                         diag = json.loads(err_m.strip().splitlines()[0])
                     except Exception as exc:
-                        failures.append(f"[{cid}] guardrail did not emit valid JSON diagnostic: {exc} ({err_m!r})")
+                        failures.append(
+                            f"[{cid}] guardrail did not emit valid JSON diagnostic: {exc} ({err_m!r})"
+                        )
                         continue
                     if diag.get("code") != case["expected_code"]:
                         failures.append(
@@ -738,6 +717,11 @@ def main() -> int:
                 elif kind == "moonprql_sqlite_assert":
                     prql = case["prql"]
                     setup_sql = case.get("setup_sql", schema_sql)
+                    try:
+                        numeric_mode = validate_numeric_spec(case)
+                    except ValueError as exc:
+                        failures.append(f"[{cid}] {exc}")
+                        continue
                     rc_m, sql_m, err_m = compile_moonprql(moonprql_bin, prql, "sql.sqlite")
                     if rc_m != 0:
                         failures.append(f"[{cid}] moonprql compile failed (rc={rc_m}): {err_m.strip()}")
@@ -749,22 +733,27 @@ def main() -> int:
                         continue
                     if "expected_columns" in case and cols_m != case["expected_columns"]:
                         failures.append(
-                            f"[{cid}] SQLite columns mismatch: got {cols_m!r}, expected {case['expected_columns']!r}\nSQL:\n{sql_m}"
+                            f"[{cid}] SQLite columns mismatch: got {cols_m!r}, "
+                            f"expected {case['expected_columns']!r}\nSQL:\n{sql_m}"
                         )
                         continue
-                    expected_rows = [tuple(r) for r in case["expected_rows"]]
+                    expected_rows = [
+                        tuple(normalize_expected_value(v) for v in r) for r in case["expected_rows"]
+                    ]
                     ordered = bool(case.get("ordered", True))
                     if ordered:
                         row_ok = len(rows_m) == len(expected_rows) and all(
-                            rows_equal(rm, re) for rm, re in zip(rows_m, expected_rows)
+                            rows_equal(rm, re, numeric_mode=numeric_mode)
+                            for rm, re in zip(rows_m, expected_rows)
                         )
                     else:
                         row_ok = len(rows_m) == len(expected_rows) and (
-                            match_unordered_rows(rows_m, expected_rows) is None
+                            match_unordered_rows(rows_m, expected_rows, numeric_mode=numeric_mode) is None
                         )
                     if not row_ok:
                         failures.append(
-                            f"[{cid}] SQLite rows mismatch:\n  got={rows_m!r}\n  expected={expected_rows!r}\nSQL:\n{sql_m}"
+                            f"[{cid}] SQLite rows mismatch:\n  got={rows_m!r}\n"
+                            f"  expected={expected_rows!r}\nSQL:\n{sql_m}"
                         )
                         continue
                     guardrail_passed += 1
@@ -775,40 +764,87 @@ def main() -> int:
             else:
                 failures.append(f"[{path.name}] unknown suite kind: {suite_kind!r}")
 
-    # Mandatory suite, dialect, and guardrail coverage invariants (never allow silently skipped suites)
-    missing_suites = [s for s in REQUIRED_SUITES if s not in seen_suites]
+    missing_suites = [s for s in required_suites if s not in seen_suites]
     if missing_suites:
         failures.append(f"missing required oracle suite kinds: {missing_suites}")
-    missing_dialects = [d for d in REQUIRED_DIALECTS if d not in seen_dialects]
+    missing_dialects = [d for d in required_dialects if d not in seen_dialects]
     if missing_dialects:
         failures.append(f"dialect matrix missing required SQL dialects: {missing_dialects}")
-    missing_guardrails = [gid for gid in REQUIRED_GUARDRAIL_IDS if gid not in passed_guardrail_ids]
+    missing_guardrails = [gid for gid in required_guardrail_ids if gid not in passed_guardrail_ids]
     if missing_guardrails:
         failures.append(f"required defensive guardrails did not pass: {missing_guardrails}")
 
-    if sqlite_dual_passed < args.min_sqlite_dual:
+    if sqlite_dual_passed < min_sqlite_dual:
         failures.append(
-            f"SQLite dual-execution passed count ({sqlite_dual_passed}) < required minimum ({args.min_sqlite_dual})"
+            f"SQLite dual-execution passed count ({sqlite_dual_passed}) < required minimum ({min_sqlite_dual})"
         )
-    if dialect_matrix_passed < args.min_dialect_matrix:
+    if (sqlite_math_available or args.require_sqlite_math) and sqlite_math_passed < min_sqlite_math:
         failures.append(
-            f"13-dialect matrix passed count ({dialect_matrix_passed}) < required minimum ({args.min_dialect_matrix})"
+            f"SQLite math-extension passed count ({sqlite_math_passed}) < required minimum ({min_sqlite_math})"
         )
-    if shared_negative_passed < args.min_shared_negatives:
+    if dialect_matrix_passed < min_dialect_matrix:
         failures.append(
-            f"shared negative passed count ({shared_negative_passed}) < required minimum ({args.min_shared_negatives})"
+            f"13-dialect matrix passed count ({dialect_matrix_passed}) < required minimum ({min_dialect_matrix})"
         )
-    if guardrail_passed < args.min_guardrails:
+    if shared_negative_passed < min_shared_negatives:
         failures.append(
-            f"MoonPRQL guardrail passed count ({guardrail_passed}) < required minimum ({args.min_guardrails})"
+            f"shared negative passed count ({shared_negative_passed}) < required minimum ({min_shared_negatives})"
+        )
+    if guardrail_passed < min_guardrails:
+        failures.append(
+            f"MoonPRQL guardrail passed count ({guardrail_passed}) < required minimum ({min_guardrails})"
         )
 
+    math_status = (
+        f"{sqlite_math_passed} passed (threshold >= {min_sqlite_math})"
+        if sqlite_math_available
+        else f"SKIPPED ({sqlite_math_skipped} cases; sqlite_math=no)"
+    )
     print("=== Oracle Differential Summary ===")
-    print(f"  SQLite 3 dual-execution equivalence : {sqlite_dual_passed} passed (threshold >= {args.min_sqlite_dual})")
-    print(f"  13-Dialect compile matrix           : {dialect_matrix_passed} passed (threshold >= {args.min_dialect_matrix})")
-    print(f"  Shared compile-time negatives       : {shared_negative_passed} passed (threshold >= {args.min_shared_negatives})")
-    print(f"  MoonPRQL defensive guardrails       : {guardrail_passed} passed (threshold >= {args.min_guardrails})")
+    print(f"  SQLite 3 dual-execution equivalence : {sqlite_dual_passed} passed (threshold >= {min_sqlite_dual})")
+    print(f"  SQLite 3 math extension equivalence : {math_status}")
+    print(
+        f"  13-Dialect compile matrix           : {dialect_matrix_passed} passed "
+        f"(threshold >= {min_dialect_matrix}, skips={dialect_skip_reasons})"
+    )
+    print(f"  Shared compile-time negatives       : {shared_negative_passed} passed (threshold >= {min_shared_negatives})")
+    print(f"  MoonPRQL defensive guardrails       : {guardrail_passed} passed (threshold >= {min_guardrails})")
     print(f"  Failures                            : {len(failures)}")
+
+    report = {
+        "kind": "oracle_diff_report",
+        "ok": len(failures) == 0,
+        "sqlite_version": sqlite_ver,
+        "sqlite_math_available": sqlite_math_available,
+        "prqlc_version": prqlc_ver,
+        "counts": {
+            "sqlite_dual_passed": sqlite_dual_passed,
+            "sqlite_math_passed": sqlite_math_passed,
+            "sqlite_math_skipped": sqlite_math_skipped,
+            "dialect_matrix_passed": dialect_matrix_passed,
+            "shared_negative_passed": shared_negative_passed,
+            "guardrail_passed": guardrail_passed,
+            "total_passed": (
+                sqlite_dual_passed
+                + sqlite_math_passed
+                + dialect_matrix_passed
+                + shared_negative_passed
+                + guardrail_passed
+            ),
+        },
+        "dialect_skip_reasons": dialect_skip_reasons,
+        "thresholds": {
+            "min_sqlite_dual": min_sqlite_dual,
+            "min_sqlite_math": min_sqlite_math,
+            "min_dialect_matrix": min_dialect_matrix,
+            "min_shared_negatives": min_shared_negatives,
+            "min_guardrails": min_guardrails,
+        },
+        "failures": failures,
+    }
+    if args.json_report is not None:
+        args.json_report.parent.mkdir(parents=True, exist_ok=True)
+        args.json_report.write_bytes((json.dumps(report, indent=2) + "\n").encode("utf-8"))
 
     if failures:
         print("\nFAILURES:", file=sys.stderr)

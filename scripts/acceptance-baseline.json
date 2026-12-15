@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "oracle": {
+    "min_sqlite_dual": 328,
+    "min_sqlite_math": 20,
+    "min_dialect_matrix": 107,
+    "min_shared_negatives": 63,
+    "min_guardrails": 48,
+    "min_duckdb_live": 60,
+    "min_postgres_live": 60,
+    "required_oracle_files": [
+      "01_sqlite_core.json",
+      "02_sqlite_join_agg.json",
+      "03_sqlite_window_set_loop.json",
+      "04_dialects_matrix.json",
+      "05_negative_and_guardrails.json",
+      "07_sqlite_math.json"
+    ],
+    "required_suites": [
+      "sqlite_dual_execution",
+      "dialect_matrix",
+      "negative_and_guardrails"
+    ],
+    "required_dialects": [
+      "sql.generic",
+      "sql.sqlite",
+      "sql.postgres",
+      "sql.mysql",
+      "sql.duckdb",
+      "sql.clickhouse",
+      "sql.bigquery",
+      "sql.ansi",
+      "sql.mssql",
+      "sql.snowflake",
+      "sql.redshift",
+      "sql.glaredb",
+      "sql.oracle"
+    ],
+    "allowed_skip_reasons": [
+      "moonprql_stricter_reject",
+      "moonprql_extension",
+      "prqlc_bug_or_incompatible_sql"
+    ],
+    "required_guardrail_ids": [
+      "guard_011_moonprql_strict_duplicate_column",
+      "guard_012_moonprql_cli_input_too_large",
+      "guard_013_moonprql_direct_recursion_detected",
+      "guard_014_moonprql_mutual_recursion_detected",
+      "guard_015_moonprql_expansion_steps_exceeded",
+      "guard_016_moonprql_parse_depth_exceeded",
+      "guard_017_moonprql_invalid_cast_type_injection_blocked",
+      "guard_018_moonprql_identifier_sqlite_safety",
+      "guard_051_moonprql_import_self_cycle",
+      "guard_052_moonprql_import_mutual_cycle",
+      "guard_053_moonprql_type_self_cycle",
+      "guard_054_moonprql_type_mutual_cycle",
+      "guard_055_moonprql_import_wildcard_rejected",
+      "guard_056_moonprql_let_then_duplicate_import",
+      "guard_057_moonprql_double_wildcard_partitioned_take",
+      "guard_070_moonprql_b1_open_win_excl_append",
+      "guard_071_moonprql_b1_open_ptake_right_append",
+      "guard_072_moonprql_b1_open_ptake_remove_generic",
+      "guard_073_moonprql_b1_open_ptake_intersect_right_postgres",
+      "guard_074_moonprql_b2_sqlite_window_shadow_unreferenced_col",
+      "guard_075_moonprql_b2_sqlite_scalar_shadow_unreferenced_col",
+      "guard_076_moonprql_case_c3_sqlite_open_post_window_filter",
+      "guard_077_moonprql_b2_sqlite_sales_amount_shadow_window",
+      "guard_078_moonprql_case_c_sqlite_g6_open_group_overwrite",
+      "guard_079_moonprql_case_c_sqlite_g7_open_group_overwrite_take1",
+      "guard_080_moonprql_case_c_sqlite_g7_closed_no_panic",
+      "guard_087_moonprql_b2r1_sqlite_base_expr_cols_window_filter",
+      "guard_088_moonprql_b2r1_sqlite_base_expr_cols_ptake",
+      "guard_089_moonprql_case_c_sqlite_open_group_take1",
+      "guard_090_moonprql_case_c_sqlite_open_group_take1_derive_filter",
+      "guard_091_moonprql_case_c_sqlite_open_win_filter_excl",
+      "guard_092_moonprql_case_c_sqlite_open_win_filter_rederive",
+      "guard_096_moonprql_invalid_calendar_leap_year",
+      "guard_097_moonprql_invalid_fractional_time_no_seconds",
+      "guard_098_moonprql_invalid_tz_offset_25h",
+      "guard_099_moonprql_sqlite_offset_15h_rejected",
+      "guard_100_moonprql_read_csv_empty_path_rejected",
+      "guard_101_moonprql_oracle_rank_time_validate_only_rejected",
+      "guard_102_moonprql_sqlite_rank_tz_15h_validate_only_rejected",
+      "guard_103_moonprql_read_csv_cyclic_var_recursion_detected",
+      "guard_104_moonprql_flat_binary_chain_parse_depth_exceeded",
+      "guard_105_moonprql_right_assoc_pow_chain_parse_depth_exceeded",
+      "guard_106_moonprql_oracle_year_zero_date_rejected",
+      "guard_107_moonprql_oracle_tz_2359_rejected",
+      "guard_107b_moonprql_oracle_tz_neg_1300_rejected",
+      "guard_107c_moonprql_oracle_tz_pos_1401_rejected",
+      "guard_108_moonprql_oracle_fractional_10_digits_rejected",
+      "guard_109_moonprql_oracle_interval_over_9_digits_rejected"
+    ]
+  },
+  "native_cli": {
+    "min_cases_per_platform": 60
+  },
+  "io_bridge": {
+    "min_tests_windows": 12,
+    "min_tests_posix": 12
+  }
+}

@@ -41,7 +41,12 @@ Even when a caller constructs a `@syntax.Program` or `@rq.Query` directly in mem
 - **Direct ESM boundary safety**: Every `cmd/studio` export validates JS argument types (`NaN`, `Infinity`, non-integers, non-strings), enforces hard browser ceilings (`max_source_bytes <= 2 MiB`, `max_expansion_steps <= 100,000`, `max_cte_count <= 256`), and catches unexpected JS runtime exceptions to return structured JSON errors.
 - **Offline / zero CDN**: The Studio bundles zero third-party runtime CDN scripts and processes all queries locally in the browser.
 
-## 5. Reporting a Vulnerability
+## 5. Release Provenance & Immutable Tag Policy
+
+- **Active Tag Protection Ruleset & Verified-Draft Workflow**: Official release staging (`scripts/publish_release.py` via `.github/workflows/release.yml`) is serialized per tag via `concurrency` (`cancel-in-progress: false`) and requires an active GitHub Repository Tag Ruleset targeting `refs/tags/v*` that restricts both `update` and `deletion` with zero bypass actors (paired with GitHub **Immutable Releases**).
+- **Zero Auto-Delete, Zero Unguarded Auto-Publish**: Because GitHub's REST API provides neither an atomic `draft=true` precondition on `DELETE /releases/{id}` nor an atomic asset-snapshot precondition on `PATCH /releases/{id}`, `scripts/publish_release.py` intentionally never calls `DELETE` and never automatically calls `PATCH draft=false`. `stage-release` stages verified archives into a private draft, verifies remote draft asset digests byte-for-byte, and emits a run-bound asset manifest (`repo`, `run_id`, `tag`, `expected_sha`, `draft_release_id`, exact per-asset `size` + `sha256`). A read-only `verify-staged-release` job (`contents: read`, `actions: read`, gated by GitHub Environment `release-approval`) runs `--mode verify-approval` to unconditionally verify unambiguous approval history for `github.run_id`, the mandatory 64-hex manifest SHA-256, active tag ruleset, and remote tag SHA without requiring private-draft read tokens. Before clicking **Publish release** manually on GitHub (where Immutable Releases locks the tag and assets), the maintainer can run `--mode verify-draft` with draft-read credentials to re-verify remote draft assets byte-for-byte against the downloaded manifest. Any pre-existing release or draft for the tag causes a fail-closed abort without mutation.
+
+## 6. Reporting a Vulnerability
 
 If you discover a security vulnerability (such as a compiler crash, stack overflow, resource guardrail bypass, SQL escaping bug, or native CLI file-safety issue):
 

@@ -3,6 +3,7 @@ PLAN_*.md
 .agents/
 _build/
 .mooncakes/
+.toolchain/
 /examples/web-studio/dist/
 /examples/web-studio/LICENSE
 /examples/web-studio/NOTICE

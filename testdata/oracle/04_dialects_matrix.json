@@ -6,165 +6,238 @@
       "id": "dia_001_generic_select_limit",
       "dialect": "sql.generic",
       "prql": "from employees\nfilter salary > 100000\nsort { -salary, id }\ntake 5\nselect { id, name }\n",
-      "moonprql_contains": ["SELECT", "FROM\n  employees", "ORDER BY", "LIMIT 5"]
+      "moonprql_contains": [
+        "SELECT",
+        "FROM\n  employees",
+        "ORDER BY",
+        "LIMIT 5"
+      ]
     },
     {
       "id": "dia_002_sqlite_select_limit_offset",
       "dialect": "sql.sqlite",
       "prql": "from employees\nsort { id }\ntake 3..5\nselect { id, name }\n",
-      "moonprql_contains": ["LIMIT 3 OFFSET 2"]
+      "moonprql_contains": [
+        "LIMIT 3 OFFSET 2"
+      ]
     },
     {
       "id": "dia_003_postgres_distinct_on_group_take1",
       "dialect": "sql.postgres",
       "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  take 1\n)\nselect { id, dept, salary }\n",
-      "moonprql_contains": ["DISTINCT ON"]
+      "moonprql_contains": [
+        "DISTINCT ON"
+      ]
     },
     {
       "id": "dia_004_postgres_regex_tilde",
       "dialect": "sql.postgres",
       "prql": "from employees\nfilter name ~= \"^A.*\"\nselect { id, name }\n",
-      "moonprql_contains": ["~", "'^A.*'"]
+      "moonprql_contains": [
+        "~",
+        "'^A.*'"
+      ]
     },
     {
       "id": "dia_005_postgres_string_escape_backslash",
       "dialect": "sql.postgres",
       "prql": "from employees\nfilter name == r\"a\\b\"\nselect { id }\n",
-      "moonprql_contains": ["E'a\\\\b'"]
+      "moonprql_contains": [
+        "E'a\\\\b'"
+      ]
     },
     {
       "id": "dia_006_postgres_keyword_double_quotes",
       "dialect": "sql.postgres",
       "prql": "from employees\nselect { `select` = id, `ilike` = name }\n",
-      "moonprql_contains": ["\"select\"", "\"ilike\""]
+      "moonprql_contains": [
+        "\"select\"",
+        "\"ilike\""
+      ]
     },
     {
       "id": "dia_007_postgres_cast_types",
       "dialect": "sql.postgres",
       "prql": "from employees\nselect { a = (id | as int64), b = (rating | as float64), c = (name | as text) }\n",
-      "moonprql_contains": ["BIGINT", "DOUBLE PRECISION", "TEXT"]
+      "moonprql_contains": [
+        "BIGINT",
+        "DOUBLE PRECISION",
+        "TEXT"
+      ]
     },
     {
       "id": "dia_008_postgres_interval_literal",
       "dialect": "sql.postgres",
       "prql": "from events\nderive { later = @2025-01-01 + 7days }\nselect { id, later }\n",
-      "moonprql_contains": ["INTERVAL"]
+      "moonprql_contains": [
+        "INTERVAL"
+      ]
     },
     {
       "id": "dia_009_postgres_positional_param",
       "dialect": "sql.postgres",
       "prql": "from employees\nfilter salary > $1\nselect { id, name }\n",
-      "moonprql_contains": ["$1"]
+      "moonprql_contains": [
+        "$1"
+      ]
     },
     {
       "id": "dia_010_mysql_backtick_quoting",
       "dialect": "sql.mysql",
       "prql": "from employees\nselect { `select` = id, `rank` = salary }\n",
-      "moonprql_contains": ["`select`", "`rank`"]
+      "moonprql_contains": [
+        "`select`",
+        "`rank`"
+      ]
     },
     {
       "id": "dia_011_mysql_fstring_concat",
       "dialect": "sql.mysql",
       "prql": "from employees\nderive { label = f\"{dept}-{name}\" }\nselect { id, label }\n",
-      "moonprql_contains": ["CONCAT("]
+      "moonprql_contains": [
+        "CONCAT("
+      ]
     },
     {
       "id": "dia_012_mysql_regex_regexp",
       "dialect": "sql.mysql",
       "prql": "from employees\nfilter name ~= \"^A\"\nselect { id, name }\n",
-      "moonprql_contains": ["REGEXP_LIKE("]
+      "moonprql_contains": [
+        "REGEXP_LIKE("
+      ]
     },
     {
       "id": "dia_013_mysql_backslash_hex_escape",
       "dialect": "sql.mysql",
       "prql": "from employees\nfilter name == r\"a\\b\"\nselect { id }\n",
-      "moonprql_contains": ["CONVERT(X'", "USING utf8mb4)"]
+      "moonprql_contains": [
+        "CONVERT(X'",
+        "USING utf8mb4)"
+      ]
     },
     {
       "id": "dia_014_mysql_cast_signed_char",
       "dialect": "sql.mysql",
       "prql": "from employees\nselect { a = (id | as int), b = (name | as text) }\n",
-      "moonprql_contains": ["SIGNED", "CHAR"]
+      "moonprql_contains": [
+        "SIGNED",
+        "CHAR"
+      ]
     },
     {
       "id": "dia_015_duckdb_qualify_window_filter",
       "dialect": "sql.duckdb",
       "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  window (\n    derive { rn = row_number this }\n  )\n)\nfilter rn == 1\nselect { id, dept, salary, rn }\n",
-      "moonprql_contains": ["QUALIFY"]
+      "moonprql_contains": [
+        "QUALIFY"
+      ]
     },
     {
       "id": "dia_016_duckdb_regex_matches",
       "dialect": "sql.duckdb",
       "prql": "from employees\nfilter name ~= \"^A\"\nselect { id, name }\n",
-      "moonprql_contains": ["REGEXP_MATCHES("]
+      "moonprql_contains": [
+        "REGEXP_MATCHES("
+      ]
     },
     {
       "id": "dia_017_duckdb_cast_varchar_bigint",
       "dialect": "sql.duckdb",
       "prql": "from employees\nselect { a = (id | as int64), b = (name | as text) }\n",
-      "moonprql_contains": ["BIGINT", "VARCHAR"]
+      "moonprql_contains": [
+        "BIGINT",
+        "VARCHAR"
+      ]
     },
     {
       "id": "dia_018_duckdb_stddev_supported",
       "dialect": "sql.duckdb",
       "prql": "from employees\ngroup { dept } (\n  aggregate { sd = stddev salary }\n)\n",
-      "moonprql_contains": ["STDDEV("]
+      "moonprql_contains": [
+        "STDDEV("
+      ]
     },
     {
       "id": "dia_019_clickhouse_backtick_and_cast",
       "dialect": "sql.clickhouse",
       "prql": "from employees\nselect { `format` = (name | as text), n = (id | as int64) }\n",
-      "moonprql_contains": ["`format`", "String", "Int64"]
+      "moonprql_contains": [
+        "`format`",
+        "String",
+        "Int64"
+      ]
     },
     {
       "id": "dia_020_clickhouse_regex_match",
       "dialect": "sql.clickhouse",
       "prql": "from employees\nfilter name ~= \"^A\"\nselect { id, name }\n",
-      "moonprql_contains": ["match("]
+      "moonprql_contains": [
+        "match("
+      ]
     },
     {
       "id": "dia_021_clickhouse_left_join_nulls_setting",
       "dialect": "sql.clickhouse",
       "prql": "from e=employees\njoin side:left d=departments (e.dept_id == d.id)\nselect { emp_id = e.id, dept_name = d.name }\n",
-      "moonprql_contains": ["LEFT JOIN", "SETTINGS join_use_nulls = 1"],
+      "moonprql_contains": [
+        "LEFT JOIN",
+        "SETTINGS join_use_nulls = 1"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_022_clickhouse_inner_join_no_nulls_setting",
       "dialect": "sql.clickhouse",
       "prql": "from e=employees\njoin side:inner d=departments (e.dept_id == d.id)\nselect { emp_id = e.id, dept_name = d.name }\n",
-      "moonprql_contains": ["JOIN"],
-      "moonprql_not_contains": ["SETTINGS join_use_nulls = 1"]
+      "moonprql_contains": [
+        "JOIN"
+      ],
+      "moonprql_not_contains": [
+        "SETTINGS join_use_nulls = 1"
+      ]
     },
     {
       "id": "dia_023_bigquery_backtick_and_cast",
       "dialect": "sql.bigquery",
       "prql": "from `my-proj.analytics.employees`\nselect { a = (id | as int64), b = (rating | as float64), c = (name | as text) }\n",
-      "moonprql_contains": ["`my-proj.analytics.employees`", "INT64", "FLOAT64", "STRING"]
+      "moonprql_contains": [
+        "`my-proj.analytics.employees`",
+        "INT64",
+        "FLOAT64",
+        "STRING"
+      ]
     },
     {
       "id": "dia_024_bigquery_regex_contains",
       "dialect": "sql.bigquery",
       "prql": "from employees\nfilter name ~= \"^A\"\nselect { id, name }\n",
-      "moonprql_contains": ["REGEXP_CONTAINS("]
+      "moonprql_contains": [
+        "REGEXP_CONTAINS("
+      ]
     },
     {
       "id": "dia_025_bigquery_named_param_at",
       "dialect": "sql.bigquery",
       "prql": "from employees\nfilter salary > $min_sal\nselect { id, name }\n",
-      "moonprql_contains": ["@min_sal"]
+      "moonprql_contains": [
+        "@min_sal"
+      ]
     },
     {
       "id": "dia_026_bigquery_qualify_window_filter",
       "dialect": "sql.bigquery",
       "prql": "from employees\ngroup { dept } (\n  sort { -salary, id }\n  window (\n    derive { rn = row_number this }\n  )\n)\nfilter rn == 1\nselect { id, dept, rn }\n",
-      "moonprql_contains": ["QUALIFY"]
+      "moonprql_contains": [
+        "QUALIFY"
+      ]
     },
     {
       "id": "dia_027_generic_stddev",
       "dialect": "sql.generic",
       "prql": "from employees\naggregate { s = stddev salary }\n",
-      "moonprql_contains": ["STDDEV("]
+      "moonprql_contains": [
+        "STDDEV("
+      ]
     },
     {
       "id": "dia_028_sqlite_boundary_stddev_rejected",
@@ -172,7 +245,9 @@
       "prql": "from employees\naggregate { s = stddev salary }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "SQLite lacks native STDDEV(); prqlc emits invalid STDDEV()"
     },
     {
       "id": "dia_029_sqlite_boundary_regex_rejected",
@@ -180,7 +255,9 @@
       "prql": "from employees\nfilter name ~= \"^A\"\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "Stock SQLite lacks REGEXP; MoonPRQL rejects under default SqliteProfile"
     },
     {
       "id": "dia_030_sqlite_boundary_interval_rejected",
@@ -188,7 +265,9 @@
       "prql": "from events\nderive { x = @2025-01-01 + 3days }\nselect { id, x }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "SQLite lacks SQL INTERVAL literals; prqlc emits invalid INTERVAL syntax"
     },
     {
       "id": "dia_031_mysql_param_rejected",
@@ -196,7 +275,9 @@
       "prql": "from employees\nfilter salary > $min_sal\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "MySQL SQL does not support  parameters"
     },
     {
       "id": "dia_032_clickhouse_param_rejected",
@@ -204,7 +285,9 @@
       "prql": "from employees\nfilter salary > $min_sal\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "ClickHouse uses {name:Type} instead of  parameters"
     },
     {
       "id": "dia_033_postgres_named_param_rejected",
@@ -212,7 +295,9 @@
       "prql": "from employees\nfilter salary > $min_sal\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "PostgreSQL supports positional .., not named "
     },
     {
       "id": "dia_034_bigquery_numeric_param_rejected",
@@ -220,39 +305,65 @@
       "prql": "from employees\nfilter salary > $1\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "BigQuery supports @named parameters, not numeric "
     },
     {
       "id": "dia_035_date_to_text_postgres_vs_sqlite",
       "dialect": "sql.postgres",
       "prql": "from employees\nderive { d = (hire_date | std.date.to_text \"%Y-%m-%d\") }\nselect { id, d }\n",
-      "moonprql_contains": ["TO_CHAR("]
+      "moonprql_contains": [
+        "TO_CHAR("
+      ]
     },
     {
       "id": "dia_036_sqlite_math_extensions_default_supported",
       "dialect": "sql.sqlite",
       "prql": "from employees\nderive {\n  fl = (rating | std.math.floor),\n  cl = (rating | std.math.ceil),\n  pw = (rating | std.math.pow 2),\n  sq = (rating | std.math.sqrt),\n  cs = (rating | std.math.cos),\n  pi_v = std.math.pi,\n  lg = (rating | std.math.log 2),\n}\nselect { id, fl, cl, pw, sq, cs, pi_v, lg }\n",
-      "moonprql_contains": ["FLOOR(", "CEIL(", "POWER(", "SQRT(", "COS(", "PI()", "LOG10(rating) / LOG10(2)"],
+      "moonprql_contains": [
+        "FLOOR(",
+        "CEIL(",
+        "POWER(",
+        "SQRT(",
+        "COS(",
+        "PI()",
+        "LOG10(rating) / LOG10(2)"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_037_postgres_math_extensions_supported",
       "dialect": "sql.postgres",
       "prql": "from employees\nderive { f = (rating | std.math.floor), c = (rating | std.math.ceil), p = (rating | std.math.pow 2), r = (rating | std.math.sqrt) }\nselect { id, f, c, p, r }\n",
-      "moonprql_contains": ["FLOOR(", "CEIL(", "POWER(", "SQRT("]
+      "moonprql_contains": [
+        "FLOOR(",
+        "CEIL(",
+        "POWER(",
+        "SQRT("
+      ]
     },
     {
       "id": "dia_038_duckdb_math_log_exp_supported",
       "dialect": "sql.duckdb",
       "prql": "from employees\nderive { a = (rating | std.math.ln), b = (rating | std.math.log10), c = (rating | std.math.exp) }\nselect { id, a, b, c }\n",
-      "moonprql_contains": ["LN(", "LOG10(", "EXP("]
+      "moonprql_contains": [
+        "LN(",
+        "LOG10(",
+        "EXP("
+      ]
     },
     {
       "id": "dia_039_sqlite_rank_and_dense_rank_this",
       "dialect": "sql.sqlite",
       "prql": "from employees\nsort { -salary }\nwindow (\n  derive { rk = rank this, drk = rank_dense this }\n)\nsort { -salary, id }\nselect { id, rk, drk }\n",
-      "moonprql_contains": ["RANK() OVER", "DENSE_RANK() OVER"],
-      "prqlc_expect": "skip"
+      "moonprql_contains": [
+        "RANK() OVER",
+        "DENSE_RANK() OVER"
+      ],
+      "prqlc_expect": "skip",
+      "skip_reason": "prqlc_bug_or_incompatible_sql",
+      "skip_note": "prqlc 0.13.14 handles rank/rank_dense \this differently from MoonPRQL sorted-frame rank"
     },
     {
       "id": "dia_040_postgres_ordered_stddev_full_partition",
@@ -266,71 +377,115 @@
       "id": "dia_041_generic_fstring_interpolation",
       "dialect": "sql.generic",
       "prql": "from items | select {s=f\"a{v}z\"}\n",
-      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
-      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+      "moonprql_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ],
+      "prqlc_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ]
     },
     {
       "id": "dia_042_sqlite_fstring_interpolation",
       "dialect": "sql.sqlite",
       "prql": "from items | select {s=f\"a{v}z\"}\n",
-      "moonprql_contains": ["'a' || v || 'z' AS s"],
-      "prqlc_contains": ["'a' || v || 'z' AS s"]
+      "moonprql_contains": [
+        "'a' || v || 'z' AS s"
+      ],
+      "prqlc_contains": [
+        "'a' || v || 'z' AS s"
+      ]
     },
     {
       "id": "dia_043_postgres_fstring_interpolation",
       "dialect": "sql.postgres",
       "prql": "from items | select {s=f\"a{v}z\"}\n",
-      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
-      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+      "moonprql_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ],
+      "prqlc_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ]
     },
     {
       "id": "dia_044_mysql_fstring_interpolation",
       "dialect": "sql.mysql",
       "prql": "from items | select {s=f\"a{v}z\"}\n",
-      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
-      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+      "moonprql_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ],
+      "prqlc_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ]
     },
     {
       "id": "dia_045_duckdb_fstring_interpolation",
       "dialect": "sql.duckdb",
       "prql": "from [{v=null},{v=\"x\"}] | select {s=f\"a{v}z\"} | sort s\n",
-      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
-      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+      "moonprql_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ],
+      "prqlc_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ]
     },
     {
       "id": "dia_046_clickhouse_fstring_interpolation",
       "dialect": "sql.clickhouse",
       "prql": "from items | select {s=f\"a{v}z\"}\n",
-      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
-      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+      "moonprql_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ],
+      "prqlc_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ]
     },
     {
       "id": "dia_047_bigquery_fstring_interpolation",
       "dialect": "sql.bigquery",
       "prql": "from items | select {s=f\"a{v}z\"}\n",
-      "moonprql_contains": ["CONCAT('a', v, 'z') AS s"],
-      "prqlc_contains": ["CONCAT('a', v, 'z') AS s"]
+      "moonprql_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ],
+      "prqlc_contains": [
+        "CONCAT('a', v, 'z') AS s"
+      ]
     },
     {
       "id": "dia_048_mysql_from_text_empty_dual",
       "dialect": "sql.mysql",
       "prql": "from_text format:csv \"a,b\n\"\n",
-      "moonprql_contains": ["NULL AS a", "NULL AS b", "FROM\n  DUAL", "WHERE\n  FALSE"],
+      "moonprql_contains": [
+        "NULL AS a",
+        "NULL AS b",
+        "FROM\n  DUAL",
+        "WHERE\n  FALSE"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_049_bigquery_from_text_empty_limit0",
       "dialect": "sql.bigquery",
       "prql": "from_text format:csv \"a,b\n\"\n",
-      "moonprql_contains": ["NULL AS a", "NULL AS b", "LIMIT 0"],
-      "moonprql_not_contains": ["FROM", "WHERE"],
+      "moonprql_contains": [
+        "NULL AS a",
+        "NULL AS b",
+        "LIMIT 0"
+      ],
+      "moonprql_not_contains": [
+        "FROM",
+        "WHERE"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_050_postgres_from_text_empty_where_false",
       "dialect": "sql.postgres",
       "prql": "from_text format:csv \"a,b\n\"\n",
-      "moonprql_contains": ["NULL AS a", "NULL AS b", "WHERE\n  FALSE"],
+      "moonprql_contains": [
+        "NULL AS a",
+        "NULL AS b",
+        "WHERE\n  FALSE"
+      ],
       "prqlc_expect": "ok"
     },
     {
@@ -369,67 +524,111 @@
       "id": "dia_054_postgres_open_wildcard_group_take1_distinct_on",
       "dialect": "sql.postgres",
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\n",
-      "moonprql_contains": ["DISTINCT ON (dept)", "*"],
-      "moonprql_not_contains": ["_mp_expr_"],
+      "moonprql_contains": [
+        "DISTINCT ON (dept)",
+        "*"
+      ],
+      "moonprql_not_contains": [
+        "_mp_expr_"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_055_postgres_open_wildcard_group_take2_cte",
       "dialect": "sql.postgres",
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
-      "moonprql_contains": ["ROW_NUMBER() OVER", "_mp_expr_0 <= 2"],
-      "moonprql_not_contains": ["DISTINCT ON"],
+      "moonprql_contains": [
+        "ROW_NUMBER() OVER",
+        "_mp_expr_0 <= 2"
+      ],
+      "moonprql_not_contains": [
+        "DISTINCT ON"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_056_mysql_open_wildcard_post_window_filter",
       "dialect": "sql.mysql",
       "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r <= 2\n",
-      "moonprql_contains": ["ROW_NUMBER() OVER", "_mp_expr_0 <= 2", "_mp_expr_0 AS r"],
+      "moonprql_contains": [
+        "ROW_NUMBER() OVER",
+        "_mp_expr_0 <= 2",
+        "_mp_expr_0 AS r"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_057_duckdb_open_wildcard_group_take2_qualify",
       "dialect": "sql.duckdb",
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
-      "moonprql_contains": ["QUALIFY", "ROW_NUMBER() OVER"],
-      "moonprql_not_contains": ["_mp_expr_"],
+      "moonprql_contains": [
+        "QUALIFY",
+        "ROW_NUMBER() OVER"
+      ],
+      "moonprql_not_contains": [
+        "_mp_expr_"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_058_clickhouse_open_wildcard_group_take2",
       "dialect": "sql.clickhouse",
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
-      "moonprql_contains": ["ROW_NUMBER() OVER", "_mp_expr_0 <= 2"],
+      "moonprql_contains": [
+        "ROW_NUMBER() OVER",
+        "_mp_expr_0 <= 2"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_059_bigquery_open_wildcard_group_take2_qualify",
       "dialect": "sql.bigquery",
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
-      "moonprql_contains": ["QUALIFY", "ROW_NUMBER() OVER"],
-      "moonprql_not_contains": ["_mp_expr_"],
+      "moonprql_contains": [
+        "QUALIFY",
+        "ROW_NUMBER() OVER"
+      ],
+      "moonprql_not_contains": [
+        "_mp_expr_"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_060_bigquery_open_wildcard_qualify_order_only",
       "dialect": "sql.bigquery",
       "prql": "from sales\nsort id\nderive { r = row_number this }\nfilter amount > 10\nsort r\nselect !{r}\n",
-      "moonprql_contains": ["WITH table_0 AS (", "ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0", "QUALIFY", "ORDER BY\n  _mp_expr_0"],
+      "moonprql_contains": [
+        "WITH table_0 AS (",
+        "ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0",
+        "QUALIFY",
+        "ORDER BY\n  _mp_expr_0"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_061_duckdb_open_wildcard_qualify_order_only",
       "dialect": "sql.duckdb",
       "prql": "from sales\nsort id\nderive { r = row_number this }\nfilter amount > 10\nsort r\nselect !{r}\n",
-      "moonprql_contains": ["WITH table_0 AS (", "ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0", "QUALIFY", "ORDER BY\n  _mp_expr_0"],
+      "moonprql_contains": [
+        "WITH table_0 AS (",
+        "ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0",
+        "QUALIFY",
+        "ORDER BY\n  _mp_expr_0"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_062_ansi_pagination_and_operators",
       "dialect": "sql.ansi",
       "prql": "from employees\nfilter name ~= \"^A\"\nderive { q = salary / 2, iq = salary // 2, m = salary % 2, s = f\"{first_name}-{last_name}\", iv = 3days }\nselect { id, q, iq, m, s, iv }\nsort id\ntake 5..15\n",
-      "moonprql_contains": ["REGEXP(name, '^A')", "CAST(salary AS DOUBLE PRECISION) / 2", "MOD(salary, 2)", "CONCAT(first_name, '-', last_name)", "INTERVAL '3' DAY", "OFFSET 4 ROWS FETCH NEXT 11 ROWS ONLY"],
+      "moonprql_contains": [
+        "REGEXP(name, '^A')",
+        "CAST(salary AS DOUBLE PRECISION) / 2",
+        "MOD(salary, 2)",
+        "CONCAT(first_name, '-', last_name)",
+        "INTERVAL '3' DAY",
+        "OFFSET 4 ROWS FETCH NEXT 11 ROWS ONLY"
+      ],
       "prqlc_expect": "ok"
     },
     {
@@ -444,36 +643,59 @@
       "id": "dia_064_ansi_multiset_and_loop",
       "dialect": "sql.ansi",
       "prql": "from a\nselect { id }\nremove (from b | select { id })\n",
-      "moonprql_contains": ["EXCEPT ALL"],
+      "moonprql_contains": [
+        "EXCEPT ALL"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_065_mssql_top_and_offset_fetch",
       "dialect": "sql.mssql",
       "prql": "from employees\nselect { id, name }\ntake 5\n",
-      "moonprql_contains": ["SELECT TOP (5)"],
+      "moonprql_contains": [
+        "SELECT TOP (5)"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_066_mssql_unsorted_offset_fetch_placeholder",
       "dialect": "sql.mssql",
       "prql": "from employees\nselect { id }\ntake 5..10\n",
-      "moonprql_contains": ["ORDER BY\n  (SELECT NULL)", "OFFSET 4 ROWS FETCH NEXT 6 ROWS ONLY"],
+      "moonprql_contains": [
+        "ORDER BY\n  (SELECT NULL)",
+        "OFFSET 4 ROWS FETCH NEXT 6 ROWS ONLY"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_067_mssql_3valued_boolean_and_dateadd_format",
       "dialect": "sql.mssql",
       "prql": "from employees\nfilter active\nderive { flag = (salary > 100), d1 = hire_date + 3days, fmt = (hire_date | std.date.to_text \"%Y-%m-%d\"), ln = (name | std.text.length) }\nselect { id, flag, d1, fmt, ln }\n",
-      "moonprql_contains": ["active <> 0", "CASE WHEN salary > 100 THEN 1 WHEN NOT (salary > 100) THEN 0 ELSE NULL END AS flag", "DATEADD(DAY, 3, hire_date)", "FORMAT(hire_date, N'yyyy-MM-dd')", "LEN(CAST(name AS NVARCHAR(MAX)) + N'#') - 1"],
-      "prqlc_expect": "skip"
+      "moonprql_contains": [
+        "active <> 0",
+        "CASE WHEN salary > 100 THEN 1 WHEN NOT (salary > 100) THEN 0 ELSE NULL END AS flag",
+        "DATEADD(DAY, 3, hire_date)",
+        "FORMAT(hire_date, N'yyyy-MM-dd')",
+        "LEN(CAST(name AS NVARCHAR(MAX)) + N'#') - 1"
+      ],
+      "prqlc_expect": "skip",
+      "skip_reason": "prqlc_bug_or_incompatible_sql",
+      "skip_note": "prqlc 0.13.14 emits raw boolean/interval syntax invalid in SQL Server"
     },
     {
       "id": "dia_068_mssql_stdev_any_every_and_const_group",
       "dialect": "sql.mssql",
       "prql": "from employees\nderive { k = 1 }\ngroup k (\n  aggregate { s = stddev salary, a = any active, e = every active }\n)\n",
-      "moonprql_contains": ["STDEV(salary)", "MAX(CASE WHEN active <> 0 THEN 1 WHEN NOT (active <> 0) THEN 0 ELSE NULL END)", "MIN(CASE WHEN active <> 0 THEN 1 WHEN NOT (active <> 0) THEN 0 ELSE NULL END)", "WITH table_0 AS (", "GROUP BY\n  k"],
-      "prqlc_expect": "skip"
+      "moonprql_contains": [
+        "STDEV(salary)",
+        "MAX(CASE WHEN active <> 0 THEN 1 WHEN NOT (active <> 0) THEN 0 ELSE NULL END)",
+        "MIN(CASE WHEN active <> 0 THEN 1 WHEN NOT (active <> 0) THEN 0 ELSE NULL END)",
+        "WITH table_0 AS (",
+        "GROUP BY\n  k"
+      ],
+      "prqlc_expect": "skip",
+      "skip_reason": "prqlc_bug_or_incompatible_sql",
+      "skip_note": "prqlc 0.13.14 does not lower STDEV/MAX(CASE)/MIN(CASE) for MSSQL"
     },
     {
       "id": "dia_069_mssql_regex_rejected",
@@ -481,29 +703,46 @@
       "prql": "from employees\nfilter name ~= \"abc\"\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "SQL Server lacks native REGEXP; MoonPRQL rejects explicitly"
     },
     {
       "id": "dia_070_mssql_recursive_loop_no_recursive_kw",
       "dialect": "sql.mssql",
       "prql": "from [{ n = 1 }]\nloop (\n  filter n < 4\n  select { n = n + 1 }\n)\n",
-      "moonprql_contains": ["WITH table_0(n) AS ("],
-      "moonprql_not_contains": ["WITH RECURSIVE"],
+      "moonprql_contains": [
+        "WITH table_0(n) AS ("
+      ],
+      "moonprql_not_contains": [
+        "WITH RECURSIVE"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_071_snowflake_qualify_and_quoted_idents",
       "dialect": "sql.snowflake",
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 2)\n",
-      "moonprql_contains": ["FROM\n  \"sales\"", "QUALIFY", "ROW_NUMBER() OVER (PARTITION BY \"dept\" ORDER BY \"amount\" DESC, \"id\") <= 2"],
-      "moonprql_not_contains": ["WITH "],
+      "moonprql_contains": [
+        "FROM\n  \"sales\"",
+        "QUALIFY",
+        "ROW_NUMBER() OVER (PARTITION BY \"dept\" ORDER BY \"amount\" DESC, \"id\") <= 2"
+      ],
+      "moonprql_not_contains": [
+        "WITH "
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_072_snowflake_regexp_instr_bool_agg_limit_null",
       "dialect": "sql.snowflake",
       "prql": "from employees\nfilter name ~= \"abc\"\nderive { iv = 2days, lg = (salary | std.math.log10) }\nselect { id, iv, lg }\ntake 5..\n",
-      "moonprql_contains": ["REGEXP_INSTR(\"name\", 'abc') > 0", "INTERVAL '2 DAY'", "LOG(10, \"salary\")", "LIMIT NULL OFFSET 4"],
+      "moonprql_contains": [
+        "REGEXP_INSTR(\"name\", 'abc') > 0",
+        "INTERVAL '2 DAY'",
+        "LOG(10, \"salary\")",
+        "LIMIT NULL OFFSET 4"
+      ],
       "prqlc_expect": "ok"
     },
     {
@@ -512,29 +751,49 @@
       "prql": "from employees\nfilter id > $min_id\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "Snowflake does not accept bare  parameters"
     },
     {
       "id": "dia_074_redshift_concat_round_stddev_param_and_interval",
       "dialect": "sql.redshift",
       "prql": "from employees\nfilter name ~= \"foo\" && id > $1\nderive { q = salary / 2, r = (1.2345 | std.math.round 2), s = f\"{first_name}-{last_name}\", iv = 2weeks }\nselect { id, q, r, s, iv }\n",
-      "moonprql_contains": ["name ~ 'foo'", "id > $1", "CAST(salary AS DOUBLE PRECISION) / 2", "ROUND(1.2345, 2) AS r", "first_name || '-' || last_name AS s", "INTERVAL '14' DAY AS iv"],
-      "moonprql_not_contains": ["AS NUMERIC"],
+      "moonprql_contains": [
+        "name ~ 'foo'",
+        "id > $1",
+        "CAST(salary AS DOUBLE PRECISION) / 2",
+        "ROUND(1.2345, 2) AS r",
+        "first_name || '-' || last_name AS s",
+        "INTERVAL '14' DAY AS iv"
+      ],
+      "moonprql_not_contains": [
+        "AS NUMERIC"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_074b_redshift_date_to_text_to_char",
       "dialect": "sql.redshift",
       "prql": "from employees\nderive { fmt = (hire_date | std.date.to_text \"%Y-%m-%d\") }\nselect { id, fmt }\n",
-      "moonprql_contains": ["TO_CHAR(hire_date, 'YYYY-MM-DD') AS fmt"],
-      "prqlc_expect": "skip"
+      "moonprql_contains": [
+        "TO_CHAR(hire_date, 'YYYY-MM-DD') AS fmt"
+      ],
+      "prqlc_expect": "skip",
+      "skip_reason": "prqlc_bug_or_incompatible_sql",
+      "skip_note": "prqlc 0.13.14 leaves raw strftime format codes incompatible with Redshift TO_CHAR"
     },
     {
       "id": "dia_075_redshift_window_multiset_remove",
       "dialect": "sql.redshift",
       "prql": "from a\nselect { id }\nremove (from b | select { id })\n",
-      "moonprql_contains": ["SUM(_expr_0) OVER (PARTITION BY id)", "ROW_NUMBER() OVER (PARTITION BY id, _expr_0 ORDER BY _expr_0)"],
-      "prqlc_expect": "skip"
+      "moonprql_contains": [
+        "SUM(_expr_0) OVER (PARTITION BY id)",
+        "ROW_NUMBER() OVER (PARTITION BY id, _expr_0 ORDER BY _expr_0)"
+      ],
+      "prqlc_expect": "skip",
+      "skip_reason": "prqlc_bug_or_incompatible_sql",
+      "skip_note": "MoonPRQL lowers multiset remove via ROW_NUMBER() window anti-join on Redshift"
     },
     {
       "id": "dia_076_redshift_named_param_rejected",
@@ -542,13 +801,23 @@
       "prql": "from employees\nfilter id > $min_id\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "Redshift supports positional .., not named "
     },
     {
       "id": "dia_077_glaredb_expressions_and_interval",
       "dialect": "sql.glaredb",
       "prql": "from employees\nfilter name ~= \"foo\"\nderive { q = salary / 2, iq = salary // 2, r = (salary | std.math.round 2), s = f\"{first_name}-{last_name}\", iv = 2weeks }\nselect { id, q, iq, r, s, iv }\ntake 4..\n",
-      "moonprql_contains": ["name ~ 'foo'", "CAST(salary AS DOUBLE PRECISION) / 2", "CAST(TRUNC(salary / 2) AS BIGINT) AS iq", "ROUND(CAST(salary AS NUMERIC), 2) AS r", "CONCAT(first_name, '-', last_name) AS s", "INTERVAL '2 WEEK' AS iv", "OFFSET 3"],
+      "moonprql_contains": [
+        "name ~ 'foo'",
+        "CAST(salary AS DOUBLE PRECISION) / 2",
+        "CAST(TRUNC(salary / 2) AS BIGINT) AS iq",
+        "ROUND(CAST(salary AS NUMERIC), 2) AS r",
+        "CONCAT(first_name, '-', last_name) AS s",
+        "INTERVAL '2 WEEK' AS iv",
+        "OFFSET 3"
+      ],
       "prqlc_expect": "ok"
     },
     {
@@ -557,30 +826,58 @@
       "prql": "from [{ n = 1 }]\nloop (\n  filter n < 4\n  select { n = n + 1 }\n)\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "GlareDB loop is conservatively rejected until live engine evidence is pinned"
     },
     {
       "id": "dia_079_oracle_join_no_as_and_expressions",
       "dialect": "sql.oracle",
       "prql": "from e=employees\njoin d=departments (==dept_id)\nfilter e.active && e.name ~= \"^A\" && e.id > $min_id\nderive { iq = e.salary // 2, m = e.salary % 2, full = f\"{e.first}-{e.last}\", fmt = (e.hire_date | std.date.to_text \"%Y-%m-%d\") }\nselect { e.id, iq, m, full, fmt }\ntake 3\n",
-      "moonprql_contains": ["\"employees\" \"e\"", "\"departments\" \"d\"", "\"e\".\"active\" <> 0", "REGEXP_LIKE(\"e\".\"name\", '^A')", ":min_id", "TRUNC(\"e\".\"salary\" / 2) AS \"iq\"", "MOD(\"e\".\"salary\", 2) AS \"m\"", "\"e\".\"first\" || '-' || \"e\".\"last\" AS \"full\"", "TO_CHAR(\"e\".\"hire_date\", 'YYYY-MM-DD') AS \"fmt\"", "FETCH FIRST 3 ROWS ONLY"],
-      "moonprql_not_contains": ["\"employees\" AS \"e\"", "\"departments\" AS \"d\""],
-      "prqlc_expect": "skip"
+      "moonprql_contains": [
+        "\"employees\" \"e\"",
+        "\"departments\" \"d\"",
+        "\"e\".\"active\" <> 0",
+        "REGEXP_LIKE(\"e\".\"name\", '^A')",
+        ":min_id",
+        "TRUNC(\"e\".\"salary\" / 2) AS \"iq\"",
+        "MOD(\"e\".\"salary\", 2) AS \"m\"",
+        "\"e\".\"first\" || '-' || \"e\".\"last\" AS \"full\"",
+        "TO_CHAR(\"e\".\"hire_date\", 'YYYY-MM-DD') AS \"fmt\"",
+        "FETCH FIRST 3 ROWS ONLY"
+      ],
+      "moonprql_not_contains": [
+        "\"employees\" AS \"e\"",
+        "\"departments\" AS \"d\""
+      ],
+      "prqlc_expect": "skip",
+      "skip_reason": "prqlc_bug_or_incompatible_sql",
+      "skip_note": "prqlc 0.13.14 emits invalid AS on Oracle table aliases"
     },
     {
       "id": "dia_080_oracle_from_dual_and_mixed_wildcard",
       "dialect": "sql.oracle",
       "prql": "from employees\nderive { x = 1 }\n",
-      "moonprql_contains": ["\"employees\".*,", "1 AS \"x\""],
-      "moonprql_not_contains": ["SELECT\n  *,"],
+      "moonprql_contains": [
+        "\"employees\".*,",
+        "1 AS \"x\""
+      ],
+      "moonprql_not_contains": [
+        "SELECT\n  *,"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_081_oracle_recursive_loop_from_dual",
       "dialect": "sql.oracle",
       "prql": "from [{ n = 1 }]\nloop (\n  filter n < 4\n  select { n = n + 1 }\n)\n",
-      "moonprql_contains": ["WITH \"table_0\"(\"n\") AS (", "FROM\n    DUAL"],
-      "moonprql_not_contains": ["WITH RECURSIVE"],
+      "moonprql_contains": [
+        "WITH \"table_0\"(\"n\") AS (",
+        "FROM\n    DUAL"
+      ],
+      "moonprql_not_contains": [
+        "WITH RECURSIVE"
+      ],
       "prqlc_expect": "ok"
     },
     {
@@ -589,95 +886,158 @@
       "prql": "from employees\nselect { t = @12:30:00 }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "Oracle 19c/21c lacks standalone SQL TIME type"
     },
     {
       "id": "dia_083_sql_any_header_defaults_to_generic",
       "dialect": "sql.generic",
       "prql": "prql target:sql.any\nfrom employees\nselect { id }\ntake 3\n",
-      "moonprql_contains": ["SELECT\n  id\nFROM\n  employees\nLIMIT 3"],
+      "moonprql_contains": [
+        "SELECT\n  id\nFROM\n  employees\nLIMIT 3"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_084_mssql_unsorted_compound_offset_wraps_cte",
       "dialect": "sql.mssql",
       "prql": "from a\nselect { id }\nappend (from b | select { id })\ntake 2..4\n",
-      "moonprql_contains": ["WITH table_0 AS (", "ORDER BY\n  (SELECT NULL)", "OFFSET 1 ROWS FETCH NEXT 3 ROWS ONLY"],
+      "moonprql_contains": [
+        "WITH table_0 AS (",
+        "ORDER BY\n  (SELECT NULL)",
+        "OFFSET 1 ROWS FETCH NEXT 3 ROWS ONLY"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_085_snowflake_timestamp_tz_vs_ntz",
       "dialect": "sql.snowflake",
       "prql": "from employees\nselect { tz_eq = @2024-01-01T12:00:00Z == @2024-01-01T17:00:00+05:00, naive = @2024-01-01T12:00:00 }\n",
-      "moonprql_contains": ["TIMESTAMP_TZ '2024-01-01T12:00:00Z'", "TIMESTAMP_TZ '2024-01-01T17:00:00+05:00'", "TIMESTAMP_NTZ '2024-01-01T12:00:00'"],
-      "moonprql_not_contains": ["TIMESTAMP '"],
+      "moonprql_contains": [
+        "TIMESTAMP_TZ '2024-01-01T12:00:00Z'",
+        "TIMESTAMP_TZ '2024-01-01T17:00:00+05:00'",
+        "TIMESTAMP_NTZ '2024-01-01T12:00:00'"
+      ],
+      "moonprql_not_contains": [
+        "TIMESTAMP '"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_086_oracle_as_bool_3valued_normalized",
       "dialect": "sql.oracle",
       "prql": "from employees\nselect { b2 = (2 | as bool), b12 = (12 | as bool), p = ((2 | as bool) == true) }\n",
-      "moonprql_contains": ["ABS(SIGN(2)) AS \"b2\"", "ABS(SIGN(12)) AS \"b12\"", "ABS(SIGN(2)) AS \"p\""],
-      "moonprql_not_contains": ["CAST(12 AS NUMBER(1))", "CAST(2 AS NUMBER(1))"],
-      "prqlc_expect": "skip"
+      "moonprql_contains": [
+        "ABS(SIGN(2)) AS \"b2\"",
+        "ABS(SIGN(12)) AS \"b12\"",
+        "ABS(SIGN(2)) AS \"p\""
+      ],
+      "moonprql_not_contains": [
+        "CAST(12 AS NUMBER(1))",
+        "CAST(2 AS NUMBER(1))"
+      ],
+      "prqlc_expect": "skip",
+      "skip_reason": "prqlc_bug_or_incompatible_sql",
+      "skip_note": "prqlc 0.13.14 emits invalid CAST(... AS BOOL) on Oracle"
     },
     {
       "id": "dia_087_ansi_exact_int64_divint",
       "dialect": "sql.ansi",
       "prql": "from employees\nselect { big = 9007199254740993 // 1, neg = -9 // 4 }\n",
-      "moonprql_contains": ["CAST((9007199254740993 - MOD(9007199254740993, 1)) / 1 AS BIGINT) AS big", "CAST((-9 - MOD(-9, 4)) / 4 AS BIGINT) AS neg"],
-      "moonprql_not_contains": ["DOUBLE PRECISION"],
+      "moonprql_contains": [
+        "CAST((9007199254740993 - MOD(9007199254740993, 1)) / 1 AS BIGINT) AS big",
+        "CAST((-9 - MOD(-9, 4)) / 4 AS BIGINT) AS neg"
+      ],
+      "moonprql_not_contains": [
+        "DOUBLE PRECISION"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_088_redshift_const_partition_omitted",
       "dialect": "sql.redshift",
       "prql": "from employees\ngroup \"foo\" (sort id | take 2)\n",
-      "moonprql_contains": ["ROW_NUMBER() OVER (ORDER BY id)"],
-      "moonprql_not_contains": ["PARTITION BY"],
+      "moonprql_contains": [
+        "ROW_NUMBER() OVER (ORDER BY id)"
+      ],
+      "moonprql_not_contains": [
+        "PARTITION BY"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_089_std_math_trig_pi_log_generic",
       "dialect": "sql.generic",
       "prql": "from employees\nselect {\n  id,\n  a = math.cos rating,\n  b = math.sin rating,\n  c = math.tan rating,\n  d = math.acos rating,\n  e = math.asin rating,\n  f = math.atan rating,\n  g = math.degrees rating,\n  h = math.radians rating,\n  p = math.pi,\n  lg = math.log 2 rating,\n}\n",
-      "moonprql_contains": ["COS(rating)", "SIN(rating)", "TAN(rating)", "ACOS(rating)", "ASIN(rating)", "ATAN(rating)", "DEGREES(rating)", "RADIANS(rating)", "PI()", "LOG10(rating) / LOG10(2)"],
+      "moonprql_contains": [
+        "COS(rating)",
+        "SIN(rating)",
+        "TAN(rating)",
+        "ACOS(rating)",
+        "ASIN(rating)",
+        "ATAN(rating)",
+        "DEGREES(rating)",
+        "RADIANS(rating)",
+        "PI()",
+        "LOG10(rating) / LOG10(2)"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_090_std_math_bigquery_degrees_radians",
       "dialect": "sql.bigquery",
       "prql": "from employees\nselect { id, deg = math.degrees rating, rad = math.radians rating, p = math.pi, lg = math.log 2 rating }\n",
-      "moonprql_contains": ["(rating * (180.0 / ACOS(-1))) AS deg", "(rating * (ACOS(-1) / 180.0)) AS rad", "ACOS(-1) AS p", "LOG10(rating) / LOG10(2) AS lg"],
-      "moonprql_not_contains": ["PI()"],
+      "moonprql_contains": [
+        "(rating * (180.0 / ACOS(-1))) AS deg",
+        "(rating * (ACOS(-1) / 180.0)) AS rad",
+        "ACOS(-1) AS p",
+        "LOG10(rating) / LOG10(2) AS lg"
+      ],
+      "moonprql_not_contains": [
+        "PI()"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_091_std_math_oracle_pi_log_degrees",
       "dialect": "sql.oracle",
       "prql": "from employees\nselect { id, deg = math.degrees rating, rad = math.radians rating, p = math.pi, lg = math.log 2 rating }\n",
-      "moonprql_contains": ["(\"rating\" * (180.0 / ACOS(-1))) AS \"deg\"", "(\"rating\" * (ACOS(-1) / 180.0)) AS \"rad\"", "ACOS(-1) AS \"p\"", "LOG(2, \"rating\") AS \"lg\""],
+      "moonprql_contains": [
+        "(\"rating\" * (180.0 / ACOS(-1))) AS \"deg\"",
+        "(\"rating\" * (ACOS(-1) / 180.0)) AS \"rad\"",
+        "ACOS(-1) AS \"p\"",
+        "LOG(2, \"rating\") AS \"lg\""
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_092_std_math_snowflake_log",
       "dialect": "sql.snowflake",
       "prql": "from employees\nselect { id, lg = math.log 2 rating, p = math.pi }\n",
-      "moonprql_contains": ["LOG(2, \"rating\") AS \"lg\"", "PI() AS \"p\""],
+      "moonprql_contains": [
+        "LOG(2, \"rating\") AS \"lg\"",
+        "PI() AS \"p\""
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_093_std_math_redshift_log",
       "dialect": "sql.redshift",
       "prql": "from employees\nselect { id, lg = math.log 2 rating, p = math.pi }\n",
-      "moonprql_contains": ["LOG(rating) / LOG(2) AS lg", "PI() AS p"],
+      "moonprql_contains": [
+        "LOG(rating) / LOG(2) AS lg",
+        "PI() AS p"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_094_redshift_first_rows_frame",
       "dialect": "sql.redshift",
       "prql": "from audit_sales\nsort id\nderive { f = first amount }\nselect { id, f }\n",
-      "moonprql_contains": ["FIRST_VALUE(amount) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS f"],
+      "moonprql_contains": [
+        "FIRST_VALUE(amount) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS f"
+      ],
       "prqlc_expect": "ok"
     },
     {
@@ -686,27 +1046,40 @@
       "prql": "from audit_sales\nsort id\nderive { l = last amount }\nselect { id, l }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "Redshift requires explicit window frames for LAST_VALUE"
     },
     {
       "id": "dia_096_read_csv_parquet_json_duckdb",
       "dialect": "sql.duckdb",
       "prql": "let a = (from (read_csv \"a.csv\") | select { id })\nlet b = (from (read_parquet \"b.parquet\" union_by_name:true hive_partitioning:false) | select { id })\nlet c = (\"c.json\" | read_json | select { id })\nfrom a\nappend b\nappend c\n",
-      "moonprql_contains": ["read_csv_auto('a.csv')", "read_parquet('b.parquet', binary_as_string = false, file_row_number = false, hive_partitioning = false, union_by_name = true)", "read_json_auto('c.json')"],
+      "moonprql_contains": [
+        "read_csv_auto('a.csv')",
+        "read_parquet('b.parquet', binary_as_string = false, file_row_number = false, hive_partitioning = false, union_by_name = true)",
+        "read_json_auto('c.json')"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_097_read_csv_parquet_json_clickhouse",
       "dialect": "sql.clickhouse",
       "prql": "let a = (from (read_csv \"a.csv\") | select { id })\nlet b = (from (read_parquet \"b.parquet\") | select { id })\nlet c = (from (read_json \"c.json\") | select { id })\nfrom a\nappend b\nappend c\n",
-      "moonprql_contains": ["file('a.csv', 'CSV')", "file('b.parquet', 'Parquet')", "file('c.json', 'JSONEachRow')"],
+      "moonprql_contains": [
+        "file('a.csv', 'CSV')",
+        "file('b.parquet', 'Parquet')",
+        "file('c.json', 'JSONEachRow')"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_098_read_csv_parquet_glaredb",
       "dialect": "sql.glaredb",
       "prql": "let a = (from (read_csv \"a.csv\") | select { id })\nlet b = (from (read_parquet \"b.parquet\") | select { id })\nfrom a\nappend b\n",
-      "moonprql_contains": ["csv_scan('a.csv')", "parquet_scan('b.parquet')"],
+      "moonprql_contains": [
+        "csv_scan('a.csv')",
+        "parquet_scan('b.parquet')"
+      ],
       "prqlc_expect": "ok"
     },
     {
@@ -715,22 +1088,34 @@
       "prql": "from (read_csv \"a.csv\")\nselect { id }\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "SQLite lacks native read_csv table function"
     },
     {
       "id": "dia_100_duckdb_upstream_intersect_join",
       "dialect": "sql.duckdb",
       "prql": "from a\nselect { x, y }\nintersect (from b | select { y, x })\n",
-      "moonprql_contains": ["INNER JOIN"],
-      "moonprql_not_contains": ["INTERSECT ALL", "DISTINCT"],
+      "moonprql_contains": [
+        "INNER JOIN"
+      ],
+      "moonprql_not_contains": [
+        "INTERSECT ALL",
+        "DISTINCT"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_101_mssql_upstream_intersect_join",
       "dialect": "sql.mssql",
       "prql": "from a\nselect { x, y }\nintersect (from b | select { y, x })\n",
-      "moonprql_contains": ["INNER JOIN"],
-      "moonprql_not_contains": ["INTERSECT ALL", "DISTINCT"],
+      "moonprql_contains": [
+        "INNER JOIN"
+      ],
+      "moonprql_not_contains": [
+        "INTERSECT ALL",
+        "DISTINCT"
+      ],
       "prqlc_expect": "ok"
     },
     {
@@ -739,34 +1124,56 @@
       "prql": "from a\nintersect b\n",
       "moonprql_expect": "err",
       "moonprql_error_code": "unsupported_feature",
-      "prqlc_expect": "skip"
+      "prqlc_expect": "skip",
+      "skip_reason": "moonprql_stricter_reject",
+      "skip_note": "Open-wildcard intersect requires known columns for positional equi-join lowering"
     },
     {
       "id": "dia_103_std_math_mssql_degrees_radians_float_cast",
       "dialect": "sql.mssql",
       "prql": "from employees\nselect { a = math.radians 90, b = math.degrees 1, c = math.radians (-90), d = math.degrees salary, e = math.radians null, f = (math.radians 90) / 2 }\n",
-      "moonprql_contains": ["RADIANS(CAST(90 AS FLOAT)) AS a", "DEGREES(CAST(1 AS FLOAT)) AS b", "RADIANS(CAST(-90 AS FLOAT)) AS c", "DEGREES(CAST(salary AS FLOAT)) AS d", "RADIANS(CAST(NULL AS FLOAT)) AS e", "CAST(RADIANS(CAST(90 AS FLOAT)) AS FLOAT) / 2 AS f"],
+      "moonprql_contains": [
+        "RADIANS(CAST(90 AS FLOAT)) AS a",
+        "DEGREES(CAST(1 AS FLOAT)) AS b",
+        "RADIANS(CAST(-90 AS FLOAT)) AS c",
+        "DEGREES(CAST(salary AS FLOAT)) AS d",
+        "RADIANS(CAST(NULL AS FLOAT)) AS e",
+        "CAST(RADIANS(CAST(90 AS FLOAT)) AS FLOAT) / 2 AS f"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_104_oracle_timestamp_normalized_seconds_and_tz",
       "dialect": "sql.oracle",
       "prql": "from t\nselect { a = @2024-01-01T12:30, b = @2024-01-01T12:30Z, c = @2024-01-01T12:30+0800, d = @2024-01-01T12:30:45.123-0530 }\n",
-      "moonprql_contains": ["TIMESTAMP '2024-01-01 12:30:00'", "TIMESTAMP '2024-01-01 12:30:00+00:00'", "TIMESTAMP '2024-01-01 12:30:00+08:00'", "TIMESTAMP '2024-01-01 12:30:45.123-05:30'"],
+      "moonprql_contains": [
+        "TIMESTAMP '2024-01-01 12:30:00'",
+        "TIMESTAMP '2024-01-01 12:30:00+00:00'",
+        "TIMESTAMP '2024-01-01 12:30:00+08:00'",
+        "TIMESTAMP '2024-01-01 12:30:45.123-05:30'"
+      ],
       "prqlc_expect": "ok"
     },
     {
       "id": "dia_105_postgres_quarter_interval_extension",
       "dialect": "sql.postgres",
       "prql": "from t\nselect { a = 1quarter, b = dt + 2quarters }\n",
-      "moonprql_contains": ["INTERVAL '3 MONTH'", "INTERVAL '6 MONTH'"],
+      "moonprql_contains": [
+        "INTERVAL '3 MONTH'",
+        "INTERVAL '6 MONTH'"
+      ],
       "prqlc_expect": "err"
     },
     {
       "id": "dia_106_oracle_interval_leading_precision_quarters_and_days",
       "dialect": "sql.oracle",
       "prql": "from t\nselect { a = 33quarters, b = 34quarters, c = dt + 34quarters, d = 15weeks, e = 100days }\n",
-      "moonprql_contains": ["INTERVAL '99' MONTH", "INTERVAL '102' MONTH(3)", "INTERVAL '105' DAY(3)", "INTERVAL '100' DAY(3)"],
+      "moonprql_contains": [
+        "INTERVAL '99' MONTH",
+        "INTERVAL '102' MONTH(3)",
+        "INTERVAL '105' DAY(3)",
+        "INTERVAL '100' DAY(3)"
+      ],
       "prqlc_expect": "err"
     }
   ]

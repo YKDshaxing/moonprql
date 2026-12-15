@@ -1,0 +1,216 @@
+name: Reusable Verification Suite
+
+on:
+  workflow_call:
+    inputs:
+      report_artifact_prefix:
+        description: Prefix for uploaded verification JSON reports
+        required: false
+        default: verify
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-native:
+    name: check, 3-target test, C bridge & CLI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-locked MoonBit toolchain
+        run: python scripts/install_toolchain.py --write-github-env
+
+      - name: Run toolchain installer self-tests
+        run: python scripts/install_toolchain.py --self-test
+
+      - name: Show MoonBit version
+        run: moon version --all
+
+      - name: Check formatting & generated interfaces (incl. untracked .mbti)
+        shell: bash
+        run: |
+          set -euo pipefail
+          moon fmt --check
+          moon info --frozen
+          git diff --exit-code
+          UNTRACKED_MBTI="$(git status --porcelain=v1 --untracked-files=all -- '*.mbti')"
+          if [[ -n "$UNTRACKED_MBTI" ]]; then
+            echo "Untracked or dirty .mbti files detected:"
+            echo "$UNTRACKED_MBTI"
+            exit 1
+          fi
+
+      - name: Check & test all 3 targets (wasm-gc, js, native)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _build/reports
+          python - <<'PY'
+          import json, re, subprocess, sys
+          from pathlib import Path
+
+          counts = {}
+          for target in ("wasm-gc", "js", "native"):
+              for action in ("check", "test"):
+                  cmd = ["moon", action, "--frozen", "--deny-warn", "--target", target]
+                  print("+", " ".join(cmd), flush=True)
+                  res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                  print(res.stdout, end="")
+                  if res.stderr:
+                      print(res.stderr, end="", file=sys.stderr)
+                  if res.returncode != 0:
+                      raise SystemExit(res.returncode)
+                  if action == "test":
+                      m = re.search(r"Total tests:\s*(\d+),\s*passed:\s*(\d+),\s*failed:\s*(\d+)", res.stdout)
+                      if not m or int(m.group(3)) != 0 or m.group(1) != m.group(2):
+                          raise SystemExit(f"Could not parse clean test summary for {target}")
+                      counts[target] = int(m.group(2))
+          Path("_build/reports/moon_tests.json").write_bytes(
+              (json.dumps({"kind": "moon_tests_report", "ok": True, "targets": counts}, indent=2) + "\n").encode("utf-8")
+          )
+          PY
+
+      - name: Run C I/O bridge fault-injection harness
+        run: python scripts/test_io_bridge.py --json-report _build/reports/io_bridge.json
+
+      - name: Build release CLI
+        run: python scripts/build_cli.py
+
+      - name: Run native CLI integration & red-team suite
+        run: python scripts/test_cli_native.py --json-report _build/reports/cli_native.json
+
+      - name: Upload check & native reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.report_artifact_prefix }}-check-${{ matrix.os }}
+          path: _build/reports/*.json
+          if-no-files-found: error
+
+  oracle-live-engines:
+    name: dual-oracle (SQLite+math + DuckDB + PostgreSQL 16)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-locked MoonBit toolchain
+        run: python3 scripts/install_toolchain.py --write-github-env
+
+      - name: Install pinned live-engine acceptance Python dependencies
+        run: python3 -m pip install --no-cache-dir -r scripts/requirements-acceptance.txt
+
+      - name: Download & verify official prqlc 0.13.14 from toolchain-lock.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, tarfile, urllib.request
+          from pathlib import Path
+
+          lock = json.loads(Path("scripts/toolchain-lock.json").read_text(encoding="utf-8"))
+          spec = lock["prqlc"]["linux-x86_64"]
+          url = spec["url"]
+          expected_sha = spec["sha256"]
+          dest_dir = Path("/tmp/prqlc-bin")
+          dest_dir.mkdir(parents=True, exist_ok=True)
+          tar_path = Path("/tmp/prqlc.tar.gz")
+          urllib.request.urlretrieve(url, tar_path)
+          actual = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+          if actual != expected_sha:
+              raise SystemExit(f"prqlc SHA-256 mismatch: {actual} != {expected_sha}")
+          with tarfile.open(tar_path, "r:gz") as tf:
+              tf.extractall(dest_dir, filter="data")
+          prqlc_bin = dest_dir / "prqlc"
+          prqlc_bin.chmod(0o755)
+          print(f"Verified prqlc at {prqlc_bin} (sha256={actual})")
+          PY
+          /tmp/prqlc-bin/prqlc --version
+
+      - name: Build release CLI
+        run: python3 scripts/build_cli.py
+
+      - name: Run Oracle self-tests, SQLite+math differential, and DuckDB+PostgreSQL live suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _build/reports
+          python3 scripts/oracle_diff.py --self-test
+          python3 scripts/oracle_engines.py --self-test
+          python3 scripts/oracle_diff.py \
+            --prqlc /tmp/prqlc-bin/prqlc \
+            --require-sqlite-math \
+            --json-report _build/reports/oracle_diff.json
+          python3 scripts/oracle_engines.py \
+            --prqlc /tmp/prqlc-bin/prqlc \
+            --engines duckdb,postgres \
+            --require-engines duckdb,postgres \
+            --postgres-dsn "host=127.0.0.1 port=5432 user=postgres dbname=postgres" \
+            --json-report _build/reports/oracle_engines.json
+
+      - name: Upload Oracle reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.report_artifact_prefix }}-oracle
+          path: _build/reports/*.json
+          if-no-files-found: error
+
+  web-studio-and-audit:
+    name: Web Studio & clean-source Mooncakes audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install hash-locked MoonBit toolchain
+        run: python3 scripts/install_toolchain.py --write-github-env
+
+      - name: Verify Web Studio, release publisher self-test, and clean-source Mooncakes audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _build/reports
+          python3 scripts/test_web_studio.py
+          python3 scripts/publish_release.py --self-test
+          python3 scripts/release_audit.py --self-test
+          python3 scripts/release_audit.py --skip-web-studio --json-report _build/reports/release_audit.json
+
+      - name: Upload audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.report_artifact_prefix }}-audit
+          path: _build/reports/release_audit.json
+          if-no-files-found: error

@@ -1,0 +1,982 @@
+{
+  "suite": "live_engines",
+  "description": "Live database execution Oracle cases (64 DuckDB + 64 PostgreSQL) comparing MoonPRQL-compiled SQL against prqlc 0.13.14 or verified expected results on real database engines.",
+  "cases": [
+    {
+      "id": "duck_001_select_sort_basic",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter active == 1 | sort { -salary, id } | select { id, name, salary }\n"
+    },
+    {
+      "id": "duck_002_derive_coalesce_comp",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | derive { total = salary + (bonus ?? 0) } | sort id | select { id, total }\n"
+    },
+    {
+      "id": "duck_003_filter_null_and_not_null",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter bonus == null && rating != null | sort id | select { id, name }\n"
+    },
+    {
+      "id": "duck_004_take_and_range_slice",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort { -salary, id } | take 2..5 | select { id, name, salary }\n"
+    },
+    {
+      "id": "duck_005_inner_join_qualified",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from e=employees | join d=departments (e.dept_id == d.id) | sort e.id | select { e.id, e.name, dname = d.name }\n"
+    },
+    {
+      "id": "duck_006_left_join_unmatched",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from e=employees | join side:left d=departments (e.dept_id == d.id) | sort e.id | select { e.id, dname = d.name }\n"
+    },
+    {
+      "id": "duck_007_right_join_unmatched",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from e=employees | join side:right d=departments (e.dept_id == d.id) | sort { d.id, e.id } | select { did = d.id, eid = e.id, dname = d.name }\n"
+    },
+    {
+      "id": "duck_008_full_outer_join",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": false,
+      "prql": "from e=employees | join side:full d=departments (e.dept_id == d.id) | select { eid = e.id, did = d.id }\n"
+    },
+    {
+      "id": "duck_009_self_join_manager",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from e=employees | join side:left m=employees (e.manager_id == m.id) | sort e.id | select { e.id, emp = e.name, mgr = m.name }\n"
+    },
+    {
+      "id": "duck_010_group_aggregate_stats",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (aggregate { n = count this, total_sal = sum salary, avg_sal = average salary, lo = min salary, hi = max salary }) | sort dept\n"
+    },
+    {
+      "id": "duck_011_group_having_filter",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (aggregate { n = count this, avg_sal = average salary }) | filter n >= 2 && avg_sal > 90000 | sort dept\n"
+    },
+    {
+      "id": "duck_012_distinct_via_group_take",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from orders | group { channel, status } (take 1) | sort { channel, status } | select { channel, status }\n"
+    },
+    {
+      "id": "duck_013_stddev_aggregate",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (aggregate { s = stddev salary }) | sort dept\n"
+    },
+    {
+      "id": "duck_014_any_every_bool_agg",
+      "engine": "duckdb",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from typed_events | filter flag != null | aggregate { any_f = any flag, all_f = every flag }\n",
+      "expected_columns": ["any_f", "all_f"],
+      "expected_rows": [[true, false]]
+    },
+    {
+      "id": "duck_015_window_row_number_rank_dense",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (sort { -salary, id } | derive { rn = row_number this, rk = rank salary, drk = rank_dense salary }) | sort { dept, id } | select { id, dept, rn, rk, drk }\n"
+    },
+    {
+      "id": "duck_016_window_lag_lead",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from events | group user_id (sort day_num | derive { prev_amt = lag 1 amount, next_amt = lead 1 amount }) | sort { user_id, day_num } | select { id, user_id, day_num, prev_amt, next_amt }\n"
+    },
+    {
+      "id": "duck_017_window_running_sum_rows",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from events | group user_id (sort day_num | window rows:..0 (derive { running = sum amount })) | sort { user_id, day_num } | select { id, user_id, running }\n"
+    },
+    {
+      "id": "duck_018_window_sliding_3rows",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from events | group user_id (sort day_num | window rows:-1..1 (derive { win_sum = sum amount })) | sort { user_id, day_num } | select { id, win_sum }\n"
+    },
+    {
+      "id": "duck_019_window_first_last",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from audit_sales | group dept (sort id | derive { f = first amount, l = last amount }) | sort id | select { id, dept, f, l }\n"
+    },
+    {
+      "id": "duck_020_partitioned_take_top2",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (sort { -salary, id } | take 2) | sort { dept, -salary, id } | select { id, dept, salary }\n"
+    },
+    {
+      "id": "duck_021_partitioned_take_range",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (sort { -salary, id } | take 2..2) | sort { dept, id } | select { id, dept, salary }\n"
+    },
+    {
+      "id": "duck_022_post_window_filter_cte",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (sort { -salary, id } | derive { rn = row_number this }) | filter rn <= 2 | sort { dept, rn } | select { id, dept, rn }\n"
+    },
+    {
+      "id": "duck_023_append_union_all",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": false,
+      "prql": "from employees | filter dept == 'eng' | select { id, dept } | append (from employees | filter dept == 'data' | select { id, dept })\n"
+    },
+    {
+      "id": "duck_024_intersect_basic",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from orders | filter status == 'paid' | select { emp_id } | intersect (from employees | filter active == 1 | select { emp_id = id }) | sort emp_id\n"
+    },
+    {
+      "id": "duck_025_remove_multiset_nulls",
+      "engine": "duckdb",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from sales | select { dept, amount } | remove (from [{dept = 'A', amount = 10}, {dept = 'C', amount = null}]) | sort { dept, amount }\n",
+      "expected_columns": ["dept", "amount"],
+      "expected_rows": [
+        ["A", 10],
+        ["B", 20]
+      ]
+    },
+    {
+      "id": "duck_026_recursive_loop_counter",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{ n = 1 }] | loop (filter n < 5 | select { n = n + 1 }) | sort n\n"
+    },
+    {
+      "id": "duck_027_recursive_loop_hierarchy",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{ n = 1, acc = 1 }] | loop (filter n < 4 | select { n = n + 1, acc = acc * (n + 1) }) | sort n\n"
+    },
+    {
+      "id": "duck_028_from_text_csv",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from_text format:csv \"\"\"\nk,v\n1,alpha\n2,beta\n\"\"\" | sort k\n"
+    },
+    {
+      "id": "duck_029_from_text_json",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from_text format:json '[{\"k\": 10, \"s\": \"x\"}, {\"k\": 20, \"s\": \"y\"}]' | sort k\n"
+    },
+    {
+      "id": "duck_030_read_csv_live_file",
+      "engine": "duckdb",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from (read_csv \"{CSV_FILE}\") | filter score >= 15.0 | sort id | select { id, name, score }\n",
+      "expected_columns": ["id", "name", "score"],
+      "expected_rows": [
+        [2, "Bob", 20.0],
+        [3, "Carol", 15.25]
+      ]
+    },
+    {
+      "id": "duck_031_read_json_live_file",
+      "engine": "duckdb",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from (read_json \"{JSON_FILE}\") | sort id | select { id, tag, qty }\n",
+      "expected_columns": ["id", "tag", "qty"],
+      "expected_rows": [
+        [1, "alpha", 3],
+        [2, "beta", 7]
+      ]
+    },
+    {
+      "id": "duck_032_read_parquet_live_file",
+      "engine": "duckdb",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from (read_parquet \"{PARQUET_FILE}\" hive_partitioning:false) | derive { doubled = val * 2 } | sort id | select { id, label, doubled }\n",
+      "expected_columns": ["id", "label", "doubled"],
+      "expected_rows": [
+        [10, "p1", 200],
+        [20, "p2", 500]
+      ]
+    },
+    {
+      "id": "duck_033_math_abs_round_floor_ceil",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from typed_events | filter metric != null | sort id | select { id, a = std.math.abs metric, r = std.math.round 1 metric, fl = std.math.floor metric, ce = std.math.ceil metric }\n"
+    },
+    {
+      "id": "duck_034_math_sqrt_pow_exp_ln_log10",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 4.0}, {id = 2, x = 100.0}] | sort id | select { id, sq = std.math.sqrt x, p = std.math.pow 2.0 x, l = std.math.ln x, l10 = std.math.log10 x, e = std.math.exp 1.0 }\n"
+    },
+    {
+      "id": "duck_035_math_trig_pi_deg_rad",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{id = 1, a = 0.5}] | select { id, s = std.math.sin a, c = std.math.cos a, tn = std.math.tan a, p = std.math.pi, d = std.math.degrees a, r = std.math.radians 90.0 }\n"
+    },
+    {
+      "id": "duck_036_math_log_base",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{id = 1, x = 8.0}, {id = 2, x = 32.0}] | sort id | select { id, l2 = std.math.log 2.0 x }\n"
+    },
+    {
+      "id": "duck_037_text_lower_upper_trim_len",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{id = 1, s = \"  AbC  \"}, {id = 2, s = \"张伟\"}] | sort id | select { id, lo = (s | std.text.lower), up = (s | std.text.upper), tr = (s | std.text.trim), ln = (s | std.text.length) }\n"
+    },
+    {
+      "id": "duck_038_text_ltrim_rtrim_replace_extract",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{id = 1, s = \"  hello-world  \"}] | select { id, lt = (s | std.text.ltrim), rt = (s | std.text.rtrim), rep = (s | std.text.replace \"-\" \"_\"), ex = (s | std.text.extract 3 5) }\n"
+    },
+    {
+      "id": "duck_039_text_contains_starts_ends",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | select { id, has_a = (name | std.text.contains \"a\"), st_a = (name | std.text.starts_with \"A\"), en_e = (name | std.text.ends_with \"e\") }\n"
+    },
+    {
+      "id": "duck_040_regex_match",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter name ~= \"^(A|C|E)\" | sort id | select { id, name }\n"
+    },
+    {
+      "id": "duck_041_fstring_concat",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | take 4 | select { id, label = f\"{name}:{dept}\" }\n"
+    },
+    {
+      "id": "duck_042_case_multi_branch",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | select { id, band = case [salary >= 110000 => 'senior', salary >= 95000 => 'mid', true => 'junior'] }\n"
+    },
+    {
+      "id": "duck_043_floor_div_and_mod",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "numeric": "compatible",
+      "reason": "MoonPRQL emits DuckDB integer floor-division `a // b` (returns int) whereas prqlc 0.13.14 emits `TRUNC(a / b)` (returns float)",
+      "prql": "from [{id = 1, a = 7, b = 2}, {id = 2, a = -7, b = 2}, {id = 3, a = 9, b = 3}] | sort id | select { id, q = a // b, m = a % b }\n"
+    },
+    {
+      "id": "duck_044_floor_div_64bit_precision",
+      "engine": "duckdb",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from [{id = 1}] | select { id, exact = 9007199254740993 // 1 }\n",
+      "expected_columns": ["id", "exact"],
+      "expected_rows": [[1, 9007199254740993]]
+    },
+    {
+      "id": "duck_045_pow_operator",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from t | sort id | select { id, p2 = x ** 2, p3 = x ** 3 }\n"
+    },
+    {
+      "id": "duck_046_cast_types",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | take 3 | select { id, sal_f = (salary | as float), id_t = (id | as text) }\n"
+    },
+    {
+      "id": "duck_047_date_to_text",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from typed_events | sort id | select { id, dstr = (event_date | std.date.to_text \"%Y-%m-%d\") }\n"
+    },
+    {
+      "id": "duck_048_date_and_interval_days_months",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from typed_events | sort id | select { id, d_plus = event_date + 10days, d_minus = event_date - 1months }\n"
+    },
+    {
+      "id": "duck_049_quarter_interval_extension",
+      "engine": "duckdb",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from [{d = @2024-01-01}] | select { q1 = d + 1quarter, q2 = d + 2quarters }\n",
+      "expected_columns": ["q1", "q2"],
+      "expected_rows": [
+        [
+          {"__type__": "timestamp", "value": "2024-04-01T00:00:00"},
+          {"__type__": "timestamp", "value": "2024-07-01T00:00:00"}
+        ]
+      ]
+    },
+    {
+      "id": "duck_050_timestamp_literal_filter",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from typed_events | filter event_ts >= @2024-02-29T00:00:00 | sort id | select { id, event_date }\n"
+    },
+    {
+      "id": "duck_051_string_escapes_and_cjk",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from typed_events | filter note != null | sort id | select { id, note, lit = \"a'b\\\\c\\nd\" }\n"
+    },
+    {
+      "id": "duck_052_quoted_identifiers_cjk",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from departments | filter name == \"研发部\" | select { `部门` = name, `区域` = region }\n"
+    },
+    {
+      "id": "duck_053_in_range_and_or_filter",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter (dept == 'eng' || dept == 'data') && (salary | in 90000..115000) | sort id | select { id, dept, salary }\n"
+    },
+    {
+      "id": "duck_054_user_func_and_partial",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "let add_n = n v -> v + n\nlet add_ten = add_n 10\nfrom t | sort id | select { id, y = (x | add_ten) }\n"
+    },
+    {
+      "id": "duck_055_module_and_import",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "module pricing { let scale = v -> v * 2 + 1 }\nimport pricing.scale\nfrom t | sort id | select { id, y = scale x }\n"
+    },
+    {
+      "id": "duck_056_type_annotation_checked",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "type Score = int\nlet bonus_add = base <Score> extra <int> -> base + extra\nfrom t | sort id | select { id, y = bonus_add 10 5 }\n"
+    },
+    {
+      "id": "duck_057_multi_stage_cte_funnel",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from orders | filter status == 'paid' | derive { net = quantity * unit_price - (discount ?? 0.0) } | group channel (aggregate { rev = sum net, cnt = count this }) | filter cnt >= 2 | sort { -rev, channel }\n"
+    },
+    {
+      "id": "duck_058_nested_rank_over_lag",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from events | group user_id (sort day_num | derive { prev_a = lag 1 amount } | derive { rk = rank prev_a }) | sort { user_id, day_num } | select { id, user_id, rk }\n"
+    },
+    {
+      "id": "duck_059_sstring_passthrough",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | take 3 | select { id, doubled = s\"{salary} * 2\" }\n"
+    },
+    {
+      "id": "duck_060_select_exclude_columns",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{a = 1, b = 2, c = 3}, {a = 4, b = 5, c = 6}] | select !{b} | sort a\n"
+    },
+    {
+      "id": "duck_061_derive_overwrite_column",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from t | derive { x = x * 10 } | filter x >= 40 | sort id | select { id, x }\n"
+    },
+    {
+      "id": "duck_062_open_wildcard_post_window_filter",
+      "engine": "duckdb",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from sales | sort id | derive { rn = row_number this } | filter rn <= 2 | sort id\n",
+      "expected_columns": ["id", "dept", "amount", "rn"],
+      "expected_rows": [
+        [1, "A", 10, 1],
+        [2, "A", 10, 2]
+      ]
+    },
+    {
+      "id": "duck_063_aggregate_without_group",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from orders | filter status == 'paid' | aggregate { n = count this, qty = sum quantity, max_p = max unit_price }\n"
+    },
+    {
+      "id": "duck_064_let_into_cte_reuse",
+      "engine": "duckdb",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "let paid = (from orders | filter status == 'paid' | select { id, emp_id, quantity })\nfrom paid | join e=employees (paid.emp_id == e.id) | group e.dept (aggregate { total_qty = sum paid.quantity }) | sort dept\n"
+    },
+    {
+      "id": "pg_001_select_sort_basic",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter active == 1 | sort { -salary, id } | select { id, name, salary }\n"
+    },
+    {
+      "id": "pg_002_derive_coalesce_comp",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | derive { total = salary + (bonus ?? 0) } | sort id | select { id, total }\n"
+    },
+    {
+      "id": "pg_003_filter_null_and_not_null",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter bonus == null && rating != null | sort id | select { id, name }\n"
+    },
+    {
+      "id": "pg_004_take_and_range_slice",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort { -salary, id } | take 2..5 | select { id, name, salary }\n"
+    },
+    {
+      "id": "pg_005_inner_join_qualified",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from e=employees | join d=departments (e.dept_id == d.id) | sort e.id | select { e.id, e.name, dname = d.name }\n"
+    },
+    {
+      "id": "pg_006_left_join_unmatched",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from e=employees | join side:left d=departments (e.dept_id == d.id) | sort e.id | select { e.id, dname = d.name }\n"
+    },
+    {
+      "id": "pg_007_right_join_unmatched",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from e=employees | join side:right d=departments (e.dept_id == d.id) | sort { d.id, e.id } | select { did = d.id, eid = e.id, dname = d.name }\n"
+    },
+    {
+      "id": "pg_008_full_outer_join",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": false,
+      "prql": "from e=employees | join side:full d=departments (e.dept_id == d.id) | select { eid = e.id, did = d.id }\n"
+    },
+    {
+      "id": "pg_009_self_join_manager",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from e=employees | join side:left m=employees (e.manager_id == m.id) | sort e.id | select { e.id, emp = e.name, mgr = m.name }\n"
+    },
+    {
+      "id": "pg_010_group_aggregate_stats",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (aggregate { n = count this, total_sal = sum salary, avg_sal = average salary, lo = min salary, hi = max salary }) | sort dept\n"
+    },
+    {
+      "id": "pg_011_group_having_filter",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (aggregate { n = count this, avg_sal = average salary }) | filter n >= 2 && avg_sal > 90000 | sort dept\n"
+    },
+    {
+      "id": "pg_012_distinct_on_group_take",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from orders | group { channel, status } (take 1) | sort { channel, status } | select { channel, status }\n"
+    },
+    {
+      "id": "pg_013_stddev_aggregate",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (aggregate { s = stddev salary }) | sort dept\n"
+    },
+    {
+      "id": "pg_014_any_every_bool_agg",
+      "engine": "postgres",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from typed_events | filter flag != null | aggregate { any_f = any flag, all_f = every flag }\n",
+      "expected_columns": ["any_f", "all_f"],
+      "expected_rows": [[true, false]]
+    },
+    {
+      "id": "pg_015_window_row_number_rank_dense",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (sort { -salary, id } | derive { rn = row_number this, rk = rank salary, drk = rank_dense salary }) | sort { dept, id } | select { id, dept, rn, rk, drk }\n"
+    },
+    {
+      "id": "pg_016_window_lag_lead",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from events | group user_id (sort day_num | derive { prev_amt = lag 1 amount, next_amt = lead 1 amount }) | sort { user_id, day_num } | select { id, user_id, day_num, prev_amt, next_amt }\n"
+    },
+    {
+      "id": "pg_017_window_running_sum_rows",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from events | group user_id (sort day_num | window rows:..0 (derive { running = sum amount })) | sort { user_id, day_num } | select { id, user_id, running }\n"
+    },
+    {
+      "id": "pg_018_window_sliding_3rows",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from events | group user_id (sort day_num | window rows:-1..1 (derive { win_sum = sum amount })) | sort { user_id, day_num } | select { id, win_sum }\n"
+    },
+    {
+      "id": "pg_019_window_first_last",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from audit_sales | group dept (sort id | derive { f = first amount, l = last amount }) | sort id | select { id, dept, f, l }\n"
+    },
+    {
+      "id": "pg_020_partitioned_take_top2",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (sort { -salary, id } | take 2) | sort { dept, -salary, id } | select { id, dept, salary }\n"
+    },
+    {
+      "id": "pg_021_partitioned_take_range",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (sort { -salary, id } | take 2..2) | sort { dept, id } | select { id, dept, salary }\n"
+    },
+    {
+      "id": "pg_022_post_window_filter_cte",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | group dept (sort { -salary, id } | derive { rn = row_number this }) | filter rn <= 2 | sort { dept, rn } | select { id, dept, rn }\n"
+    },
+    {
+      "id": "pg_023_append_union_all",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": false,
+      "prql": "from employees | filter dept == 'eng' | select { id, dept } | append (from employees | filter dept == 'data' | select { id, dept })\n"
+    },
+    {
+      "id": "pg_024_intersect_basic",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from orders | filter status == 'paid' | select { emp_id } | intersect (from employees | filter active == 1 | select { emp_id = id }) | sort emp_id\n"
+    },
+    {
+      "id": "pg_025_remove_multiset_nulls",
+      "engine": "postgres",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from sales | select { dept, amount } | remove (from [{dept = 'A', amount = 10}, {dept = 'C', amount = null}]) | sort { dept, amount }\n",
+      "expected_columns": ["dept", "amount"],
+      "expected_rows": [
+        ["A", 10],
+        ["B", 20]
+      ]
+    },
+    {
+      "id": "pg_026_recursive_loop_counter",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{ n = 1 }] | loop (filter n < 5 | select { n = n + 1 }) | sort n\n"
+    },
+    {
+      "id": "pg_027_recursive_loop_factorial",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{ n = 1, acc = 1 }] | loop (filter n < 4 | select { n = n + 1, acc = acc * (n + 1) }) | sort n\n"
+    },
+    {
+      "id": "pg_028_from_text_csv",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from_text format:csv \"\"\"\nk,v\n1,alpha\n2,beta\n\"\"\" | sort k\n"
+    },
+    {
+      "id": "pg_029_from_text_json",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from_text format:json '[{\"k\": 10, \"s\": \"x\"}, {\"k\": 20, \"s\": \"y\"}]' | sort k\n"
+    },
+    {
+      "id": "pg_030_escape_string_scs_on",
+      "engine": "postgres",
+      "mode": "assert",
+      "ordered": true,
+      "session_sql": "SET LOCAL standard_conforming_strings = on",
+      "prql": "from [{id = 1}] | select { id, s = \"a\\\\b\\nc\\td'e\" }\n",
+      "expected_columns": ["id", "s"],
+      "expected_rows": [[1, "a\\b\nc\td'e"]]
+    },
+    {
+      "id": "pg_031_escape_string_scs_off",
+      "engine": "postgres",
+      "mode": "assert",
+      "ordered": true,
+      "session_sql": "SET LOCAL standard_conforming_strings = off",
+      "prql": "from [{id = 1}] | select { id, s = \"a\\\\b\\nc\\td'e\" }\n",
+      "expected_columns": ["id", "s"],
+      "expected_rows": [[1, "a\\b\nc\td'e"]]
+    },
+    {
+      "id": "pg_032_escape_raw_backslash_scs_off",
+      "engine": "postgres",
+      "mode": "assert",
+      "ordered": true,
+      "session_sql": "SET LOCAL standard_conforming_strings = off",
+      "prql": "from typed_events | filter note == \"alpha\\\\beta\" | select { id, note }\n",
+      "expected_columns": ["id", "note"],
+      "expected_rows": [[1, "alpha\\beta"]]
+    },
+    {
+      "id": "pg_033_math_abs_round_floor_ceil",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "numeric": "compatible",
+      "reason": "PostgreSQL ROUND(CAST(x AS NUMERIC), d) returns Decimal while prqlc may differ in Decimal vs double precision scale on some expressions",
+      "prql": "from typed_events | filter metric != null | sort id | select { id, a = std.math.abs metric, r = std.math.round 1 metric, fl = std.math.floor metric, ce = std.math.ceil metric }\n"
+    },
+    {
+      "id": "pg_034_math_sqrt_pow_exp_ln_log10",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "numeric": "compatible",
+      "reason": "PostgreSQL numeric vs double precision return types for math functions",
+      "prql": "from [{id = 1, x = 4.0}, {id = 2, x = 100.0}] | sort id | select { id, sq = std.math.sqrt x, p = std.math.pow 2.0 x, l = std.math.ln x, l10 = std.math.log10 x, e = std.math.exp 1.0 }\n"
+    },
+    {
+      "id": "pg_035_math_trig_pi_deg_rad",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "numeric": "compatible",
+      "reason": "PostgreSQL double precision vs numeric return types for trig functions",
+      "prql": "from [{id = 1, a = 0.5}] | select { id, s = std.math.sin a, c = std.math.cos a, tn = std.math.tan a, p = std.math.pi, d = std.math.degrees a, r = std.math.radians 90.0 }\n"
+    },
+    {
+      "id": "pg_036_math_log_base",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "numeric": "compatible",
+      "reason": "PostgreSQL LOG(base, x) returns numeric while LN(x)/LN(base) returns double precision",
+      "prql": "from [{id = 1, x = 8.0}, {id = 2, x = 32.0}] | sort id | select { id, l2 = std.math.log 2.0 x }\n"
+    },
+    {
+      "id": "pg_037_text_lower_upper_trim_len",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{id = 1, s = \"  AbC  \"}, {id = 2, s = \"张伟\"}] | sort id | select { id, lo = (s | std.text.lower), up = (s | std.text.upper), tr = (s | std.text.trim), ln = (s | std.text.length) }\n"
+    },
+    {
+      "id": "pg_038_text_ltrim_rtrim_replace_extract",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{id = 1, s = \"  hello-world  \"}] | select { id, lt = (s | std.text.ltrim), rt = (s | std.text.rtrim), rep = (s | std.text.replace \"-\" \"_\"), ex = (s | std.text.extract 3 5) }\n"
+    },
+    {
+      "id": "pg_039_text_contains_starts_ends",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | select { id, has_a = (name | std.text.contains \"a\"), st_a = (name | std.text.starts_with \"A\"), en_e = (name | std.text.ends_with \"e\") }\n"
+    },
+    {
+      "id": "pg_040_regex_tilde_match",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter name ~= \"^(A|C|E)\" | sort id | select { id, name }\n"
+    },
+    {
+      "id": "pg_041_fstring_concat",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | take 4 | select { id, label = f\"{name}:{dept}\" }\n"
+    },
+    {
+      "id": "pg_042_case_multi_branch",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | select { id, band = case [salary >= 110000 => 'senior', salary >= 95000 => 'mid', true => 'junior'] }\n"
+    },
+    {
+      "id": "pg_043_floor_div_and_mod",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "numeric": "compatible",
+      "reason": "MoonPRQL lowers // to CAST(DIV(...) AS BIGINT) returning int whereas prqlc emits float/floor expression",
+      "prql": "from [{id = 1, a = 7, b = 2}, {id = 2, a = -7, b = 2}, {id = 3, a = 9, b = 3}] | sort id | select { id, q = a // b, m = a % b }\n"
+    },
+    {
+      "id": "pg_044_floor_div_64bit_precision",
+      "engine": "postgres",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from [{id = 1}] | select { id, exact = 9007199254740993 // 1 }\n",
+      "expected_columns": ["id", "exact"],
+      "expected_rows": [[1, 9007199254740993]]
+    },
+    {
+      "id": "pg_045_pow_operator",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "numeric": "compatible",
+      "reason": "PostgreSQL POW returns double precision or numeric depending on operand casts",
+      "prql": "from t | sort id | select { id, p2 = x ** 2, p3 = x ** 3 }\n"
+    },
+    {
+      "id": "pg_046_cast_types",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | take 3 | select { id, sal_f = (salary | as float), id_t = (id | as text) }\n"
+    },
+    {
+      "id": "pg_047_date_to_text_to_char",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from typed_events | sort id | select { id, dstr = (event_date | std.date.to_text \"%Y-%m-%d\") }\n"
+    },
+    {
+      "id": "pg_048_date_and_interval_days_months",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from typed_events | sort id | select { id, d_plus = event_date + 10days, d_minus = event_date - 1months }\n"
+    },
+    {
+      "id": "pg_049_quarter_interval_extension",
+      "engine": "postgres",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from [{d = @2024-01-01}] | select { q1 = d + 1quarter, q2 = d + 2quarters }\n",
+      "expected_columns": ["q1", "q2"],
+      "expected_rows": [
+        [
+          {"__type__": "timestamp", "value": "2024-04-01T00:00:00"},
+          {"__type__": "timestamp", "value": "2024-07-01T00:00:00"}
+        ]
+      ]
+    },
+    {
+      "id": "pg_050_timestamp_literal_filter",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from typed_events | filter event_ts >= @2024-02-29T00:00:00 | sort id | select { id, event_date }\n"
+    },
+    {
+      "id": "pg_051_cjk_data_and_filter",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter name == \"张伟\" | select { id, name, dept }\n"
+    },
+    {
+      "id": "pg_052_quoted_identifiers_cjk",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from departments | filter name == \"研发部\" | select { `部门` = name, `区域` = region }\n"
+    },
+    {
+      "id": "pg_053_in_range_and_or_filter",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | filter (dept == 'eng' || dept == 'data') && (salary | in 90000..115000) | sort id | select { id, dept, salary }\n"
+    },
+    {
+      "id": "pg_054_user_func_and_partial",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "let add_n = n v -> v + n\nlet add_ten = add_n 10\nfrom t | sort id | select { id, y = (x | add_ten) }\n"
+    },
+    {
+      "id": "pg_055_module_and_import",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "module pricing { let scale = v -> v * 2 + 1 }\nimport pricing.scale\nfrom t | sort id | select { id, y = scale x }\n"
+    },
+    {
+      "id": "pg_056_type_annotation_checked",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "type Score = int\nlet bonus_add = base <Score> extra <int> -> base + extra\nfrom t | sort id | select { id, y = bonus_add 10 5 }\n"
+    },
+    {
+      "id": "pg_057_multi_stage_cte_funnel",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from orders | filter status == 'paid' | derive { net = quantity * unit_price - (discount ?? 0.0) } | group channel (aggregate { rev = sum net, cnt = count this }) | filter cnt >= 2 | sort { -rev, channel }\n"
+    },
+    {
+      "id": "pg_058_nested_rank_over_lag",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from events | group user_id (sort day_num | derive { prev_a = lag 1 amount } | derive { rk = rank prev_a }) | sort { user_id, day_num } | select { id, user_id, rk }\n"
+    },
+    {
+      "id": "pg_059_sstring_passthrough",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from employees | sort id | take 3 | select { id, doubled = s\"{salary} * 2\" }\n"
+    },
+    {
+      "id": "pg_060_select_exclude_columns",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from [{a = 1, b = 2, c = 3}, {a = 4, b = 5, c = 6}] | select !{b} | sort a\n"
+    },
+    {
+      "id": "pg_061_derive_overwrite_column",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from t | derive { x = x * 10 } | filter x >= 40 | sort id | select { id, x }\n"
+    },
+    {
+      "id": "pg_062_open_wildcard_post_window_filter",
+      "engine": "postgres",
+      "mode": "assert",
+      "ordered": true,
+      "prql": "from sales | sort id | derive { rn = row_number this } | filter rn <= 2 | sort id\n",
+      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "rn"],
+      "expected_rows": [
+        [1, "A", 10, 1, 1],
+        [2, "A", 10, 2, 2]
+      ]
+    },
+    {
+      "id": "pg_063_aggregate_without_group",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "from orders | filter status == 'paid' | aggregate { n = count this, qty = sum quantity, max_p = max unit_price }\n"
+    },
+    {
+      "id": "pg_064_let_into_cte_reuse",
+      "engine": "postgres",
+      "mode": "dual",
+      "ordered": true,
+      "prql": "let paid = (from orders | filter status == 'paid' | select { id, emp_id, quantity })\nfrom paid | join e=employees (paid.emp_id == e.id) | group e.dept (aggregate { total_qty = sum paid.quantity }) | sort dept\n"
+    }
+  ]
+}

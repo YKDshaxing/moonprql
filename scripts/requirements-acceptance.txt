@@ -1,0 +1,4 @@
+# Pinned live-engine Oracle acceptance dependencies (installed only in CI/local verification venvs;
+# MoonPRQL itself has zero Python/database runtime dependencies).
+duckdb==2.0.1
+psycopg[binary]==3.3.9
