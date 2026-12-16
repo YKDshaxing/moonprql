@@ -2,7 +2,7 @@
 
 MoonPRQL implements all **13 concrete `prqlc 0.13.14` SQL targets** (`sql.generic`, `sql.sqlite`, `sql.postgres`, `sql.mysql`, `sql.duckdb`, `sql.clickhouse`, `sql.bigquery`, `sql.ansi`, `sql.mssql`, `sql.snowflake`, `sql.redshift`, `sql.glaredb`, `sql.oracle`) plus the **`sql.any`** target-selection wildcard (`prql target:sql.any`, CLI `-t sql.any`, or `@sql.parse_target_option("sql.any")`), selectable via `prql target:sql.<name>` in PRQL source, `-t sql.<name>` in the CLI, or `CompileOptions::for_dialect(...)` in MoonBit.
 
-The tables below record SQL lowering rules and compile-time boundaries; live engine execution evidence is tracked separately in [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md).
+The tables below record SQL lowering rules and compile-time boundaries; live engine execution evidence (SQLite 3 + math, DuckDB 2.0.1, local PostgreSQL 17.12; CI configured with `postgres:16-alpine`) is tracked separately in [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) and [`docs/contest-acceptance.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/contest-acceptance.md).
 
 ## Target Selection & `sql.any` Precedence
 
@@ -17,7 +17,7 @@ The tables below record SQL lowering rules and compile-time boundaries; live eng
 
 ---
 
-## Core 7 Dialects Capability Matrix
+## Dialects Capability Matrix (General, Open-Source & Analytical Targets)
 
 | Feature | `sql.generic` | `sql.sqlite` | `sql.postgres` | `sql.mysql` | `sql.duckdb` | `sql.clickhouse` | `sql.bigquery` |
 |---|---|---|---|---|---|---|---|
@@ -37,7 +37,7 @@ The tables below record SQL lowering rules and compile-time boundaries; live eng
 
 ---
 
-## Added 6 Dialects Capability Matrix (M2B)
+## Dialects Capability Matrix (ANSI, Enterprise & Cloud Warehouse Targets)
 
 | Feature | `sql.ansi` | `sql.mssql` (SQL Server 2017+) | `sql.snowflake` | `sql.redshift` | `sql.glaredb` | `sql.oracle` (Oracle 19c/21c) |
 |---|---|---|---|---|---|---|

@@ -2,7 +2,7 @@
 test "studio_info returns version, 13 dialects, ceilings, policies, and 12 canonical presets" {
   let info = studio_info()
   assert_true(info.contains("\"ok\":true"))
-  assert_true(info.contains("\"version\":\"0.2.0\""))
+  assert_true(info.contains("\"version\":\"0.3.0\""))
   assert_true(info.contains("\"sql.generic\""))
   assert_true(info.contains("\"sql.sqlite\""))
   assert_true(info.contains("\"sql.postgres\""))

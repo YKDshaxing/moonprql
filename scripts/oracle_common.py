@@ -12,9 +12,11 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = REPO_ROOT / "scripts" / "acceptance-baseline.json"
@@ -67,12 +69,76 @@ def resolve_prqlc(explicit: str | None) -> Path:
 def verify_prqlc_version(prqlc_path: Path, expected_prefix: str = "prqlc 0.13.14") -> str:
     res = subprocess.run([str(prqlc_path), "--version"], capture_output=True, text=True, check=False)
     ver_out = (res.stdout or res.stderr).strip()
-    if res.returncode != 0 or not ver_out.startswith(expected_prefix):
+    first_line = ver_out.splitlines()[0].strip() if ver_out else ""
+    if res.returncode != 0 or not re.fullmatch(rf"{re.escape(expected_prefix)}(?:\s+.*)?", first_line):
         raise RuntimeError(
             f"Unexpected prqlc version at {prqlc_path}: rc={res.returncode} "
             f"output={ver_out!r} (expected {expected_prefix!r})"
         )
     return ver_out
+
+
+def extract_postgres_dsn_secrets(dsn: str | None) -> list[str]:
+    """Extract raw and decoded credential tokens from URI or libpq key=value PostgreSQL DSNs."""
+    if not dsn:
+        return []
+    candidates: set[str] = set()
+    stripped = dsn.strip()
+    if stripped:
+        candidates.add(stripped)
+    candidates.add(dsn)
+
+    # 1. URI form: postgresql://user:pass@host/db (handle malformed percent-escapes & brackets safely)
+    if "://" in dsn:
+        m_uri = re.search(r"://([^/\s@]*?)@", dsn)
+        if m_uri:
+            userinfo = m_uri.group(1)
+            if ":" in userinfo:
+                raw_pw = userinfo.split(":", 1)[1]
+                if raw_pw:
+                    candidates.add(raw_pw)
+                    dec_pw = unquote(raw_pw)
+                    if dec_pw:
+                        candidates.add(dec_pw)
+        try:
+            parsed = urlsplit(dsn)
+            if parsed.password:
+                candidates.add(parsed.password)
+                dec_pw = unquote(parsed.password)
+                if dec_pw:
+                    candidates.add(dec_pw)
+        except ValueError:
+            pass
+
+    # 2. libpq keyword=value conninfo form (single-quoted with escapes/spaces, double-quoted, or bare)
+    for m_kv in re.finditer(
+        r"(?i)(?:^|\s)password\s*=\s*(?:'((?:\\.|[^'])*)'|\"((?:\\.|[^\"])*)\"|(\S+))",
+        dsn,
+    ):
+        for grp in m_kv.groups():
+            if grp:
+                candidates.add(grp)
+                unescaped = re.sub(r"\\(.)", r"\1", grp)
+                if unescaped:
+                    candidates.add(unescaped)
+
+    return sorted((c for c in candidates if c), key=len, reverse=True)
+
+
+def redact_postgres_dsn_secrets(text: str, dsn: str | None = None) -> str:
+    """Scrub full DSN, extracted password variants (incl. invalid % escapes and quoted spaces), and patterns."""
+    if not text:
+        return text
+    out = text
+    for secret in extract_postgres_dsn_secrets(dsn):
+        out = out.replace(secret, "***")
+    out = re.sub(
+        r"(?i)(password\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)",
+        r"\1***",
+        out,
+    )
+    out = re.sub(r"(://[^/\s:@]+:)([^/\s@]+)(@)", r"\1***\3", out)
+    return out
 
 
 def resolve_moonprql(explicit: str | None) -> Path:
@@ -84,13 +150,12 @@ def resolve_moonprql(explicit: str | None) -> Path:
     stage_name = "moonprql.exe" if os.name == "nt" else "moonprql"
     for cand in [
         REPO_ROOT / "_build" / "cli-stage" / stage_name,
-        REPO_ROOT / "_build" / "native" / "release" / "build" / "cmd" / "moonprql" / "moonprql.exe",
-        REPO_ROOT / "_build" / "native" / "release" / "build" / "cmd" / "moonprql" / "moonprql",
+        REPO_ROOT / "_build" / "native" / "release" / "build" / "cmd" / "moonprql" / stage_name,
     ]:
         if cand.is_file():
             return cand.resolve()
     raise FileNotFoundError(
-        "moonprql release binary not found. Run `python scripts/build_cli.py` first or pass --moonprql."
+        f"moonprql release binary ({stage_name}) not found. Run `python scripts/build_cli.py` first or pass --moonprql."
     )
 
 

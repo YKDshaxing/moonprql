@@ -1,0 +1,2658 @@
+///|
+/// Resolve a full relation expression (top-level query, `let`/`into` table, subquery)
+/// into an `@rq.Relation`. Every `RelationKind::Pipeline` ends with a `Transform::Select`
+/// whose `cids` match `Relation.columns` 1-to-1.
+fn Resolver::resolve_relation_expr(
+  self : Resolver,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+) -> Result[@rq.Relation, SemanticError] {
+  let state = match self.resolve_pipeline_state(expr, ctx, None) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let select_cids = state.frame.to_select_cids()
+  let rel_cols = state.frame.to_relation_columns()
+  state.transforms.push(Select(select_cids))
+  Ok({ kind: Pipeline(state.transforms), columns: rel_cols, span: expr.span, })
+}
+
+///|
+/// Resolve a pipeline expression starting either fresh (`initial: None`) or continuing
+/// an active pipeline (`initial: Some(state)`).
+fn Resolver::resolve_pipeline_state(
+  self : Resolver,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+  initial : PipelineState?,
+) -> Result[PipelineState, SemanticError] {
+  let unwrapped = strip_parens(expr)
+  let stages : Array[@syntax.Expr] = match unwrapped.kind {
+    Pipeline(st) => st
+    _ => [unwrapped]
+  }
+  if stages.is_empty() {
+    return Err(
+      SemanticError::new(InvalidTransform, "empty pipeline", expr.span),
+    )
+  }
+  let (init_state, start_idx) : (PipelineState, Int32) = match initial {
+    Some(existing) => (existing, 0)
+    None =>
+      if stages.length() >= 2 {
+        match self.match_piped_from_text_stage(stages[0], stages[1], ctx) {
+          Ok(Some((named_args, ft_span))) =>
+            match
+              self.resolve_from_text_pipeline(
+                [stages[0]],
+                named_args,
+                ctx,
+                ft_span,
+              ) {
+              Ok(s) => (s, 2)
+              Err(e) => return Err(e)
+            }
+          Ok(None) =>
+            match self.match_piped_read_file_stage(stages[0], stages[1], ctx) {
+              Ok(Some((tr_name, named_args, rf_span))) =>
+                match
+                  self.resolve_read_file_pipeline(
+                    tr_name,
+                    [stages[0]],
+                    named_args,
+                    ctx,
+                    rf_span,
+                  ) {
+                  Ok(s) => (s, 2)
+                  Err(e) => return Err(e)
+                }
+              Ok(None) =>
+                match self.resolve_pipeline_start(stages[0], ctx) {
+                  Ok(s) => (s, 1)
+                  Err(e) => return Err(e)
+                }
+              Err(e) => return Err(e)
+            }
+          Err(e) => return Err(e)
+        }
+      } else {
+        match self.resolve_pipeline_start(stages[0], ctx) {
+          Ok(s) => (s, 1)
+          Err(e) => return Err(e)
+        }
+      }
+  }
+  let mut state = init_state
+  for i in start_idx..<stages.length() {
+    state = match self.apply_pipeline_stage(state, stages[i], ctx) {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(state)
+}
+
+///|
+/// Resolve the first stage of a fresh relational pipeline (`from ...`, `let` table,
+/// relation-producing custom function, or `CurrentRelation` parameter).
+fn Resolver::resolve_pipeline_start(
+  self : Resolver,
+  stage : @syntax.Expr,
+  ctx : EvalCtx,
+) -> Result[PipelineState, SemanticError] {
+  let unwrapped = strip_parens(stage)
+  match unwrapped.kind {
+    Pipeline(_) => self.resolve_pipeline_state(unwrapped, ctx, None)
+    FuncCall(callee, args, named_args) => {
+      let callee_u = strip_parens(callee)
+      match callee_u.kind {
+        Ident(parts) => {
+          // User function, partial application, or imported std transform in scope takes precedence.
+          let resolved_transform : String? = match
+            self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+            Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
+              return self.call_user_func_relation(
+                bid,
+                fname,
+                pos_p,
+                named_p,
+                ret_ty,
+                body,
+                fenv,
+                fenv,
+                args,
+                named_args,
+                None,
+                ctx,
+                unwrapped.span,
+              )
+            Ok(Some(User(Var(_, _, _, Let, _, _))))
+            | Ok(Some(User(Param(_)))) =>
+              match self.resolve_callable(callee_u, ctx, NoShadow) {
+                Ok(
+                  Some(
+                    UserClosure(
+                      bid,
+                      fname,
+                      decl_env,
+                      bound_env,
+                      pos_p,
+                      named_p,
+                      ret_ty,
+                      body,
+                    ),
+                  ),
+                ) =>
+                  return self.call_user_func_relation(
+                    bid,
+                    fname,
+                    pos_p,
+                    named_p,
+                    ret_ty,
+                    body,
+                    decl_env,
+                    bound_env,
+                    args,
+                    named_args,
+                    None,
+                    ctx,
+                    unwrapped.span,
+                  )
+                Ok(Some(StdTransformPartial(tr, bound_pos, bound_named))) =>
+                  return self.start_std_transform_partial(
+                    tr,
+                    bound_pos,
+                    bound_named,
+                    args,
+                    named_args,
+                    ctx,
+                    unwrapped.span,
+                  )
+                Ok(_) => None
+                Err(e) => return Err(e)
+              }
+            Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
+              return Err(
+                SemanticError::new(
+                  InvalidArgument,
+                  "type `\{join_parts(parts)}` cannot be called as a relation producer",
+                  callee_u.span,
+                ),
+              )
+            Ok(Some(StdTransform(tr))) => Some(tr)
+            Ok(Some(_)) => None
+            Ok(None) => lookup_transform_name(parts)
+            Err(e) => return Err(e)
+          }
+          match resolved_transform {
+            Some("from") => {
+              if !named_args.is_empty() {
+                return Err(
+                  SemanticError::new(
+                    UnknownNamedArg,
+                    "`from` does not accept named argument `\{named_args[0].name}`",
+                    named_args[0].span,
+                  ),
+                )
+              }
+              if args.length() != 1 {
+                return Err(
+                  SemanticError::new(
+                    InvalidArity,
+                    "`from` expects 1 argument, got \{args.length()}",
+                    unwrapped.span,
+                  ),
+                )
+              }
+              let (tref, frame) = match
+                self.resolve_relation_arg(args[0], ctx, false) {
+                Ok(pair) => pair
+                Err(e) => return Err(e)
+              }
+              return Ok({
+                transforms: [From(tref)],
+                frame,
+                in_window: false,
+                sort_mutated_in_window: false,
+                sql_sort: [],
+                window_entry_sql_sort: [],
+                reset_window_sort_anchor: false,
+              })
+            }
+            Some("from_text") =>
+              return self.resolve_from_text_pipeline(
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
+            Some("read_csv" | "read_parquet" | "read_json" as tr_name) =>
+              return self.resolve_read_file_pipeline(
+                tr_name,
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
+            Some(other) =>
+              return Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "transform `\{other}` cannot start a query pipeline; start with `from <table>`",
+                  unwrapped.span,
+                ),
+              )
+            None =>
+              return Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "unknown relation producer `\{join_parts(parts)}` at start of pipeline",
+                  callee_u.span,
+                ),
+              )
+          }
+        }
+        Func(pos_p, named_p, ret_ty, body) =>
+          self.call_user_func_relation(
+            -1,
+            "<lambda>",
+            pos_p,
+            named_p,
+            ret_ty,
+            body,
+            ctx.env,
+            ctx.env,
+            args,
+            named_args,
+            None,
+            ctx,
+            unwrapped.span,
+          )
+        FuncCall(_, _, _) =>
+          match self.resolve_callable(callee_u, ctx, NoShadow) {
+            Ok(
+              Some(
+                UserClosure(
+                  bid,
+                  fname,
+                  decl_env,
+                  bound_env,
+                  pos_p,
+                  named_p,
+                  ret_ty,
+                  body,
+                ),
+              ),
+            ) =>
+              self.call_user_func_relation(
+                bid,
+                fname,
+                pos_p,
+                named_p,
+                ret_ty,
+                body,
+                decl_env,
+                bound_env,
+                args,
+                named_args,
+                None,
+                ctx,
+                unwrapped.span,
+              )
+            Ok(Some(StdTransformPartial(tr, bound_pos, bound_named))) =>
+              self.start_std_transform_partial(
+                tr,
+                bound_pos,
+                bound_named,
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
+            Ok(_) =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "pipeline must start with `from` or a relation",
+                  unwrapped.span,
+                ),
+              )
+            Err(e) => Err(e)
+          }
+        _ =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "pipeline must start with `from` or a relation",
+              unwrapped.span,
+            ),
+          )
+      }
+    }
+    Ident(parts) =>
+      match self.resolve_env_lookup(ctx.env, parts, unwrapped.span) {
+        Ok(Some(User(CurrentRelation))) =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "internal relation binding used without active pipeline",
+              unwrapped.span,
+            ),
+          )
+        Ok(Some(User(Var(bid, "main", _, _, _, _)))) if ctx.active_vars.contains(
+            bid,
+          ) =>
+          Err(
+            SemanticError::new(
+              RecursionDetected,
+              "cyclic relation reference to `main`",
+              unwrapped.span,
+            ),
+          )
+        Ok(Some(User(Var(_, _, _, _, _, _)))) => {
+          let (tref, frame) = match
+            self.resolve_relation_arg(unwrapped, ctx, false) {
+            Ok(pair) => pair
+            Err(e) => return Err(e)
+          }
+          Ok({
+            transforms: [From(tref)],
+            frame,
+            in_window: false,
+            sort_mutated_in_window: false,
+            sql_sort: [],
+            window_entry_sql_sort: [],
+            reset_window_sort_anchor: false,
+          })
+        }
+        Ok(Some(User(Param(bound)))) => {
+          let bound_ctx : EvalCtx = {
+            env: bound.env,
+            active_calls: bound.active_calls,
+            active_vars: bound.active_vars,
+          }
+          self.resolve_pipeline_state(bound.expr, bound_ctx, None)
+        }
+        Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
+          self.call_user_func_relation(
+            bid,
+            fname,
+            pos_p,
+            named_p,
+            ret_ty,
+            body,
+            fenv,
+            fenv,
+            [],
+            [],
+            None,
+            ctx,
+            unwrapped.span,
+          )
+        Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{join_parts(parts)}` cannot be used as a relation",
+              unwrapped.span,
+            ),
+          )
+        Err(e) => Err(e)
+        _ =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "pipeline must start with `from`, found `\{join_parts(parts)}`",
+              unwrapped.span,
+              hint="write `from \{join_parts(parts)}` to query an external table",
+            ),
+          )
+      }
+    Array(rows) if !rows.is_empty() && strip_parens(rows[0]).kind is Tuple(_) => {
+      let (tref, frame) = match
+        self.resolve_relation_arg(unwrapped, ctx, false) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      Ok({
+        transforms: [From(tref)],
+        frame,
+        in_window: false,
+        sort_mutated_in_window: false,
+        sql_sort: [],
+        window_entry_sql_sort: [],
+        reset_window_sort_anchor: false,
+      })
+    }
+    _ =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "pipeline must start with `from` or a relation expression",
+          unwrapped.span,
+        ),
+      )
+  }
+}
+
+///|
+/// Apply a single subsequent stage to an active `PipelineState`.
+fn Resolver::apply_pipeline_stage(
+  self : Resolver,
+  state : PipelineState,
+  stage : @syntax.Expr,
+  ctx : EvalCtx,
+) -> Result[PipelineState, SemanticError] {
+  let unwrapped = strip_parens(stage)
+  match unwrapped.kind {
+    Pipeline(sub_stages) => {
+      let mut cur = state
+      for s in sub_stages {
+        cur = match self.apply_pipeline_stage(cur, s, ctx) {
+          Ok(next) => next
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(cur)
+    }
+    Ident(parts) =>
+      match self.resolve_env_lookup(ctx.env, parts, unwrapped.span) {
+        Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
+          self.call_user_func_relation(
+            bid,
+            fname,
+            pos_p,
+            named_p,
+            ret_ty,
+            body,
+            fenv,
+            fenv,
+            [],
+            [],
+            Some(state),
+            ctx,
+            unwrapped.span,
+          )
+        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
+          if ctx.active_vars.contains(bid) {
+            return Err(
+              SemanticError::new(
+                RecursionDetected,
+                "cyclic variable expansion detected for `\{vname}`",
+                unwrapped.span,
+              ),
+            )
+          }
+          match self.step(unwrapped.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          let next_vars = ctx.active_vars.copy()
+          next_vars.push(bid)
+          let sub_ctx : EvalCtx = {
+            env: venv,
+            active_calls: ctx.active_calls,
+            active_vars: next_vars,
+          }
+          self.apply_pipeline_stage(state, vexpr, sub_ctx)
+        }
+        Ok(Some(User(Param(bound)))) => {
+          match self.step(unwrapped.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          let bound_ctx : EvalCtx = {
+            env: bound.env,
+            active_calls: bound.active_calls,
+            active_vars: bound.active_vars,
+          }
+          self.apply_pipeline_stage(state, bound.expr, bound_ctx)
+        }
+        Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{join_parts(parts)}` cannot be used as a pipeline transform",
+              unwrapped.span,
+            ),
+          )
+        Ok(
+          Some(
+            StdTransform(
+              "from"
+              | "from_text"
+              | "read_csv"
+              | "read_parquet"
+              | "read_json",
+            ),
+          ),
+        ) =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "`\{join_parts(parts)}` is only allowed at the beginning of a pipeline",
+              unwrapped.span,
+            ),
+          )
+        Err(e) => Err(e)
+        _ =>
+          match lookup_transform_name(parts) {
+            Some(
+              "from"
+              | "from_text"
+              | "read_csv"
+              | "read_parquet"
+              | "read_json",
+            ) =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "`\{join_parts(parts)}` is only allowed at the beginning of a pipeline",
+                  unwrapped.span,
+                ),
+              )
+            _ =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "unknown pipeline transform `\{join_parts(parts)}`",
+                  unwrapped.span,
+                ),
+              )
+          }
+      }
+    FuncCall(callee, args, named_args) => {
+      let callee_u = strip_parens(callee)
+      match callee_u.kind {
+        Ident(parts) => {
+          // Check user-defined function, partially-applied callable, or imported std transform first.
+          let resolved_transform : String? = match
+            self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+            Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
+              return self.call_user_func_relation(
+                bid,
+                fname,
+                pos_p,
+                named_p,
+                ret_ty,
+                body,
+                fenv,
+                fenv,
+                args,
+                named_args,
+                Some(state),
+                ctx,
+                unwrapped.span,
+              )
+            Ok(Some(User(Var(_, _, _, Let, _, _))))
+            | Ok(Some(User(Param(_)))) =>
+              match
+                self.resolve_callable(callee_u, ctx, SingleFrame(state.frame)) {
+                Ok(
+                  Some(
+                    UserClosure(
+                      bid,
+                      fname,
+                      decl_env,
+                      bound_env,
+                      pos_p,
+                      named_p,
+                      ret_ty,
+                      body,
+                    ),
+                  ),
+                ) =>
+                  return self.call_user_func_relation(
+                    bid,
+                    fname,
+                    pos_p,
+                    named_p,
+                    ret_ty,
+                    body,
+                    decl_env,
+                    bound_env,
+                    args,
+                    named_args,
+                    Some(state),
+                    ctx,
+                    unwrapped.span,
+                  )
+                Ok(Some(StdTransformPartial(tr, bound_pos, bound_named))) =>
+                  return self.apply_std_transform_partial(
+                    state,
+                    tr,
+                    bound_pos,
+                    bound_named,
+                    args,
+                    named_args,
+                    ctx,
+                    unwrapped.span,
+                  )
+                Ok(_) => None
+                Err(e) => return Err(e)
+              }
+            Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
+              return Err(
+                SemanticError::new(
+                  InvalidArgument,
+                  "type `\{join_parts(parts)}` cannot be called as a pipeline transform",
+                  callee_u.span,
+                ),
+              )
+            Ok(Some(StdTransform(tr))) => Some(tr)
+            Ok(Some(_)) => None
+            Ok(None) => lookup_transform_name(parts)
+            Err(e) => return Err(e)
+          }
+          match resolved_transform {
+            Some(tr) =>
+              self.apply_std_transform(
+                state,
+                tr,
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
+            None =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "unknown pipeline transform `\{join_parts(parts)}`",
+                  callee_u.span,
+                ),
+              )
+          }
+        }
+        Func(pos_p, named_p, ret_ty, body) =>
+          self.call_user_func_relation(
+            -1,
+            "<lambda>",
+            pos_p,
+            named_p,
+            ret_ty,
+            body,
+            ctx.env,
+            ctx.env,
+            args,
+            named_args,
+            Some(state),
+            ctx,
+            unwrapped.span,
+          )
+        FuncCall(_, _, _) =>
+          match self.resolve_callable(callee_u, ctx, SingleFrame(state.frame)) {
+            Ok(
+              Some(
+                UserClosure(
+                  bid,
+                  fname,
+                  decl_env,
+                  bound_env,
+                  pos_p,
+                  named_p,
+                  ret_ty,
+                  body,
+                ),
+              ),
+            ) =>
+              self.call_user_func_relation(
+                bid,
+                fname,
+                pos_p,
+                named_p,
+                ret_ty,
+                body,
+                decl_env,
+                bound_env,
+                args,
+                named_args,
+                Some(state),
+                ctx,
+                unwrapped.span,
+              )
+            Ok(Some(StdTransformPartial(tr, bound_pos, bound_named))) =>
+              self.apply_std_transform_partial(
+                state,
+                tr,
+                bound_pos,
+                bound_named,
+                args,
+                named_args,
+                ctx,
+                unwrapped.span,
+              )
+            Ok(_) =>
+              Err(
+                SemanticError::new(
+                  InvalidTransform,
+                  "invalid pipeline stage; expected a transform or function",
+                  unwrapped.span,
+                ),
+              )
+            Err(e) => Err(e)
+          }
+        _ =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "invalid pipeline stage; expected a transform or function",
+              unwrapped.span,
+            ),
+          )
+      }
+    }
+    _ =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "invalid pipeline stage; expected a transform or function",
+          unwrapped.span,
+        ),
+      )
+  }
+}
+
+///|
+/// Dispatch a built-in relational transform stage onto an active `PipelineState`.
+fn Resolver::apply_std_transform(
+  self : Resolver,
+  state : PipelineState,
+  tr : String,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  match tr {
+    "from" =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "`from` is only allowed at the beginning of a pipeline",
+          span,
+        ),
+      )
+    "from_text" | "read_csv" | "read_parquet" | "read_json" =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "`\{tr}` is only allowed at the beginning of a pipeline",
+          span,
+        ),
+      )
+    "filter" => self.apply_filter(state, args, named_args, ctx, span)
+    "derive" => self.apply_derive(state, args, named_args, ctx, span)
+    "select" => self.apply_select(state, args, named_args, ctx, span)
+    "sort" => self.apply_sort(state, args, named_args, ctx, span)
+    "take" => self.apply_take(state, args, named_args, ctx, span)
+    "group" => self.apply_group(state, args, named_args, ctx, span)
+    "aggregate" => self.apply_aggregate(state, args, named_args, ctx, span)
+    "window" => self.apply_window(state, args, named_args, ctx, span)
+    "join" => self.apply_join(state, args, named_args, ctx, span)
+    "append" => self.apply_set_op(state, Append, args, named_args, ctx, span)
+    "remove" => self.apply_set_op(state, Remove, args, named_args, ctx, span)
+    "intersect" =>
+      self.apply_set_op(state, Intersect, args, named_args, ctx, span)
+    "loop" => self.apply_loop(state, args, named_args, ctx, span)
+    _ =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "unknown pipeline transform `\{tr}`",
+          span,
+        ),
+      )
+  }
+}
+
+///|
+/// Package lazily bound positional and named arguments of a partially-applied built-in
+/// transform into a fresh child `EvalCtx` using collision-free synthetic `Param` keys
+/// so every transform preserves each argument's original lexical environment while
+/// deferring relation-frame column resolution until application time.
+fn merge_partial_transform_args(
+  bound_pos : Array[BoundExpr],
+  bound_named : Array[BoundNamedArg],
+  caller_args : Array[@syntax.Expr],
+  caller_named : Array[@syntax.NamedArg],
+  caller_ctx : EvalCtx,
+) -> (Array[@syntax.Expr], Array[@syntax.NamedArg], EvalCtx) {
+  if bound_pos.is_empty() && bound_named.is_empty() {
+    return (caller_args, caller_named, caller_ctx)
+  }
+  let merged_env = Env::new(Some(caller_ctx.env))
+  let all_args : Array[@syntax.Expr] = []
+  for i in 0..<bound_pos.length() {
+    let key = "\u{0}parg_\{i}"
+    merged_env.bindings.set(key, Param(bound_pos[i]))
+    all_args.push({ kind: Ident([key]), span: bound_pos[i].expr.span, })
+  }
+  for a in caller_args {
+    all_args.push(a)
+  }
+  let all_named : Array[@syntax.NamedArg] = []
+  for i in 0..<bound_named.length() {
+    let bna = bound_named[i]
+    let key = "\u{0}narg_\{i}"
+    merged_env.bindings.set(
+      key,
+      Param({
+        expr: bna.expr,
+        env: bna.ctx.env,
+        active_calls: bna.ctx.active_calls,
+        active_vars: bna.ctx.active_vars,
+      }),
+    )
+    all_named.push({
+      name: bna.name,
+      value: { kind: Ident([key]), span: bna.expr.span, },
+      span: bna.span,
+    })
+  }
+  for na in caller_named {
+    all_named.push(na)
+  }
+  let merged_ctx : EvalCtx = {
+    env: merged_env,
+    active_calls: caller_ctx.active_calls,
+    active_vars: caller_ctx.active_vars,
+  }
+  (all_args, all_named, merged_ctx)
+}
+
+///|
+fn Resolver::apply_std_transform_partial(
+  self : Resolver,
+  state : PipelineState,
+  tr : String,
+  bound_pos : Array[BoundExpr],
+  bound_named : Array[BoundNamedArg],
+  caller_args : Array[@syntax.Expr],
+  caller_named : Array[@syntax.NamedArg],
+  caller_ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  let (all_args, all_named, merged_ctx) = merge_partial_transform_args(
+    bound_pos, bound_named, caller_args, caller_named, caller_ctx,
+  )
+  self.apply_std_transform(state, tr, all_args, all_named, merged_ctx, span)
+}
+
+///|
+fn Resolver::start_std_transform_partial(
+  self : Resolver,
+  tr : String,
+  bound_pos : Array[BoundExpr],
+  bound_named : Array[BoundNamedArg],
+  caller_args : Array[@syntax.Expr],
+  caller_named : Array[@syntax.NamedArg],
+  caller_ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  let (all_args, all_named, merged_ctx) = merge_partial_transform_args(
+    bound_pos, bound_named, caller_args, caller_named, caller_ctx,
+  )
+  match tr {
+    "from" => {
+      if !all_named.is_empty() {
+        return Err(
+          SemanticError::new(
+            UnknownNamedArg,
+            "`from` does not accept named argument `\{all_named[0].name}`",
+            all_named[0].span,
+          ),
+        )
+      }
+      if all_args.length() != 1 {
+        return Err(
+          SemanticError::new(
+            InvalidArity,
+            "`from` expects 1 argument, got \{all_args.length()}",
+            span,
+          ),
+        )
+      }
+      let (tref, frame) = match
+        self.resolve_relation_arg(all_args[0], merged_ctx, false) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
+      Ok({
+        transforms: [From(tref)],
+        frame,
+        in_window: false,
+        sort_mutated_in_window: false,
+        sql_sort: [],
+        window_entry_sql_sort: [],
+        reset_window_sort_anchor: false,
+      })
+    }
+    "from_text" =>
+      self.resolve_from_text_pipeline(all_args, all_named, merged_ctx, span)
+    "read_csv" | "read_parquet" | "read_json" =>
+      self.resolve_read_file_pipeline(tr, all_args, all_named, merged_ctx, span)
+    other =>
+      Err(
+        SemanticError::new(
+          InvalidTransform,
+          "transform `\{other}` cannot start a query pipeline; start with `from <table>`",
+          span,
+        ),
+      )
+  }
+}
+
+///|
+/// Resolve a relation argument accepted by `from`, `join`, `append`, `remove`, and `intersect`:
+/// - `table` / `schema.table` (external table)
+/// - `alias = <relation>`
+/// - `let` / `into` cached relation (lazily resolved once; multi-ref sets `prefer_cte = true`)
+/// - `(sub-pipeline)`
+/// - `[{col = val, ...}, ...]` inline table literal
+/// - `s"SELECT ..."` SQL relation
+fn Resolver::resolve_relation_arg(
+  self : Resolver,
+  arg : @syntax.Expr,
+  ctx : EvalCtx,
+  prefer_cte_subquery : Bool,
+) -> Result[(@rq.TableRef, Frame), SemanticError] {
+  self.resolve_relation_arg_with_alias(arg, ctx, prefer_cte_subquery, None)
+}
+
+///|
+fn Resolver::resolve_relation_arg_with_alias(
+  self : Resolver,
+  arg : @syntax.Expr,
+  ctx : EvalCtx,
+  prefer_cte_subquery : Bool,
+  alias_override : String?,
+) -> Result[(@rq.TableRef, Frame), SemanticError] {
+  let unwrapped = strip_parens(arg)
+  let (inner_alias, target_expr) : (String?, @syntax.Expr) = match
+    unwrapped.kind {
+    Assign(name, rhs) => (Some(name), strip_parens(rhs))
+    _ => (None, unwrapped)
+  }
+  let alias_name = match alias_override {
+    Some(_) => alias_override
+    None => inner_alias
+  }
+  match target_expr.kind {
+    Ident(parts) => {
+      let resolved = match
+        self.resolve_env_lookup(ctx.env, parts, target_expr.span) {
+        // A table reference to the active entry resolves to a database table.
+        // This also covers sources referenced through another relation binding.
+        Ok(Some(User(Var(bid, "main", _, _, _, _)))) if ctx.active_vars.contains(
+            bid,
+          ) => None
+        Ok(other) => other
+        Err(e) => return Err(e)
+      }
+      match resolved {
+        Some(User(Var(bid, vname, vexpr, _, venv, vspan))) => {
+          if ctx.active_vars.contains(bid) {
+            return Err(
+              SemanticError::new(
+                RecursionDetected,
+                "cyclic table reference detected for `\{vname}`",
+                target_expr.span,
+              ),
+            )
+          }
+          let tid = match self.cached_tables.get(bid) {
+            Some(existing_tid) => {
+              // Referenced multiple times -> ensure CTE materialization.
+              let prev = self.tables[existing_tid]
+              self.tables[existing_tid] = {
+                id: prev.id,
+                name: prev.name,
+                relation: prev.relation,
+                prefer_cte: true,
+              }
+              existing_tid
+            }
+            None => {
+              let next_vars = ctx.active_vars.copy()
+              next_vars.push(bid)
+              let var_ctx : EvalCtx = {
+                env: venv,
+                active_calls: ctx.active_calls,
+                active_vars: next_vars,
+              }
+              let rel = match self.resolve_relation_expr(vexpr, var_ctx) {
+                Ok(r) => r
+                Err(e) => return Err(e)
+              }
+              let new_tid = match
+                self.register_table(Some(vname), rel, true, vspan) {
+                Ok(t) => t
+                Err(e) => return Err(e)
+              }
+              self.cached_tables.set(bid, new_tid)
+              new_tid
+            }
+          }
+          self.instantiate_table_ref(tid, alias_name, target_expr.span)
+        }
+        Some(User(Param(bound))) => {
+          match self.step(target_expr.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          let bound_ctx : EvalCtx = {
+            env: bound.env,
+            active_calls: bound.active_calls,
+            active_vars: bound.active_vars,
+          }
+          self.resolve_relation_arg_with_alias(
+            bound.expr,
+            bound_ctx,
+            prefer_cte_subquery,
+            alias_name,
+          )
+        }
+        Some(User(Func(_, _, _, _, _, _, _))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "function `\{join_parts(parts)}` cannot be used directly as a table without arguments",
+              target_expr.span,
+            ),
+          )
+        Some(User(CurrentRelation)) =>
+          Err(
+            SemanticError::new(
+              InvalidTransform,
+              "current relation cannot be used inside `from`",
+              target_expr.span,
+            ),
+          )
+        Some(User(TypeDef(_, _, _, _, _))) | Some(StdType(_)) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "type `\{join_parts(parts)}` cannot be used as a table",
+              target_expr.span,
+            ),
+          )
+        Some(Module(_)) | Some(StdModule(_)) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "module `\{join_parts(parts)}` cannot be used as a table",
+              target_expr.span,
+            ),
+          )
+        Some(StdBuiltin(_))
+        | Some(StdTransform(_))
+        | Some(StdCast)
+        | Some(User(Import(_, _, _, _))) =>
+          Err(
+            SemanticError::new(
+              InvalidArgument,
+              "`\{join_parts(parts)}` cannot be used as a table",
+              target_expr.span,
+            ),
+          )
+        None => {
+          if parts.is_empty() || parts.contains("*") {
+            return Err(
+              SemanticError::new(
+                InvalidArgument,
+                "invalid table name `\{join_parts(parts)}`",
+                target_expr.span,
+              ),
+            )
+          }
+          let tid = match
+            self.get_or_create_extern_table(parts, target_expr.span) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+          }
+          self.instantiate_table_ref(tid, alias_name, target_expr.span)
+        }
+      }
+    }
+    Array(rows) => {
+      let rel = match self.resolve_inline_table(rows, ctx, target_expr.span) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      let tid = match
+        self.register_table(
+          alias_name,
+          rel,
+          prefer_cte_subquery,
+          target_expr.span,
+        ) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.instantiate_table_ref(tid, alias_name, target_expr.span)
+    }
+    SString(items) => {
+      let parts = match
+        self.lower_interp_items(
+          items,
+          Frame::empty(),
+          [],
+          PureScalar,
+          ctx,
+          false,
+        ) {
+        Ok(p) => p
+        Err(e) => return Err(e)
+      }
+      let rel : @rq.Relation = {
+        kind: SString(parts),
+        columns: [Wildcard],
+        span: target_expr.span,
+      }
+      let tid = match
+        self.register_table(
+          alias_name,
+          rel,
+          prefer_cte_subquery,
+          target_expr.span,
+        ) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.instantiate_table_ref(tid, alias_name, target_expr.span)
+    }
+    Pipeline(st) => {
+      if st.length() == 2 {
+        match self.match_piped_from_text_stage(st[0], st[1], ctx) {
+          Ok(Some((named_args, ft_span))) => {
+            let rel = match
+              self.resolve_from_text([st[0]], named_args, ctx, ft_span) {
+              Ok(r) => r
+              Err(e) => return Err(e)
+            }
+            let tid = match
+              self.register_table(
+                alias_name,
+                rel,
+                prefer_cte_subquery,
+                target_expr.span,
+              ) {
+              Ok(t) => t
+              Err(e) => return Err(e)
+            }
+            return self.instantiate_table_ref(tid, alias_name, target_expr.span)
+          }
+          Ok(None) =>
+            match self.match_piped_read_file_stage(st[0], st[1], ctx) {
+              Ok(Some((tr_name, named_args, rf_span))) => {
+                let rel = match
+                  self.resolve_read_file(
+                    tr_name,
+                    [st[0]],
+                    named_args,
+                    ctx,
+                    rf_span,
+                  ) {
+                  Ok(r) => r
+                  Err(e) => return Err(e)
+                }
+                let tid = match
+                  self.register_table(alias_name, rel, true, target_expr.span) {
+                  Ok(t) => t
+                  Err(e) => return Err(e)
+                }
+                return self.instantiate_table_ref(
+                  tid,
+                  alias_name,
+                  target_expr.span,
+                )
+              }
+              Ok(None) => ()
+              Err(e) => return Err(e)
+            }
+          Err(e) => return Err(e)
+        }
+      }
+      let rel = match self.resolve_relation_expr(target_expr, ctx) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      let tid = match
+        self.register_table(alias_name, rel, true, target_expr.span) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.instantiate_table_ref(tid, alias_name, target_expr.span)
+    }
+    FuncCall(callee, args, named_args) => {
+      let callee_u = strip_parens(callee)
+      let direct_rel_tr : String? = match callee_u.kind {
+        Ident(parts) =>
+          match self.resolve_env_lookup(ctx.env, parts, callee_u.span) {
+            Ok(
+              Some(
+                StdTransform(
+                  "from_text"
+                  | "read_csv"
+                  | "read_parquet"
+                  | "read_json" as tr,
+                ),
+              ),
+            ) => Some(tr)
+            Ok(Some(_)) => None
+            Ok(None) =>
+              match lookup_transform_name(parts) {
+                Some(
+                  "from_text"
+                  | "read_csv"
+                  | "read_parquet"
+                  | "read_json" as tr,
+                ) => Some(tr)
+                _ => None
+              }
+            Err(e) => return Err(e)
+          }
+        _ => None
+      }
+      match direct_rel_tr {
+        Some("from_text") => {
+          let rel = match
+            self.resolve_from_text(args, named_args, ctx, target_expr.span) {
+            Ok(r) => r
+            Err(e) => return Err(e)
+          }
+          let tid = match
+            self.register_table(
+              alias_name,
+              rel,
+              prefer_cte_subquery,
+              target_expr.span,
+            ) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+          }
+          return self.instantiate_table_ref(tid, alias_name, target_expr.span)
+        }
+        Some(tr_name) => {
+          let rel = match
+            self.resolve_read_file(
+              tr_name,
+              args,
+              named_args,
+              ctx,
+              target_expr.span,
+            ) {
+            Ok(r) => r
+            Err(e) => return Err(e)
+          }
+          let tid = match
+            self.register_table(alias_name, rel, true, target_expr.span) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+          }
+          return self.instantiate_table_ref(tid, alias_name, target_expr.span)
+        }
+        None => ()
+      }
+      let rel = match self.resolve_relation_expr(target_expr, ctx) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      let tid = match
+        self.register_table(alias_name, rel, true, target_expr.span) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      self.instantiate_table_ref(tid, alias_name, target_expr.span)
+    }
+    _ =>
+      Err(
+        SemanticError::new(
+          InvalidArgument,
+          "expected a table name, inline table literal `[{...}]`, s-string, or subquery",
+          target_expr.span,
+        ),
+      )
+  }
+}
+
+///|
+/// Validate and lower an inline table literal `[{col = expr, ...}, ...]`.
+fn Resolver::resolve_inline_table(
+  self : Resolver,
+  rows : Array[@syntax.Expr],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[@rq.Relation, SemanticError] {
+  if rows.is_empty() {
+    return Err(
+      SemanticError::new(
+        InvalidInlineTable,
+        "inline table literal cannot be empty",
+        span,
+        hint="provide at least one row such as `[{id = 1}]`",
+      ),
+    )
+  }
+  let col_names : Array[String] = []
+  let col_index : Map[String, Int32] = Map([])
+  let lowered_rows : Array[Array[@rq.Expr]] = []
+  let empty_frame = Frame::empty()
+  let dummy_transforms : Array[@rq.Transform] = []
+  for row_idx in 0..<rows.length() {
+    let row_expr = strip_parens(rows[row_idx])
+    let items = match row_expr.kind {
+      Tuple(it) => it
+      _ =>
+        return Err(
+          SemanticError::new(
+            InvalidInlineTable,
+            "inline table row must be a record tuple `{col = value, ...}`",
+            row_expr.span,
+          ),
+        )
+    }
+    if items.is_empty() {
+      return Err(
+        SemanticError::new(
+          InvalidInlineTable,
+          "inline table row cannot be empty `{}`",
+          row_expr.span,
+        ),
+      )
+    }
+    if row_idx == 0 {
+      let row_vals : Array[@rq.Expr] = []
+      for item in items {
+        match strip_parens(item).kind {
+          Assign(col_name, val_expr) => {
+            if col_index.contains(col_name) {
+              return Err(
+                SemanticError::new(
+                  DuplicateColumn,
+                  "duplicate column `\{col_name}` in inline table row",
+                  item.span,
+                ),
+              )
+            }
+            let idx : Int32 = col_names.length()
+            col_names.push(col_name)
+            col_index.set(col_name, idx)
+            let lowered = match
+              self.lower_expr(
+                val_expr,
+                empty_frame,
+                dummy_transforms,
+                PureScalar,
+                ctx,
+              ) {
+              Ok(l) => l
+              Err(e) => return Err(e)
+            }
+            row_vals.push(lowered.expr)
+          }
+          _ =>
+            return Err(
+              SemanticError::new(
+                InvalidInlineTable,
+                "inline table fields must be named assignments `col = value`",
+                item.span,
+              ),
+            )
+        }
+      }
+      lowered_rows.push(row_vals)
+    } else {
+      if items.length() != col_names.length() {
+        return Err(
+          SemanticError::new(
+            InvalidInlineTable,
+            "inline table row \{row_idx + 1} has \{items.length()} column(s), expected \{col_names.length()}",
+            row_expr.span,
+          ),
+        )
+      }
+      let row_map : Map[String, @rq.Expr] = Map([])
+      for item in items {
+        match strip_parens(item).kind {
+          Assign(col_name, val_expr) => {
+            if !col_index.contains(col_name) {
+              return Err(
+                SemanticError::new(
+                  InvalidInlineTable,
+                  "unexpected column `\{col_name}` in inline table row \{row_idx + 1}",
+                  item.span,
+                ),
+              )
+            }
+            if row_map.contains(col_name) {
+              return Err(
+                SemanticError::new(
+                  DuplicateColumn,
+                  "duplicate column `\{col_name}` in inline table row \{row_idx + 1}",
+                  item.span,
+                ),
+              )
+            }
+            let lowered = match
+              self.lower_expr(
+                val_expr,
+                empty_frame,
+                dummy_transforms,
+                PureScalar,
+                ctx,
+              ) {
+              Ok(l) => l
+              Err(e) => return Err(e)
+            }
+            row_map.set(col_name, lowered.expr)
+          }
+          _ =>
+            return Err(
+              SemanticError::new(
+                InvalidInlineTable,
+                "inline table fields must be named assignments `col = value`",
+                item.span,
+              ),
+            )
+        }
+      }
+      let ordered : Array[@rq.Expr] = []
+      for cname in col_names {
+        match row_map.get(cname) {
+          Some(v) => ordered.push(v)
+          None =>
+            return Err(
+              SemanticError::new(
+                InvalidInlineTable,
+                "missing column `\{cname}` in inline table row \{row_idx + 1}",
+                row_expr.span,
+              ),
+            )
+        }
+      }
+      lowered_rows.push(ordered)
+    }
+  }
+  let rel_cols : Array[@rq.RelationColumn] = []
+  for cname in col_names {
+    rel_cols.push(Single(Some(cname)))
+  }
+  Ok({ kind: Literal(col_names, lowered_rows), columns: rel_cols, span, })
+}
+
+///|
+/// Recursively unwrap `Paren` wrappers and expand `Param(BoundExpr)` thunks so
+/// structural transform arguments (`Tuple`, `Assign`, `Unary(Neg|Pos|Not)`, etc.)
+/// passed through custom function parameters preserve both syntax and lexical scope.
+fn Resolver::unwrap_syntax_arg(
+  self : Resolver,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+) -> Result[(@syntax.Expr, EvalCtx), SemanticError] {
+  let mut cur = strip_parens(expr)
+  let mut cur_ctx = ctx
+  while true {
+    match cur.kind {
+      Ident([single]) =>
+        match cur_ctx.env.lookup([single]) {
+          Some(Param(bound)) => {
+            match self.step(cur.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            cur = strip_parens(bound.expr)
+            cur_ctx = {
+              env: bound.env,
+              active_calls: bound.active_calls,
+              active_vars: bound.active_vars,
+            }
+          }
+          _ => break
+        }
+      _ => break
+    }
+  }
+  Ok((cur, cur_ctx))
+}
+
+///|
+fn Resolver::extract_items_with_ctx(
+  self : Resolver,
+  arg : @syntax.Expr,
+  ctx : EvalCtx,
+) -> Result[Array[(@syntax.Expr, EvalCtx)], SemanticError] {
+  let (u, u_ctx) = match self.unwrap_syntax_arg(arg, ctx) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
+  match u.kind {
+    Tuple(items) => {
+      let out : Array[(@syntax.Expr, EvalCtx)] = []
+      for it in items {
+        let pair = match self.unwrap_syntax_arg(it, u_ctx) {
+          Ok(p) => p
+          Err(e) => return Err(e)
+        }
+        out.push(pair)
+      }
+      Ok(out)
+    }
+    _ => Ok([(u, u_ctx)])
+  }
+}
+
+///|
+fn reject_named_args(
+  transform_name : String,
+  named_args : Array[@syntax.NamedArg],
+) -> Result[Unit, SemanticError] {
+  if !named_args.is_empty() {
+    return Err(
+      SemanticError::new(
+        UnknownNamedArg,
+        "`\{transform_name}` does not accept named argument `\{named_args[0].name}`",
+        named_args[0].span,
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+/// `filter <cond>`
+fn Resolver::apply_filter(
+  self : Resolver,
+  state : PipelineState,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  match reject_named_args("filter", named_args) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if args.length() != 1 {
+    return Err(
+      SemanticError::new(
+        InvalidArity,
+        "`filter` expects 1 argument, got \{args.length()}",
+        span,
+      ),
+    )
+  }
+  let lowered = match
+    self.lower_expr(
+      args[0],
+      state.frame,
+      state.transforms,
+      Row(true, false),
+      ctx,
+    ) {
+    Ok(l) => l
+    Err(e) => return Err(e)
+  }
+  state.transforms.push(Filter(lowered.expr))
+  Ok(state)
+}
+
+///|
+/// Look up a previously resolved wildcard column without creating a new cid.
+fn Resolver::lookup_materialized_wildcard_column(
+  self : Resolver,
+  tref : Int32,
+  wc_cid : Int32,
+  name : String,
+) -> Int32? {
+  let cache = match self.wildcard_origins.get(wc_cid) {
+    Some(Table(_, origin_tref)) => self.tref_col_cache.get(origin_tref)
+    Some(SetOpWildcard(_, _, _) | LoopWildcard(_, _, _)) =>
+      self.wildcard_col_cache.get(wc_cid)
+    None => self.tref_col_cache.get(tref)
+  }
+  match cache {
+    Some(cols) => cols.get(name)
+    None => None
+  }
+}
+
+///|
+fn Resolver::lookup_derive_input(
+  self : Resolver,
+  frame : Frame,
+  name : String,
+  lookup : FrameLookup,
+) -> FrameLookup {
+  // Compare the explicit input with wildcard columns discovered in this tuple.
+  // A tuple alias can be replaced by the discovered input for scalar lookup.
+  guard self.derive_wildcard_refs is Some(refs) &&
+    lookup is FoundSingle(cid, _, _) else {
+    return lookup
+  }
+  let input_cid = self.open_group_keys.get(cid).unwrap_or(cid)
+  let mut found : FrameLookup = if self.columns[input_cid].origin
+    is Computed(_, _) {
+    NotFound
+  } else {
+    lookup
+  }
+  for col in frame.columns {
+    if col is All(table_alias, _, tref, wc) &&
+      self.lookup_materialized_wildcard_column(tref, wc, name) is Some(input) &&
+      refs.contains(input) {
+      if found is FoundSingle(previous, _, _) &&
+        self.open_group_keys.get(previous).unwrap_or(previous) != input {
+        return Ambiguous(
+          "column `\{name}` is ambiguous; qualify it with a table alias",
+        )
+      }
+      found = FoundSingle(input, Some(name), table_alias)
+    }
+  }
+  if found is NotFound {
+    lookup
+  } else {
+    found
+  }
+}
+
+///|
+/// `derive { a = ..., b = a + 1 }`
+/// Updates `Frame` from left to right, replacing matching `Single` columns
+/// in-place and adding `Single` entries to shadow `All` wildcards.
+///
+/// Later items see columns introduced earlier in the same `derive` (and
+/// redefinitions of previously computed columns), but a redefinition of a
+/// relation-sourced input column does not hide that input from the rest of the
+/// tuple. For open inputs, resolving a wildcard column (including `t.x`)
+/// also makes that input visible to later items in the tuple. A fresh
+/// `derive` starts with the output frame of the preceding stage.
+fn Resolver::apply_derive(
+  self : Resolver,
+  state : PipelineState,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  match reject_named_args("derive", named_args) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if args.length() != 1 {
+    return Err(
+      SemanticError::new(
+        InvalidArity,
+        "`derive` expects 1 argument, got \{args.length()}",
+        span,
+      ),
+    )
+  }
+  let items = match self.extract_items_with_ctx(args[0], ctx) {
+    Ok(it) => it
+    Err(e) => return Err(e)
+  }
+  if items.is_empty() {
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "`derive` requires at least one column expression",
+        args[0].span,
+      ),
+    )
+  }
+  // Frame used to evaluate the tuple items: it keeps relation-sourced input
+  // columns visible even after an item redefines their name.
+  let eval_frame = state.frame.clone()
+  let wildcard_refs : Map[Int32, Bool] = Map([])
+  let seen_derive_aliases : Map[String, Bool] = Map([])
+  for pair in items {
+    let (item_u, item_ctx) = pair
+    let (col_name, rhs) : (String?, @syntax.Expr) = match item_u.kind {
+      Assign(name, val) => (Some(name), val)
+      _ => (None, item_u)
+    }
+    if self.policy.strict_duplicate_aliases {
+      match col_name {
+        Some(n) => {
+          if seen_derive_aliases.contains(n) {
+            return Err(
+              SemanticError::new(
+                DuplicateColumn,
+                "duplicate column alias `\{n}` in `derive`",
+                item_u.span,
+              ),
+            )
+          }
+          seen_derive_aliases.set(n, true)
+        }
+        None => ()
+      }
+    }
+    let saved_refs = self.derive_wildcard_refs
+    self.derive_wildcard_refs = Some(wildcard_refs)
+    let result = self.lower_expr(
+      rhs,
+      eval_frame,
+      state.transforms,
+      Row(true, true),
+      item_ctx,
+    )
+    self.derive_wildcard_refs = saved_refs
+    let lowered = match result {
+      Ok(l) => l
+      Err(e) => return Err(e)
+    }
+    let compute_kind : @rq.ComputeKind = match lowered.atomic_window {
+      Some(_) => Windowed
+      None => Derived
+    }
+    let cid = match
+      self.alloc_column(
+        col_name,
+        Computed(lowered.expr, compute_kind),
+        item_u.span,
+      ) {
+      Ok(c) => c
+      Err(e) => return Err(e)
+    }
+    state.transforms.push(
+      Compute({
+        id: cid,
+        expr: lowered.expr,
+        window: lowered.atomic_window,
+        is_aggregation: false,
+        name: col_name,
+        span: item_u.span,
+      }),
+    )
+    let keep_input_visible = match col_name {
+      Some(name) =>
+        match eval_frame.lookup_unqualified(name) {
+          FoundSingle(old_cid, _, _) =>
+            self.open_group_keys.contains(old_cid) ||
+            !(self.columns[old_cid].origin is Computed(_, _))
+          FoundWildcard(_, tref, wc_cid, _) =>
+            match self.lookup_materialized_wildcard_column(tref, wc_cid, name) {
+              Some(old_cid) => wildcard_refs.contains(old_cid)
+              None => false
+            }
+          NotFound | Ambiguous(_) => false
+        }
+      None => false
+    }
+    if !keep_input_visible {
+      eval_frame.upsert_derived(col_name, cid)
+    }
+    state.frame.upsert_derived(col_name, cid)
+  }
+  Ok(state)
+}
+
+///|
+/// Demote earlier conflicting `Single` entries in `new_cols` to anonymous (`None`)
+/// when a later `select` item introduces `new_name` with `new_tbl_alias`.
+/// Conflicts occur when `old_name == new_name` and either table alias is `None` or
+/// both table aliases match (preserving distinct multi-table qualified selections
+/// such as `select { e.name, d.name }`).
+fn Resolver::demote_conflicting_select_cols(
+  self : Resolver,
+  new_cols : Array[FrameColumn],
+  local_computes : Map[Int32, Int32],
+  transforms : Array[@rq.Transform],
+  new_name : String,
+  new_tbl_alias : String?,
+  skip_cid : Int32?,
+  span : @syntax.Span,
+) -> Result[Unit, SemanticError] {
+  for i in 0..<new_cols.length() {
+    match new_cols[i] {
+      Single(Some(old_name), old_cid, old_tbl_alias) if old_name == new_name &&
+        skip_cid != Some(old_cid) &&
+        (
+          old_tbl_alias == new_tbl_alias ||
+          old_tbl_alias is None ||
+          new_tbl_alias is None
+        ) => {
+        if self.policy.strict_duplicate_aliases {
+          return Err(
+            SemanticError::new(
+              DuplicateColumn,
+              "duplicate column name `\{new_name}` in `select`",
+              span,
+            ),
+          )
+        }
+        match local_computes.get(old_cid) {
+          Some(tr_idx) => {
+            match transforms[tr_idx] {
+              Compute(c) => transforms[tr_idx] = Compute({ ..c, name: None, })
+              _ => ()
+            }
+            let prev_meta = self.columns[old_cid]
+            self.columns[old_cid] = { ..prev_meta, name: None, }
+            new_cols[i] = Single(None, old_cid, None)
+          }
+          None => {
+            let anon_expr : @rq.Expr = { kind: ColumnRef(old_cid), span, }
+            let anon_cid = match
+              self.alloc_column(None, Computed(anon_expr, Derived), span) {
+              Ok(c) => c
+              Err(e) => return Err(e)
+            }
+            let tr_idx = transforms.length()
+            transforms.push(
+              Compute({
+                id: anon_cid,
+                expr: anon_expr,
+                window: None,
+                is_aggregation: false,
+                name: None,
+                span,
+              }),
+            )
+            local_computes.set(anon_cid, tr_idx)
+            new_cols[i] = Single(None, anon_cid, None)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+///|
+/// `select { ... }`, `select col`, `select *`, `select alias.*`, and `select !{ ... }`.
+fn Resolver::apply_select(
+  self : Resolver,
+  state : PipelineState,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  match reject_named_args("select", named_args) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if args.length() != 1 {
+    return Err(
+      SemanticError::new(
+        InvalidArity,
+        "`select` expects 1 argument, got \{args.length()}",
+        span,
+      ),
+    )
+  }
+  let (arg_u, arg_ctx) = match self.unwrap_syntax_arg(args[0], ctx) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
+  // Exclusion form: `select !{a, b}` or `select !a`
+  match arg_u.kind {
+    Unary(Not, inner) =>
+      return self.apply_select_exclude(state, inner, arg_ctx, span)
+    _ => ()
+  }
+  let items = match self.extract_items_with_ctx(arg_u, arg_ctx) {
+    Ok(it) => it
+    Err(e) => return Err(e)
+  }
+  if items.is_empty() {
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "`select` requires at least one column",
+        arg_u.span,
+      ),
+    )
+  }
+  let input_frame = state.frame
+  let new_cols : Array[FrameColumn] = []
+  let local_computes : Map[Int32, Int32] = Map([])
+  for pair in items {
+    let (item_u, item_ctx) = pair
+    match item_u.kind {
+      Ident(["*"]) | Ident(["this", "*"]) =>
+        for fc in input_frame.columns {
+          match self.step(item_u.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          match fc {
+            Single(Some(col_name), cid, tbl_alias) =>
+              match
+                self.demote_conflicting_select_cols(
+                  new_cols,
+                  local_computes,
+                  state.transforms,
+                  col_name,
+                  tbl_alias,
+                  Some(cid),
+                  item_u.span,
+                ) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            _ => ()
+          }
+          new_cols.push(fc)
+        }
+      Ident([alias_name, "*"]) => {
+        let matched = input_frame.columns_for_alias(alias_name)
+        if matched.is_empty() {
+          return Err(
+            SemanticError::new(
+              UndefinedIdent,
+              "unknown table alias `\{alias_name}` in `\{alias_name}.*`",
+              item_u.span,
+            ),
+          )
+        }
+        for fc in matched {
+          match self.step(item_u.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+          match fc {
+            Single(Some(col_name), cid, tbl_alias) =>
+              match
+                self.demote_conflicting_select_cols(
+                  new_cols,
+                  local_computes,
+                  state.transforms,
+                  col_name,
+                  tbl_alias,
+                  Some(cid),
+                  item_u.span,
+                ) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            _ => ()
+          }
+          new_cols.push(fc)
+        }
+      }
+      Assign(alias_name, rhs) => {
+        let lowered = match
+          self.lower_expr(
+            rhs,
+            input_frame,
+            state.transforms,
+            Row(true, true),
+            item_ctx,
+          ) {
+          Ok(l) => l
+          Err(e) => return Err(e)
+        }
+        match
+          self.demote_conflicting_select_cols(
+            new_cols,
+            local_computes,
+            state.transforms,
+            alias_name,
+            None,
+            None,
+            item_u.span,
+          ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        let compute_kind : @rq.ComputeKind = match lowered.atomic_window {
+          Some(_) => Windowed
+          None => Derived
+        }
+        let cid = match
+          self.alloc_column(
+            Some(alias_name),
+            Computed(lowered.expr, compute_kind),
+            item_u.span,
+          ) {
+          Ok(c) => c
+          Err(e) => return Err(e)
+        }
+        let tr_idx = state.transforms.length()
+        state.transforms.push(
+          Compute({
+            id: cid,
+            expr: lowered.expr,
+            window: lowered.atomic_window,
+            is_aggregation: false,
+            name: Some(alias_name),
+            span: item_u.span,
+          }),
+        )
+        local_computes.set(cid, tr_idx)
+        new_cols.push(Single(Some(alias_name), cid, None))
+      }
+      Ident(parts) => {
+        // Direct column selection preserves its existing `cid`, name, and table alias
+        // unless it expands a scalar `let` or function parameter into a computed expr.
+        let lowered = match
+          self.lower_expr(
+            item_u,
+            input_frame,
+            state.transforms,
+            Row(true, true),
+            item_ctx,
+          ) {
+          Ok(l) => l
+          Err(e) => return Err(e)
+        }
+        match lowered.expr.kind {
+          ColumnRef(cid) => {
+            // Same-source dedup for unaliased `Ident` resolving directly to an
+            // already-selected `cid` (e.g. `select {id, id}`, `select {e.id, id}`).
+            let mut already_selected = false
+            for existing in new_cols {
+              match existing {
+                Single(_, existing_cid, _) if existing_cid == cid => {
+                  already_selected = true
+                  break
+                }
+                _ => ()
+              }
+            }
+            if already_selected {
+              if self.policy.strict_duplicate_aliases {
+                let dup_label = match self.columns[cid].name {
+                  Some(n) => n
+                  None => join_parts(parts)
+                }
+                return Err(
+                  SemanticError::new(
+                    DuplicateColumn,
+                    "duplicate column name `\{dup_label}` in `select`",
+                    item_u.span,
+                  ),
+                )
+              }
+              continue
+            }
+            let meta = self.columns[cid]
+            let col_name = meta.name
+            let is_explicit_qual = parts.length() == 2 && parts[0] != "this"
+            let tbl_alias : String? = if is_explicit_qual {
+              Some(parts[0])
+            } else {
+              let (_, a) = input_frame.lookup_cid_info(cid)
+              match a {
+                Some(_) => a
+                None =>
+                  match meta.origin {
+                    TableColumn(_, tr_id, _) | TableWildcard(_, tr_id) => {
+                      let mut found_alias : String? = None
+                      for inp in input_frame.inputs {
+                        if inp.table_ref_id == tr_id {
+                          found_alias = inp.alias_name
+                          break
+                        }
+                      }
+                      found_alias
+                    }
+                    _ => None
+                  }
+              }
+            }
+            match col_name {
+              Some(n) =>
+                match
+                  self.demote_conflicting_select_cols(
+                    new_cols,
+                    local_computes,
+                    state.transforms,
+                    n,
+                    tbl_alias,
+                    None,
+                    item_u.span,
+                  ) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              None => ()
+            }
+            new_cols.push(Single(col_name, cid, tbl_alias))
+          }
+          _ => {
+            let inferred_name = if parts.length() == 1 {
+              Some(parts[0])
+            } else {
+              None
+            }
+            match inferred_name {
+              Some(n) =>
+                match
+                  self.demote_conflicting_select_cols(
+                    new_cols,
+                    local_computes,
+                    state.transforms,
+                    n,
+                    None,
+                    None,
+                    item_u.span,
+                  ) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              None => ()
+            }
+            let compute_kind : @rq.ComputeKind = match lowered.atomic_window {
+              Some(_) => Windowed
+              None => Derived
+            }
+            let cid = match
+              self.alloc_column(
+                inferred_name,
+                Computed(lowered.expr, compute_kind),
+                item_u.span,
+              ) {
+              Ok(c) => c
+              Err(e) => return Err(e)
+            }
+            let tr_idx = state.transforms.length()
+            state.transforms.push(
+              Compute({
+                id: cid,
+                expr: lowered.expr,
+                window: lowered.atomic_window,
+                is_aggregation: false,
+                name: inferred_name,
+                span: item_u.span,
+              }),
+            )
+            local_computes.set(cid, tr_idx)
+            new_cols.push(Single(inferred_name, cid, None))
+          }
+        }
+      }
+      _ => {
+        let lowered = match
+          self.lower_expr(
+            item_u,
+            input_frame,
+            state.transforms,
+            Row(true, true),
+            item_ctx,
+          ) {
+          Ok(l) => l
+          Err(e) => return Err(e)
+        }
+        let compute_kind : @rq.ComputeKind = match lowered.atomic_window {
+          Some(_) => Windowed
+          None => Derived
+        }
+        let cid = match
+          self.alloc_column(
+            None,
+            Computed(lowered.expr, compute_kind),
+            item_u.span,
+          ) {
+          Ok(c) => c
+          Err(e) => return Err(e)
+        }
+        let tr_idx = state.transforms.length()
+        state.transforms.push(
+          Compute({
+            id: cid,
+            expr: lowered.expr,
+            window: lowered.atomic_window,
+            is_aggregation: false,
+            name: None,
+            span: item_u.span,
+          }),
+        )
+        local_computes.set(cid, tr_idx)
+        new_cols.push(Single(None, cid, None))
+      }
+    }
+  }
+  if new_cols.is_empty() {
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "`select` produced an empty column frame",
+        span,
+      ),
+    )
+  }
+  state.frame = {
+    columns: new_cols,
+    inputs: input_frame.inputs,
+    sort: input_frame.sort,
+    partition: input_frame.partition,
+    window_frame: input_frame.window_frame,
+  }
+  Ok(state)
+}
+
+///|
+/// `select !{...}` exclusion logic:
+/// - Removes explicit `Single` columns and `alias.*` wildcards.
+/// - Errors with `InvalidArgument` if trying to exclude a column only present
+///   inside an unknown-schema `All` wildcard, or if the resulting frame is empty.
+fn Resolver::apply_select_exclude(
+  self : Resolver,
+  state : PipelineState,
+  target : @syntax.Expr,
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  let items = match self.extract_items_with_ctx(target, ctx) {
+    Ok(it) => it
+    Err(e) => return Err(e)
+  }
+  if items.is_empty() {
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "`select !{...}` requires at least one column to exclude",
+        target.span,
+      ),
+    )
+  }
+  let next_frame = state.frame.clone()
+  for pair in items {
+    let (item_u, _) = pair
+    let res : ExcludeResult = match item_u.kind {
+      Ident(["*"]) | Ident(["this", "*"]) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "cannot exclude `*` as it would leave an empty column frame",
+            item_u.span,
+          ),
+        )
+      Ident([alias_name, "*"]) => next_frame.exclude_alias_wildcard(alias_name)
+      Ident(["this", col_name]) => next_frame.exclude_unqualified(col_name)
+      Ident([alias_name, col_name]) =>
+        next_frame.exclude_qualified(alias_name, col_name)
+      Ident([col_name]) => next_frame.exclude_unqualified(col_name)
+      _ =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "expected column name or `alias.*` inside `select !{...}`",
+            item_u.span,
+          ),
+        )
+    }
+    match res {
+      Removed => ()
+      UnknownWildcardColumn(name) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "cannot exclude column `\{name}` from a table with unknown schema `*`",
+            item_u.span,
+            hint="explicitly select known columns before excluding, or exclude the whole wildcard with `!{alias.*}`",
+          ),
+        )
+      NotFound(name) =>
+        return Err(
+          SemanticError::new(
+            UndefinedIdent,
+            "column `\{name}` not found in current frame for `select !{...}`",
+            item_u.span,
+          ),
+        )
+      Ambiguous(msg) =>
+        return Err(SemanticError::new(AmbiguousColumn, msg, item_u.span))
+    }
+  }
+  if next_frame.columns.is_empty() {
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "`select !{...}` excluded all columns, leaving an empty column frame",
+        span,
+      ),
+    )
+  }
+  state.frame = next_frame
+  Ok(state)
+}
+
+///|
+/// Parse sort keys (materializing complex expressions as anonymous `Compute`
+/// without adding them to `Frame.columns`).
+fn Resolver::resolve_sort_keys(
+  self : Resolver,
+  arg : @syntax.Expr,
+  frame : Frame,
+  transforms : Array[@rq.Transform],
+  ctx : EvalCtx,
+) -> Result[Array[@rq.ColumnSort], SemanticError] {
+  let items = match self.extract_items_with_ctx(arg, ctx) {
+    Ok(it) => it
+    Err(e) => return Err(e)
+  }
+  if items.is_empty() {
+    return Err(
+      SemanticError::new(
+        InvalidArgument,
+        "`sort` requires at least one sort key",
+        arg.span,
+      ),
+    )
+  }
+  let sorts : Array[@rq.ColumnSort] = []
+  for pair in items {
+    let (item_u, item_ctx) = pair
+    let (direction, key_expr) : (@rq.SortDirection, @syntax.Expr) = match
+      item_u.kind {
+      Unary(Neg, inner) => (Desc, strip_parens(inner))
+      Unary(Pos, inner) => (Asc, strip_parens(inner))
+      Assign(_, _) =>
+        return Err(
+          SemanticError::new(
+            InvalidArgument,
+            "column assignment `=` is not allowed inside `sort`",
+            item_u.span,
+          ),
+        )
+      _ => (Asc, item_u)
+    }
+    let lowered = match
+      self.lower_expr(key_expr, frame, transforms, Row(true, true), item_ctx) {
+      Ok(l) => l
+      Err(e) => return Err(e)
+    }
+    let cid = match (lowered.expr.kind, lowered.atomic_window) {
+      (ColumnRef(existing_cid), None) => existing_cid
+      _ => {
+        let compute_kind : @rq.ComputeKind = match lowered.atomic_window {
+          Some(_) => Windowed
+          None => Derived
+        }
+        let new_cid = match
+          self.alloc_column(
+            None,
+            Computed(lowered.expr, compute_kind),
+            key_expr.span,
+          ) {
+          Ok(c) => c
+          Err(e) => return Err(e)
+        }
+        transforms.push(
+          Compute({
+            id: new_cid,
+            expr: lowered.expr,
+            window: lowered.atomic_window,
+            is_aggregation: false,
+            name: None,
+            span: key_expr.span,
+          }),
+        )
+        new_cid
+      }
+    }
+    sorts.push({ direction, column: cid, })
+  }
+  Ok(sorts)
+}
+
+///|
+/// `sort { a, -b }`
+fn Resolver::apply_sort(
+  self : Resolver,
+  state : PipelineState,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  match reject_named_args("sort", named_args) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if args.length() != 1 {
+    return Err(
+      SemanticError::new(
+        InvalidArity,
+        "`sort` expects 1 argument, got \{args.length()}",
+        span,
+      ),
+    )
+  }
+  let sorts = match
+    self.resolve_sort_keys(args[0], state.frame, state.transforms, ctx) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  state.frame.sort = sorts
+  if state.frame.partition.is_empty() {
+    state.transforms.push(Sort(sorts))
+    state.sql_sort = sorts.copy()
+    if state.in_window {
+      state.sort_mutated_in_window = true
+    }
+  }
+  Ok(state)
+}
+
+///|
+/// Parse an integer literal string (supporting decimal, `0x`, `0b`, `0o`, and `_` separators).
+fn parse_int64_literal(raw : String) -> Int64? {
+  let chars : Array[Char] = []
+  for ch in raw {
+    if ch != '_' {
+      chars.push(ch)
+    }
+  }
+  if chars.is_empty() {
+    return None
+  }
+  let mut base : Int64 = 10
+  let mut start = 0
+  if chars.length() >= 2 && chars[0] == '0' {
+    match chars[1] {
+      'x' | 'X' => {
+        base = 16
+        start = 2
+      }
+      'b' | 'B' => {
+        base = 2
+        start = 2
+      }
+      'o' | 'O' => {
+        base = 8
+        start = 2
+      }
+      _ => ()
+    }
+  }
+  if start >= chars.length() {
+    return None
+  }
+  let mut acc : Int64 = 0
+  for i in start..<chars.length() {
+    let ch = chars[i]
+    let digit : Int64 = if ch >= '0' && ch <= '9' {
+      (ch.to_int() - '0'.to_int()).to_int64()
+    } else if ch >= 'a' && ch <= 'f' {
+      (ch.to_int() - 'a'.to_int() + 10).to_int64()
+    } else if ch >= 'A' && ch <= 'F' {
+      (ch.to_int() - 'A'.to_int() + 10).to_int64()
+    } else {
+      return None
+    }
+    if digit >= base {
+      return None
+    }
+    if acc > (9223372036854775807L - digit) / base {
+      return None
+    }
+    acc = acc * base + digit
+  }
+  Some(acc)
+}
+
+///|
+/// Evaluate a lowered `@rq.Expr` as a constant signed 64-bit integer if possible.
+fn eval_const_int64(expr : @rq.Expr) -> Int64? {
+  match expr.kind {
+    Literal(Int(s)) => parse_int64_literal(s)
+    Unary(Pos, inner) => eval_const_int64(inner)
+    Unary(Neg, inner) =>
+      match eval_const_int64(inner) {
+        Some(v) => Some(-v)
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn make_signed_int_expr(val : Int64, span : @syntax.Span) -> @rq.Expr {
+  if val < 0 {
+    let mag = (-val).to_string()
+    { kind: Unary(Neg, { kind: Literal(Int(mag)), span, }), span, }
+  } else {
+    { kind: Literal(Int(val.to_string())), span, }
+  }
+}
+
+///|
+/// `take N` or `take start..end` (1-based inclusive; rejects negative bounds and `start > end`).
+fn Resolver::apply_take(
+  self : Resolver,
+  state : PipelineState,
+  args : Array[@syntax.Expr],
+  named_args : Array[@syntax.NamedArg],
+  ctx : EvalCtx,
+  span : @syntax.Span,
+) -> Result[PipelineState, SemanticError] {
+  match reject_named_args("take", named_args) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if args.length() != 1 {
+    return Err(
+      SemanticError::new(
+        InvalidArity,
+        "`take` expects 1 argument, got \{args.length()}",
+        span,
+      ),
+    )
+  }
+  let dummy : Array[@rq.Transform] = []
+  let lowered = match
+    self.lower_expr(args[0], Frame::empty(), dummy, PureScalar, ctx) {
+    Ok(l) => l
+    Err(e) => return Err(e)
+  }
+  let (range_start, range_end) : (@rq.Expr?, @rq.Expr?) = match
+    lowered.expr.kind {
+    Range(start_opt, end_opt) => {
+      if start_opt is None && end_opt is None {
+        return Err(
+          SemanticError::new(
+            InvalidTakeRange,
+            "unbounded range `..` is not valid in `take`",
+            args[0].span,
+          ),
+        )
+      }
+      let start_val : Int64? = match start_opt {
+        Some(s) =>
+          match s.kind {
+            Param(_) => None
+            _ =>
+              match eval_const_int64(s) {
+                Some(v) if v >= 1 => Some(v)
+                Some(v) =>
+                  return Err(
+                    SemanticError::new(
+                      InvalidTakeRange,
+                      "`take` range start must be >= 1 (1-based inclusive), got \{v}",
+                      s.span,
+                    ),
+                  )
+                None =>
+                  return Err(
+                    SemanticError::new(
+                      InvalidTakeRange,
+                      "`take` range start must be a positive integer",
+                      s.span,
+                    ),
+                  )
+              }
+          }
+        None => None
+      }
+      let end_val : Int64? = match end_opt {
+        Some(e) =>
+          match e.kind {
+            Param(_) => None
+            _ =>
+              match eval_const_int64(e) {
+                Some(v) if v >= 0 => Some(v)
+                Some(v) =>
+                  return Err(
+                    SemanticError::new(
+                      InvalidTakeRange,
+                      "`take` range end cannot be negative, got \{v}",
+                      e.span,
+                    ),
+                  )
+                None =>
+                  return Err(
+                    SemanticError::new(
+                      InvalidTakeRange,
+                      "`take` range end must be a non-negative integer",
+                      e.span,
+                    ),
+                  )
+              }
+          }
+        None => None
+      }
+      match (start_val, end_val) {
+        (Some(s), Some(e)) if s > e =>
+          return Err(
+            SemanticError::new(
+              InvalidTakeRange,
+              "invalid `take` range: start (\{s}) must be <= end (\{e})",
+              args[0].span,
+            ),
+          )
+        _ => ()
+      }
+      (start_opt, end_opt)
+    }
+    Param(_) => (None, Some(lowered.expr))
+    _ =>
+      match eval_const_int64(lowered.expr) {
+        Some(v) if v >= 0 => (None, Some(lowered.expr))
+        Some(v) =>
+          return Err(
+            SemanticError::new(
+              InvalidTakeRange,
+              "`take` count cannot be negative, got \{v}",
+              args[0].span,
+            ),
+          )
+        None =>
+          return Err(
+            SemanticError::new(
+              InvalidTakeRange,
+              "`take` expects a non-negative integer or 1-based range `start..end`",
+              args[0].span,
+            ),
+          )
+      }
+  }
+  state.transforms.push(
+    Take({
+      range_start,
+      range_end,
+      partition: state.frame.partition.copy(),
+      sort: state.frame.sort.copy(),
+    }),
+  )
+  Ok(state)
+}

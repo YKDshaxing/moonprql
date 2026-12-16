@@ -3272,4 +3272,20 @@ test "Batch 1: read_* error preservation, hand-built AST depth guard, and Semant
     fail("expected on-push traversal budget error for 500,001-wide AST Tuple")
   }
   assert_eq(wide_err.code, ExpansionStepsExceeded)
+
+  // Batch 1 R3-N1: Imported non-Var binding at end of scalar alias chain does NOT double-charge steps
+  let imp_alias_src = "import std.math.pi\nlet a = pi\nfrom t | select { a }"
+  let lim4 : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 4,
+  }
+  let lim3 : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 3,
+  }
+  assert_true(@semantic.resolve_with_limits(imp_alias_src, lim4) is Ok(_))
+  guard @semantic.resolve_with_limits(imp_alias_src, lim3) is Err(imp_err) else {
+    fail("expected ExpansionStepsExceeded at max_expansion_steps=3")
+  }
+  assert_eq(imp_err.code, ExpansionStepsExceeded)
 }

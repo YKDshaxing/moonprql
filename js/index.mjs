@@ -77,7 +77,19 @@ function safeOwnKeys(val, label) {
 }
 
 function assertPlainOptionsObject(val, label) {
-  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+  if (val === null || typeof val !== "object") {
+    throw makeOptionsError("invalid_options", `${label} must be a plain object`);
+  }
+  let isArr;
+  try {
+    isArr = Array.isArray(val);
+  } catch (err) {
+    throw makeOptionsError(
+      "invalid_options",
+      `${label} failed to inspect object: ${err && err.message ? String(err.message) : String(err)}`
+    );
+  }
+  if (isArr) {
     throw makeOptionsError("invalid_options", `${label} must be a plain object`);
   }
   const proto = safeGetPrototypeOf(val, label);

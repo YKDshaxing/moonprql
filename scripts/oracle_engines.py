@@ -31,6 +31,7 @@ from oracle_common import (  # noqa: E402
     load_baseline,
     normalize_expected_value,
     normalize_rows,
+    redact_postgres_dsn_secrets,
     resolve_moonprql,
     resolve_prqlc,
     validate_numeric_spec,
@@ -42,6 +43,30 @@ DUCKDB_SCHEMA_PATH = REPO_ROOT / "testdata" / "engine_datasets" / "duckdb.sql"
 POSTGRES_SCHEMA_PATH = REPO_ROOT / "testdata" / "engine_datasets" / "postgres.sql"
 
 DEFAULT_MAX_ROWS = 1_000
+
+
+class PostgresConnectionError(RuntimeError):
+    """Safe wrapper for PostgreSQL connection failures that never leaks raw libpq DSN/password text."""
+
+
+def connect_postgres_safe(
+    psycopg_mod: Any,
+    dsn: str,
+    *,
+    context: str,
+    autocommit: bool | None = None,
+) -> Any:
+    try:
+        if autocommit is None:
+            return psycopg_mod.connect(dsn)
+        return psycopg_mod.connect(dsn, autocommit=autocommit)
+    except Exception as exc:
+        sqlstate = getattr(exc, "sqlstate", None)
+        state_suffix = f", sqlstate={sqlstate}" if sqlstate else ""
+        raise PostgresConnectionError(
+            f"[{context}] PostgreSQL connection failed ({type(exc).__name__}{state_suffix}); "
+            "raw connection error details redacted to prevent credential exposure"
+        ) from None
 
 
 def prepare_duckdb_file_fixtures(tmp_dir: Path, duckdb_mod: Any) -> dict[str, str]:
@@ -115,7 +140,7 @@ def execute_postgres_case(
     session_sql: str | None = None,
     max_rows: int = DEFAULT_MAX_ROWS,
 ) -> tuple[list[str], list[tuple[Any, ...]]]:
-    with psycopg_mod.connect(dsn, autocommit=False) as conn:
+    with connect_postgres_safe(psycopg_mod, dsn, context=case_id, autocommit=False) as conn:
         try:
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL TIME ZONE 'UTC'")
@@ -169,10 +194,19 @@ def run_engine_suite(
             substitutions = prepare_duckdb_file_fixtures(Path(td), duckdb_mod)
         else:
             assert postgres_dsn is not None
-            with psycopg_mod.connect(postgres_dsn) as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT version()")
-                    engine_ver = str(cur.fetchone()[0]).split(",")[0]
+            try:
+                with connect_postgres_safe(psycopg_mod, postgres_dsn, context="postgres:connect") as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT version()")
+                        engine_ver = str(cur.fetchone()[0]).split(",")[0]
+            except PostgresConnectionError as exc:
+                failures.append(str(exc))
+                return 0, failures, "unavailable"
+            except Exception as exc:
+                failures.append(
+                    f"[postgres:version] {redact_postgres_dsn_secrets(str(exc), postgres_dsn)}"
+                )
+                return 0, failures, "unavailable"
 
         for case in cases:
             cid = case["id"]
@@ -207,7 +241,8 @@ def run_engine_suite(
                         session_sql=session_sql,
                     )
             except Exception as exc:
-                failures.append(f"[{cid}] moonprql {engine} exec failed: {exc}\nSQL:\n{sql_m}")
+                safe_err = redact_postgres_dsn_secrets(str(exc), postgres_dsn)
+                failures.append(f"[{cid}] moonprql {engine} exec failed: {safe_err}\nSQL:\n{sql_m}")
                 continue
 
             if mode == "dual":
@@ -233,7 +268,8 @@ def run_engine_suite(
                             session_sql=session_sql,
                         )
                 except Exception as exc:
-                    failures.append(f"[{cid}] prqlc {engine} exec failed: {exc}\nSQL:\n{sql_p}")
+                    safe_err = redact_postgres_dsn_secrets(str(exc), postgres_dsn)
+                    failures.append(f"[{cid}] prqlc {engine} exec failed: {safe_err}\nSQL:\n{sql_p}")
                     continue
 
                 diff = compare_result_sets(
@@ -273,12 +309,32 @@ def run_engine_suite(
     return passed, failures, engine_ver
 
 
+def parse_engine_list(raw: str, flag_name: str, *, allow_empty: bool = False) -> list[str]:
+    if not raw.strip():
+        if allow_empty:
+            return []
+        raise ValueError(f"{flag_name} must not be empty (supported: duckdb, postgres)")
+    parts = [item.strip() for item in raw.split(",")]
+    if any(not p for p in parts):
+        raise ValueError(f"{flag_name} contains an empty engine entry in {raw!r}")
+    seen: set[str] = set()
+    for p in parts:
+        if p in seen:
+            raise ValueError(f"{flag_name} contains duplicate engine {p!r} in {raw!r}")
+        seen.add(p)
+    return parts
+
+
 def validate_engine_selection(
     requested: list[str],
     required: set[str],
     *,
     min_by_engine: dict[str, int] | None = None,
 ) -> None:
+    if not requested:
+        raise ValueError("At least one engine must be specified via --engines (supported: duckdb, postgres)")
+    if len(set(requested)) != len(requested):
+        raise ValueError(f"Duplicate engine(s) in --engines: {requested}")
     for e in [*requested, *required]:
         if e not in ("duckdb", "postgres"):
             raise ValueError(f"Unsupported engine: {e!r}")
@@ -354,7 +410,31 @@ def run_self_test() -> int:
     except ValueError as exc:
         assert "duckdb" in str(exc) and ">= 1" in str(exc)
 
-    # Negative gate check 3: required engine with 0 passed cases in final gate MUST fail closed!
+    # Negative gate check 3: empty `,` / duplicate `duckdb,duckdb` engine lists MUST fail closed!
+    for bad_raw in ("", ",", "duckdb,", ",postgres", "duckdb,duckdb"):
+        try:
+            parse_engine_list(bad_raw, "--engines", allow_empty=False)
+            raise AssertionError(f"expected ValueError for --engines {bad_raw!r}")
+        except ValueError:
+            pass
+    for bad_req in (",", "duckdb,", "duckdb,duckdb"):
+        try:
+            parse_engine_list(bad_req, "--require-engines", allow_empty=True)
+            raise AssertionError(f"expected ValueError for --require-engines {bad_req!r}")
+        except ValueError:
+            pass
+    import subprocess
+
+    for bad_argv in (["--engines", ","], ["--engines", "duckdb,duckdb"], ["--engines", ""]):
+        res_bad = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), *bad_argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad.returncode != 0, f"expected non-zero exit for {bad_argv}, got {res_bad.returncode}"
+
+    # Negative gate check 4: required engine with 0 passed cases in final gate MUST fail closed!
     gate_failures: list[str] = []
     evaluate_required_engine_gate(
         {"duckdb": {"status": "passed", "passed": 0, "total": 0}},
@@ -362,8 +442,6 @@ def run_self_test() -> int:
         gate_failures,
     )
     assert len(gate_failures) == 1 and "passed=0" in gate_failures[0], gate_failures
-
-    import subprocess
 
     res = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--engines", "", "--require-engines", "postgres"],
@@ -400,10 +478,103 @@ def run_self_test() -> int:
         )
         assert "duckdb" in (res_zero.stderr + res_zero.stdout).lower(), (res_zero.stdout, res_zero.stderr)
 
+    # Negative gate check 5: PostgreSQL connection failures with invalid % escape & quoted space password
+    # MUST produce a safe redacted diagnostic and NEVER leak credentials!
+    bad_dsns = [
+        ("my%ZZsecret_99", "postgresql://tester:my%ZZsecret_99@127.0.0.1:1/nonexistent"),
+        ("my secret pass 123", "host=127.0.0.1 port=notaport dbname=nonexistent user=tester password='my secret pass 123'"),
+        ("my secret pass 456", "host=127.0.0.1 unknown_param=1 dbname=nonexistent user=tester password='my secret pass 456'"),
+    ]
+
+    class _FakePsycopg:
+        def __init__(self, leak_text: str) -> None:
+            self._leak = leak_text
+
+        def connect(self, _dsn: str, **_kw: Any) -> Any:
+            raise RuntimeError(self._leak)
+
+    for raw_secret, bad_dsn in bad_dsns:
+        fake_pg = _FakePsycopg(f'libpq error: invalid token "{raw_secret}" in {bad_dsn}')
+        passed_pg, fails_pg, ver_pg = run_engine_suite(
+            "postgres",
+            [],
+            Path("moonprql"),
+            None,
+            psycopg_mod=fake_pg,
+            postgres_dsn=bad_dsn,
+        )
+        assert passed_pg == 0 and ver_pg == "unavailable" and len(fails_pg) == 1, (passed_pg, fails_pg, ver_pg)
+        for token in (raw_secret, "secret", "pass 123", "pass 456", bad_dsn):
+            assert token not in fails_pg[0], f"secret token {token!r} leaked in postgres connect failure: {fails_pg[0]!r}"
+        scrubbed = redact_postgres_dsn_secrets(f'libpq error: invalid token "{raw_secret}"', bad_dsn)
+        assert raw_secret not in scrubbed and "secret" not in scrubbed, scrubbed
+
+    # If real psycopg is available locally, test real libpq error boundary end-to-end (in-proc AND CLI subprocess + JSON)!
+    try:
+        import psycopg as _real_psycopg  # type: ignore
+    except ImportError:
+        _real_psycopg = None
+    if _real_psycopg is not None:
+        with tempfile.TemporaryDirectory(prefix="moonprql_pg_redact_") as pg_td:
+            pg_td_p = Path(pg_td)
+            fake_mp = pg_td_p / ("fake_mp.bat" if os.name == "nt" else "fake_mp.sh")
+            fake_pr = pg_td_p / ("fake_pr.bat" if os.name == "nt" else "fake_pr.sh")
+            if os.name == "nt":
+                fake_mp.write_text("@echo off\necho moonprql 0.3.0\n", encoding="utf-8")
+                fake_pr.write_text("@echo off\necho prqlc 0.13.14\n", encoding="utf-8")
+            else:
+                fake_mp.write_text("#!/bin/sh\necho 'moonprql 0.3.0'\n", encoding="utf-8")
+                fake_pr.write_text("#!/bin/sh\necho 'prqlc 0.13.14'\n", encoding="utf-8")
+                fake_mp.chmod(0o755)
+                fake_pr.chmod(0o755)
+            for idx_b, (raw_secret, bad_dsn) in enumerate(bad_dsns):
+                passed_pg, fails_pg, ver_pg = run_engine_suite(
+                    "postgres",
+                    [],
+                    Path("moonprql"),
+                    None,
+                    psycopg_mod=_real_psycopg,
+                    postgres_dsn=bad_dsn,
+                )
+                assert passed_pg == 0 and ver_pg == "unavailable" and len(fails_pg) == 1
+                for token in (raw_secret, "secret", "pass 123", "pass 456", bad_dsn):
+                    assert token not in fails_pg[0], f"real libpq leaked {token!r}: {fails_pg[0]!r}"
+                rep_f = pg_td_p / f"pg_err_{idx_b}.json"
+                sub_env = dict(os.environ)
+                sub_env["MOONPRQL_POSTGRES_DSN"] = bad_dsn
+                res_pg = subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve()),
+                        "--moonprql",
+                        str(fake_mp),
+                        "--prqlc",
+                        str(fake_pr),
+                        "--engines",
+                        "postgres",
+                        "--require-engines",
+                        "postgres",
+                        "--json-report",
+                        str(rep_f),
+                    ],
+                    env=sub_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert res_pg.returncode != 0, f"expected failure for bad PG DSN #{idx_b}"
+                assert rep_f.is_file(), f"expected JSON report for bad PG DSN #{idx_b}"
+                rep_text = rep_f.read_text(encoding="utf-8")
+                rep_doc = json.loads(rep_text)
+                assert rep_doc["ok"] is False and rep_doc["engines"]["postgres"]["status"] == "failed", rep_doc
+                blob = res_pg.stdout + "\n" + res_pg.stderr + "\n" + rep_text
+                for token in (raw_secret, "secret", "pass 123", "pass 456", bad_dsn):
+                    assert token not in blob, f"CLI/JSON leaked {token!r} for bad PG DSN #{idx_b}: {blob!r}"
+
     print(
         f"ALL ORACLE_ENGINES SELF-TESTS PASSED "
         f"(duckdb={by_engine['duckdb']}, postgres={by_engine['postgres']}, "
-        f"fail-closed --require-engines & zero-case gates verified)!"
+        f"fail-closed --require-engines, zero-case & redacted PG connect gates verified)!"
     )
     return 0
 
@@ -442,9 +613,9 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    requested = [e.strip() for e in args.engines.split(",") if e.strip()]
-    required = {e.strip() for e in args.require_engines.split(",") if e.strip()}
     try:
+        requested = parse_engine_list(args.engines, "--engines", allow_empty=False)
+        required = set(parse_engine_list(args.require_engines, "--require-engines", allow_empty=True))
         validate_engine_selection(
             requested,
             required,

@@ -205,6 +205,10 @@ jobs:
           mkdir -p _build/reports
           python3 scripts/test_web_studio.py
           node --test js/test/sdk.test.mjs
+          python3 scripts/fuzz_format.py --self-test
+          python3 scripts/fuzz_format.py --count 1000 --native-spot-check 0 --json-report _build/reports/fuzz_format.json
+          python3 scripts/benchmark.py --self-test
+          python3 scripts/run_acceptance.py --self-test
           python3 scripts/publish_release.py --self-test
           python3 scripts/release_audit.py --self-test
           python3 scripts/release_audit.py --skip-web-studio --json-report _build/reports/release_audit.json
@@ -213,5 +217,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.report_artifact_prefix }}-audit
-          path: _build/reports/release_audit.json
+          path: _build/reports/*.json
           if-no-files-found: error

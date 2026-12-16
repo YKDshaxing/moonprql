@@ -33,19 +33,19 @@ PRQL Source (UTF-8)
 
 | Package | Targets | Responsibility |
 |---|---|---|
-| `syntax` | `wasm-gc`, `js`, `native` | Lexer, Pratt/pipeline parser for the implemented PRQL 0.13 syntax, UTF-8 byte `Span` & `position_at`, caret diagnostics, PL JSON serializer, and comment-preserving canonical formatter (`format`). |
-| `rq` | `wasm-gc`, `js`, `native` | Database-independent Relational Query IR (`Query`, `TableDecl`, `TableRef`, `Relation`, `Transform`, `Compute`, `ColumnMeta`, `ColumnOrigin`), deterministic JSON serializer, and `CompileLimits`. |
-| `semantic` | `wasm-gc`, `js`, `native` | Lexical scope, module `import`, `type` declarations, `let` scalar/CTE/function expansion with chained partial application & HOF type checks, `from_text` (CSV/JSON), `std.read_*`, `std.math.*`, `SemanticPolicy`, relational `Frame` tracking, and PL -> RQ lowering. |
-| `sql` | `wasm-gc`, `js`, `native` | Anchor-split CTE materialization (`anchor.mbt`), expression lowering (`expr.mbt`), 13-dialect (+ `sql.any`) quoting/escaping/type-cast & `SqlPolicy` rules (`dialect.mbt`), SQL rendering (`codegen.mbt`), and CTE plan inspection (`plan_inspect.mbt`). |
-| `lineage` | `wasm-gc`, `js`, `native` | Static dataflow analysis over `rq.Query`, producing `QueryLineage` with output column provenance, source tables, dependency roles, transform tags, `$param` refs, opaque flags, and graph nodes/edges. |
-| `cli` | `wasm-gc`, `js`, `native` | Pure functional CLI argument parser (`args.mbt`), command dispatcher (`dispatch.mbt`), NDJSON diagnostic formatting, and abstract `CliIo` boundary. |
-| `.` (`moonprql.mbt`) | `wasm-gc`, `js`, `native` | Unified root public API re-exporting key types and top-level helpers (`compile`, `compile_with_options`, `compile_with_policy`, `format`, `parse`, `resolve`, `resolve_with_options`, `lineage`, `inspect_sql_plan`, `inspect_sql_plan_with_policy`). |
-| `cmd/moonprql` | `native` | Thin native entrypoint binding `cli.run` to cross-platform C-IO (`io_bridge.c`) with strict UTF-8 validation, size caps, and atomic file replacement for `fmt --write`. |
-| `cmd/studio` | `js` | JS ESM bridge powering the offline zero-CDN browser studio in `examples/web-studio`. |
+| `syntax` | `wasm-gc`, `js`, `native` | Lexer, Pratt/pipeline parser for PRQL 0.13 syntax, UTF-8 byte `Span` & `position_at`, dual-layer expression depth guards, caret diagnostics, PL JSON serializer, and comment-preserving canonical formatter (`format`). |
+| `rq` | `wasm-gc`, `js`, `native` | Database-independent Relational Query IR (`Query`, `TableDecl`, `TableRef`, `Relation`, `Transform`, `Compute`, `ColumnMeta`, `ColumnOrigin`), shared pure static analysis (`analysis.mbt`: 4-radix integer eval, `From(TableDecl)` inlining, validated `std.read_*` parsing, URI credential redaction, live `rank` nested-window dependency analysis), deterministic JSON serializer, and `CompileLimits`. |
+| `semantic` | `wasm-gc`, `js`, `native` | Modular resolver (`resolver.mbt` + `resolver_{env,types,callable,pipeline,window,setop,expr,builtin}.mbt`, `from_text.mbt`, `frame.mbt`): lexical scope, module `import`, `type` declarations, `let` scalar/CTE/function expansion with chained partial application & HOF type checks, CSV/JSON `from_text`, `std.read_*`, `std.math.*`, `SemanticPolicy`, relational `Frame` tracking, and PL -> RQ lowering. |
+| `sql` | `wasm-gc`, `js`, `native` | Modular Anchor-split CTE planner (`anchor.mbt` + `anchor_{analysis,sources,rank,pipeline,materialize,projection,setop,multiset,loop}.mbt`), modular expression lowerer (`expr.mbt` + `expr_{analysis,literal,operator,cast,builtin,math,text,window,pagination}.mbt`), 13-dialect (+ `sql.any`) quoting/escaping/type-cast & `SqlPolicy` rules (`dialect.mbt`), SQL rendering (`codegen.mbt`), and CTE plan inspection (`plan_inspect.mbt`). |
+| `lineage` | `wasm-gc`, `js`, `native` | Static dataflow analysis over `rq.Query`, producing `QueryLineage` (`analyzer.mbt`) plus additive `DetailedLineage`, `FileSourceInfo` (default URI credential redaction), and live `ExecutionDependency` (`detailed.mbt`). |
+| `cli` | `wasm-gc`, `js`, `native` | Pure functional CLI argument parser (`args.mbt`, exposing `parse_extended_args` & legacy `parse_args`), command dispatcher (`dispatch.mbt`), NDJSON diagnostic formatting, and abstract `CliIo` boundary. |
+| `.` (`moonprql.mbt`) | `wasm-gc`, `js`, `native` | Unified root public API re-exporting key types and top-level helpers (`compile*`, `format*`, `parse*`, `resolve*`, `lineage*`, `lineage_detailed*`, `inspect_query_dependencies`, `inspect_sql_plan*`). |
+| `cmd/moonprql` | `native` | Thin native entrypoint binding `cli.run` to cross-platform C-IO (`io_bridge.c`) with strict UTF-8 validation, 1 MiB verify cap, and atomic file replacement for `fmt --write`. |
+| `cmd/studio` | `js` | JS ESM bridge (`studio.mbt`, `options.mbt`, `presets.mbt`) powering the offline zero-CDN browser studio in `examples/web-studio` and the standalone zero-dependency JS/TS SDK in `js/`. |
 
 ---
 
-## Anchor-Split CTE Planner (`sql/anchor.mbt`)
+## Anchor-Split CTE Planner (`sql/anchor*.mbt`)
 
 Relational pipelines in PRQL allow flexible ordering of transforms (`derive` -> `filter` -> `window` -> `filter` -> `group` -> `take` -> `join` -> `sort`), whereas SQL enforces a rigid single-`SELECT` evaluation order (`FROM/JOIN -> WHERE -> GROUP BY -> HAVING -> WINDOW -> QUALIFY -> SELECT -> ORDER BY -> LIMIT/OFFSET`).
 
@@ -91,4 +91,4 @@ Untrusted PRQL queries are bounded at every stage by explicit, deterministic lim
 | `max_cte_count` | `128` | `cte_limit_exceeded` |
 | `max_output_bytes` | `4_194_304` (4 MiB) | `output_too_large` |
 
-All limits can be tightened or raised per call via `parse_with_limits`, `resolve_with_limits`, `lineage_with_limits`, and `CompileOptions::limits`.
+All limits can be tightened or raised per call via `parse_with_limits`, `resolve_with_limits`, `lineage_with_limits`, `CompileOptions::limits`, CLI `--max-*` flags, Web Studio `v2`, and the `js/` SDK. See [`SECURITY.md`](https://github.com/YKDshaxing/moonprql/blob/main/SECURITY.md) for trust boundaries and fail-closed resource guarantees.

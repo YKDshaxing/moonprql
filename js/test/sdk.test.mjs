@@ -361,4 +361,17 @@ test("all 8 CompileLimits and invalid option errors raise MoonprqlError", () => 
       }),
     (err) => err instanceof MoonprqlError && err.stage === "options" && err.code === "invalid_options"
   );
+  // Revoked Proxy in root or nested options must raise MoonprqlError (never raw TypeError)
+  const revRoot = Proxy.revocable({}, {});
+  revRoot.revoke();
+  assert.throws(
+    () => compile("from t", revRoot.proxy),
+    (err) => err instanceof MoonprqlError && err.stage === "options" && err.code === "invalid_options"
+  );
+  const revNested = Proxy.revocable({}, {});
+  revNested.revoke();
+  assert.throws(
+    () => compile("from t", { limits: revNested.proxy }),
+    (err) => err instanceof MoonprqlError && err.stage === "options" && err.code === "invalid_options"
+  );
 });

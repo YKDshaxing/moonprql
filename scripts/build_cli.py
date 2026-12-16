@@ -57,6 +57,14 @@ def verify_version_sync(repo_root: Path) -> str:
     if f'const SIGNATURE_COMMENT : String = "{expected_sig}"' not in codegen_mbt:
         raise RuntimeError(f"Version mismatch in sql/codegen.mbt SIGNATURE_COMMENT (expected {expected_sig!r})")
 
+    js_pkg = repo_root / "js" / "package.json"
+    if js_pkg.is_file():
+        m_js = re.search(r'"version"\s*:\s*"([^"]+)"', js_pkg.read_text(encoding="utf-8"))
+        if not m_js or m_js.group(1) != version:
+            raise RuntimeError(
+                f"Version mismatch in js/package.json: expected {version!r}, got {m_js.group(1) if m_js else None!r}"
+            )
+
     return version
 
 
@@ -153,7 +161,7 @@ def smoke_test_cli(binary_path: Path, version: str) -> None:
             f"--version smoke failed: rc={r_ver.returncode} stdout={r_ver.stdout!r} stderr={r_ver.stderr!r}"
         )
 
-    # 2. All 7 targets
+    # 2. All 13 concrete targets
     r_tgt = run_cli(["targets"])
     targets_out = [ln.strip() for ln in r_tgt.stdout.decode("utf-8").splitlines() if ln.strip()]
     if r_tgt.returncode != 0 or targets_out != EXPECTED_TARGETS or r_tgt.stderr:

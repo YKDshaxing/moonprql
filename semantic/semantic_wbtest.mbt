@@ -119,3 +119,36 @@ test "wb: SemanticError::to_json escapes control characters and quotes cleanly" 
   assert_true(json.contains("\\\"col\\\"\\n\\t\\u0001"))
   assert_true(json.contains("\"hint\":\"use `id`\""))
 }
+
+///|
+test "wb: validate_produced_rq_expr_depth charges literal-only SString and FString fragments at and over budget" {
+  let z = @syntax.Span::empty(0)
+  // 1 root step + 499,999 literal fragments = 500,000 exact budget -> Ok
+  let at_limit_parts : Array[@rq.InterpolatePart] = Array::make(
+    HARD_MAX_TRAVERSAL_STEPS - 1,
+    @rq.InterpolatePart::Literal("a"),
+  )
+  let over_limit_parts : Array[@rq.InterpolatePart] = Array::make(
+    HARD_MAX_TRAVERSAL_STEPS,
+    @rq.InterpolatePart::Literal("a"),
+  )
+  let sstr_ok : @rq.Expr = { kind: SString(at_limit_parts), span: z, }
+  let fstr_ok : @rq.Expr = { kind: FString(at_limit_parts), span: z, }
+  let sstr_over : @rq.Expr = { kind: SString(over_limit_parts), span: z, }
+  let fstr_over : @rq.Expr = { kind: FString(over_limit_parts), span: z, }
+
+  assert_true(validate_produced_rq_expr_depth(sstr_ok, 128, [0]) is Ok(_))
+  assert_true(validate_produced_rq_expr_depth(fstr_ok, 128, [0]) is Ok(_))
+
+  guard validate_produced_rq_expr_depth(sstr_over, 128, [0]) is Err(e_s) else {
+    fail("expected ExpansionStepsExceeded for over-budget literal SString")
+  }
+  assert_eq(e_s.code, ExpansionStepsExceeded)
+  assert_true(e_s.message.contains("safety budget"))
+
+  guard validate_produced_rq_expr_depth(fstr_over, 128, [0]) is Err(e_f) else {
+    fail("expected ExpansionStepsExceeded for over-budget literal FString")
+  }
+  assert_eq(e_f.code, ExpansionStepsExceeded)
+  assert_true(e_f.message.contains("safety budget"))
+}

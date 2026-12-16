@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- **Purely Additive Compiler Policy, Plan & Detailed Lineage Interfaces (100% Source-Compatible with Existing Consumers)**:
+  - **Shared RQ Static Analysis (`rq/analysis.mbt`)**: Lifted dialect-independent `From(TableDecl)` pipeline inlining (`should_inline_from_table_decl`), 4-radix overflow-checked constant integer evaluation (`parse_uint64_literal`, `eval_const_int64`), validated `std.read_*` file-source parsing (`parse_read_file_sstring`, `inspect_file_sources`), URI credential redaction (`redact_uri_credentials` covering userinfo, percent-encoded parameter names, and AWS/GCS/Azure/Alibaba OSS/Tencent COS signed URL parameters), and live `rank`/`rank_dense` nested-window execution dependency analysis (`compute_live_rank_window_deps`, `inspect_rank_execution_deps` across inlined/materialized CTEs, `SetOp` arms, and `Loop` relations).
+  - **Detailed Lineage (`lineage/detailed.mbt`, `moonprql.mbt`)**: Added `DetailedLineage`, `FileSourceInfo` (`columns_known=false, is_opaque=false`, default URI credential redaction with opt-out `redact_credentials=false`), `ExecutionDependency`, `lineage_with_options`, `lineage_detailed`, `lineage_detailed_query`, `lineage_detailed_with_options`, `lineage_detailed_to_json`, and `inspect_query_dependencies` without modifying any existing `pub(all)` lineage types.
+  - **Zero-Break CLI Extensions (`cli/`)**: Added `ExtendedCommand`, `ExtendedParsedArgs`, `CompilerSettings`, `PlanCommand`, `DetailedLineageCommand`, `CLI_HARD_MAX_SOURCE_BYTES` (`1_048_576`, matching `io_bridge.c`), and `parse_extended_args` exposing `moonprql plan [-t ...] [--compact] [--no-signature] [--json]`, `moonprql lineage --detailed [--json]`, all 6 semantic/SQL policy flags, and all 8 `--max-*` resource limits, with order-independent `EXIT_USAGE=2` rejection for inapplicable flags (including alongside `--help`) while preserving legacy `parse_args` compatibility.
+  - **Web Studio `v2` (`cmd/studio/`, `examples/web-studio/`)**: Preserved the 4 legacy ESM exports and added `studio_analyze_v2`, `studio_compare_v2`, and `studio_format_v2` with strict pure-MoonBit JSON options validation, 12 canonical presets (original 6 + 6 M2C feature presets), policy/limit/detailed-lineage UI controls, backward-compatible `#s=` `v1`/`v2` share links with strict `v2` validation, and unified detailed lineage JSON preview & export.
+  - **Standalone Zero-Dependency JS SDK (`js/`)**: Added `js/{package.json,index.mjs,index.d.ts,README.md,test/sdk.test.mjs}` wrapping the MoonBit JS ESM studio core (`info`, `compile`, `compileAllDialects`, `parse`, `resolve`, `format`, `lineage`, `inspectPlan`, `MoonprqlError`) with strict pre-serialization key/type/accessor/revoked-proxy validation and synced `LICENSE`/`NOTICE` (excluded from Mooncakes via `.moonignore` and guarded by `release_audit.py`).
+- **Multi-Engine Live Oracles, C Bridge Fault Injection & Reproducible Verification**:
+  - Added live **DuckDB** (`64/64`), **PostgreSQL** (`60+/60+`), and **SQLite 3 math extension** (`22/22`, `--require-sqlite-math`) dual-execution suites (`scripts/oracle_engines.py`, `testdata/oracle/06_live_engines.json`, `07_sqlite_math.json`), type-aware numeric/multiset comparison, enumerated `skip_reason` checks, and `scripts/acceptance-baseline.json`.
+  - Added real-binary native CLI integration & red-team suite (`scripts/test_cli_native.py`, 87 scenarios per platform) and real MoonBit native C I/O bridge fault-injection harness (`tests/native/`, `scripts/test_io_bridge.py`: 15 Windows + 16 POSIX fault scenarios).
+  - Added deterministic PRQL 0.13 formatter idempotence & compile-equivalence fuzzer (`scripts/fuzz_format.py`, 1,000 cases in CI / 10,000 local cases), reproducible CLI & in-process benchmark suite vs `prqlc 0.13.14` (`scripts/benchmark.py`, `docs/benchmarks.md`), one-command fail-closed acceptance runner (`scripts/run_acceptance.py`), security policy (`SECURITY.md`), and contest acceptance evidence report (`docs/contest-acceptance.md`).
+  - Added hash-locked toolchain installer (`scripts/toolchain-lock.json`, `scripts/install_toolchain.py`), reusable verification workflow (`.github/workflows/verify-reusable.yml`) shared across CI, Release, and Pages, and run-bound release draft staging/approval verification (`scripts/publish_release.py`).
+
+### Changed
+
+- **Pure Same-Package Modularization (Zero `.mbti` Diff, 719/719 Byte-for-Byte Corpus Parity)**:
+  - Split `sql/anchor.mbt` (16,341 lines) into 10 cohesive files (`anchor.mbt`, `anchor_{analysis,sources,rank,pipeline,materialize,projection,setop,multiset,loop}.mbt`).
+  - Split `semantic/resolver.mbt` (10,852 lines) into 9 cohesive files (`resolver.mbt`, `resolver_{env,types,callable,pipeline,window,setop,expr,builtin}.mbt`).
+  - Split `sql/expr.mbt` (8,975 lines) into 10 cohesive files (`expr.mbt`, `expr_{analysis,literal,operator,cast,builtin,math,text,window,pagination}.mbt`).
+
+### Fixed
+
+- **Dual-Layer Expression & IR Depth Hardening**: Added paired depth guards on right-associative `Pow` (`**`), unary, parenthesized, interpolated, and type expressions, plus iterative `O(N)` non-recursive AST/RQ height & traversal step budgets (including expressionless transforms and literal-only `SString`/`FString` fragments) without rebalancing left-associative `+`.
+- **Temporal & Diagnostic Precision**: Unified `validate_literal_for_dialect` across normal and `validate_only` (`rank`/pruned `derive`) paths; added structured Oracle timestamp normalization (missing seconds + colonless offsets, year `0000`, `-12:59..+14:00` TZ bounds, 9-digit fractional & interval bounds); preserved `RecursionDetected`/`ExpansionStepsExceeded` inside `resolve_read_file`; avoided double step-charging on imported bindings at the end of scalar alias chains; normalized `SemanticError::render` spans; fixed ClickHouse `s"{{min_x:Int64}}"` hint and dynamic Web Studio default limit labels.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
