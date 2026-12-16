@@ -7,7 +7,9 @@
     "min_shared_negatives": 63,
     "min_guardrails": 48,
     "min_duckdb_live": 60,
+    "min_duckdb_dual": 52,
     "min_postgres_live": 60,
+    "min_postgres_dual": 52,
     "required_oracle_files": [
       "01_sqlite_core.json",
       "02_sqlite_join_agg.json",

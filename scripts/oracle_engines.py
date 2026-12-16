@@ -172,7 +172,7 @@ def run_engine_suite(
     duckdb_mod: Any = None,
     psycopg_mod: Any = None,
     postgres_dsn: str | None = None,
-) -> tuple[int, list[str], str]:
+) -> tuple[int, list[str], str, dict[str, int]]:
     dialect = "sql.duckdb" if engine == "duckdb" else "sql.postgres"
     schema_sql = (
         DUCKDB_SCHEMA_PATH.read_text(encoding="utf-8")
@@ -181,6 +181,8 @@ def run_engine_suite(
     )
     failures: list[str] = []
     passed = 0
+    dual_passed = 0
+    assert_passed = 0
     engine_ver = "unknown"
 
     with tempfile.TemporaryDirectory(prefix=f"moonprql_{engine}_fixtures_") as td:
@@ -201,12 +203,12 @@ def run_engine_suite(
                         engine_ver = str(cur.fetchone()[0]).split(",")[0]
             except PostgresConnectionError as exc:
                 failures.append(str(exc))
-                return 0, failures, "unavailable"
+                return 0, failures, "unavailable", {"dual_passed": 0, "assert_passed": 0, "total_passed": 0}
             except Exception as exc:
                 failures.append(
                     f"[postgres:version] {redact_postgres_dsn_secrets(str(exc), postgres_dsn)}"
                 )
-                return 0, failures, "unavailable"
+                return 0, failures, "unavailable", {"dual_passed": 0, "assert_passed": 0, "total_passed": 0}
 
         for case in cases:
             cid = case["id"]
@@ -305,8 +307,50 @@ def run_engine_suite(
                 continue
 
             passed += 1
+            if mode == "dual":
+                dual_passed += 1
+            else:
+                assert_passed += 1
 
-    return passed, failures, engine_ver
+    return (
+        passed,
+        failures,
+        engine_ver,
+        {"dual_passed": dual_passed, "assert_passed": assert_passed, "total_passed": passed},
+    )
+
+
+def evaluate_engine_thresholds(
+    engine: str,
+    *,
+    passed: int,
+    dual_passed: int,
+    assert_passed: int,
+    total: int,
+    min_total: int,
+    min_dual: int,
+    eng_fails: list[str],
+    version: str,
+    failures: list[str],
+) -> dict[str, Any]:
+    if passed < min_total:
+        failures.append(f"[{engine}] passed count ({passed}) < required minimum ({min_total})")
+    if dual_passed < min_dual:
+        failures.append(
+            f"[{engine}] dual-execution passed count ({dual_passed}) < required minimum ({min_dual})"
+        )
+    ok = not eng_fails and passed >= min_total and dual_passed >= min_dual
+    return {
+        "status": "passed" if ok else "failed",
+        "version": version,
+        "passed": passed,
+        "total_passed": passed,
+        "dual_passed": dual_passed,
+        "assert_passed": assert_passed,
+        "total": total,
+        "threshold": min_total,
+        "dual_threshold": min_dual,
+    }
 
 
 def parse_engine_list(raw: str, flag_name: str, *, allow_empty: bool = False) -> list[str]:
@@ -330,6 +374,7 @@ def validate_engine_selection(
     required: set[str],
     *,
     min_by_engine: dict[str, int] | None = None,
+    min_dual_by_engine: dict[str, int] | None = None,
 ) -> None:
     if not requested:
         raise ValueError("At least one engine must be specified via --engines (supported: duckdb, postgres)")
@@ -352,6 +397,15 @@ def validate_engine_selection(
                 raise ValueError(
                     f"Required engine {eng!r} must require >= 1 passing case (got --min-{eng}={min_val}); "
                     "cannot satisfy --require-engines with zero executed cases."
+                )
+    if min_dual_by_engine is not None:
+        for eng, min_dual in min_dual_by_engine.items():
+            if min_dual < 0:
+                raise ValueError(f"Minimum dual-execution count for {eng!r} must be >= 0, got {min_dual}")
+            if eng in required and min_dual < 1:
+                raise ValueError(
+                    f"Required engine {eng!r} must require >= 1 dual-execution case (got --min-{eng}-dual={min_dual}); "
+                    "cannot satisfy --require-engines with zero dual-execution coverage."
                 )
 
 
@@ -380,6 +434,7 @@ def run_self_test() -> int:
     cases = doc["cases"]
     seen: set[str] = set()
     by_engine: dict[str, int] = {"duckdb": 0, "postgres": 0}
+    dual_by_engine: dict[str, int] = {"duckdb": 0, "postgres": 0}
     for c in cases:
         cid = c["id"]
         assert cid not in seen, f"duplicate live-engine case id: {cid}"
@@ -388,13 +443,46 @@ def run_self_test() -> int:
         assert eng in by_engine, f"invalid engine {eng!r} in {cid}"
         by_engine[eng] += 1
         validate_numeric_spec(c)
-        assert c.get("mode", "dual") in ("dual", "assert")
-        if c.get("mode") == "assert":
+        mode = c.get("mode", "dual")
+        assert mode in ("dual", "assert")
+        if mode == "dual":
+            dual_by_engine[eng] += 1
+        if mode == "assert":
             assert isinstance(c.get("expected_rows"), list)
 
     baseline = load_baseline(BASELINE_PATH)["oracle"]
     assert by_engine["duckdb"] >= int(baseline["min_duckdb_live"]), by_engine
     assert by_engine["postgres"] >= int(baseline["min_postgres_live"]), by_engine
+    assert dual_by_engine["duckdb"] >= int(baseline["min_duckdb_dual"]), dual_by_engine
+    assert dual_by_engine["postgres"] >= int(baseline["min_postgres_dual"]), dual_by_engine
+
+    # Negative gate check 0: replacing dual cases with assert-only cases MUST fail the dual-coverage gate!
+    dual_gate_fails: list[str] = []
+    assert_only_res = evaluate_engine_thresholds(
+        "duckdb",
+        passed=64,
+        dual_passed=0,
+        assert_passed=64,
+        total=64,
+        min_total=60,
+        min_dual=int(baseline["min_duckdb_dual"]),
+        eng_fails=[],
+        version="duckdb stub",
+        failures=dual_gate_fails,
+    )
+    assert assert_only_res["status"] == "failed" and len(dual_gate_fails) == 1, (assert_only_res, dual_gate_fails)
+    assert "dual-execution passed count (0)" in dual_gate_fails[0], dual_gate_fails
+
+    try:
+        validate_engine_selection(
+            ["duckdb"],
+            {"duckdb"},
+            min_by_engine={"duckdb": 1, "postgres": 60},
+            min_dual_by_engine={"duckdb": 0, "postgres": 52},
+        )
+        raise AssertionError("expected ValueError for required engine with min-dual=0")
+    except ValueError as exc:
+        assert "dual-execution" in str(exc)
 
     # Negative gate check 1: `--engines "" --require-engines postgres` MUST fail closed!
     try:
@@ -495,7 +583,7 @@ def run_self_test() -> int:
 
     for raw_secret, bad_dsn in bad_dsns:
         fake_pg = _FakePsycopg(f'libpq error: invalid token "{raw_secret}" in {bad_dsn}')
-        passed_pg, fails_pg, ver_pg = run_engine_suite(
+        passed_pg, fails_pg, ver_pg, _counts_pg = run_engine_suite(
             "postgres",
             [],
             Path("moonprql"),
@@ -528,7 +616,7 @@ def run_self_test() -> int:
                 fake_mp.chmod(0o755)
                 fake_pr.chmod(0o755)
             for idx_b, (raw_secret, bad_dsn) in enumerate(bad_dsns):
-                passed_pg, fails_pg, ver_pg = run_engine_suite(
+                passed_pg, fails_pg, ver_pg, _counts_pg = run_engine_suite(
                     "postgres",
                     [],
                     Path("moonprql"),
@@ -571,10 +659,80 @@ def run_self_test() -> int:
                 for token in (raw_secret, "secret", "pass 123", "pass 456", bad_dsn):
                     assert token not in blob, f"CLI/JSON leaked {token!r} for bad PG DSN #{idx_b}: {blob!r}"
 
+    # End-to-end subprocess negative check: assert-only suite MUST fail min-duckdb-dual even when total passes!
+    try:
+        import duckdb as _real_duckdb  # noqa: F401  # type: ignore
+    except ImportError:
+        _real_duckdb = None
+    if _real_duckdb is not None:
+        with tempfile.TemporaryDirectory(prefix="moonprql_dual_gate_") as dg_td:
+            dg_p = Path(dg_td)
+            assert_suite = dg_p / "assert_only.json"
+            assert_suite.write_text(
+                json.dumps(
+                    {
+                        "suite": "live_engines",
+                        "cases": [
+                            {
+                                "id": "duck_assert_only_1",
+                                "engine": "duckdb",
+                                "mode": "assert",
+                                "prql": "from employees | select { id }",
+                                "expected_columns": ["k"],
+                                "expected_rows": [[1]],
+                            }
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            fake_mp_dg = dg_p / ("fake_mp.bat" if os.name == "nt" else "fake_mp.sh")
+            fake_pr_dg = dg_p / ("fake_pr.bat" if os.name == "nt" else "fake_pr.sh")
+            if os.name == "nt":
+                fake_mp_dg.write_text("@echo off\necho SELECT 1 AS k\n", encoding="utf-8")
+                fake_pr_dg.write_text("@echo off\necho prqlc 0.13.14\n", encoding="utf-8")
+            else:
+                fake_mp_dg.write_text("#!/bin/sh\necho 'SELECT 1 AS k'\n", encoding="utf-8")
+                fake_pr_dg.write_text("#!/bin/sh\necho 'prqlc 0.13.14'\n", encoding="utf-8")
+                fake_mp_dg.chmod(0o755)
+                fake_pr_dg.chmod(0o755)
+            dg_rep = dg_p / "dg_rep.json"
+            res_dg = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--suite-file",
+                    str(assert_suite),
+                    "--moonprql",
+                    str(fake_mp_dg),
+                    "--prqlc",
+                    str(fake_pr_dg),
+                    "--engines",
+                    "duckdb",
+                    "--require-engines",
+                    "duckdb",
+                    "--min-duckdb",
+                    "1",
+                    "--min-duckdb-dual",
+                    "1",
+                    "--json-report",
+                    str(dg_rep),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_dg.returncode != 0, (res_dg.returncode, res_dg.stdout, res_dg.stderr)
+            dg_doc = json.loads(dg_rep.read_text(encoding="utf-8"))
+            assert dg_doc["ok"] is False and dg_doc["engines"]["duckdb"]["dual_passed"] == 0, dg_doc
+            assert dg_doc["engines"]["duckdb"]["assert_passed"] == 1, dg_doc
+
     print(
         f"ALL ORACLE_ENGINES SELF-TESTS PASSED "
-        f"(duckdb={by_engine['duckdb']}, postgres={by_engine['postgres']}, "
-        f"fail-closed --require-engines, zero-case & redacted PG connect gates verified)!"
+        f"(duckdb={by_engine['duckdb']} [{dual_by_engine['duckdb']} dual], "
+        f"postgres={by_engine['postgres']} [{dual_by_engine['postgres']} dual], "
+        f"fail-closed --require-engines, dual-coverage & redacted PG connect gates verified)!"
     )
     return 0
 
@@ -605,7 +763,9 @@ def main() -> int:
         help="PostgreSQL DSN (falls back to MOONPRQL_POSTGRES_DSN env var).",
     )
     parser.add_argument("--min-duckdb", type=int, default=int(oracle_cfg["min_duckdb_live"]))
+    parser.add_argument("--min-duckdb-dual", type=int, default=int(oracle_cfg.get("min_duckdb_dual", 52)))
     parser.add_argument("--min-postgres", type=int, default=int(oracle_cfg["min_postgres_live"]))
+    parser.add_argument("--min-postgres-dual", type=int, default=int(oracle_cfg.get("min_postgres_dual", 52)))
     parser.add_argument("--json-report", type=Path, default=None)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -620,6 +780,7 @@ def main() -> int:
             requested,
             required,
             min_by_engine={"duckdb": args.min_duckdb, "postgres": args.min_postgres},
+            min_dual_by_engine={"duckdb": args.min_duckdb_dual, "postgres": args.min_postgres_dual},
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -649,22 +810,24 @@ def main() -> int:
             if "duckdb" in required:
                 failures.append(f"[duckdb] REQUIRED engine unavailable: {msg}")
         else:
-            passed, eng_fails, ver = run_engine_suite(
+            passed, eng_fails, ver, counts_d = run_engine_suite(
                 "duckdb", duck_cases, moonprql_bin, prqlc_bin, duckdb_mod=duckdb
             )
             failures.extend(eng_fails)
             min_duckdb_eff = max(args.min_duckdb, 1) if "duckdb" in required else args.min_duckdb
-            if passed < min_duckdb_eff:
-                failures.append(
-                    f"[duckdb] passed count ({passed}) < required minimum ({min_duckdb_eff})"
-                )
-            engine_results["duckdb"] = {
-                "status": "passed" if not eng_fails and passed >= min_duckdb_eff else "failed",
-                "version": ver,
-                "passed": passed,
-                "total": len(duck_cases),
-                "threshold": min_duckdb_eff,
-            }
+            min_duckdb_dual_eff = max(args.min_duckdb_dual, 1) if "duckdb" in required else args.min_duckdb_dual
+            engine_results["duckdb"] = evaluate_engine_thresholds(
+                "duckdb",
+                passed=passed,
+                dual_passed=counts_d["dual_passed"],
+                assert_passed=counts_d["assert_passed"],
+                total=len(duck_cases),
+                min_total=min_duckdb_eff,
+                min_dual=min_duckdb_dual_eff,
+                eng_fails=eng_fails,
+                version=ver,
+                failures=failures,
+            )
 
     if "postgres" in requested:
         pg_cases = [c for c in all_cases if c.get("engine") == "postgres"]
@@ -688,7 +851,7 @@ def main() -> int:
             if "postgres" in required:
                 failures.append(f"[postgres] REQUIRED engine unavailable: {reason}")
         else:
-            passed, eng_fails, ver = run_engine_suite(
+            passed, eng_fails, ver, counts_p = run_engine_suite(
                 "postgres",
                 pg_cases,
                 moonprql_bin,
@@ -698,17 +861,19 @@ def main() -> int:
             )
             failures.extend(eng_fails)
             min_postgres_eff = max(args.min_postgres, 1) if "postgres" in required else args.min_postgres
-            if passed < min_postgres_eff:
-                failures.append(
-                    f"[postgres] passed count ({passed}) < required minimum ({min_postgres_eff})"
-                )
-            engine_results["postgres"] = {
-                "status": "passed" if not eng_fails and passed >= min_postgres_eff else "failed",
-                "version": ver,
-                "passed": passed,
-                "total": len(pg_cases),
-                "threshold": min_postgres_eff,
-            }
+            min_postgres_dual_eff = max(args.min_postgres_dual, 1) if "postgres" in required else args.min_postgres_dual
+            engine_results["postgres"] = evaluate_engine_thresholds(
+                "postgres",
+                passed=passed,
+                dual_passed=counts_p["dual_passed"],
+                assert_passed=counts_p["assert_passed"],
+                total=len(pg_cases),
+                min_total=min_postgres_eff,
+                min_dual=min_postgres_dual_eff,
+                eng_fails=eng_fails,
+                version=ver,
+                failures=failures,
+            )
 
     evaluate_required_engine_gate(engine_results, required, failures)
 
@@ -719,7 +884,9 @@ def main() -> int:
         else:
             print(
                 f"  {eng:10s}: {info['passed']}/{info['total']} passed "
-                f"(threshold >= {info['threshold']}, engine={info.get('version')})"
+                f"({info.get('dual_passed', 0)} dual + {info.get('assert_passed', 0)} assert, "
+                f"threshold >= {info['threshold']} total / >= {info.get('dual_threshold', 0)} dual, "
+                f"engine={info.get('version')})"
             )
     print(f"  Failures  : {len(failures)}")
 

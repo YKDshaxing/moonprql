@@ -1,6 +1,6 @@
 # MoonPRQL `v0.3.0` Acceptance Verification Report
 
-This document summarizes the seven-dimension engineering acceptance evidence for **`YKDshaxing/moonprql` `v0.3.0`**. Every metric below is backed by reproducible scripts in [`scripts/`](https://github.com/YKDshaxing/moonprql/tree/main/scripts) and structured JSON reports generated under `_build/reports/`.
+This document summarizes the seven-dimension engineering acceptance evidence for **`YKDshaxing/moonprql` `v0.3.0`**. Every metric below is backed by reproducible scripts in [`scripts/`](https://github.com/YKDshaxing/moonprql/tree/main/scripts), structured JSON reports generated under `_build/reports/`, and same-SHA post-release verification records in [`docs/release-0.3.0.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/release-0.3.0.md).
 
 ---
 
@@ -12,13 +12,13 @@ MoonPRQL targets complete compatibility with **PRQL 0.13** (reference baseline: 
 |---|---|---|---:|
 | SQLite 3 Dual Execution (`scripts/oracle_diff.py`) | SQLite `3.53.2` + `prqlc 0.13.14` | Result columns, ordered rows / duplicate-preserving multisets, NULLs, expected runtime error parity | **328 / 328 PASS** (threshold ≥ 328) |
 | SQLite 3 Math Extension (`--require-sqlite-math`) | WSL Ubuntu 24.04 SQLite `3.45.1` (`-DSQLITE_ENABLE_MATH_FUNCTIONS`) + `prqlc 0.13.14` | `std.math.{floor,ceil,pow,sqrt,ln,log10,exp,cos,sin,tan,acos,asin,atan,degrees,radians,pi,log}` live execution | **22 / 22 PASS** (threshold ≥ 20) |
-| Live DuckDB Dual Execution (`scripts/oracle_engines.py`) | DuckDB `v2.0.1` + `prqlc 0.13.14` | Analytical queries, `QUALIFY`, `std.math.*`, `from_text`, real temp-file `read_csv`/`read_json`/`read_parquet`, `quarter` interval | **64 / 64 PASS** (threshold ≥ 60) |
-| Live PostgreSQL Dual Execution (`scripts/oracle_engines.py`) | Local PostgreSQL `17.12` (CI configured with `postgres:16-alpine`) + `prqlc 0.13.14` | `DISTINCT ON`, `E'...'` escaping, `$1..$N` params, `EXCEPT ALL`/`INTERSECT ALL`, `WITH RECURSIVE`, `TO_CHAR`, `BOOL_OR`/`BOOL_AND` | **64 / 64 PASS** (threshold ≥ 60) |
-| 13-Dialect Compile & Diagnostic Matrix | `moonprql 0.3.0` + `prqlc 0.13.14` | All 13 concrete targets (`generic`, `sqlite`, `postgres`, `mysql`, `duckdb`, `clickhouse`, `bigquery`, `ansi`, `mssql`, `snowflake`, `redshift`, `glaredb`, `oracle`) + `sql.any` | **107 / 107 PASS** (22 documented skips: `15 moonprql_stricter_reject`, `7 prqlc_bug_or_incompatible_sql`) |
+| Live DuckDB Verification (`scripts/oracle_engines.py`) | DuckDB `v2.0.1` + `prqlc 0.13.14` | **56 dual-execution** (`QUALIFY`, `std.math.*`, `from_text`, real temp-file `read_csv`/`read_json`/`read_parquet`) + **8 independent result assertions** (`quarter` extension & documented upstream deviations) | **64 / 64 PASS** (56 dual + 8 assert; threshold ≥ 60 total / ≥ 52 dual) |
+| Live PostgreSQL Verification (`scripts/oracle_engines.py`) | CI `postgres:16-alpine` (`PostgreSQL 16.16`) & local `PostgreSQL 17.12` + `prqlc 0.13.14` | **56 dual-execution** (`DISTINCT ON`, `E'...'`, `$1..$N`, `EXCEPT ALL`/`INTERSECT ALL`, `WITH RECURSIVE`, `TO_CHAR`, `BOOL_OR`/`BOOL_AND`) + **8 independent result assertions** (extensions & documented upstream deviations) | **64 / 64 PASS** (56 dual + 8 assert; threshold ≥ 60 total / ≥ 52 dual) |
+| 13-Dialect Compile & Diagnostic Matrix | `moonprql 0.3.0` + `prqlc 0.13.14` | All 13 concrete targets (`generic`, `sqlite`, `postgres`, `mysql`, `duckdb`, `clickhouse`, `bigquery`, `ansi`, `mssql`, `snowflake`, `redshift`, `glaredb`, `oracle`) + `sql.any` (**85** dual-compiler + **22** documented skips) | **107 / 107 PASS** (22 documented skips: `15 moonprql_stricter_reject`, `7 prqlc_bug_or_incompatible_sql`) |
 | Shared Compile-Time Negatives | `moonprql 0.3.0` + `prqlc 0.13.14` | Both compilers reject invalid syntax, types, scopes, and unsupported constructs | **63 / 63 PASS** (threshold ≥ 63) |
 | MoonPRQL Defensive Guardrails | `moonprql 0.3.0` | All 48 baseline-pinned guardrail IDs (`acceptance-baseline.json`) covering depth, recursion, expansion, injection, temporal bounds | **48 / 48 PASS** (threshold ≥ 48) |
 
-> **Honest Engine Execution Boundary**: Live database execution is verified locally on **SQLite 3** (standard `3.53.2` + WSL `3.45.1` math extension), **DuckDB 2.0.1**, and **PostgreSQL 17.12** (CI workflow `verify-reusable.yml` is configured with `postgres:16-alpine`, to be marked CI-verified once run on the pushed tag SHA). Cloud and commercial targets (**BigQuery, Snowflake, Redshift, Oracle, MSSQL, GlareDB, ClickHouse, MySQL**) are verified via compile-time lowering & diagnostic matrix tests and unit regressions, not claimed as live-engine executed.
+> **Honest Engine Execution Boundary & Exact Count Breakdown**: The **696** Oracle checks comprise **462 live dual-execution checks** (`328` SQLite core + `22` SQLite math + `56` DuckDB + `56` PostgreSQL), **16 live independent engine assertions** (`8` DuckDB + `8` PostgreSQL), **107** 13-dialect compile/diagnostic checks (`85` dual-compiler + `22` documented skips), **63** shared negatives, and **48** guardrails. Live database execution is verified on same-SHA CI (`65f7c419`) and locally across **SQLite 3** (standard + math extension), **DuckDB 2.0.1**, and **PostgreSQL** (`16.16` on CI `postgres:16-alpine` and `17.12` locally). Cloud and commercial targets (**BigQuery, Snowflake, Redshift, Oracle, MSSQL, GlareDB, ClickHouse, MySQL**) are verified via compile-time lowering & diagnostic matrix tests and unit regressions, not claimed as live-engine executed.
 
 ---
 
@@ -44,10 +44,10 @@ MoonPRQL targets complete compatibility with **PRQL 0.13** (reference baseline: 
 
 ## 4. Native CLI Integration, Red-Team & C I/O Bridge Fault Injection
 
-- **Native CLI Integration & Red-Team Suite (`scripts/test_cli_native.py`)**: **87 / 87 PASS** (threshold ≥ 60 per platform), covering all commands (`compile`, `plan`, `parse`, `resolve`, `lineage --detailed`, `fmt --check/--write`, `targets`, `version`), all 6 policy flags, all 8 `--max-*` limits, order-independent `EXIT_USAGE=2` inapplicable-flag rejection, NDJSON diagnostics, UTF-8 / BOM / oversized input handling, and cross-`let` `plan` vs `lineage --detailed` parity.
+- **Native CLI Integration & Red-Team Suite (`scripts/test_cli_native.py`)**: **87 / 87 PASS** on Windows (`x86_64`) and **88 / 88 PASS** on POSIX (`linux-x86_64`, `linux-arm64`, `macos-arm64`, adding POSIX dangling-symlink coverage; threshold ≥ 60 per platform), covering all commands (`compile`, `plan`, `parse`, `resolve`, `lineage --detailed`, `fmt --check/--write`, `targets`, `version`), all 6 policy flags, all 8 `--max-*` limits, order-independent `EXIT_USAGE=2` inapplicable-flag rejection, NDJSON diagnostics, UTF-8 / BOM / oversized input handling, and cross-`let` `plan` vs `lineage --detailed` parity.
 - **C I/O Bridge Fault Injection (`tests/native/`, `scripts/test_io_bridge.py`)**:
-  - Windows (`windows-amd64`): **15 / 15 PASS** (threshold ≥ 12)
-  - Linux POSIX (WSL Ubuntu 24.04, `gcc -Wall -Wextra -Werror`): **16 / 16 PASS** (threshold ≥ 12), verifying `0600` temp file mode, `linkat` fallback & conflict, symlink swap refusal, mode preservation, and concurrent modification races.
+  - Windows (`windows-amd64` / CI `windows-2025`): **15 / 15 PASS** (threshold ≥ 12)
+  - POSIX (CI `ubuntu-24.04`, CI `macos-15`, and WSL Ubuntu 24.04): **16 / 16 PASS** (threshold ≥ 12), verifying `0600` temp file mode, `linkat` fallback & conflict, symlink swap refusal, mode preservation, and concurrent modification races.
 
 ---
 
@@ -61,9 +61,9 @@ MoonPRQL targets complete compatibility with **PRQL 0.13** (reference baseline: 
 ## 6. Performance Benchmarks & Modular Maintainability
 
 - **Pure Same-Package Modularization**: `sql/anchor.mbt` (16,341L → 10 files), `semantic/resolver.mbt` (10,852L → 9 files), and `sql/expr.mbt` (8,975L → 10 files) were split with **zero `.mbti` diff** and **719 / 719 byte-for-byte identical** SQL/plan/lineage corpus parity.
-- **Reproducible Benchmarks (`scripts/benchmark.py`, [`docs/benchmarks.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/benchmarks.md))**:
-  - **Native CLI Cold-Start (`compile -t sql.postgres`)**: MoonPRQL median **18.82–25.95 ms** vs official Rust `prqlc 0.13.14` median **48.31–75.25 ms** (**0.25×–0.39×**, i.e., **2.5×–3.9× faster** across all 6 benchmark queries).
-  - **In-Process JS ESM Engine (`js/index.mjs`)**: single-dialect compile **0.45–0.78 ms** median; `compileAllDialects` (13 targets) **0.89–2.34 ms** median (`13/13` SQL on 4 queries; `12/13` SQL + expected `sql.glaredb: unsupported_feature` on `04_hierarchy_loop` and `05_set_reconciliation`, recorded per query in [`docs/benchmarks.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/benchmarks.md)).
+- **Reproducible Benchmarks (`scripts/benchmark.py`, [`docs/benchmarks.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/benchmarks.md), measured on clean `65f7c419` `dirty=False`)**:
+  - **Native CLI Cold-Start (`compile -t sql.postgres`, Windows 11, including OS process spawn)**: MoonPRQL median **19.13–20.68 ms** vs official Rust `prqlc 0.13.14` median **43.01–47.53 ms** (**0.40×–0.46×**, i.e., **2.2×–2.5× faster** across all 6 benchmark queries).
+  - **In-Process JS ESM Engine (`js/index.mjs`)**: single-dialect compile **0.49–0.85 ms** median; `compileAllDialects` (13 targets) **1.01–2.72 ms** median (`13/13` SQL on 4 queries; `12/13` SQL + expected `sql.glaredb: unsupported_feature` on `04_hierarchy_loop` and `05_set_reconciliation`, recorded per query in [`docs/benchmarks.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/benchmarks.md)).
 
 ---
 
