@@ -1273,3 +1273,181 @@ test "Batch 1: quarter/quarters interval extension and dual-layer expression dep
   }
   assert_eq(empty_i_err.code, UnterminatedInterpolation)
 }
+
+///|
+test "v0.3.1 B-1: linear quote-run scan for plain, raw, f-string, s-string, escapes, and full-token trailing quotes" {
+  // Long near-miss quote runs (delim_len=10, 1000 repeats of 9 quotes + 'a') stay linear
+  let open_q = "\"\"\"\"\"\"\"\"\"\""
+  let near_q = "\"\"\"\"\"\"\"\"\""
+  let sb = StringBuilder()
+  for _ in 0..<1000 {
+    sb.write_char('a')
+    sb.write_string(near_q)
+  }
+  sb.write_char('a')
+  let body = sb.to_string()
+  for prefix in ["", "r", "f", "s"] {
+    let src = "from t | select { x = " + prefix + open_q + body + open_q + " }"
+    let prog = assert_ok_parse(src)
+    assert_eq(prog.stmts.length(), 1)
+  }
+  // Escaped quote inside single-quoted string and multiline raw/plain string
+  let esc_prog = assert_ok_parse(
+    "from t | select { a = \"x\\\"y\", b = \"\"\"a\\\"b\"\"\", c = f\"x\\\"{y}\", d = s\"x\\\"{y}\" }",
+  )
+  assert_eq(esc_prog.stmts.length(), 1)
+  // Full-token verification of `"""a""""`: closes first triple-quoted string, trailing lone `"` is unterminated
+  guard @syntax.lex("\"\"\"a\"\"\"\"") is Err(trail_err) else {
+    fail(
+      "expected UnterminatedString on trailing lone quote in `\"\"\"a\"\"\"\"`",
+    )
+  }
+  assert_eq(trail_err.code, UnterminatedString)
+  // Empty string `""` followed by another token still lexes cleanly
+  guard @syntax.lex("\"\" \"x\"") is Ok(empty_lex) else {
+    fail("expected empty string pair to lex cleanly")
+  }
+  assert_true(empty_lex.tokens.length() >= 2)
+}
+
+///|
+test "v0.3.1 M-4: f-string interpolation preserves #format, multiple colons, comments, CRLF, and leading spaces" {
+  let check_fstr = fn(
+    src : String,
+    expected_fmt : String?,
+  ) -> Unit raise Error {
+    let prog = assert_ok_parse(src)
+    guard prog.stmts.length() == 1 && prog.stmts[0].kind is Query(qexpr) else {
+      fail("expected single query stmt")
+    }
+    guard qexpr.kind is Pipeline(stages) &&
+      stages.length() == 2 &&
+      stages[1].kind is FuncCall(_, args, _) &&
+      args.length() == 1 &&
+      args[0].kind is Tuple(items) &&
+      items.length() == 1 &&
+      items[0].kind is Assign(_, rhs) &&
+      rhs.kind is FString(parts) else {
+      fail("expected FString in select item for: \{src}")
+    }
+    let mut found = false
+    for p in parts {
+      if p is Expr(_, fmt) {
+        assert_eq(fmt, expected_fmt)
+        found = true
+      }
+    }
+    assert_true(found)
+  }
+  check_fstr("from t | select { x = f\"{ts:%H:%M}\" }", Some("%H:%M"))
+  check_fstr("from t | select { x = f\"{a + b:%H:%M}\" }", Some("%H:%M"))
+  check_fstr("from t | select { x = f\"{ts:#04d}\" }", Some("#04d"))
+  check_fstr(
+    "from t | select { x = f\"{(a # fake } : comment\n + b):%H:%M}\" }",
+    Some("%H:%M"),
+  )
+  check_fstr(
+    "from t | select { x = f\"{(a # fake } : comment\r\n + b):#04d}\" }",
+    Some("#04d"),
+  )
+  check_fstr("from t | select { x = f\"{ ts:04d}\" }", Some("04d"))
+  check_fstr("from t | select { x = f\"{func side:left}\" }", None)
+  check_fstr(
+    "from t | select { x = f\"{func side:left:%H:%M}\" }",
+    Some("%H:%M"),
+  )
+  check_fstr("from t | select { x = f\"{a in b:%H}\" }", Some("%H"))
+  check_fstr("from t | select { x = f\"{a in (b):%H}\" }", Some("%H"))
+  check_fstr(
+    "from t | select { x = f\"{(a + # comment\n b):%H}\" }",
+    Some("%H"),
+  )
+  check_fstr(
+    "from t | select { x = f\"{(a + # !\r\n b):#04d}\" }",
+    Some("#04d"),
+  )
+  guard @syntax.format(
+      "from t | select { a = f\"{a in b:%H}\", b = f\"{(a + # comment\n b):%H}\" }",
+    )
+    is Ok(fmt_m4) else {
+    fail("expected format success for `in` and comment inside interpolation")
+  }
+  assert_eq(@syntax.format(fmt_m4), Ok(fmt_m4))
+}
+
+///|
+test "v0.3.1 B-4: formatter preserves AST semantics and idempotence for unary/pipe/eq-self edge cases" {
+  let cases = [
+    "let x = 1 | -2", "let x = 1 | -2 + 3", "let x = 1 | (-1 + 2) * 3", "let x = 1 | +2",
+    "let x = 1 | ==id", "let x = 1 | *", "from t | join u (! ==id)", "let x = 1 | ! ==id",
+    "let x = 1 | == ==id", "from t\n# keep pipe before unary\n| -1",
+  ]
+  for src in cases {
+    guard @syntax.parse(src) is Ok(ast1) else {
+      fail("initial parse failed for: \{src}")
+    }
+    guard @syntax.format(src) is Ok(fmt1) else {
+      fail("format failed for: \{src}")
+    }
+    guard @syntax.parse(fmt1) is Ok(ast2) else {
+      fail("formatted output failed to re-parse:\n\{fmt1}")
+    }
+    // Idempotence
+    guard @syntax.format(fmt1) is Ok(fmt2) else {
+      fail("second format failed for:\n\{fmt1}")
+    }
+    assert_eq(fmt1, fmt2)
+    let unwrap_paren = fn(e : @syntax.Expr) -> @syntax.Expr {
+      let mut cur = e
+      while cur.kind is Paren(inner) {
+        cur = inner
+      }
+      cur
+    }
+    // Structural AST equivalence (strip spans and outer formatter parens)
+    assert_eq(ast1.stmts.length(), ast2.stmts.length())
+    match (ast1.stmts[0].kind, ast2.stmts[0].kind) {
+      (VarDef(_, e1, _), VarDef(_, e2, _)) =>
+        match (unwrap_paren(e1).kind, unwrap_paren(e2).kind) {
+          (Pipeline(s1), Pipeline(s2)) => assert_eq(s1.length(), s2.length())
+          _ => fail("expected Pipeline preserved in VarDef for:\n\{fmt1}")
+        }
+      (Query(q1), Query(q2)) =>
+        match (unwrap_paren(q1).kind, unwrap_paren(q2).kind) {
+          (Pipeline(s1), Pipeline(s2)) => assert_eq(s1.length(), s2.length())
+          _ => fail("expected Pipeline preserved in Query for:\n\{fmt1}")
+        }
+      _ => fail("statement kind drifted after formatting:\n\{fmt1}")
+    }
+  }
+  // Explicitly verify `! ==id` keeps separating space and does not collapse into `!==id`
+  guard @syntax.format("from t | join u (! ==id)") is Ok(fmt_join) else {
+    fail("format join failed")
+  }
+  assert_true(fmt_join.contains("! ==id"))
+  assert_false(fmt_join.contains("!==id"))
+  // Explicitly verify `let x = 1 | -2 + 3` keeps explicit `|` before `-2 + 3`
+  guard @syntax.format("let x = 1 | -2 + 3") is Ok(fmt_neg_add) else {
+    fail("format neg add failed")
+  }
+  assert_true(fmt_neg_add.contains("| -2 + 3"))
+  // Verify parenthesized `(-1 + 2) * 3` stays valid and keeps 2 pipeline stages
+  guard @syntax.format("let x = 1 | (-1 + 2) * 3") is Ok(fmt_paren) else {
+    fail("format paren failed")
+  }
+  guard @syntax.parse(fmt_paren) is Ok(ast_p) else {
+    fail("re-parse paren failed:\n\{fmt_paren}")
+  }
+  guard ast_p.stmts[0].kind is VarDef(_, pe, _) else {
+    fail("expected VarDef for parenthesized unary stage:\n\{fmt_paren}")
+  }
+  let mut pe_u = pe
+  while pe_u.kind is Paren(inner) {
+    pe_u = inner
+  }
+  guard pe_u.kind is Pipeline(ps) && ps.length() == 2 else {
+    fail(
+      "expected 2 pipeline stages for parenthesized unary stage:\n\{fmt_paren}",
+    )
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "@ykdshaxing/moonprql",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Zero-dependency ES Module JavaScript/TypeScript SDK for the pure MoonBit PRQL 0.13 compiler, formatter, SQL planner, and column lineage analyzer.",
   "type": "module",
   "main": "./index.mjs",

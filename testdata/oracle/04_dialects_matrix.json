@@ -1,6 +1,6 @@
 {
   "suite": "dialect_matrix",
-  "description": "7-dialect compilation matrix (sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery) verifying dialect-specific syntax, quoting, escaping, regex, QUALIFY/DISTINCT ON, type casts, ClickHouse outer-join safety settings, and documented SQLite boundaries.",
+  "description": "13-dialect compilation matrix (sql.generic, sql.sqlite, sql.postgres, sql.mysql, sql.duckdb, sql.clickhouse, sql.bigquery, sql.ansi, sql.mssql, sql.snowflake, sql.redshift, sql.glaredb, sql.oracle) verifying dialect-specific syntax, quoting, escaping, regex, QUALIFY/DISTINCT ON, type casts, ClickHouse outer-join safety settings, and documented dialect boundaries.",
   "cases": [
     {
       "id": "dia_001_generic_select_limit",
@@ -277,7 +277,7 @@
       "moonprql_error_code": "unsupported_feature",
       "prqlc_expect": "skip",
       "skip_reason": "moonprql_stricter_reject",
-      "skip_note": "MySQL SQL does not support  parameters"
+      "skip_note": "MySQL SQL does not support $name parameters"
     },
     {
       "id": "dia_032_clickhouse_param_rejected",
@@ -287,7 +287,7 @@
       "moonprql_error_code": "unsupported_feature",
       "prqlc_expect": "skip",
       "skip_reason": "moonprql_stricter_reject",
-      "skip_note": "ClickHouse uses {name:Type} instead of  parameters"
+      "skip_note": "ClickHouse uses {name:Type} instead of $name parameters"
     },
     {
       "id": "dia_033_postgres_named_param_rejected",
@@ -297,7 +297,7 @@
       "moonprql_error_code": "unsupported_feature",
       "prqlc_expect": "skip",
       "skip_reason": "moonprql_stricter_reject",
-      "skip_note": "PostgreSQL supports positional .., not named "
+      "skip_note": "PostgreSQL supports positional $1..$n, not named $name"
     },
     {
       "id": "dia_034_bigquery_numeric_param_rejected",
@@ -307,7 +307,7 @@
       "moonprql_error_code": "unsupported_feature",
       "prqlc_expect": "skip",
       "skip_reason": "moonprql_stricter_reject",
-      "skip_note": "BigQuery supports @named parameters, not numeric "
+      "skip_note": "BigQuery supports @named parameters, not numeric $1"
     },
     {
       "id": "dia_035_date_to_text_postgres_vs_sqlite",
@@ -363,7 +363,7 @@
       ],
       "prqlc_expect": "skip",
       "skip_reason": "prqlc_bug_or_incompatible_sql",
-      "skip_note": "prqlc 0.13.14 handles rank/rank_dense \this differently from MoonPRQL sorted-frame rank"
+      "skip_note": "prqlc 0.13.14 handles rank/rank_dense this differently from MoonPRQL sorted-frame rank"
     },
     {
       "id": "dia_040_postgres_ordered_stddev_full_partition",
@@ -753,7 +753,7 @@
       "moonprql_error_code": "unsupported_feature",
       "prqlc_expect": "skip",
       "skip_reason": "moonprql_stricter_reject",
-      "skip_note": "Snowflake does not accept bare  parameters"
+      "skip_note": "Snowflake does not accept bare $name parameters"
     },
     {
       "id": "dia_074_redshift_concat_round_stddev_param_and_interval",
@@ -803,7 +803,7 @@
       "moonprql_error_code": "unsupported_feature",
       "prqlc_expect": "skip",
       "skip_reason": "moonprql_stricter_reject",
-      "skip_note": "Redshift supports positional .., not named "
+      "skip_note": "Redshift supports positional $1..$n, not named $name"
     },
     {
       "id": "dia_077_glaredb_expressions_and_interval",

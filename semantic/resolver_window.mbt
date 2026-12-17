@@ -575,7 +575,7 @@ fn Resolver::apply_window(
                     Ok(l) => l
                     Err(e) => return Err(e)
                   }
-                  match eval_const_int64(lowered.expr) {
+                  match @rq.eval_const_int64(lowered.expr) {
                     Some(n) if n >= 1 =>
                       Some({
                         kind: Rows,
@@ -672,11 +672,11 @@ fn Resolver::parse_window_range_spec(
   match lowered.expr.kind {
     Range(start_opt, end_opt) => {
       let s_val = match start_opt {
-        Some(s) => eval_const_int64(s)
+        Some(s) => @rq.eval_const_int64(s)
         None => None
       }
       let e_val = match end_opt {
-        Some(e) => eval_const_int64(e)
+        Some(e) => @rq.eval_const_int64(e)
         None => None
       }
       match (s_val, e_val) {

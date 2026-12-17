@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import shutil
@@ -90,6 +91,9 @@ def rand_expr(rng: random.Random, depth: int = 0) -> str:
     if kind == 8:
         prefix = rng.choice(["f", "s"])
         col = rng.choice(NUM_COLS)
+        if prefix == "f" and rng.random() < 0.35:
+            fmt_spec = rng.choice(["%H:%M", "#04d", ".2f"])
+            return f'f"prefix_{{{col}:{fmt_spec}}}_suffix"'
         return f'{prefix}"prefix_{{{col}}}_suffix"'
     if kind == 9:
         return rng.choice(TEMPORAL_LITS)
@@ -123,6 +127,8 @@ def generate_query(rng: random.Random, idx: int) -> str:
         lines.append(f"prql target:{target}")
     if rng.random() < 0.15:
         lines.append("let add_k = x k:1 -> x + k")
+    if rng.random() < 0.12:
+        lines.append(rng.choice(["let u_neg = 1 | -2", "let u_add = 1 | -2 + 3", "let u_par = 1 | (-1 + 2) * 3"]))
     if rng.random() < 0.1:
         lines.append("type Num = int")
 
@@ -141,8 +147,9 @@ def generate_query(rng: random.Random, idx: int) -> str:
     stages: list[str] = [src]
     n_stages = rng.randint(1, 5)
     has_excluded_bonus = False
+    is_closed_src = src_kind >= 2
     for _ in range(n_stages):
-        st = rng.randint(0, 7)
+        st = rng.randint(0, 9)
         if st == 0:
             stages.append(f"filter {rand_pred(rng)}")
         elif st == 1:
@@ -164,12 +171,27 @@ def generate_query(rng: random.Random, idx: int) -> str:
         elif st == 6 and not has_excluded_bonus:
             has_excluded_bonus = True
             stages.append("select !{ bonus }")
+        elif st == 7 and is_closed_src and len(stages) == 1:
+            # Closed-table duplicate column dedup & self-eq negation join syntax
+            stages.append("select { id, * }")
+        elif st == 8 and len(stages) == 1 and src_kind == 0:
+            # Join with explicit `! ==dept_id` / `==dept_id` condition
+            jcond = rng.choice(["==dept_id", "! ==dept_id"])
+            stages.append(f"join side:left d=departments ({jcond})")
+            stages.append("select { id = this.id, amount = this.amount, dept_id = this.dept_id, name = d.name }")
+            break
+        elif st == 9 and is_closed_src:
+            stages.append("select { id, amount }")
+            stages.append("append [{ id = 99, amount = 50 }]")
+            break
         else:
             stages.append(f"derive {{ c_expr = {rand_expr(rng, 1)} }}")
 
     if rng.random() < 0.7:
         if any("aggregate" in s for s in stages):
             stages.append("select { dept_id, cnt, total }")
+        elif any(s.startswith("append ") or s.startswith("join ") for s in stages):
+            pass
         else:
             sel_cols = rng.sample(["id", "amount", "name", "dept_id"], k=rng.randint(1, 3))
             stages.append("select { " + ", ".join(sel_cols) + " }")
@@ -273,33 +295,70 @@ def parse_ndjson_diag_code(stderr_bytes: bytes) -> str | None:
     return code if isinstance(code, str) and code else None
 
 
-def run_native_spot_check(cli_cmd: list[str], queries: list[str]) -> tuple[int, list[str]]:
+def validate_min_compiled_ok_ratio(value: float) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0.0 or value > 1.0:
+        raise ValueError(f"--min-compiled-ok-ratio must be a finite number in [0.0, 1.0], got {value!r}")
+    return float(value)
+
+
+def check_compiled_ok_ratio(compiled_ok: int, total: int, min_ratio: float) -> tuple[float, bool]:
+    min_ratio = validate_min_compiled_ok_ratio(min_ratio)
+    ratio = (compiled_ok / total) if total > 0 else 0.0
+    return ratio, ratio >= min_ratio
+
+
+def run_native_spot_check(
+    cli_cmd: list[str],
+    queries: list[str],
+    *,
+    per_cmd_timeout: float = 15.0,
+) -> tuple[int, list[str]]:
     failures: list[str] = []
     checked = 0
     for idx, src in enumerate(queries):
         raw = src.encode("utf-8")
-        r1 = subprocess.run([*cli_cmd, "fmt"], input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        if r1.returncode != 0:
-            failures.append(f"native fmt #1 failed on idx={idx}: rc={r1.returncode} err={r1.stderr.decode('utf-8', 'replace')}")
+        try:
+            r1 = subprocess.run(
+                [*cli_cmd, "fmt"],
+                input=raw,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=per_cmd_timeout,
+                check=False,
+            )
+            if r1.returncode != 0:
+                failures.append(f"native fmt #1 failed on idx={idx}: rc={r1.returncode} err={r1.stderr.decode('utf-8', 'replace')}")
+                continue
+            r2 = subprocess.run(
+                [*cli_cmd, "fmt"],
+                input=r1.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=per_cmd_timeout,
+                check=False,
+            )
+            if r2.returncode != 0 or r2.stdout != r1.stdout:
+                failures.append(f"native fmt non-idempotent on idx={idx}")
+                continue
+            c0 = subprocess.run(
+                [*cli_cmd, "compile", "-t", "sql.sqlite", "--no-signature", "--error-format", "json"],
+                input=raw,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=per_cmd_timeout,
+                check=False,
+            )
+            c1 = subprocess.run(
+                [*cli_cmd, "compile", "-t", "sql.sqlite", "--no-signature", "--error-format", "json"],
+                input=r1.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=per_cmd_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            failures.append(f"native CLI timed out after {per_cmd_timeout}s on idx={idx}: {exc.cmd}")
             continue
-        r2 = subprocess.run([*cli_cmd, "fmt"], input=r1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        if r2.returncode != 0 or r2.stdout != r1.stdout:
-            failures.append(f"native fmt non-idempotent on idx={idx}")
-            continue
-        c0 = subprocess.run(
-            [*cli_cmd, "compile", "-t", "sql.sqlite", "--no-signature", "--error-format", "json"],
-            input=raw,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        c1 = subprocess.run(
-            [*cli_cmd, "compile", "-t", "sql.sqlite", "--no-signature", "--error-format", "json"],
-            input=r1.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
         if c0.returncode != c1.returncode:
             failures.append(f"native compile rc drift on idx={idx}: rc0={c0.returncode} rc1={c1.returncode}")
             continue
@@ -410,6 +469,43 @@ def run_self_test() -> int:
         assert resolve_staged_cli_for_host(stage, is_windows=True).name == "moonprql.exe"
         print("[self-test PASS] dual-file host-platform staged CLI selection verified")
 
+        # 5. compiled_ok ratio threshold validation (exact, below, and invalid values)
+        ratio_eq, ok_eq = check_compiled_ok_ratio(7, 10, 0.70)
+        assert ok_eq and abs(ratio_eq - 0.70) < 1e-12
+        ratio_low, ok_low = check_compiled_ok_ratio(6, 10, 0.70)
+        assert not ok_low and abs(ratio_low - 0.60) < 1e-12
+        for bad_ratio in (float("nan"), float("inf"), float("-inf"), -0.01, 1.01):
+            try:
+                validate_min_compiled_ok_ratio(bad_ratio)
+                raise AssertionError(f"expected ValueError for invalid ratio {bad_ratio!r}")
+            except ValueError:
+                pass
+        res_bad_ratio = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--count", "1", "--native-spot-check", "0", "--min-compiled-ok-ratio", "nan"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad_ratio.returncode != 0, "expected non-zero exit for --min-compiled-ok-ratio nan"
+        res_missing_cli = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--count",
+                "1",
+                "--native-spot-check",
+                "1",
+                "--require-native",
+                "--cli",
+                str(td_p / "nonexistent_moonprql_bin"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_missing_cli.returncode != 0, "expected non-zero exit for missing native CLI with --require-native"
+        print("[self-test PASS] compiled_ok ratio boundaries and missing native CLI rejection verified")
+
     print("ALL FUZZ_FORMAT SELF-TESTS PASSED!")
     return 0
 
@@ -421,6 +517,12 @@ def main() -> int:
     parser.add_argument("--native-spot-check", type=int, default=50, help="Count of cases also verified via native CLI.")
     parser.add_argument("--cli", type=Path, default=None, help="Path to native moonprql CLI binary.")
     parser.add_argument("--require-native", action="store_true", help="Fail if native CLI binary is unavailable or spot-check count is 0.")
+    parser.add_argument(
+        "--min-compiled-ok-ratio",
+        type=float,
+        default=0.70,
+        help="Minimum fraction of fuzzed programs that must compile successfully (default: 0.70).",
+    )
     parser.add_argument("--json-report", type=Path, default=None, help="Optional structured JSON report output path.")
     parser.add_argument("--self-test", action="store_true", help="Run negative self-tests for fuzzer fail-closed guards.")
     args = parser.parse_args()
@@ -434,6 +536,10 @@ def main() -> int:
         raise SystemExit("--native-spot-check must be >= 0")
     if args.require_native and args.native_spot_check <= 0:
         raise SystemExit("--require-native requires --native-spot-check >= 1")
+    try:
+        min_compiled_ok_ratio = validate_min_compiled_ok_ratio(args.min_compiled_ok_ratio)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -450,19 +556,26 @@ def main() -> int:
         runner_path.write_text(NODE_RUNNER_JS, encoding="utf-8")
         q_path = Path(td) / "queries.json"
         q_path.write_text(json.dumps(queries), encoding="utf-8")
-        res = subprocess.run(
-            [node_bin, str(runner_path), str(REPO_ROOT / "js" / "index.mjs"), str(q_path)],
-            cwd=REPO_ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                [node_bin, str(runner_path), str(REPO_ROOT / "js" / "index.mjs"), str(q_path)],
+                cwd=REPO_ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=max(120, args.count // 20),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(f"Node fuzzer runner timed out after {exc.timeout}s") from exc
     if not res.stdout.strip():
         raise SystemExit(f"Node fuzzer runner failed without output (rc={res.returncode}): {res.stderr}")
     node_rep = json.loads(res.stdout)
 
-    cli_bin = resolve_default_cli(args.cli)
+    try:
+        cli_bin = resolve_default_cli(args.cli)
+    except FileNotFoundError:
+        cli_bin = None
     native_checked = 0
     native_failures: list[str] = []
     if args.native_spot_check > 0:
@@ -474,9 +587,13 @@ def main() -> int:
             native_checked, native_failures = run_native_spot_check([str(cli_bin)], queries[:spot_n])
 
     elapsed = round(time.perf_counter() - t0, 3)
+    compiled_ok_ratio, ratio_ok = check_compiled_ok_ratio(
+        node_rep["compiledOk"], node_rep["total"], min_compiled_ok_ratio
+    )
     ok = (
         res.returncode == 0
         and node_rep["failureCount"] == 0
+        and ratio_ok
         and len(native_failures) == 0
         and (not args.require_native or native_checked >= min(args.native_spot_check, len(queries)))
     )
@@ -488,6 +605,8 @@ def main() -> int:
         "count": args.count,
         "passed": node_rep["passed"],
         "compiled_ok": node_rep["compiledOk"],
+        "compiled_ok_ratio": round(compiled_ok_ratio, 6),
+        "min_compiled_ok_ratio": min_compiled_ok_ratio,
         "compiled_err_consistent": node_rep["compiledErr"],
         "failure_count": node_rep["failureCount"],
         "failures": node_rep["failures"],
@@ -498,7 +617,7 @@ def main() -> int:
 
     print(
         f"=== Formatter Idempotence Fuzzer (seed={args.seed}) ===\n"
-        f"  Cases passed       : {report['passed']}/{report['count']} (compiled_ok={report['compiled_ok']}, consistent_err={report['compiled_err_consistent']})\n"
+        f"  Cases passed       : {report['passed']}/{report['count']} (compiled_ok={report['compiled_ok']} [{compiled_ok_ratio:.1%} >= {min_compiled_ok_ratio:.1%}], consistent_err={report['compiled_err_consistent']})\n"
         f"  Native spot-checks : {native_checked} (failures={len(native_failures)})\n"
         f"  Elapsed            : {elapsed:.3f}s"
     )
@@ -508,6 +627,11 @@ def main() -> int:
         args.json_report.write_bytes((json.dumps(report, indent=2) + "\n").encode("utf-8"))
 
     if not ok:
+        if not ratio_ok:
+            print(
+                f"COMPILED_OK RATIO BELOW THRESHOLD: {compiled_ok_ratio:.4f} < {min_compiled_ok_ratio:.4f}",
+                file=sys.stderr,
+            )
         print("FUZZ FAILURES:", json.dumps(report["failures"][:5], indent=2), file=sys.stderr)
         if native_failures:
             print("NATIVE FAILURES:", native_failures[:5], file=sys.stderr)

@@ -133,28 +133,40 @@ fn Frame::find_single(self : Frame, col_name : String) -> FrameLookup {
 
 ///|
 /// Look up an unqualified column via `All` wildcard entries only.
+/// Deduplicates identical wildcard sources `(table_ref_id, wildcard_cid)` so
+/// repeated open-table wildcards (e.g. `select { t.*, t.* }`) do not cause
+/// false ambiguity, while distinct table references remain ambiguous.
 fn Frame::find_unqualified_wildcard(
   self : Frame,
   col_name : String,
 ) -> FrameLookup {
   let mut found : (Int32, Int32, Int32, String?)? = None
-  let mut count : Int32 = 0
+  let seen_sources : Array[(Int32, Int32)] = []
   for col in self.columns {
     match col {
       All(alias_name, tid, tref_id, wc_cid) => {
-        count += 1
-        found = Some((tid, tref_id, wc_cid, alias_name))
+        let mut already_seen = false
+        for s in seen_sources {
+          if s.0 == tref_id && s.1 == wc_cid {
+            already_seen = true
+            break
+          }
+        }
+        if !already_seen {
+          seen_sources.push((tref_id, wc_cid))
+          found = Some((tid, tref_id, wc_cid, alias_name))
+        }
       }
       Single(_, _, _) => ()
     }
   }
-  if count == 1 {
+  if seen_sources.length() == 1 {
     match found {
       Some((tid, tref_id, wc_cid, alias_name)) =>
         FoundWildcard(tid, tref_id, wc_cid, alias_name)
       None => NotFound
     }
-  } else if count > 1 {
+  } else if seen_sources.length() > 1 {
     Ambiguous(
       "column `\{col_name}` is ambiguous across multiple tables; qualify it with a table alias",
     )
@@ -200,22 +212,31 @@ fn Frame::lookup_qualified(
     return Ambiguous("column `\{alias_name}.\{col_name}` is ambiguous")
   }
   let mut wc_found : (Int32, Int32, Int32, String?)? = None
-  let mut wc_count : Int32 = 0
+  let seen_wc_sources : Array[(Int32, Int32)] = []
   for col in self.columns {
     match col {
       All(Some(a), tid, tref_id, wc_cid) if a == alias_name => {
-        wc_count += 1
-        wc_found = Some((tid, tref_id, wc_cid, Some(a)))
+        let mut already_seen = false
+        for s in seen_wc_sources {
+          if s.0 == tref_id && s.1 == wc_cid {
+            already_seen = true
+            break
+          }
+        }
+        if !already_seen {
+          seen_wc_sources.push((tref_id, wc_cid))
+          wc_found = Some((tid, tref_id, wc_cid, Some(a)))
+        }
       }
       _ => ()
     }
   }
-  if wc_count == 1 {
+  if seen_wc_sources.length() == 1 {
     match wc_found {
       Some((tid, tref_id, wc_cid, a)) => FoundWildcard(tid, tref_id, wc_cid, a)
       None => NotFound
     }
-  } else if wc_count > 1 {
+  } else if seen_wc_sources.length() > 1 {
     Ambiguous(
       "table alias `\{alias_name}` is ambiguous; assign distinct aliases in `from`/`join`",
     )

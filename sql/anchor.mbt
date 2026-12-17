@@ -303,17 +303,34 @@ fn StageState::new_from_cte(
 }
 
 ///|
-/// Return `true` when `expr` (expanding in-stage computes transitively with cycle protection)
-/// contains NO reference to a concrete source column — i.e., is a pure constant/literal/param
-/// or raw `SString` that PostgreSQL could misinterpret as a positional ordinal in `DISTINCT ON` / `ORDER BY`.
+/// Return `true` when `expr` (expanding in-stage computes transitively with cycle protection
+/// and DAG memoization) contains NO reference to a concrete source column — i.e., is a pure
+/// constant/literal/param or raw `SString` that PostgreSQL could misinterpret as a positional
+/// ordinal in `DISTINCT ON` / `ORDER BY`.
 fn stage_expr_is_pure_constant(
   stage : StageState,
   expr : @rq.Expr,
   visiting : Map[Int32, Bool],
 ) -> Bool {
+  stage_expr_is_pure_constant_memo(stage, expr, visiting, Map([]), [false])
+}
+
+///|
+fn stage_expr_is_pure_constant_memo(
+  stage : StageState,
+  expr : @rq.Expr,
+  visiting : Map[Int32, Bool],
+  memo : Map[Int32, Bool],
+  hit_cycle : Array[Bool],
+) -> Bool {
   match expr.kind {
     ColumnRef(cid) => {
+      match memo.get(cid) {
+        Some(v) => return v
+        None => ()
+      }
       if visiting.contains(cid) {
+        hit_cycle[0] = true
         return true
       }
       let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
@@ -331,11 +348,24 @@ fn stage_expr_is_pure_constant(
       match comp_opt {
         Some(comp) => {
           if comp.window is Some(_) || comp.is_aggregation {
+            memo.set(cid, false)
             return false
           }
+          let prev_cycle = hit_cycle[0]
+          hit_cycle[0] = false
           visiting.set(cid, true)
-          let res = stage_expr_is_pure_constant(stage, comp.expr, visiting)
+          let res = stage_expr_is_pure_constant_memo(
+            stage,
+            comp.expr,
+            visiting,
+            memo,
+            hit_cycle,
+          )
           visiting.remove(cid)
+          if !hit_cycle[0] {
+            memo.set(cid, res)
+          }
+          hit_cycle[0] = prev_cycle || hit_cycle[0]
           res
         }
         None => false
@@ -343,13 +373,15 @@ fn stage_expr_is_pure_constant(
     }
     Literal(_) | Param(_) | SString(_) => true
     Unary(_, inner) | Cast(inner, _) =>
-      stage_expr_is_pure_constant(stage, inner, visiting)
+      stage_expr_is_pure_constant_memo(stage, inner, visiting, memo, hit_cycle)
     Binary(_, l, r) =>
-      stage_expr_is_pure_constant(stage, l, visiting) &&
-      stage_expr_is_pure_constant(stage, r, visiting)
+      stage_expr_is_pure_constant_memo(stage, l, visiting, memo, hit_cycle) &&
+      stage_expr_is_pure_constant_memo(stage, r, visiting, memo, hit_cycle)
     BuiltinCall(_, args) | Array(args) => {
       for a in args {
-        if !stage_expr_is_pure_constant(stage, a, visiting) {
+        if !stage_expr_is_pure_constant_memo(
+            stage, a, visiting, memo, hit_cycle,
+          ) {
           return false
         }
       }
@@ -358,13 +390,16 @@ fn stage_expr_is_pure_constant(
     Case(branches, otherwise) => {
       for br in branches {
         let (c, v) = br
-        if !stage_expr_is_pure_constant(stage, c, visiting) ||
-          !stage_expr_is_pure_constant(stage, v, visiting) {
+        if !stage_expr_is_pure_constant_memo(
+            stage, c, visiting, memo, hit_cycle,
+          ) ||
+          !stage_expr_is_pure_constant_memo(stage, v, visiting, memo, hit_cycle) {
           return false
         }
       }
       match otherwise {
-        Some(o) => stage_expr_is_pure_constant(stage, o, visiting)
+        Some(o) =>
+          stage_expr_is_pure_constant_memo(stage, o, visiting, memo, hit_cycle)
         None => true
       }
     }
@@ -373,7 +408,9 @@ fn stage_expr_is_pure_constant(
         match p {
           Literal(_) => ()
           Expr(e, _) =>
-            if !stage_expr_is_pure_constant(stage, e, visiting) {
+            if !stage_expr_is_pure_constant_memo(
+                stage, e, visiting, memo, hit_cycle,
+              ) {
               return false
             }
         }
@@ -382,11 +419,13 @@ fn stage_expr_is_pure_constant(
     }
     Range(s_opt, e_opt) => {
       let s_const = match s_opt {
-        Some(s) => stage_expr_is_pure_constant(stage, s, visiting)
+        Some(s) =>
+          stage_expr_is_pure_constant_memo(stage, s, visiting, memo, hit_cycle)
         None => true
       }
       let e_const = match e_opt {
-        Some(e) => stage_expr_is_pure_constant(stage, e, visiting)
+        Some(e) =>
+          stage_expr_is_pure_constant_memo(stage, e, visiting, memo, hit_cycle)
         None => true
       }
       s_const && e_const

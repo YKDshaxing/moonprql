@@ -327,16 +327,6 @@ fn Lexer::read_escape(
 }
 
 ///|
-fn Lexer::matches_quotes(self : Lexer, quote : Char, count : Int32) -> Bool {
-  for i in 0..<count {
-    if self.peek(i) != Some(quote) {
-      return false
-    }
-  }
-  true
-}
-
-///|
 /// Read opening quote count for PRQL single-, double-, or multi-quote strings.
 /// `""` (2 quotes) is an empty string, while `"""..."""` (3+ quotes) is a multi-quote delimiter.
 fn Lexer::read_open_quotes(self : Lexer, quote : Char) -> (Int32, Bool) {
@@ -370,13 +360,23 @@ fn Lexer::lex_plain_or_raw_string(
   }
   let sb = StringBuilder()
   while !self.eof() {
-    if self.matches_quotes(quote, delim_len) {
-      for _ in 0..<delim_len {
-        let _ = self.advance()
-      }
-      return Ok(sb.to_string())
-    }
     match self.peek(0) {
+      Some(ch) if ch == quote => {
+        let mut run_len : Int32 = 0
+        while run_len < delim_len && self.peek(run_len) == Some(quote) {
+          run_len += 1
+        }
+        if run_len == delim_len {
+          for _ in 0..<delim_len {
+            let _ = self.advance()
+          }
+          return Ok(sb.to_string())
+        }
+        for _ in 0..<run_len {
+          let _ = self.advance()
+          sb.write_char(quote)
+        }
+      }
       Some('\\') if !is_raw => {
         let esc_byte = self.current_byte()
         let _ = self.advance()
@@ -402,9 +402,16 @@ fn Lexer::lex_plain_or_raw_string(
 }
 
 ///|
+fn is_interp_whitespace(ch : Char) -> Bool {
+  ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+}
+
+///|
 /// Scan an interpolation and find its optional top-level format specifier.
-/// Use the normal string lexer for quoted expressions, including raw and
-/// multi-quote strings, so braces and colons inside them stay in the expression.
+/// Maintains explicit forward token state in expression mode (ignoring whitespace
+/// and `#` line comments, and excluding keyword binary operators like `in`) so
+/// named arguments (`func side:left`, `fn `into`:3`) are distinguished cleanly
+/// from format specifiers (`a + b:%H`, `a in b:%H`, `a + # comment\n b:%H`, `ts:#04d`).
 fn Lexer::lex_interpolation(
   self : Lexer,
   nested_strings : Int32,
@@ -418,10 +425,45 @@ fn Lexer::lex_interpolation(
   let mut bracket_depth = 0
   let mut format_start : Int32? = None
   let mut quoted_arg_colon : Int32? = None
+  let mut prev_tok_can_precede_named_arg = false
+  let mut saw_ws_since_prev_tok = false
   while self.peek(0) is Some(ch) {
+    // Once a top-level format specifier `:` has been entered, scan format text
+    // verbatim (preserving extra `:`, `#`, quotes, etc.) until the matching `}`.
+    if format_start is Some(fmt_idx) {
+      match ch {
+        '{' => {
+          brace_depth += 1
+          let _ = self.advance()
+        }
+        '}' => {
+          brace_depth -= 1
+          if brace_depth == 0 {
+            let end = self.idx
+            let _ = self.advance()
+            return Ok(
+              Expr(
+                self.slice_chars(expr_start, fmt_idx),
+                expr_byte,
+                Some(self.slice_chars(fmt_idx + 1, end)),
+              ),
+            )
+          }
+          let _ = self.advance()
+        }
+        _ => {
+          let _ = self.advance()
+        }
+      }
+      continue
+    }
+    if is_interp_whitespace(ch) {
+      saw_ws_since_prev_tok = true
+      let _ = self.advance()
+      continue
+    }
     let token_start = self.current_byte()
     let prefix = if (ch == 'r' || ch == 'f' || ch == 's') &&
-      !(self.peek(-1) is Some(prev) && is_ident_continue(prev)) &&
       (self.peek(1) == Some('"') || self.peek(1) == Some('\'')) {
       let _ = self.advance()
       Some(ch)
@@ -429,7 +471,16 @@ fn Lexer::lex_interpolation(
       None
     }
     match self.peek(0) {
-      Some('"' | '\'' as quote) =>
+      Some('#') => {
+        // Line comment inside expression state: skip until newline/EOF without
+        // overwriting `prev_tok_can_precede_named_arg`.
+        saw_ws_since_prev_tok = true
+        let _ = self.advance()
+        while self.peek(0) is Some(c) && c != '\n' && c != '\r' {
+          let _ = self.advance()
+        }
+      }
+      Some('"' | '\'' as quote) => {
         if prefix == Some('f') || prefix == Some('s') {
           match
             self.lex_interpolated_string(token_start, quote, nested_strings + 1) {
@@ -448,13 +499,12 @@ fn Lexer::lex_interpolation(
             Err(e) => return Err(e)
           }
         }
+        prev_tok_can_precede_named_arg = true
+        saw_ws_since_prev_tok = false
+      }
       Some('`') => {
-        let mut before_arg = self.idx - 1
-        while before_arg >= expr_start &&
-              is_horizontal_space(self.chars[before_arg]) {
-          before_arg -= 1
-        }
-        let follows_expr = before_arg >= expr_start && before_arg < self.idx - 1
+        let follows_expr = saw_ws_since_prev_tok &&
+          prev_tok_can_precede_named_arg
         let _ = self.advance()
         while !self.eof() && self.peek(0) != Some('`') {
           let _ = self.advance()
@@ -469,68 +519,93 @@ fn Lexer::lex_interpolation(
             quoted_arg_colon = Some(self.idx + offset)
           }
         }
+        prev_tok_can_precede_named_arg = true
+        saw_ws_since_prev_tok = false
       }
       Some('{') => {
         brace_depth += 1
         let _ = self.advance()
+        prev_tok_can_precede_named_arg = false
+        saw_ws_since_prev_tok = false
       }
       Some('}') => {
         brace_depth -= 1
         if brace_depth == 0 {
           let end = self.idx
           let _ = self.advance()
-          return Ok(
-            match format_start {
-              Some(i) =>
-                Expr(
-                  self.slice_chars(expr_start, i),
-                  expr_byte,
-                  Some(self.slice_chars(i + 1, end)),
-                )
-              None => Expr(self.slice_chars(expr_start, end), expr_byte, None)
-            },
-          )
+          return Ok(Expr(self.slice_chars(expr_start, end), expr_byte, None))
         }
         let _ = self.advance()
+        prev_tok_can_precede_named_arg = true
+        saw_ws_since_prev_tok = false
       }
       Some('(') => {
         paren_depth += 1
         let _ = self.advance()
+        prev_tok_can_precede_named_arg = false
+        saw_ws_since_prev_tok = false
       }
       Some(')') => {
         if paren_depth > 0 {
           paren_depth -= 1
         }
         let _ = self.advance()
+        prev_tok_can_precede_named_arg = true
+        saw_ws_since_prev_tok = false
       }
       Some('[') => {
         bracket_depth += 1
         let _ = self.advance()
+        prev_tok_can_precede_named_arg = false
+        saw_ws_since_prev_tok = false
       }
       Some(']') => {
         if bracket_depth > 0 {
           bracket_depth -= 1
         }
         let _ = self.advance()
+        prev_tok_can_precede_named_arg = true
+        saw_ws_since_prev_tok = false
       }
       Some(':') if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 => {
-        // A colon after a whitespace-delimited identifier can introduce a named argument.
-        let mut before_word = self.idx - 1
-        while before_word >= expr_start &&
-              is_ident_continue(self.chars[before_word]) {
-          before_word -= 1
-        }
-        if quoted_arg_colon != Some(self.idx) &&
-          (
-            before_word < expr_start ||
-            !is_horizontal_space(self.chars[before_word])
-          ) {
+        if quoted_arg_colon != Some(self.idx) {
           format_start = Some(self.idx)
         }
         let _ = self.advance()
+        prev_tok_can_precede_named_arg = false
+        saw_ws_since_prev_tok = false
+      }
+      Some(c) if is_ident_continue(c) => {
+        let word_start = self.idx
+        let starts_as_ident = is_ident_start(c)
+        let _ = self.advance()
+        while self.peek(0) is Some(nc) && is_ident_continue(nc) {
+          let _ = self.advance()
+        }
+        let word = self.slice_chars(word_start, self.idx)
+        if brace_depth == 1 &&
+          paren_depth == 0 &&
+          bracket_depth == 0 &&
+          self.peek(0) == Some(':') {
+          let is_named_arg = starts_as_ident &&
+            saw_ws_since_prev_tok &&
+            prev_tok_can_precede_named_arg
+          if !is_named_arg {
+            format_start = Some(self.idx)
+          }
+          let _ = self.advance() // consume ':'
+          prev_tok_can_precede_named_arg = false
+          saw_ws_since_prev_tok = false
+        } else {
+          // Binary keyword operator `in` cannot precede a named argument (`a in b:%H`).
+          prev_tok_can_precede_named_arg = word != "in"
+          saw_ws_since_prev_tok = false
+        }
       }
       _ => {
         let _ = self.advance()
+        prev_tok_can_precede_named_arg = false
+        saw_ws_since_prev_tok = false
       }
     }
   }
@@ -567,15 +642,26 @@ fn Lexer::lex_interpolated_string(
   let parts : Array[RawInterpolatePart] = []
   let lit_sb = StringBuilder()
   while !self.eof() {
-    if self.matches_quotes(quote, delim_len) {
-      for _ in 0..<delim_len {
+    if self.peek(0) == Some(quote) {
+      let mut run_len : Int32 = 0
+      while run_len < delim_len && self.peek(run_len) == Some(quote) {
+        run_len += 1
+      }
+      if run_len == delim_len {
+        for _ in 0..<delim_len {
+          let _ = self.advance()
+        }
+        let trailing = lit_sb.to_string()
+        if !trailing.is_empty() {
+          parts.push(Literal(trailing))
+        }
+        return Ok(parts)
+      }
+      for _ in 0..<run_len {
         let _ = self.advance()
+        lit_sb.write_char(quote)
       }
-      let trailing = lit_sb.to_string()
-      if !trailing.is_empty() {
-        parts.push(Literal(trailing))
-      }
-      return Ok(parts)
+      continue
     }
     match self.peek(0) {
       Some('{') =>

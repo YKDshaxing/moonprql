@@ -800,121 +800,155 @@ fn compute_non_numeric_cids(query : @rq.Query) -> Map[Int32, OracleStaticType] {
 }
 
 ///|
-/// Check whether `cid` refers to a `TableWildcard` or a `SetOp` wildcard
-/// (`origin = SetOp(_, l, r)` with `name == None` and both sides wildcards),
-/// memoized and cycle-safe against malformed hand-crafted RQ.
+priv struct WcFrame {
+  cid : Int32
+  r_cid : Int32
+  mut phase : Int32
+  mut had_cycle : Bool
+}
+
+///|
+/// Iterative (O(1) host call stack), memoized, cycle-safe check whether `cid`
+/// refers to a `TableWildcard` or a `SetOp`/`LoopCol` wildcard (`name == None`
+/// and both sides wildcards).
 fn Planner::is_wildcard_cid(self : Planner, cid : Int32) -> Bool {
   match self.is_wc_cache.get(cid) {
     Some(v) => return v
     None => ()
   }
-  let res = self.is_wildcard_cid_inner(cid, Map([]))
-  self.is_wc_cache.set(cid, res)
-  res
-}
-
-///|
-fn Planner::is_wildcard_cid_inner(
-  self : Planner,
-  cid : Int32,
-  visited : Map[Int32, Bool],
-) -> Bool {
-  match self.is_wc_cache.get(cid) {
-    Some(v) => return v
-    None => ()
-  }
-  if visited.contains(cid) {
-    return false
-  }
-  match self.query.column_meta(cid) {
-    Some(meta) =>
-      match meta.origin {
-        TableWildcard(_, _) => true
-        SetOp(_, l_cid, r_cid) | LoopCol(l_cid, r_cid) =>
-          match meta.name {
-            None => {
-              visited.set(cid, true)
-              let ok = self.is_wildcard_cid_inner(l_cid, visited) &&
-                self.is_wildcard_cid_inner(r_cid, visited)
-              visited.remove(cid)
-              ok
+  let visiting : Map[Int32, Bool] = Map([])
+  let stack : Array[WcFrame] = []
+  let mut cur = cid
+  let mut has_res = false
+  let mut last_val = false
+  let mut last_cycle = false
+  while true {
+    if !has_res {
+      match self.is_wc_cache.get(cur) {
+        Some(v) => {
+          last_val = v
+          last_cycle = false
+          has_res = true
+        }
+        None =>
+          if visiting.contains(cur) {
+            last_val = false
+            last_cycle = true
+            has_res = true
+          } else {
+            let mut recurse : (Int32, Int32)? = None
+            let base_res = match self.query.column_meta(cur) {
+              Some(meta) =>
+                match meta.origin {
+                  TableWildcard(_, _) => true
+                  SetOp(_, l_cid, r_cid) | LoopCol(l_cid, r_cid) =>
+                    match meta.name {
+                      None => {
+                        recurse = Some((l_cid, r_cid))
+                        false
+                      }
+                      Some(_) => false
+                    }
+                  _ => false
+                }
+              None => false
             }
-            Some(_) => false
+            match recurse {
+              Some((l_cid, r_cid)) => {
+                visiting.set(cur, true)
+                stack.push({ cid: cur, r_cid, phase: 0, had_cycle: false, })
+                cur = l_cid
+              }
+              None => {
+                self.is_wc_cache.set(cur, base_res)
+                last_val = base_res
+                last_cycle = false
+                has_res = true
+              }
+            }
           }
-        _ => false
       }
-    None => false
+    } else {
+      match stack.pop() {
+        None => return last_val
+        Some(frame) => {
+          let frame_cycle = frame.had_cycle || last_cycle
+          if frame.phase == 0 && last_val {
+            frame.phase = 1
+            frame.had_cycle = frame_cycle
+            stack.push(frame)
+            cur = frame.r_cid
+            has_res = false
+          } else {
+            let final_val = if frame.phase == 0 { false } else { last_val }
+            visiting.remove(frame.cid)
+            if !frame_cycle {
+              self.is_wc_cache.set(frame.cid, final_val)
+            }
+            last_val = final_val
+            last_cycle = frame_cycle
+            has_res = true
+          }
+        }
+      }
+    }
   }
+  false
 }
 
 ///|
-/// Validate that `SetOp` column origins reachable from `cid` contain no cycles
-/// (defending `compile_query` against malformed hand-crafted cyclic RQ).
+/// Iterative (O(1) host call stack) validation that `SetOp`/`LoopCol` column origins
+/// reachable from `cid` contain no cycles (defending `compile_query` against malformed cyclic RQ).
 fn Planner::validate_setop_origin_acyclic(
   self : Planner,
   cid : Int32,
   span : @syntax.Span,
 ) -> Result[Unit, SqlError] {
-  self.validate_setop_origin_acyclic_inner(cid, Map([]), Map([]), span)
-}
-
-///|
-fn Planner::validate_setop_origin_acyclic_inner(
-  self : Planner,
-  cid : Int32,
-  visiting : Map[Int32, Bool],
-  done : Map[Int32, Bool],
-  span : @syntax.Span,
-) -> Result[Unit, SqlError] {
-  if done.contains(cid) {
-    return Ok(())
-  }
-  if visiting.contains(cid) {
-    return Err(
-      SqlError::new(
-        InvalidIr,
-        "cyclic `SetOp`/`LoopCol` column origin detected at column id \{cid}",
-        span,
-      ),
-    )
-  }
-  match self.query.column_meta(cid) {
-    Some(meta) =>
-      match meta.origin {
-        SetOp(_, l_cid, r_cid) | LoopCol(l_cid, r_cid) => {
-          visiting.set(cid, true)
-          match
-            self.validate_setop_origin_acyclic_inner(
-              l_cid, visiting, done, span,
-            ) {
-            Ok(_) => ()
-            Err(e) => return Err(e)
+  let state : Map[Int32, Int32] = Map([]) // 1 = visiting, 2 = done
+  let stack : Array[(Int32, Bool)] = [(cid, false)]
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some((cur, is_exit)) =>
+        if is_exit {
+          state.set(cur, 2)
+        } else {
+          match state.get(cur) {
+            Some(2) => continue
+            Some(1) =>
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "cyclic `SetOp`/`LoopCol` column origin detected at column id \{cur}",
+                  span,
+                ),
+              )
+            _ => ()
           }
-          match
-            self.validate_setop_origin_acyclic_inner(
-              r_cid, visiting, done, span,
-            ) {
-            Ok(_) => ()
-            Err(e) => return Err(e)
+          match self.query.column_meta(cur) {
+            Some(meta) =>
+              match meta.origin {
+                SetOp(_, l_cid, r_cid) | LoopCol(l_cid, r_cid) => {
+                  state.set(cur, 1)
+                  stack.push((cur, true))
+                  stack.push((r_cid, false))
+                  stack.push((l_cid, false))
+                }
+                _ => state.set(cur, 2)
+              }
+            None =>
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "column id \{cur} does not exist in Query.columns",
+                  span,
+                ),
+              )
           }
-          visiting.remove(cid)
-          done.set(cid, true)
-          Ok(())
         }
-        _ => {
-          done.set(cid, true)
-          Ok(())
-        }
-      }
-    None =>
-      Err(
-        SqlError::new(
-          InvalidIr,
-          "column id \{cid} does not exist in Query.columns",
-          span,
-        ),
-      )
+    }
   }
+  Ok(())
 }
 
 ///|
@@ -1439,152 +1473,110 @@ fn Planner::open_consumer_must_inline_table_decl(
 /// upstream `From` / `Join` `TableDecl` feeding it) contains a window `Compute` or
 /// partitioned `Take`.
 fn Planner::table_decl_has_window(self : Planner, decl : @rq.TableDecl) -> Bool {
-  self.table_decl_has_window_inner(decl, [])
-}
-
-///|
-fn Planner::table_decl_has_window_inner(
-  self : Planner,
-  decl : @rq.TableDecl,
-  visited : Array[Int32],
-) -> Bool {
-  if visited.contains(decl.id) {
-    return false
-  }
-  match decl.relation.kind {
-    Pipeline(trs) => {
-      let next_visited = visited.copy()
-      next_visited.push(decl.id)
-      for i in 0..<trs.length() {
-        match trs[i] {
-          From(inner_tref) =>
-            match self.query.table_decl(inner_tref.source) {
-              Some(upstream) =>
-                if self.table_decl_has_window_inner(upstream, next_visited) {
-                  return true
+  let visited : Map[Int32, Bool] = Map([])
+  let stack : Array[@rq.TableDecl] = [decl]
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some(cur) => {
+        if visited.contains(cur.id) {
+          continue
+        }
+        visited.set(cur.id, true)
+        if cur.relation.kind is Pipeline(trs) {
+          for tr in trs {
+            match tr {
+              From(tref) | Join(_, tref, _, _) | SetOp(_, tref, _, _) =>
+                if !visited.contains(tref.source) &&
+                  self.query.table_decl(tref.source) is Some(up) {
+                  stack.push(up)
                 }
-              None => ()
+              Compute(comp) if comp.window is Some(_) => return true
+              Take(take) if !take.partition.is_empty() => return true
+              _ => ()
             }
-          Join(_, right_tref, _, _) =>
-            match self.query.table_decl(right_tref.source) {
-              Some(rhs_decl) =>
-                if self.table_decl_has_window_inner(rhs_decl, next_visited) {
-                  return true
-                }
-              None => ()
-            }
-          SetOp(_, bottom_tref, _, _) =>
-            match self.query.table_decl(bottom_tref.source) {
-              Some(rhs_decl) =>
-                if self.table_decl_has_window_inner(rhs_decl, next_visited) {
-                  return true
-                }
-              None => ()
-            }
-          Compute(comp) if comp.window is Some(_) => return true
-          Take(take) if !take.partition.is_empty() => return true
-          _ => ()
+          }
         }
       }
-      false
     }
-    _ => false
   }
+  false
 }
 
 ///|
-/// Recursively check (with cycle detection) whether a `Pipeline` `TableDecl` ends with
-/// an unconsumed trailing `Sort` (either a `Sort` not closed by a terminal `Take`, a
-/// post-`Take` stage inheriting `Take`'s active sort, or an upstream `From` `TableDecl`
-/// with a trailing untaken `Sort` when this pipeline adds neither `Take` nor `Sort`).
+/// Iteratively check (with cycle detection and O(1) call stack) whether a `Pipeline`
+/// `TableDecl` ends with an unconsumed trailing `Sort`.
 fn Planner::table_decl_has_trailing_untaken_sort(
   self : Planner,
   decl : @rq.TableDecl,
 ) -> Bool {
-  self.table_decl_has_trailing_untaken_sort_inner(decl, [])
-}
-
-///|
-fn Planner::table_decl_has_trailing_untaken_sort_inner(
-  self : Planner,
-  decl : @rq.TableDecl,
-  visited : Array[Int32],
-) -> Bool {
-  if visited.contains(decl.id) {
-    return false
-  }
-  match decl.relation.kind {
-    Pipeline(trs) => {
-      if trs.length() < 2 {
+  let visited : Map[Int32, Bool] = Map([])
+  let mut cur_opt : @rq.TableDecl? = Some(decl)
+  while cur_opt is Some(cur) {
+    if visited.contains(cur.id) {
+      return false
+    }
+    visited.set(cur.id, true)
+    match cur.relation.kind {
+      Pipeline(trs) => {
+        if trs.length() < 2 {
+          return false
+        }
+        let mut has_active_sort = false
+        let mut stage_has_take = false
+        let mut saw_aggregate = false
+        let last_idx = trs.length() - 1
+        for i in 1..<last_idx {
+          match trs[i] {
+            Sort(sorts) => {
+              has_active_sort = !sorts.is_empty()
+              stage_has_take = false
+            }
+            Take(take) =>
+              if !take.partition.is_empty() {
+                stage_has_take = false
+              } else {
+                if !take.sort.is_empty() {
+                  has_active_sort = true
+                }
+                match eval_take_clause(take, self.dialect, cur.relation.span) {
+                  Ok(NoOp) => ()
+                  _ => stage_has_take = true
+                }
+              }
+            Aggregate(_, _) => {
+              has_active_sort = false
+              stage_has_take = false
+              saw_aggregate = true
+            }
+            SetOp(_, _, _, _) => {
+              has_active_sort = false
+              stage_has_take = false
+              saw_aggregate = true
+            }
+            Join(_, _, _, _) => if stage_has_take { stage_has_take = false }
+            Filter(_) | Compute(_) | Select(_) =>
+              if stage_has_take {
+                stage_has_take = false
+              }
+            _ => ()
+          }
+        }
+        if has_active_sort && !stage_has_take {
+          return true
+        }
+        if !has_active_sort && !stage_has_take && !saw_aggregate {
+          if trs[0] is From(inner_tref) {
+            cur_opt = self.query.table_decl(inner_tref.source)
+            continue
+          }
+        }
         return false
       }
-      let mut has_active_sort = false
-      let mut stage_has_take = false
-      let mut saw_aggregate = false
-      let last_idx = trs.length() - 1
-      for i in 1..<last_idx {
-        match trs[i] {
-          Sort(sorts) => {
-            has_active_sort = !sorts.is_empty()
-            stage_has_take = false
-          }
-          Take(take) =>
-            if !take.partition.is_empty() {
-              // Partitioned `take` uses internal `ROW_NUMBER() OVER (... ORDER BY take.sort)`
-              // + outer `WHERE` (not `LIMIT`), so `take.sort` does NOT set `has_active_sort`,
-              // and any prior stage `LIMIT` is closed by the CTE boundary.
-              stage_has_take = false
-            } else {
-              if !take.sort.is_empty() {
-                has_active_sort = true
-              }
-              match eval_take_clause(take, self.dialect, decl.relation.span) {
-                Ok(NoOp) => ()
-                _ => stage_has_take = true
-              }
-            }
-          Aggregate(_, _) => {
-            has_active_sort = false
-            stage_has_take = false
-            saw_aggregate = true
-          }
-          SetOp(_, _, _, _) => {
-            // `SetOp` clears sort order in PRQL and isolates any upstream `From` sort.
-            has_active_sort = false
-            stage_has_take = false
-            saw_aggregate = true
-          }
-          Join(_, _, _, _) => if stage_has_take { stage_has_take = false }
-          Filter(_) | Compute(_) | Select(_) =>
-            if stage_has_take {
-              stage_has_take = false
-            }
-          _ => ()
-        }
-      }
-      if has_active_sort && !stage_has_take {
-        return true
-      }
-      if !has_active_sort && !stage_has_take && !saw_aggregate {
-        match trs[0] {
-          From(inner_tref) =>
-            match self.query.table_decl(inner_tref.source) {
-              Some(upstream) => {
-                let next_visited = visited.copy()
-                next_visited.push(decl.id)
-                return self.table_decl_has_trailing_untaken_sort_inner(
-                  upstream, next_visited,
-                )
-              }
-              None => ()
-            }
-          _ => ()
-        }
-      }
-      false
+      _ => return false
     }
-    _ => false
   }
+  false
 }
 
 ///|
@@ -1743,63 +1735,44 @@ fn literal_col_info(
 }
 
 ///|
-/// Check whether a `Pipeline` `TableDecl` exposes an open wildcard AND contains (or wraps via
-/// `From`) an open-wildcard `SetOp` (cycle-safe).
+/// Iteratively check (O(1) call stack, cycle-safe) whether a `Pipeline` `TableDecl`
+/// exposes an open wildcard AND contains (or wraps via `From`) an open-wildcard `SetOp`.
 fn Planner::table_decl_is_open_setop(
   self : Planner,
   decl : @rq.TableDecl,
 ) -> Bool {
-  self.table_decl_is_open_setop_inner(decl, [])
-}
-
-///|
-fn Planner::table_decl_is_open_setop_inner(
-  self : Planner,
-  decl : @rq.TableDecl,
-  visited : Array[Int32],
-) -> Bool {
-  if visited.contains(decl.id) {
-    return false
-  }
-  let mut has_wc = false
-  for col in decl.relation.columns {
-    match col {
-      Wildcard => {
+  let visited : Map[Int32, Bool] = Map([])
+  let mut cur_opt : @rq.TableDecl? = Some(decl)
+  while cur_opt is Some(cur) {
+    if visited.contains(cur.id) {
+      return false
+    }
+    visited.set(cur.id, true)
+    let mut has_wc = false
+    for col in cur.relation.columns {
+      if col is Wildcard {
         has_wc = true
         break
       }
-      Single(_) => ()
+    }
+    if !has_wc {
+      return false
+    }
+    match cur.relation.kind {
+      Pipeline(trs) => {
+        for tr in trs {
+          if tr is SetOp(_, _, _, _) {
+            return true
+          }
+        }
+        if !trs.is_empty() && trs[0] is From(inner_tref) {
+          cur_opt = self.query.table_decl(inner_tref.source)
+          continue
+        }
+        return false
+      }
+      _ => return false
     }
   }
-  if !has_wc {
-    return false
-  }
-  match decl.relation.kind {
-    Pipeline(trs) => {
-      for tr in trs {
-        match tr {
-          SetOp(_, _, _, _) => return true
-          _ => ()
-        }
-      }
-      if !trs.is_empty() {
-        match trs[0] {
-          From(inner_tref) =>
-            match self.query.table_decl(inner_tref.source) {
-              Some(upstream) => {
-                let next_visited = visited.copy()
-                next_visited.push(decl.id)
-                return self.table_decl_is_open_setop_inner(
-                  upstream, next_visited,
-                )
-              }
-              None => ()
-            }
-          _ => ()
-        }
-      }
-      false
-    }
-    _ => false
-  }
+  false
 }

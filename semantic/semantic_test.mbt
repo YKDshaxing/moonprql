@@ -3289,3 +3289,165 @@ test "Batch 1: read_* error preservation, hand-built AST depth guard, and Semant
   }
   assert_eq(imp_err.code, ExpansionStepsExceeded)
 }
+
+///|
+test "v0.3.1 B-5: closed Single dedup and open All same-source ambiguity fix (default vs strict)" {
+  let strict_opts : @semantic.ResolveOptions = {
+    ..@semantic.ResolveOptions::default(),
+    policy: {
+      ..@semantic.SemanticPolicy::default(),
+      strict_duplicate_aliases: true,
+    },
+  }
+
+  // 1. Closed table: symmetric Single(cid) dedup in default mode, DuplicateColumn in strict mode
+  let closed_cases : Array[(String, Int32)] = [
+    ("from [{ id = 1, x = 2 }] | select { id, * } | filter id > 0", 2),
+    ("from t=[{ id = 1, x = 2 }] | select { t.id, t.* } | filter id > 0", 2),
+    ("from [{ id = 1, x = 2 }] | select { *, * } | filter id > 0", 2),
+    // Computed `id = id + 1` has a distinct cid from table column `id` (matches prqlc 0.13.14)
+    ("from [{ id = 1, x = 2 }] | select { id = id + 1, * } | filter id > 0", 3),
+  ]
+  for pair in closed_cases {
+    let (src, expected_cols) = pair
+    guard @semantic.resolve(src) is Ok(q) else {
+      fail("expected default-mode closed dedup to succeed for: \{src}")
+    }
+    assert_eq(q.relation.columns.length(), expected_cols)
+    guard @semantic.resolve_with_options(src, strict_opts) is Err(err_s) else {
+      fail("expected Strict DuplicateColumn for: \{src}")
+    }
+    assert_eq(err_s.code, DuplicateColumn)
+  }
+
+  // 2. Open table: repeated same-source `t.*, t.*` preserves wildcard projection count in default mode,
+  //    resolves downstream unqualified & qualified refs without false ambiguity, and rejects in strict mode.
+  let open_dup_unqual = "from t | select { t.*, t.* } | filter id > 0"
+  guard @semantic.resolve(open_dup_unqual) is Ok(q_open_u) else {
+    fail("expected open same-source t.*, t.* | filter id > 0 to succeed")
+  }
+  assert_eq(q_open_u.relation.columns.length(), 2)
+  let open_dup_qual = "from t | select { t.*, t.* } | filter t.id > 0"
+  guard @semantic.resolve(open_dup_qual) is Ok(q_open_q) else {
+    fail("expected open same-source t.*, t.* | filter t.id > 0 to succeed")
+  }
+  assert_eq(q_open_q.relation.columns.length(), 2)
+  guard @semantic.resolve_with_options(open_dup_unqual, strict_opts)
+    is Err(open_strict_err) else {
+    fail("expected Strict DuplicateColumn on open t.*, t.*")
+  }
+  assert_eq(open_strict_err.code, DuplicateColumn)
+
+  // 3. Open table `select { t.id, t.* }` keeps both items without guessing unknown schema collisions
+  guard @semantic.resolve("from t | select { t.id, t.* }") is Ok(q_open_id) else {
+    fail("expected open select { t.id, t.* } to succeed")
+  }
+  assert_eq(q_open_id.relation.columns.length(), 2)
+
+  // 4. Distinct table references (`a.*, b.*`) MUST STILL report AmbiguousColumn
+  guard @semantic.resolve(
+      "from a=t | join b=u (==id) | select { a.*, b.* } | filter id > 0",
+    )
+    is Err(amb_err) else {
+    fail("expected AmbiguousColumn for distinct table refs a.*, b.*")
+  }
+  assert_eq(amb_err.code, AmbiguousColumn)
+}
+
+///|
+test "v0.3.1 M-1: iterative tail-chain unwinding vs real recursion depth and Int64::MIN boundary" {
+  // 1a. 350-var transform `let p_i = p_{i-1}` tail chain succeeds without hitting eval depth limit
+  let sb = StringBuilder()
+  sb.write_string("let p0 = (filter x > 0)\n")
+  for i in 1..<=350 {
+    sb.write_string("let p\{i} = p\{i - 1}\n")
+  }
+  sb.write_string("from t | p350 | select { id }\n")
+  let tail_limits : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 20_000,
+  }
+  guard @semantic.resolve_with_limits(sb.to_string(), tail_limits) is Ok(q_tail) else {
+    fail("expected 350-var transform let tail chain to resolve cleanly")
+  }
+  assert_eq(q_tail.relation.columns.length(), 1)
+
+  // 1b. 350-var callable `let f_i = f_{i-1}` tail chain succeeds without hitting eval depth limit
+  let sb_fn = StringBuilder()
+  sb_fn.write_string("let f0 = x -> x + 1\n")
+  for i in 1..<=350 {
+    sb_fn.write_string("let f\{i} = f\{i - 1}\n")
+  }
+  sb_fn.write_string("from t | select { y = f350 x }\n")
+  guard @semantic.resolve_with_limits(sb_fn.to_string(), tail_limits)
+    is Ok(q_fn) else {
+    fail("expected 350-var callable let tail chain to resolve cleanly")
+  }
+  assert_eq(q_fn.relation.columns.length(), 1)
+
+  // 2. 300-deep real Pipeline recursion (built as shallow decls/nested pipeline) hits eval depth cleanly
+  //    without being blocked by default parse depth (128).
+  let z = @syntax.Span::empty(0)
+  let base_call : @syntax.Expr = {
+    kind: FuncCall(
+      { kind: Ident(["from"]), span: z, },
+      [{ kind: Ident(["t"]), span: z, }],
+      [],
+    ),
+    span: z,
+  }
+  let filter_stage : @syntax.Expr = {
+    kind: FuncCall(
+      { kind: Ident(["filter"]), span: z, },
+      [{ kind: Literal(Bool(true)), span: z, }],
+      [],
+    ),
+    span: z,
+  }
+  let mut deep_pipe : @syntax.Expr = base_call
+  for _ in 0..<300 {
+    deep_pipe = { kind: Pipeline([deep_pipe, filter_stage]), span: z, }
+  }
+  let deep_prog : @syntax.Program = {
+    stmts: [{ kind: Query(deep_pipe), annotations: [], span: z, }],
+    comments: [],
+    span: z,
+  }
+  let deep_limits : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    parse: { ..@syntax.ParseLimits::default(), max_parse_depth: 512, },
+    max_expansion_steps: 50_000,
+  }
+  let deep_opts : @semantic.ResolveOptions = {
+    ..@semantic.ResolveOptions::default(),
+    limits: deep_limits,
+  }
+  guard @semantic.resolve_program_with_options(deep_prog, deep_opts)
+    is Err(depth_err) else {
+    fail(
+      "expected ExpansionStepsExceeded on 300-deep nested Pipeline recursion",
+    )
+  }
+  assert_eq(depth_err.code, ExpansionStepsExceeded)
+
+  // 3. Parameter capture (curried closure) & cycle rejection & clean recovery after error
+  let cap_src =
+    #|let add2 = a b -> a + b
+    #|let make_add = x -> (add2 x)
+    #|from t | select { v = (make_add 40) 2 }
+  assert_true(@semantic.resolve(cap_src) is Ok(_))
+  guard @semantic.resolve("let a = b\nlet b = a\nfrom a") is Err(cyc_err) else {
+    fail("expected cycle error on mutual let")
+  }
+  assert_eq(cyc_err.code, RecursionDetected)
+  assert_true(@semantic.resolve("from t | select { id }") is Ok(_))
+
+  // 4. Negative take / rolling window / window frame rejections remain intact (including Int64::MIN)
+  guard @semantic.resolve("from t | take (-9223372036854775808)") is Err(_) else {
+    fail("expected negative Int64::MIN take to be rejected")
+  }
+  guard @semantic.resolve("from t | window rolling:-1 (derive { s = sum x })")
+    is Err(_) else {
+    fail("expected negative rolling window to be rejected")
+  }
+}

@@ -1,77 +1,143 @@
 ///|
-/// Cycle-safe check whether `cid` (a `TableColumn` or `SetOp`-origin materialized column)
-/// belongs to the wildcard lineage rooted at `wc_cid` (`TableWildcard` or `SetOp` wildcard).
+priv struct PairMatchFrame {
+  pair_key : Int64
+  r1 : Int32
+  r2 : Int32
+  mut phase : Int32
+  mut had_cycle : Bool
+}
+
+///|
+/// Iterative (O(1) host call stack), cycle-safe, pair-memoized check whether `cid`
+/// (a `TableColumn` or `SetOp`/`LoopCol`-origin materialized column) belongs to the
+/// wildcard lineage rooted at `wc_cid` (`TableWildcard` or `SetOp`/`LoopCol` wildcard).
 fn Planner::cid_matches_setop_wildcard(
   self : Planner,
   stage : StageState,
   cid : Int32,
   wc_cid : Int32,
 ) -> Bool {
-  self.cid_matches_setop_wildcard_inner(stage, cid, wc_cid, Map([]))
+  let visiting : Map[Int64, Bool] = Map([])
+  let memo : Map[Int64, Bool] = Map([])
+  let stack : Array[PairMatchFrame] = []
+  let mut cur_cid = cid
+  let mut cur_wc = wc_cid
+  let mut has_res = false
+  let mut last_val = false
+  let mut last_cycle = false
+  while true {
+    if !has_res {
+      let pair_key = cid_pair_key(cur_cid, cur_wc)
+      match memo.get(pair_key) {
+        Some(v) => {
+          last_val = v
+          last_cycle = false
+          has_res = true
+        }
+        None =>
+          if visiting.contains(pair_key) {
+            last_val = false
+            last_cycle = true
+            has_res = true
+          } else {
+            let mut recurse_pair : (Int32, Int32, Int32, Int32)? = None
+            let base_res = match
+              (self.query.column_meta(cur_cid), self.query.column_meta(cur_wc)) {
+              (Some(cmeta), Some(wmeta)) =>
+                match (cmeta.origin, wmeta.origin) {
+                  (TableColumn(_, tid1, _), TableWildcard(_, tid2)) =>
+                    tid1 == tid2 ||
+                    resolve_inlined_tref_id(tid1, stage.inlined_tref_map) ==
+                    resolve_inlined_tref_id(tid2, stage.inlined_tref_map)
+                  (TableColumn(_, tid1, _), SetOp(_, _, _) | LoopCol(_, _)) => {
+                    let resolved_tid1 = resolve_inlined_tref_id(
+                      tid1,
+                      stage.inlined_tref_map,
+                    )
+                    match stage.inlined_setop_trefs.get(cur_wc) {
+                      Some(outer_tids) => {
+                        let mut matched = false
+                        for otid in outer_tids {
+                          if tid1 == otid ||
+                            resolved_tid1 ==
+                            resolve_inlined_tref_id(
+                              otid,
+                              stage.inlined_tref_map,
+                            ) {
+                            matched = true
+                            break
+                          }
+                        }
+                        matched
+                      }
+                      None => false
+                    }
+                  }
+                  (SetOp(k1, l1, r1), SetOp(k2, l2, r2)) =>
+                    if k1 != k2 {
+                      false
+                    } else {
+                      recurse_pair = Some((l1, l2, r1, r2))
+                      false
+                    }
+                  (LoopCol(i1, s1), LoopCol(i2, s2)) => {
+                    recurse_pair = Some((i1, i2, s1, s2))
+                    false
+                  }
+                  _ => false
+                }
+              _ => false
+            }
+            match recurse_pair {
+              Some((l1, l2, r1, r2)) => {
+                visiting.set(pair_key, true)
+                stack.push({ pair_key, r1, r2, phase: 0, had_cycle: false, })
+                cur_cid = l1
+                cur_wc = l2
+              }
+              None => {
+                memo.set(pair_key, base_res)
+                last_val = base_res
+                last_cycle = false
+                has_res = true
+              }
+            }
+          }
+      }
+    } else {
+      match stack.pop() {
+        None => return last_val
+        Some(frame) => {
+          let frame_cycle = frame.had_cycle || last_cycle
+          if frame.phase == 0 && last_val {
+            // Left matched: evaluate right child next
+            frame.phase = 1
+            frame.had_cycle = frame_cycle
+            stack.push(frame)
+            cur_cid = frame.r1
+            cur_wc = frame.r2
+            has_res = false
+          } else {
+            // Either left short-circuited `false` or right child completed
+            let final_val = if frame.phase == 0 { false } else { last_val }
+            visiting.remove(frame.pair_key)
+            if !frame_cycle {
+              memo.set(frame.pair_key, final_val)
+            }
+            last_val = final_val
+            last_cycle = frame_cycle
+            has_res = true
+          }
+        }
+      }
+    }
+  }
+  false
 }
 
 ///|
-fn Planner::cid_matches_setop_wildcard_inner(
-  self : Planner,
-  stage : StageState,
-  cid : Int32,
-  wc_cid : Int32,
-  visited : Map[Int32, Bool],
-) -> Bool {
-  if visited.contains(cid) {
-    return false
-  }
-  match (self.query.column_meta(cid), self.query.column_meta(wc_cid)) {
-    (Some(cmeta), Some(wmeta)) =>
-      match (cmeta.origin, wmeta.origin) {
-        (TableColumn(_, tid1, _), TableWildcard(_, tid2)) =>
-          tid1 == tid2 ||
-          resolve_inlined_tref_id(tid1, stage.inlined_tref_map) ==
-          resolve_inlined_tref_id(tid2, stage.inlined_tref_map)
-        (TableColumn(_, tid1, _), SetOp(_, _, _) | LoopCol(_, _)) => {
-          let resolved_tid1 = resolve_inlined_tref_id(
-            tid1,
-            stage.inlined_tref_map,
-          )
-          match stage.inlined_setop_trefs.get(wc_cid) {
-            Some(outer_tids) => {
-              let mut matched = false
-              for otid in outer_tids {
-                if tid1 == otid ||
-                  resolved_tid1 ==
-                  resolve_inlined_tref_id(otid, stage.inlined_tref_map) {
-                  matched = true
-                  break
-                }
-              }
-              matched
-            }
-            None => false
-          }
-        }
-        (SetOp(k1, l1, r1), SetOp(k2, l2, r2)) =>
-          if k1 != k2 {
-            false
-          } else {
-            visited.set(cid, true)
-            let ok = self.cid_matches_setop_wildcard_inner(
-                stage, l1, l2, visited,
-              ) &&
-              self.cid_matches_setop_wildcard_inner(stage, r1, r2, visited)
-            visited.remove(cid)
-            ok
-          }
-        (LoopCol(i1, s1), LoopCol(i2, s2)) => {
-          visited.set(cid, true)
-          let ok = self.cid_matches_setop_wildcard_inner(stage, i1, i2, visited) &&
-            self.cid_matches_setop_wildcard_inner(stage, s1, s2, visited)
-          visited.remove(cid)
-          ok
-        }
-        _ => false
-      }
-    _ => false
-  }
+fn cid_pair_key(a : Int32, b : Int32) -> Int64 {
+  (a.to_int64() << 32) | (b.to_int64() & 0xFFFFFFFFL)
 }
 
 ///|
@@ -243,6 +309,18 @@ fn Planner::build_stage_expr_ctx(
       }
     }
   }
+  let source_is_materialized = (
+      self.dialect == Sqlite && stage.unmat_sstring_source == NoUnmatSString
+    ) ||
+    (
+      stage.unmat_sstring_source == CoroutineUnmatSString &&
+      stage.joins.is_empty()
+    )
+  let eff_sstring_source_cids : Map[Int32, Bool] = if source_is_materialized {
+    Map([])
+  } else {
+    self.sstring_source_cids
+  }
   {
     query: self.query,
     dialect: self.dialect,
@@ -255,7 +333,7 @@ fn Planner::build_stage_expr_ctx(
     order_by_has_wildcard,
     expanding_cids: [],
     known_float_cids: self.known_float_cids,
-    sstring_source_cids: self.sstring_source_cids,
+    sstring_source_cids: eff_sstring_source_cids,
     non_numeric_cids: self.non_numeric_cids,
     case_depth: 0,
     context,
@@ -481,9 +559,13 @@ fn compute_closed_cte_window_split(
   let mut has_shared_window = false
   if !stage.window_computes.is_empty() {
     let win_uses : Map[Int32, Int32] = Map([])
+    let root_weights : Map[Int32, Int32] = Map([])
     for cid in target_cids {
-      count_stage_window_uses(stage, dialect, cid, win_uses)
+      root_weights.set(cid, sat_add_pos(root_weights.get(cid).unwrap_or(0), 1))
     }
+    let _ = count_stage_window_uses_batch(
+      stage, dialect, root_weights, win_uses,
+    )
     for _, cnt in win_uses {
       if cnt >= 2 {
         has_shared_window = true
@@ -1536,7 +1618,6 @@ fn stage_expr_contains_any_sstring(
               None => ()
             }
           }
-          visited.remove(cid)
           found
         }
         None => false
@@ -1606,24 +1687,25 @@ fn stage_projects_sstring(
   if stage.has_join_on_sstring {
     return true
   }
+  let visited : Map[Int32, Bool] = Map([])
   if stage.has_take {
     for cs in stage.order_by {
       if stage_expr_contains_any_sstring(
           stage,
           { kind: ColumnRef(cs.column), span, },
-          Map([]),
+          visited,
         ) {
         return true
       }
     }
   }
   for pred in stage.wheres {
-    if stage_expr_contains_any_sstring(stage, pred, Map([])) {
+    if stage_expr_contains_any_sstring(stage, pred, visited) {
       return true
     }
   }
   for pred in stage.havings {
-    if stage_expr_contains_any_sstring(stage, pred, Map([])) {
+    if stage_expr_contains_any_sstring(stage, pred, visited) {
       return true
     }
   }
@@ -1631,7 +1713,7 @@ fn stage_projects_sstring(
     if stage_expr_contains_any_sstring(
         stage,
         { kind: ColumnRef(gcid), span, },
-        Map([]),
+        visited,
       ) {
       return true
     }
@@ -1640,7 +1722,7 @@ fn stage_projects_sstring(
     if stage_expr_contains_any_sstring(
         stage,
         { kind: ColumnRef(cid), span, },
-        Map([]),
+        visited,
       ) {
       return true
     }
@@ -1650,14 +1732,16 @@ fn stage_projects_sstring(
 
 ///|
 /// Compute `(affinity_prov, collation_prov, lost_affinity)` for `cid` in `stage`
-/// (cycle-safe against malformed compute chains).
+/// (cycle-safe and DAG-memoized against diamond compute chains).
 fn Planner::stage_col_provenance(
   self : Planner,
   stage : StageState,
   cid : Int32,
   span : @syntax.Span,
 ) -> (SqliteAffinityProv, SqliteCollationProv, Bool) {
-  self.stage_col_provenance_inner(stage, cid, span, Map([]))
+  self.stage_col_provenance_inner(stage, cid, span, Map([]), Map([]), Map([]), [
+    false,
+  ])
 }
 
 ///|
@@ -1666,9 +1750,17 @@ fn Planner::stage_col_provenance_inner(
   stage : StageState,
   cid : Int32,
   span : @syntax.Span,
-  visited : Map[Int32, Bool],
+  visiting : Map[Int32, Bool],
+  memo : Map[Int32, (SqliteAffinityProv, SqliteCollationProv, Bool)],
+  ss_visited : Map[Int32, Bool],
+  hit_cycle : Array[Bool],
 ) -> (SqliteAffinityProv, SqliteCollationProv, Bool) {
-  if visited.contains(cid) {
+  match memo.get(cid) {
+    Some(v) => return v
+    None => ()
+  }
+  if visiting.contains(cid) {
+    hit_cycle[0] = true
     return (Unknown, NoCollation, false)
   }
   let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
@@ -1686,23 +1778,38 @@ fn Planner::stage_col_provenance_inner(
   match comp_opt {
     Some(comp) => {
       if comp.window is Some(_) || comp.is_aggregation {
-        visited.set(cid, true)
+        let local_ss_visited : Map[Int32, Bool] = Map([])
+        local_ss_visited.set(cid, true)
         let has_ss = self.expr_has_explicit_sstring_in_stage(
           stage,
           comp.expr,
-          visited,
+          local_ss_visited,
         )
-        visited.remove(cid)
         let coll : SqliteCollationProv = if has_ss {
           OpaqueSString
         } else {
           NoCollation
         }
-        return (KnownNone, coll, false)
+        let res = (KnownNone, coll, false)
+        memo.set(cid, res)
+        return res
       }
-      visited.set(cid, true)
-      let res = self.expr_col_provenance_inner(stage, comp.expr, visited)
-      visited.remove(cid)
+      let prev_cycle = hit_cycle[0]
+      hit_cycle[0] = false
+      visiting.set(cid, true)
+      let res = self.expr_col_provenance_inner(
+        stage,
+        comp.expr,
+        visiting,
+        memo,
+        ss_visited,
+        hit_cycle,
+      )
+      visiting.remove(cid)
+      if !hit_cycle[0] {
+        memo.set(cid, res)
+      }
+      hit_cycle[0] = prev_cycle || hit_cycle[0]
       res
     }
     None =>
@@ -1750,13 +1857,7 @@ fn Planner::expr_has_explicit_sstring_in_stage(
       match comp_opt {
         Some(comp) => {
           visited.set(inner_cid, true)
-          let has_ss = self.expr_has_explicit_sstring_in_stage(
-            stage,
-            comp.expr,
-            visited,
-          )
-          visited.remove(inner_cid)
-          has_ss
+          self.expr_has_explicit_sstring_in_stage(stage, comp.expr, visited)
         }
         None => false
       }
@@ -1819,19 +1920,32 @@ fn Planner::expr_col_provenance_inner(
   self : Planner,
   stage : StageState,
   expr : @rq.Expr,
-  visited : Map[Int32, Bool],
+  visiting : Map[Int32, Bool],
+  memo : Map[Int32, (SqliteAffinityProv, SqliteCollationProv, Bool)],
+  ss_visited : Map[Int32, Bool],
+  hit_cycle : Array[Bool],
 ) -> (SqliteAffinityProv, SqliteCollationProv, Bool) {
   match expr.kind {
     ColumnRef(inner_cid) =>
-      self.stage_col_provenance_inner(stage, inner_cid, expr.span, visited)
+      self.stage_col_provenance_inner(
+        stage,
+        inner_cid,
+        expr.span,
+        visiting,
+        memo,
+        ss_visited,
+        hit_cycle,
+      )
     Unary(Pos, inner) => {
-      let (_, coll, _) = self.expr_col_provenance_inner(stage, inner, visited)
+      let (_, coll, _) = self.expr_col_provenance_inner(
+        stage, inner, visiting, memo, ss_visited, hit_cycle,
+      )
       // Unary `+` strips affinity (`NONE`) while preserving SQLite collation.
       (KnownNone, coll, false)
     }
     Cast(inner, raw_ty) => {
       let (_, inner_coll, _) = self.expr_col_provenance_inner(
-        stage, inner, visited,
+        stage, inner, visiting, memo, ss_visited, hit_cycle,
       )
       // In SQLite, `CAST(col AS type)` preserves `col`'s collation while imposing `type`'s affinity.
       let aff = sqlite_cast_affinity(raw_ty, expr.span)
@@ -1845,7 +1959,7 @@ fn Planner::expr_col_provenance_inner(
     Binary(DivInt, _, _) => {
       // On SQLite, `//` compiles to `CAST(a / b AS INTEGER)` (`INTEGER` affinity).
       let coll : SqliteCollationProv = if self.expr_has_explicit_sstring_in_stage(
-          stage, expr, visited,
+          stage, expr, ss_visited,
         ) {
         OpaqueSString
       } else {
@@ -1855,7 +1969,7 @@ fn Planner::expr_col_provenance_inner(
     }
     SString(_) => (Unknown, OpaqueSString, false)
     _ =>
-      if self.expr_has_explicit_sstring_in_stage(stage, expr, visited) {
+      if self.expr_has_explicit_sstring_in_stage(stage, expr, ss_visited) {
         (KnownNone, OpaqueSString, false)
       } else {
         (KnownNone, NoCollation, false)
@@ -1885,9 +1999,7 @@ fn Planner::expr_is_lost_affinity_col(
       match comp_opt {
         Some(comp) => {
           visited.set(cid, true)
-          let r = self.expr_is_lost_affinity_col(stage, comp.expr, visited)
-          visited.remove(cid)
-          r
+          self.expr_is_lost_affinity_col(stage, comp.expr, visited)
         }
         None =>
           match self.lookup_stage_source_col(stage, cid) {

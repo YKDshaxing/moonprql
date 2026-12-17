@@ -499,10 +499,24 @@ fn is_relational_transform(expr : Expr) -> Bool {
 ///|
 fn stage_needs_explicit_pipe(expr : Expr) -> Bool {
   match expr.kind {
+    // Leading tokens that `parse_binary_tail(..., allow_multiline_infix=true)`
+    // would consume as a multiline binary operator continuing the previous stage:
+    Unary(Pos | Neg | EqSelf, _) => true
+    Ident(["*"]) => true
     FuncCall({ kind: Ident(["in"]), .. }, _, _) | Ident(["in"]) => true
     // A line that starts with `from` begins a new statement unless it is
     // continued with an explicit `|`.
     FuncCall({ kind: Ident(["from"]), .. }, _, _) | Ident(["from"]) => true
+    // Left-recursive expressions whose leftmost printed token is one of the above
+    // (`Paren` prints `(` first, so it never penetrates into `inner`).
+    Binary(op, lhs, _) =>
+      if needs_binary_child_parens(op, lhs, false) {
+        false
+      } else {
+        stage_needs_explicit_pipe(lhs)
+      }
+    Range(Some(start), _) => stage_needs_explicit_pipe(start)
+    FuncCall(callee, _, _) => stage_needs_explicit_pipe(callee)
     _ => false
   }
 }
@@ -573,7 +587,15 @@ fn format_expr(expr : Expr, indent : Int32, inline_pipe : Bool) -> String {
       if wrap {
         op.symbol() + "(" + inner_str + ")"
       } else {
-        op.symbol() + inner_str
+        let needs_space = match (op, inner.kind) {
+          (Not, Unary(EqSelf, _)) | (EqSelf, Unary(EqSelf, _)) => true
+          _ => false
+        }
+        if needs_space {
+          op.symbol() + " " + inner_str
+        } else {
+          op.symbol() + inner_str
+        }
       }
     }
     Binary(op, lhs, rhs) => {

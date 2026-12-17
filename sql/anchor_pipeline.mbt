@@ -1878,8 +1878,9 @@ fn Planner::plan_pipeline(
       cur.order_by,
     )
     let win_uses : Map[Int32, Int32] = Map([])
+    let win_roots : Map[Int32, Int32] = Map([])
     for cid in final_cids {
-      count_stage_window_uses(cur, self.dialect, cid, win_uses)
+      win_roots.set(cid, sat_add_pos(win_roots.get(cid).unwrap_or(0), 1))
     }
     let emit_order_at_end = !is_cte || cur.has_take
     // BigQuery requires an analytic function in `SELECT` or `QUALIFY` (not solely in `ORDER BY`).
@@ -1917,7 +1918,10 @@ fn Planner::plan_pipeline(
     if emit_order_at_end {
       if self.dialect == Sqlite || open_at_end || !cur.joins.is_empty() {
         for cs in cur.order_by {
-          count_stage_window_uses(cur, self.dialect, cs.column, win_uses)
+          win_roots.set(
+            cs.column,
+            sat_add_pos(win_roots.get(cs.column).unwrap_or(0), 1),
+          )
         }
       } else {
         let direct_proj : Map[Int32, Bool] = Map([])
@@ -1926,10 +1930,22 @@ fn Planner::plan_pipeline(
         }
         for cs in cur.order_by {
           if !direct_proj.contains(cs.column) {
-            count_stage_window_uses(cur, self.dialect, cs.column, win_uses)
+            win_roots.set(
+              cs.column,
+              sat_add_pos(win_roots.get(cs.column).unwrap_or(0), 1),
+            )
           }
         }
       }
+    }
+    if count_stage_window_uses_batch(cur, self.dialect, win_roots, win_uses) {
+      return Err(
+        SqlError::new(
+          InvalidIr,
+          "cyclic compute dependency detected while counting window uses",
+          span,
+        ),
+      )
     }
     let mut shared_win_in_final = false
     for _, cnt in win_uses {
@@ -2359,13 +2375,32 @@ fn Planner::init_stage_from_tref(
 
 ///|
 /// Classify whether `expr` references columns from the left stage, the newly joined `right_tref`,
-/// or a raw `SString` (expanding in-stage computes cycle-safely).
+/// or a raw `SString` (expanding in-stage computes cycle-safely with DAG memoization).
 fn Planner::expr_join_sides(
   self : Planner,
   stage : StageState,
   right_tref_id : Int32,
   expr : @rq.Expr,
   visiting : Array[Int32],
+) -> (Bool, Bool, Bool) {
+  let visiting_map : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visiting_map.set(v, true)
+  }
+  self.expr_join_sides_memo(stage, right_tref_id, expr, visiting_map, Map([]), [
+    false,
+  ])
+}
+
+///|
+fn Planner::expr_join_sides_memo(
+  self : Planner,
+  stage : StageState,
+  right_tref_id : Int32,
+  expr : @rq.Expr,
+  visiting : Map[Int32, Bool],
+  memo : Map[Int32, (Bool, Bool, Bool)],
+  hit_cycle : Array[Bool],
 ) -> (Bool, Bool, Bool) {
   let merge = fn(
     a : (Bool, Bool, Bool),
@@ -2375,19 +2410,32 @@ fn Planner::expr_join_sides(
   }
   match expr.kind {
     ColumnRef(cid) => {
+      match memo.get(cid) {
+        Some(v) => return v
+        None => ()
+      }
       if visiting.contains(cid) {
+        hit_cycle[0] = true
         return (false, false, false)
       }
       match stage.stage_computes.get(cid) {
         Some(comp) => {
-          visiting.push(cid)
-          let r = self.expr_join_sides(
+          let prev_cycle = hit_cycle[0]
+          hit_cycle[0] = false
+          visiting.set(cid, true)
+          let r = self.expr_join_sides_memo(
             stage,
             right_tref_id,
             comp.expr,
             visiting,
+            memo,
+            hit_cycle,
           )
-          let _ = visiting.pop()
+          visiting.remove(cid)
+          if !hit_cycle[0] {
+            memo.set(cid, r)
+          }
+          hit_cycle[0] = prev_cycle || hit_cycle[0]
           return r
         }
         None => ()
@@ -2420,18 +2468,26 @@ fn Planner::expr_join_sides(
     }
     Literal(_) | Param(_) => (false, false, false)
     Unary(_, inner) | Cast(inner, _) =>
-      self.expr_join_sides(stage, right_tref_id, inner, visiting)
+      self.expr_join_sides_memo(
+        stage, right_tref_id, inner, visiting, memo, hit_cycle,
+      )
     Binary(_, l, r) =>
       merge(
-        self.expr_join_sides(stage, right_tref_id, l, visiting),
-        self.expr_join_sides(stage, right_tref_id, r, visiting),
+        self.expr_join_sides_memo(
+          stage, right_tref_id, l, visiting, memo, hit_cycle,
+        ),
+        self.expr_join_sides_memo(
+          stage, right_tref_id, r, visiting, memo, hit_cycle,
+        ),
       )
     BuiltinCall(_, args) | Array(args) => {
       let mut acc = (false, false, false)
       for a in args {
         acc = merge(
           acc,
-          self.expr_join_sides(stage, right_tref_id, a, visiting),
+          self.expr_join_sides_memo(
+            stage, right_tref_id, a, visiting, memo, hit_cycle,
+          ),
         )
       }
       acc
@@ -2442,16 +2498,25 @@ fn Planner::expr_join_sides(
         let (c, v) = br
         acc = merge(
           acc,
-          self.expr_join_sides(stage, right_tref_id, c, visiting),
+          self.expr_join_sides_memo(
+            stage, right_tref_id, c, visiting, memo, hit_cycle,
+          ),
         )
         acc = merge(
           acc,
-          self.expr_join_sides(stage, right_tref_id, v, visiting),
+          self.expr_join_sides_memo(
+            stage, right_tref_id, v, visiting, memo, hit_cycle,
+          ),
         )
       }
       match otherwise {
         Some(o) =>
-          merge(acc, self.expr_join_sides(stage, right_tref_id, o, visiting))
+          merge(
+            acc,
+            self.expr_join_sides_memo(
+              stage, right_tref_id, o, visiting, memo, hit_cycle,
+            ),
+          )
         None => acc
       }
     }
@@ -2463,7 +2528,9 @@ fn Planner::expr_join_sides(
           Expr(e, _) =>
             acc = merge(
               acc,
-              self.expr_join_sides(stage, right_tref_id, e, visiting),
+              self.expr_join_sides_memo(
+                stage, right_tref_id, e, visiting, memo, hit_cycle,
+              ),
             )
         }
       }
@@ -2477,7 +2544,9 @@ fn Planner::expr_join_sides(
           Expr(e, _) =>
             acc = merge(
               acc,
-              self.expr_join_sides(stage, right_tref_id, e, visiting),
+              self.expr_join_sides_memo(
+                stage, right_tref_id, e, visiting, memo, hit_cycle,
+              ),
             )
         }
       }
@@ -2489,7 +2558,9 @@ fn Planner::expr_join_sides(
         Some(s) =>
           acc = merge(
             acc,
-            self.expr_join_sides(stage, right_tref_id, s, visiting),
+            self.expr_join_sides_memo(
+              stage, right_tref_id, s, visiting, memo, hit_cycle,
+            ),
           )
         None => ()
       }
@@ -2497,7 +2568,9 @@ fn Planner::expr_join_sides(
         Some(e) =>
           acc = merge(
             acc,
-            self.expr_join_sides(stage, right_tref_id, e, visiting),
+            self.expr_join_sides_memo(
+              stage, right_tref_id, e, visiting, memo, hit_cycle,
+            ),
           )
         None => ()
       }

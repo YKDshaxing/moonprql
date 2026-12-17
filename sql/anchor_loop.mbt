@@ -8,7 +8,7 @@ priv enum PreMatLoopJoin {
 
 ///|
 /// Check whether `expr` directly or transitively (through `stage.stage_computes`) references
-/// any `cid` present in `target_cids` (cycle-safe).
+/// any `cid` present in `target_cids` (cycle-safe, monotonic visited set).
 fn expr_uses_any_cid_transitively(
   stage : StageState,
   expr : @rq.Expr,
@@ -29,14 +29,12 @@ fn expr_uses_any_cid_transitively(
       match stage.stage_computes.get(cid) {
         Some(comp) => {
           visited.set(cid, true)
-          let hit = expr_uses_any_cid_transitively(
-            stage,
-            comp.expr,
-            target_cids,
-            visited,
-          )
-          visited.remove(cid)
-          if hit {
+          if expr_uses_any_cid_transitively(
+              stage,
+              comp.expr,
+              target_cids,
+              visited,
+            ) {
             return true
           }
         }
@@ -1628,27 +1626,17 @@ fn Planner::plan_loop_step(
     }
   }
   let compute_uses : Map[Int32, Int32] = Map([])
+  let compute_roots : Map[Int32, Int32] = Map([])
   for cid in step_select_cids {
-    count_stage_compute_uses_inner(
-      step_stage,
-      self.dialect,
-      cid,
-      1,
-      compute_uses,
-      Map([]),
-    )
+    compute_roots.set(cid, sat_add_pos(compute_roots.get(cid).unwrap_or(0), 1))
   }
   for pred in step_stage.wheres {
     let ec : Map[Int32, Int32] = Map([])
     count_expr_cid_refs_in_pred(pred, self.dialect, ec)
     for rcid, mult in ec {
-      count_stage_compute_uses_inner(
-        step_stage,
-        self.dialect,
+      compute_roots.set(
         rcid,
-        mult,
-        compute_uses,
-        Map([]),
+        sat_add_pos(compute_roots.get(rcid).unwrap_or(0), mult),
       )
     }
   }
@@ -1656,15 +1644,22 @@ fn Planner::plan_loop_step(
     let ec : Map[Int32, Int32] = Map([])
     count_expr_cid_refs_in_pred(cond, self.dialect, ec)
     for rcid, mult in ec {
-      count_stage_compute_uses_inner(
-        step_stage,
-        self.dialect,
+      compute_roots.set(
         rcid,
-        mult,
-        compute_uses,
-        Map([]),
+        sat_add_pos(compute_roots.get(rcid).unwrap_or(0), mult),
       )
     }
+  }
+  match
+    count_stage_compute_uses_batch(
+      step_stage,
+      self.dialect,
+      compute_roots,
+      compute_uses,
+      span,
+    ) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   for cid, cnt in compute_uses {
     if cnt >= 2 && stage_cid_uses_sstring_compute(step_stage, cid) {

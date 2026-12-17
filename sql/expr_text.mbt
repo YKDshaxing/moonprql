@@ -316,7 +316,7 @@ fn render_text_builtin(
             Err(e) => return Err(e)
           }
           match ctx.dialect {
-            Ansi | Mssql | Oracle | Redshift =>
+            Generic | Ansi | Mysql | Mssql | Oracle | Redshift =>
               match
                 reject_duplicated_opaque_sstring(
                   [prefix],
@@ -503,7 +503,7 @@ fn render_text_builtin(
             Err(e) => return Err(e)
           }
           match ctx.dialect {
-            Ansi | Oracle =>
+            Generic | Ansi | Oracle =>
               match
                 reject_duplicated_opaque_sstring(
                   [suffix, col],
@@ -514,7 +514,7 @@ fn render_text_builtin(
                 Ok(_) => ()
                 Err(e) => return Err(e)
               }
-            Mssql | Redshift | Glaredb =>
+            Postgres | Mysql | Mssql | Redshift | Glaredb =>
               match
                 reject_duplicated_opaque_sstring(
                   [suffix],
@@ -524,6 +524,21 @@ fn render_text_builtin(
                 ) {
                 Ok(_) => ()
                 Err(e) => return Err(e)
+              }
+            Sqlite =>
+              match suffix.kind {
+                Literal(String(_)) | Literal(RawString(_)) => ()
+                _ =>
+                  match
+                    reject_duplicated_opaque_sstring(
+                      [suffix, col],
+                      "std.text.ends_with",
+                      span,
+                      base_ctx,
+                    ) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
               }
             _ => ()
           }

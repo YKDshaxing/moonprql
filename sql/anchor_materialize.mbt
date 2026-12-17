@@ -321,26 +321,39 @@ fn Planner::materialize_table_decl(
 }
 
 ///|
-/// Recursively check (with cycle protection) whether `cid` belongs to `stage.window_computes`
-/// or transitively references `stage.window_computes` through `stage.stage_computes`.
+/// Iterative (O(1) host call stack, cycle-safe) check whether `cid` belongs to
+/// `stage.window_computes` or transitively references it through `stage.stage_computes`.
 fn cid_depends_on_window_inner(
   stage : StageState,
   cid : Int32,
   visited : Map[Int32, Bool],
 ) -> Bool {
-  if stage.window_computes.contains(cid) {
-    return true
-  }
-  if visited.contains(cid) {
-    return false
-  }
-  match stage.stage_computes.get(cid) {
-    Some(comp) => {
-      visited.set(cid, true)
-      expr_depends_on_window_inner(stage, comp.expr, visited)
+  let stack : Array[Int32] = [cid]
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some(cur) => {
+        if stage.window_computes.contains(cur) {
+          return true
+        }
+        if visited.contains(cur) {
+          continue
+        }
+        if stage.stage_computes.get(cur) is Some(comp) {
+          visited.set(cur, true)
+          let refs : Array[Int32] = []
+          let seen : Map[Int32, Bool] = Map([])
+          collect_expr_cids(comp.expr, refs, seen)
+          for rcid in refs {
+            if !visited.contains(rcid) {
+              stack.push(rcid)
+            }
+          }
+        }
+      }
     }
-    None => false
   }
+  false
 }
 
 ///|
@@ -611,56 +624,91 @@ fn window_compute_uses_sstring_stage_compute(
 }
 
 ///|
-/// Recursively count weighted transitive evaluations of each window `cid` in `stage.window_computes`
-/// reachable from `cid` through `stage.stage_computes` (with cycle guard).
-fn count_stage_window_uses_inner(
+/// Linear O(V + E) dialect-weighted counter for window `cid`s in `stage.window_computes`
+/// reachable from `root_weights` through `stage.stage_computes`.
+/// Stops immediately upon hitting a `window_compute` (never expands window internals).
+/// Returns `true` if a compute cycle is detected inside `stage.stage_computes`.
+fn count_stage_window_uses_batch(
   stage : StageState,
   dialect : Dialect,
-  cid : Int32,
-  weight : Int32,
+  root_weights : Map[Int32, Int32],
   win_uses : Map[Int32, Int32],
-  stack : Array[Int32],
-) -> Unit {
-  if weight <= 0 {
-    return
-  }
-  if stage.window_computes.contains(cid) {
-    let prev = win_uses.get(cid).unwrap_or(0)
-    win_uses.set(cid, sat_add_pos(prev, weight))
-    return
-  }
-  match stage.stage_computes.get(cid) {
-    Some(comp) => {
-      if stack.contains(cid) {
-        return
-      }
-      stack.push(cid)
-      let child_counts : Map[Int32, Int32] = Map([])
-      count_expr_cid_refs(comp.expr, dialect, child_counts)
-      for rcid, mult in child_counts {
-        count_stage_window_uses_inner(
-          stage,
-          dialect,
-          rcid,
-          sat_mul_pos(weight, mult),
-          win_uses,
-          stack,
-        )
-      }
-      let _ = stack.pop()
+) -> Bool {
+  let state : Map[Int32, Int32] = Map([]) // 1 = visiting, 2 = done
+  let adj : Map[Int32, Map[Int32, Int32]] = Map([])
+  let post_order : Array[Int32] = []
+  let dfs_stack : Array[(Int32, Bool)] = []
+  for rcid, rw in root_weights {
+    if rw > 0 {
+      dfs_stack.push((rcid, false))
     }
-    None => ()
   }
-}
-
-///|
-fn count_stage_window_uses(
-  stage : StageState,
-  dialect : Dialect,
-  cid : Int32,
-  win_uses : Map[Int32, Int32],
-) -> Unit {
-  count_stage_window_uses_inner(stage, dialect, cid, 1, win_uses, [])
+  while !dfs_stack.is_empty() {
+    match dfs_stack.pop() {
+      None => break
+      Some((cid, is_exit)) =>
+        if is_exit {
+          if state.get(cid) == Some(1) {
+            state.set(cid, 2)
+            post_order.push(cid)
+          }
+        } else {
+          if stage.window_computes.contains(cid) {
+            continue
+          }
+          match state.get(cid) {
+            Some(1) => return true
+            Some(2) => continue
+            _ => ()
+          }
+          if stage.stage_computes.get(cid) is Some(comp) {
+            state.set(cid, 1)
+            let child_counts : Map[Int32, Int32] = Map([])
+            count_expr_cid_refs(comp.expr, dialect, child_counts)
+            adj.set(cid, child_counts)
+            dfs_stack.push((cid, true))
+            for rcid, _ in child_counts {
+              dfs_stack.push((rcid, false))
+            }
+          }
+        }
+    }
+  }
+  let acc : Map[Int32, Int32] = Map([])
+  for rcid, rw in root_weights {
+    if rw <= 0 {
+      continue
+    }
+    if stage.window_computes.contains(rcid) {
+      win_uses.set(rcid, sat_add_pos(win_uses.get(rcid).unwrap_or(0), rw))
+    } else if adj.contains(rcid) {
+      acc.set(rcid, sat_add_pos(acc.get(rcid).unwrap_or(0), rw))
+    }
+  }
+  let mut idx = post_order.length() - 1
+  while idx >= 0 {
+    let cid = post_order[idx]
+    idx -= 1
+    let w = acc.get(cid).unwrap_or(0)
+    if w > 0 {
+      match adj.get(cid) {
+        Some(child_counts) =>
+          for rcid, mult in child_counts {
+            let nw = sat_mul_pos(w, mult)
+            if stage.window_computes.contains(rcid) {
+              win_uses.set(
+                rcid,
+                sat_add_pos(win_uses.get(rcid).unwrap_or(0), nw),
+              )
+            } else if adj.contains(rcid) {
+              acc.set(rcid, sat_add_pos(acc.get(rcid).unwrap_or(0), nw))
+            }
+          }
+        None => ()
+      }
+    }
+  }
+  false
 }
 
 ///|
@@ -674,6 +722,7 @@ fn Planner::sort_windows_used_downstream(
   transforms : Array[@rq.Transform],
   from_idx : Int32,
 ) -> Bool {
+  let _ = self
   if sort_win_cids.is_empty() {
     return false
   }
@@ -681,13 +730,38 @@ fn Planner::sort_windows_used_downstream(
   for wcid, _ in sort_win_cids {
     tainted.set(wcid, true)
   }
-  for scid, _ in stage.stage_computes {
-    let sc_uses : Map[Int32, Int32] = Map([])
-    count_stage_window_uses(stage, self.dialect, scid, sc_uses)
-    for wcid, _ in sc_uses {
-      if sort_win_cids.contains(wcid) {
-        tainted.set(scid, true)
-        break
+  // Iterative O(V + E) reverse-graph BFS over `stage.stage_computes` to find every
+  // stage compute that transitively depends on a window in `sort_win_cids`.
+  let dependents : Map[Int32, Array[Int32]] = Map([])
+  for cid, comp in stage.stage_computes {
+    if stage.window_computes.contains(cid) {
+      continue
+    }
+    let refs : Array[Int32] = []
+    let rseen : Map[Int32, Bool] = Map([])
+    collect_expr_cids(comp.expr, refs, rseen)
+    for rcid in refs {
+      match dependents.get(rcid) {
+        Some(arr) => arr.push(cid)
+        None => dependents.set(rcid, [cid])
+      }
+    }
+  }
+  let bfs_queue : Array[Int32] = []
+  for wcid, _ in sort_win_cids {
+    bfs_queue.push(wcid)
+  }
+  let mut q_idx = 0
+  while q_idx < bfs_queue.length() {
+    let cur = bfs_queue[q_idx]
+    q_idx += 1
+    if dependents.get(cur) is Some(deps) {
+      for dep_cid in deps {
+        if !tainted.contains(dep_cid) &&
+          !stage.window_computes.contains(dep_cid) {
+          tainted.set(dep_cid, true)
+          bfs_queue.push(dep_cid)
+        }
       }
     }
   }
@@ -868,8 +942,15 @@ fn Planner::window_sort_needs_pre_split(
     return false
   }
   let sort_uses : Map[Int32, Int32] = Map([])
+  let sort_roots : Map[Int32, Int32] = Map([])
   for cs in eff_sorts {
-    count_stage_window_uses(stage, self.dialect, cs.column, sort_uses)
+    sort_roots.set(
+      cs.column,
+      sat_add_pos(sort_roots.get(cs.column).unwrap_or(0), 1),
+    )
+  }
+  if count_stage_window_uses_batch(stage, self.dialect, sort_roots, sort_uses) {
+    return true
   }
   if sort_uses.is_empty() {
     return false
@@ -897,15 +978,30 @@ fn Planner::window_sort_needs_pre_split(
       match transforms[ti] {
         Select(scids) => {
           let win_uses : Map[Int32, Int32] = Map([])
+          let win_roots : Map[Int32, Int32] = Map([])
           let direct_proj : Map[Int32, Bool] = Map([])
           for scid in scids {
             direct_proj.set(scid, true)
-            count_stage_window_uses(stage, self.dialect, scid, win_uses)
+            win_roots.set(
+              scid,
+              sat_add_pos(win_roots.get(scid).unwrap_or(0), 1),
+            )
           }
           for cs in eff_sorts {
             if !direct_proj.contains(cs.column) {
-              count_stage_window_uses(stage, self.dialect, cs.column, win_uses)
+              win_roots.set(
+                cs.column,
+                sat_add_pos(win_roots.get(cs.column).unwrap_or(0), 1),
+              )
             }
+          }
+          if count_stage_window_uses_batch(
+              stage,
+              self.dialect,
+              win_roots,
+              win_uses,
+            ) {
+            return true
           }
           for wcid, _ in sort_uses {
             if win_uses.get(wcid).unwrap_or(0) >= 2 {
@@ -1885,97 +1981,32 @@ fn Planner::split_intermediate_select(
 ///   bare output-alias reuse in `ORDER BY` on multi-table `JOIN` stages)
 
 ///|
-/// Dialect-weighted occurrence counter for source-column references reachable from `expr`
-/// after expanding in-stage computes (cycle-safe), matching `count_expr_cid_refs_weighted`
-/// (e.g. SQLite dynamic `std.text.ends_with` 3x expansion) and also reporting whether any
-/// raw `SString` appears in `expr` or its inlined computes.
-fn count_stage_source_refs_in_expr(
-  stage : StageState,
+/// Collect direct dialect-weighted `ColumnRef(cid)` occurrences within `expr` (without
+/// expanding in-stage computes) into `direct_weights`, returning `true` iff any raw
+/// `SString` appears directly in `expr`.
+fn collect_direct_stage_source_weights(
   dialect : Dialect,
   expr : @rq.Expr,
   weight : Int32,
-  counts : Map[Int32, Int32],
-  visiting : Map[Int32, Bool],
+  direct_weights : Map[Int32, Int32],
 ) -> Bool {
   if weight <= 0 {
     return false
   }
   match expr.kind {
     ColumnRef(cid) => {
-      if visiting.contains(cid) {
-        return false
-      }
-      let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
-        Some(c) => Some(c)
-        None =>
-          match stage.agg_computes.get(cid) {
-            Some(c) => Some(c)
-            None =>
-              match stage.window_computes.get(cid) {
-                Some(c) => Some(c)
-                None => stage.stage_computes.get(cid)
-              }
-          }
-      }
-      match comp_opt {
-        Some(comp) => {
-          visiting.set(cid, true)
-          let mut has_ss = count_stage_source_refs_in_expr(
-            stage,
-            dialect,
-            comp.expr,
-            weight,
-            counts,
-            visiting,
-          )
-          match comp.window {
-            Some(win) => {
-              for pcid in win.partition {
-                if count_stage_source_refs_in_expr(
-                    stage,
-                    dialect,
-                    { kind: ColumnRef(pcid), span: comp.span, },
-                    weight,
-                    counts,
-                    visiting,
-                  ) {
-                  has_ss = true
-                }
-              }
-              for cs in win.sort {
-                if count_stage_source_refs_in_expr(
-                    stage,
-                    dialect,
-                    { kind: ColumnRef(cs.column), span: comp.span, },
-                    weight,
-                    counts,
-                    visiting,
-                  ) {
-                  has_ss = true
-                }
-              }
-            }
-            None => ()
-          }
-          visiting.remove(cid)
-          has_ss
-        }
-        None => {
-          let prev = match counts.get(cid) {
-            Some(v) => v
-            None => 0
-          }
-          counts.set(cid, sat_add_pos(prev, weight))
-          false
-        }
-      }
+      direct_weights.set(
+        cid,
+        sat_add_pos(direct_weights.get(cid).unwrap_or(0), weight),
+      )
+      false
     }
     SString(parts) => {
       for p in parts {
         match p {
           Expr(e, _) => {
-            let _ = count_stage_source_refs_in_expr(
-              stage, dialect, e, weight, counts, visiting,
+            let _ = collect_direct_stage_source_weights(
+              dialect, e, weight, direct_weights,
             )
           }
           Literal(_) => ()
@@ -1989,58 +2020,52 @@ fn count_stage_source_refs_in_expr(
       } else {
         weight
       }
-      count_stage_source_refs_in_expr(
-        stage, dialect, inner, eff_w, counts, visiting,
-      )
+      collect_direct_stage_source_weights(dialect, inner, eff_w, direct_weights)
     }
     Unary(_, inner) | Cast(inner, _) =>
-      count_stage_source_refs_in_expr(
-        stage, dialect, inner, weight, counts, visiting,
+      collect_direct_stage_source_weights(
+        dialect, inner, weight, direct_weights,
       )
     Binary(op, l, r) =>
       match op {
         DivInt if dialect == Ansi => {
           let w3 = sat_mul_pos(weight, 3)
-          let a = count_stage_source_refs_in_expr(
-            stage, dialect, l, w3, counts, visiting,
+          let a = collect_direct_stage_source_weights(
+            dialect, l, w3, direct_weights,
           )
-          let b = count_stage_source_refs_in_expr(
-            stage, dialect, r, w3, counts, visiting,
+          let b = collect_direct_stage_source_weights(
+            dialect, r, w3, direct_weights,
           )
           a || b
         }
         RegexSearch if dialect == Snowflake =>
           match r.kind {
             Literal(String(_)) | Literal(RawString(_)) =>
-              count_stage_source_refs_in_expr(
-                stage, dialect, l, weight, counts, visiting,
+              collect_direct_stage_source_weights(
+                dialect, l, weight, direct_weights,
               )
             _ => {
-              let a = count_stage_source_refs_in_expr(
-                stage,
+              let a = collect_direct_stage_source_weights(
                 dialect,
                 l,
                 sat_mul_pos(weight, 2),
-                counts,
-                visiting,
+                direct_weights,
               )
-              let b = count_stage_source_refs_in_expr(
-                stage,
+              let b = collect_direct_stage_source_weights(
                 dialect,
                 r,
                 sat_mul_pos(weight, 3),
-                counts,
-                visiting,
+                direct_weights,
               )
               a || b
             }
           }
         _ => {
-          let a = count_stage_source_refs_in_expr(
-            stage, dialect, l, weight, counts, visiting,
+          let a = collect_direct_stage_source_weights(
+            dialect, l, weight, direct_weights,
           )
-          let b = count_stage_source_refs_in_expr(
-            stage, dialect, r, weight, counts, visiting,
+          let b = collect_direct_stage_source_weights(
+            dialect, r, weight, direct_weights,
           )
           a || b
         }
@@ -2048,36 +2073,30 @@ fn count_stage_source_refs_in_expr(
     BuiltinCall(name, args) =>
       match (name, dialect, args) {
         ("std.any" | "std.every", Mssql | Oracle, [x]) =>
-          count_stage_source_refs_in_expr(
-            stage,
+          collect_direct_stage_source_weights(
             dialect,
             x,
             sat_mul_pos(weight, 2),
-            counts,
-            visiting,
+            direct_weights,
           )
         ("std.regex", Snowflake, [text, pat]) =>
           match pat.kind {
             Literal(String(_)) | Literal(RawString(_)) =>
-              count_stage_source_refs_in_expr(
-                stage, dialect, text, weight, counts, visiting,
+              collect_direct_stage_source_weights(
+                dialect, text, weight, direct_weights,
               )
             _ => {
-              let a = count_stage_source_refs_in_expr(
-                stage,
+              let a = collect_direct_stage_source_weights(
                 dialect,
                 text,
                 sat_mul_pos(weight, 2),
-                counts,
-                visiting,
+                direct_weights,
               )
-              let b = count_stage_source_refs_in_expr(
-                stage,
+              let b = collect_direct_stage_source_weights(
                 dialect,
                 pat,
                 sat_mul_pos(weight, 3),
-                counts,
-                visiting,
+                direct_weights,
               )
               a || b
             }
@@ -2085,25 +2104,21 @@ fn count_stage_source_refs_in_expr(
         ("std.text.contains", Mssql, [sub, col]) =>
           match sub.kind {
             Literal(String(_)) | Literal(RawString(_)) =>
-              count_stage_source_refs_in_expr(
-                stage, dialect, col, weight, counts, visiting,
+              collect_direct_stage_source_weights(
+                dialect, col, weight, direct_weights,
               )
             _ => {
-              let a = count_stage_source_refs_in_expr(
-                stage,
+              let a = collect_direct_stage_source_weights(
                 dialect,
                 sub,
                 sat_mul_pos(weight, 2),
-                counts,
-                visiting,
+                direct_weights,
               )
-              let b = count_stage_source_refs_in_expr(
-                stage,
+              let b = collect_direct_stage_source_weights(
                 dialect,
                 col,
                 sat_mul_pos(weight, 2),
-                counts,
-                visiting,
+                direct_weights,
               )
               a || b
             }
@@ -2118,16 +2133,14 @@ fn count_stage_source_refs_in_expr(
           | Redshift,
           [prefix, col],
         ) => {
-          let a = count_stage_source_refs_in_expr(
-            stage,
+          let a = collect_direct_stage_source_weights(
             dialect,
             prefix,
             sat_mul_pos(weight, 2),
-            counts,
-            visiting,
+            direct_weights,
           )
-          let b = count_stage_source_refs_in_expr(
-            stage, dialect, col, weight, counts, visiting,
+          let b = collect_direct_stage_source_weights(
+            dialect, col, weight, direct_weights,
           )
           a || b
         }
@@ -2142,30 +2155,26 @@ fn count_stage_source_refs_in_expr(
           | Glaredb,
           [prefix, col],
         ) => {
-          let a = count_stage_source_refs_in_expr(
-            stage, dialect, prefix, weight, counts, visiting,
+          let a = collect_direct_stage_source_weights(
+            dialect, prefix, weight, direct_weights,
           )
-          let b = count_stage_source_refs_in_expr(
-            stage, dialect, col, weight, counts, visiting,
+          let b = collect_direct_stage_source_weights(
+            dialect, col, weight, direct_weights,
           )
           a || b
         }
         ("std.text.ends_with", Generic | Ansi | Oracle, [suffix, col]) => {
-          let a = count_stage_source_refs_in_expr(
-            stage,
+          let a = collect_direct_stage_source_weights(
             dialect,
             suffix,
             sat_mul_pos(weight, 4),
-            counts,
-            visiting,
+            direct_weights,
           )
-          let b = count_stage_source_refs_in_expr(
-            stage,
+          let b = collect_direct_stage_source_weights(
             dialect,
             col,
             sat_mul_pos(weight, 3),
-            counts,
-            visiting,
+            direct_weights,
           )
           a || b
         }
@@ -2178,16 +2187,14 @@ fn count_stage_source_refs_in_expr(
           | Glaredb,
           [suffix, col],
         ) => {
-          let a = count_stage_source_refs_in_expr(
-            stage,
+          let a = collect_direct_stage_source_weights(
             dialect,
             suffix,
             sat_mul_pos(weight, 2),
-            counts,
-            visiting,
+            direct_weights,
           )
-          let b = count_stage_source_refs_in_expr(
-            stage, dialect, col, weight, counts, visiting,
+          let b = collect_direct_stage_source_weights(
+            dialect, col, weight, direct_weights,
           )
           a || b
         }
@@ -2199,36 +2206,32 @@ fn count_stage_source_refs_in_expr(
           | Snowflake,
           [suffix, col],
         ) => {
-          let a = count_stage_source_refs_in_expr(
-            stage, dialect, suffix, weight, counts, visiting,
+          let a = collect_direct_stage_source_weights(
+            dialect, suffix, weight, direct_weights,
           )
-          let b = count_stage_source_refs_in_expr(
-            stage, dialect, col, weight, counts, visiting,
+          let b = collect_direct_stage_source_weights(
+            dialect, col, weight, direct_weights,
           )
           a || b
         }
         ("std.text.ends_with", Sqlite, [suffix, col]) =>
           match suffix.kind {
             Literal(String(_)) | Literal(RawString(_)) =>
-              count_stage_source_refs_in_expr(
-                stage, dialect, col, weight, counts, visiting,
+              collect_direct_stage_source_weights(
+                dialect, col, weight, direct_weights,
               )
             _ => {
-              let a = count_stage_source_refs_in_expr(
-                stage,
+              let a = collect_direct_stage_source_weights(
                 dialect,
                 suffix,
                 sat_mul_pos(weight, 3),
-                counts,
-                visiting,
+                direct_weights,
               )
-              let b = count_stage_source_refs_in_expr(
-                stage,
+              let b = collect_direct_stage_source_weights(
                 dialect,
                 col,
                 sat_mul_pos(weight, 3),
-                counts,
-                visiting,
+                direct_weights,
               )
               a || b
             }
@@ -2236,8 +2239,8 @@ fn count_stage_source_refs_in_expr(
         _ => {
           let mut any_ss = false
           for a in args {
-            if count_stage_source_refs_in_expr(
-                stage, dialect, a, weight, counts, visiting,
+            if collect_direct_stage_source_weights(
+                dialect, a, weight, direct_weights,
               ) {
               any_ss = true
             }
@@ -2248,8 +2251,8 @@ fn count_stage_source_refs_in_expr(
     Array(args) => {
       let mut any_ss = false
       for a in args {
-        if count_stage_source_refs_in_expr(
-            stage, dialect, a, weight, counts, visiting,
+        if collect_direct_stage_source_weights(
+            dialect, a, weight, direct_weights,
           ) {
           any_ss = true
         }
@@ -2260,21 +2263,21 @@ fn count_stage_source_refs_in_expr(
       let mut any_ss = false
       for br in branches {
         let (c, v) = br
-        if count_stage_source_refs_in_expr(
-            stage, dialect, c, weight, counts, visiting,
+        if collect_direct_stage_source_weights(
+            dialect, c, weight, direct_weights,
           ) {
           any_ss = true
         }
-        if count_stage_source_refs_in_expr(
-            stage, dialect, v, weight, counts, visiting,
+        if collect_direct_stage_source_weights(
+            dialect, v, weight, direct_weights,
           ) {
           any_ss = true
         }
       }
       match otherwise {
         Some(o) =>
-          if count_stage_source_refs_in_expr(
-              stage, dialect, o, weight, counts, visiting,
+          if collect_direct_stage_source_weights(
+              dialect, o, weight, direct_weights,
             ) {
             any_ss = true
           }
@@ -2287,8 +2290,8 @@ fn count_stage_source_refs_in_expr(
       for p in parts {
         match p {
           Expr(e, _) =>
-            if count_stage_source_refs_in_expr(
-                stage, dialect, e, weight, counts, visiting,
+            if collect_direct_stage_source_weights(
+                dialect, e, weight, direct_weights,
               ) {
               any_ss = true
             }
@@ -2301,8 +2304,8 @@ fn count_stage_source_refs_in_expr(
       let mut any_ss = false
       match s_opt {
         Some(s) =>
-          if count_stage_source_refs_in_expr(
-              stage, dialect, s, weight, counts, visiting,
+          if collect_direct_stage_source_weights(
+              dialect, s, weight, direct_weights,
             ) {
             any_ss = true
           }
@@ -2310,8 +2313,8 @@ fn count_stage_source_refs_in_expr(
       }
       match e_opt {
         Some(e) =>
-          if count_stage_source_refs_in_expr(
-              stage, dialect, e, weight, counts, visiting,
+          if collect_direct_stage_source_weights(
+              dialect, e, weight, direct_weights,
             ) {
             any_ss = true
           }
@@ -2321,6 +2324,129 @@ fn count_stage_source_refs_in_expr(
     }
     Literal(_) | Param(_) => false
   }
+}
+
+///|
+fn lookup_any_stage_compute(stage : StageState, cid : Int32) -> @rq.Compute? {
+  match stage.post_agg_computes.get(cid) {
+    Some(c) => Some(c)
+    None =>
+      match stage.agg_computes.get(cid) {
+        Some(c) => Some(c)
+        None =>
+          match stage.window_computes.get(cid) {
+            Some(c) => Some(c)
+            None => stage.stage_computes.get(cid)
+          }
+      }
+  }
+}
+
+///|
+/// Linear O(V + E) reverse-post-order propagation of dialect-weighted source column counts
+/// across all four in-stage compute maps (including window `partition`/`sort` references).
+/// Returns `true` if any reachable compute contains a raw `SString` OR if a compute cycle
+/// is detected (failing safe so callers emit a materialization barrier).
+fn propagate_stage_source_refs(
+  stage : StageState,
+  dialect : Dialect,
+  root_weights : Map[Int32, Int32],
+  counts : Map[Int32, Int32],
+) -> Bool {
+  let state : Map[Int32, Int32] = Map([]) // 1 = visiting, 2 = done
+  let adj : Map[Int32, Map[Int32, Int32]] = Map([])
+  let post_order : Array[Int32] = []
+  let mut any_ss = false
+  let dfs_stack : Array[(Int32, Bool)] = []
+  for rcid, rw in root_weights {
+    if rw > 0 {
+      dfs_stack.push((rcid, false))
+    }
+  }
+  while !dfs_stack.is_empty() {
+    match dfs_stack.pop() {
+      None => break
+      Some((cid, is_exit)) =>
+        if is_exit {
+          if state.get(cid) == Some(1) {
+            state.set(cid, 2)
+            post_order.push(cid)
+          }
+        } else {
+          match state.get(cid) {
+            Some(1) => return true
+            Some(2) => continue
+            _ => ()
+          }
+          if lookup_any_stage_compute(stage, cid) is Some(comp) {
+            state.set(cid, 1)
+            let child_weights : Map[Int32, Int32] = Map([])
+            if collect_direct_stage_source_weights(
+                dialect,
+                comp.expr,
+                1,
+                child_weights,
+              ) {
+              any_ss = true
+            }
+            match comp.window {
+              Some(win) => {
+                for pcid in win.partition {
+                  child_weights.set(
+                    pcid,
+                    sat_add_pos(child_weights.get(pcid).unwrap_or(0), 1),
+                  )
+                }
+                for cs in win.sort {
+                  child_weights.set(
+                    cs.column,
+                    sat_add_pos(child_weights.get(cs.column).unwrap_or(0), 1),
+                  )
+                }
+              }
+              None => ()
+            }
+            adj.set(cid, child_weights)
+            dfs_stack.push((cid, true))
+            for rcid, _ in child_weights {
+              dfs_stack.push((rcid, false))
+            }
+          }
+        }
+    }
+  }
+  let acc : Map[Int32, Int32] = Map([])
+  for rcid, rw in root_weights {
+    if rw <= 0 {
+      continue
+    }
+    if adj.contains(rcid) {
+      acc.set(rcid, sat_add_pos(acc.get(rcid).unwrap_or(0), rw))
+    } else {
+      counts.set(rcid, sat_add_pos(counts.get(rcid).unwrap_or(0), rw))
+    }
+  }
+  let mut idx = post_order.length() - 1
+  while idx >= 0 {
+    let cid = post_order[idx]
+    idx -= 1
+    let w = acc.get(cid).unwrap_or(0)
+    if w > 0 {
+      match adj.get(cid) {
+        Some(child_weights) =>
+          for rcid, mult in child_weights {
+            let nw = sat_mul_pos(w, mult)
+            if adj.contains(rcid) {
+              acc.set(rcid, sat_add_pos(acc.get(rcid).unwrap_or(0), nw))
+            } else {
+              counts.set(rcid, sat_add_pos(counts.get(rcid).unwrap_or(0), nw))
+            }
+          }
+        None => ()
+      }
+    }
+  }
+  any_ss
 }
 
 ///|
@@ -2335,77 +2461,46 @@ fn Planner::stage_needs_unmat_sstring_source_barrier(
   emit_order_by : Bool,
   span : @syntax.Span,
 ) -> Bool {
+  let _ = span
   if self.dialect != Sqlite ||
     stage.unmat_sstring_source != FlattenableUnmatSString ||
     !stage.joins.is_empty() {
     return false
   }
   let counts : Map[Int32, Int32] = Map([])
+  let root_weights : Map[Int32, Int32] = Map([])
   let mut has_wc = false
   let mut has_ss = false
   for cid in select_cids {
     if self.is_wildcard_cid(cid) {
       has_wc = true
-    } else if count_stage_source_refs_in_expr(
-        stage,
-        self.dialect,
-        { kind: ColumnRef(cid), span, },
-        1,
-        counts,
-        Map([]),
-      ) {
-      has_ss = true
+    } else {
+      root_weights.set(cid, sat_add_pos(root_weights.get(cid).unwrap_or(0), 1))
     }
   }
   for pred in stage.wheres {
-    if count_stage_source_refs_in_expr(
-        stage,
-        self.dialect,
-        pred,
-        1,
-        counts,
-        Map([]),
-      ) {
+    if collect_direct_stage_source_weights(self.dialect, pred, 1, root_weights) {
       has_ss = true
     }
   }
   for pred in stage.havings {
-    if count_stage_source_refs_in_expr(
-        stage,
-        self.dialect,
-        pred,
-        1,
-        counts,
-        Map([]),
-      ) {
+    if collect_direct_stage_source_weights(self.dialect, pred, 1, root_weights) {
       has_ss = true
     }
   }
   for gcid in stage.group_by {
-    if count_stage_source_refs_in_expr(
-        stage,
-        self.dialect,
-        { kind: ColumnRef(gcid), span, },
-        1,
-        counts,
-        Map([]),
-      ) {
-      has_ss = true
-    }
+    root_weights.set(gcid, sat_add_pos(root_weights.get(gcid).unwrap_or(0), 1))
   }
   if emit_order_by {
     for cs in stage.order_by {
-      if count_stage_source_refs_in_expr(
-          stage,
-          self.dialect,
-          { kind: ColumnRef(cs.column), span, },
-          1,
-          counts,
-          Map([]),
-        ) {
-        has_ss = true
-      }
+      root_weights.set(
+        cs.column,
+        sat_add_pos(root_weights.get(cs.column).unwrap_or(0), 1),
+      )
     }
+  }
+  if propagate_stage_source_refs(stage, self.dialect, root_weights, counts) {
+    has_ss = true
   }
   if has_ss {
     return true

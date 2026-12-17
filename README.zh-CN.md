@@ -10,9 +10,9 @@
 · [**NOTICE**](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)
 · [**安全边界 (SECURITY)**](https://github.com/YKDshaxing/moonprql/blob/main/SECURITY.md)
 
-MoonPRQL 是用纯 MoonBit 实现的 **PRQL 0.13**（*Pipelined Relational Query Language*）编译与分析工具链。**`v0.3.0`** 版本完整覆盖全部 **13 个 `prqlc 0.13.14` 具象 SQL 目标**及 `sql.any` 通配目标、M1–M2C 核心语言与标准库语义、静态列级与执行依赖详细血缘（默认 URI 凭据脱敏）、保留注释的幂等格式化器、四平台原生 CLI、双语零后端 Web Studio `v2` 以及独立零依赖 JS/TS SDK。
+MoonPRQL 是用纯 MoonBit 实现的 **PRQL 0.13**（*Pipelined Relational Query Language*）编译与分析工具链。**`v0.3.1`** 版本完整覆盖全部 **13 个 `prqlc 0.13.14` 具象 SQL 目标**及 `sql.any` 通配目标、M1–M2C 核心语言与标准库语义、静态列级与执行依赖详细血缘（强化后的默认 URI 凭据脱敏）、保留注释的幂等格式化器、四平台原生 CLI、双语零后端 Web Studio `v2` 以及独立零依赖 JS/TS SDK。
 
-MoonBit 库零额外 Mooncakes 包依赖。`v0.3.0` 通过 **207 项 `wasm-gc`**、**212 项 `js`**、**207 项 `native`** 单测（`--frozen --deny-warn`）、**696 项多引擎 Oracle 验证**（**462 项真机双执行** + **16 项真机扩展/偏差独立断言**，覆盖 SQLite 3 + 数学扩展、DuckDB 2.0.1 与 PostgreSQL 16.16 CI / 17.12 本机，加 107 项 13 方言矩阵、63 项共同负例与 48 项护栏）、**10,000 例格式化幂等模糊测试**、**Windows 87 项 / POSIX 88 项原生 CLI 红队用例**以及 **Windows 15 项 + POSIX 16 项 C I/O 桥故障注入测试**。[七维度验收报告](https://github.com/YKDshaxing/moonprql/blob/main/docs/contest-acceptance.md) · [v0.3.0 发布取证档案](https://github.com/YKDshaxing/moonprql/blob/main/docs/release-0.3.0.md) · [对比 `prqlc` 性能基准](https://github.com/YKDshaxing/moonprql/blob/main/docs/benchmarks.md)
+MoonBit 库零额外 Mooncakes 包依赖。`v0.3.1` 通过 **219 项 `wasm-gc`**、**224 项 `js`**、**219 项 `native`** 单测（`--frozen --deny-warn`）、多引擎 Oracle 真机验证（覆盖 SQLite 3、CI 数学扩展、DuckDB 2.0.1 与 PostgreSQL 16 CI / 17.12 本机，加 107 项 13 方言矩阵、63 项共同负例与 48 项护栏）、**10,000 例格式化幂等模糊测试**（含 `--min-compiled-ok-ratio 0.70` 与原生 CLI 抽检）、**Windows 87 项 / POSIX 88 项原生 CLI 红队用例**以及 **Windows 15 项 + POSIX 16 项 C I/O 桥故障注入测试**。[七维度验收报告](https://github.com/YKDshaxing/moonprql/blob/main/docs/contest-acceptance.md) · [v0.3.0 发布取证档案](https://github.com/YKDshaxing/moonprql/blob/main/docs/release-0.3.0.md) · [对比 `prqlc` 性能基准](https://github.com/YKDshaxing/moonprql/blob/main/docs/benchmarks.md)
 
 [English README](https://github.com/YKDshaxing/moonprql/blob/main/README.md) · [编译器架构](https://github.com/YKDshaxing/moonprql/blob/main/docs/architecture.md) · [13 大 SQL 方言矩阵](https://github.com/YKDshaxing/moonprql/blob/main/docs/dialects.md) · [列血缘分析](https://github.com/YKDshaxing/moonprql/blob/main/docs/lineage.md) · [CLI 参考手册](https://github.com/YKDshaxing/moonprql/blob/main/docs/cli.md) · [JS SDK](https://github.com/YKDshaxing/moonprql/blob/main/js/README.md) · [性能基准](https://github.com/YKDshaxing/moonprql/blob/main/docs/benchmarks.md) · [验收报告](https://github.com/YKDshaxing/moonprql/blob/main/docs/contest-acceptance.md) · [0.3.0 发布证据](https://github.com/YKDshaxing/moonprql/blob/main/docs/release-0.3.0.md) · [上游兼容说明](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) · [变更日志](https://github.com/YKDshaxing/moonprql/blob/main/CHANGELOG.md)
 
@@ -141,6 +141,6 @@ python scripts/run_acceptance.py --profile release --prqlc /path/to/prqlc --engi
 
 ## 开源许可与上游声明
 
-MoonPRQL 采用 Apache-2.0。`v0.3.0` 已核对 **88 文件**的 Mooncakes 源码包、5 文件的原生 CLI 归档、Web Studio 静态站点与 `js/` SDK 目录。所有分发产物均携带仓库 `LICENSE`（11,358 B，纯 LF）和 **19,344 字节**的 `NOTICE`，完整保留 `moonbitlang/core`、`libbacktrace`、`simdutf` 与 `mimalloc` 的归属与许可正文。[LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) · [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)
+MoonPRQL 采用 Apache-2.0。`v0.3.1` 已核对 **89 文件**的 Mooncakes 源码包、5 文件的原生 CLI 归档、Web Studio 静态站点与 `js/` SDK 目录。所有分发产物均携带仓库 `LICENSE`（11,358 B，纯 LF）和 **19,344 字节**的 `NOTICE`，完整保留 `moonbitlang/core`、`libbacktrace`、`simdutf` 与 `mimalloc` 的归属与许可正文。[LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) · [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)
 
 MoonPRQL 面向公开的 PRQL 0.13 语言规范构建，参考上游项目 [PRQL/prql](https://github.com/PRQL/prql)（Apache-2.0，固定基线 `0.13.14`）。兼容目标与当前阶段行为详见 [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)。

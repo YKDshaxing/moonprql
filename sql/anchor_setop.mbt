@@ -6,42 +6,46 @@ priv enum SetOpOutcome {
 }
 
 ///|
-/// Check whether `stage` has any shared window computation across `proj_cids`.
+/// Check whether `stage` has any shared window computation across `proj_cids`
+/// (rejecting illegal compute cycles with `InvalidIr`).
 fn stage_has_shared_window_on(
   stage : StageState,
   dialect : Dialect,
   proj_cids : Array[Int32],
-) -> Bool {
+  span : @syntax.Span,
+) -> Result[Bool, SqlError] {
   if stage.window_computes.is_empty() {
-    return false
+    return Ok(false)
+  }
+  let root_weights : Map[Int32, Int32] = Map([])
+  for cid in proj_cids {
+    root_weights.set(cid, sat_add_pos(root_weights.get(cid).unwrap_or(0), 1))
   }
   let win_uses : Map[Int32, Int32] = Map([])
-  for cid in proj_cids {
-    count_stage_window_uses(stage, dialect, cid, win_uses)
+  if count_stage_window_uses_batch(stage, dialect, root_weights, win_uses) {
+    return Err(
+      SqlError::new(
+        InvalidIr,
+        "cyclic compute dependency detected while counting window uses",
+        span,
+      ),
+    )
   }
   for _, cnt in win_uses {
     if cnt >= 2 {
-      return true
+      return Ok(true)
     }
   }
-  false
+  Ok(false)
 }
 
 ///|
-/// Dialect-weighted transitive counter for non-window computes (`post_agg_computes`,
-/// `agg_computes`, `stage_computes`) reachable from `cid` (cycle-safe).
-fn count_stage_compute_uses_inner(
+/// Lookup non-window computes (`post_agg_computes` > `agg_computes` > `stage_computes`).
+fn lookup_non_window_stage_compute(
   stage : StageState,
-  dialect : Dialect,
   cid : Int32,
-  weight : Int32,
-  counts : Map[Int32, Int32],
-  visiting : Map[Int32, Bool],
-) -> Unit {
-  if weight <= 0 || visiting.contains(cid) {
-    return
-  }
-  let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
+) -> @rq.Compute? {
+  match stage.post_agg_computes.get(cid) {
     Some(c) => Some(c)
     None =>
       match stage.agg_computes.get(cid) {
@@ -49,69 +53,133 @@ fn count_stage_compute_uses_inner(
         None => stage.stage_computes.get(cid)
       }
   }
-  match comp_opt {
-    Some(comp) => {
-      let prev = match counts.get(cid) {
-        Some(v) => v
-        None => 0
-      }
-      counts.set(cid, sat_add_pos(prev, weight))
-      visiting.set(cid, true)
-      let child_counts : Map[Int32, Int32] = Map([])
-      count_expr_cid_refs(comp.expr, dialect, child_counts)
-      for rcid, mult in child_counts {
-        count_stage_compute_uses_inner(
-          stage,
-          dialect,
-          rcid,
-          sat_mul_pos(weight, mult),
-          counts,
-          visiting,
-        )
-      }
-      visiting.remove(cid)
-    }
-    None => ()
-  }
 }
 
 ///|
-/// Check whether `cid` (in `post_agg_computes` / `agg_computes` / `stage_computes`)
-/// transitively references any `cid` in `targets`.
+/// Linear O(V + E) dialect-weighted transitive counter for non-window computes
+/// (`post_agg_computes`, `agg_computes`, `stage_computes`) over a multi-root batch.
+/// Rejects illegal compute dependency cycles with `InvalidIr`.
+fn count_stage_compute_uses_batch(
+  stage : StageState,
+  dialect : Dialect,
+  root_weights : Map[Int32, Int32],
+  counts : Map[Int32, Int32],
+  span : @syntax.Span,
+) -> Result[Unit, SqlError] {
+  let state : Map[Int32, Int32] = Map([]) // 1 = visiting, 2 = done
+  let adj : Map[Int32, Map[Int32, Int32]] = Map([])
+  let post_order : Array[Int32] = []
+  let dfs_stack : Array[(Int32, Bool)] = []
+  for rcid, rw in root_weights {
+    if rw > 0 {
+      dfs_stack.push((rcid, false))
+    }
+  }
+  while !dfs_stack.is_empty() {
+    match dfs_stack.pop() {
+      None => break
+      Some((cid, is_exit)) =>
+        if is_exit {
+          if state.get(cid) == Some(1) {
+            state.set(cid, 2)
+            post_order.push(cid)
+          }
+        } else {
+          match state.get(cid) {
+            Some(1) =>
+              return Err(
+                SqlError::new(
+                  InvalidIr,
+                  "cyclic compute dependency detected at column id \{cid}",
+                  span,
+                ),
+              )
+            Some(2) => continue
+            _ => ()
+          }
+          match lookup_non_window_stage_compute(stage, cid) {
+            None => ()
+            Some(comp) => {
+              state.set(cid, 1)
+              let child_counts : Map[Int32, Int32] = Map([])
+              count_expr_cid_refs(comp.expr, dialect, child_counts)
+              adj.set(cid, child_counts)
+              dfs_stack.push((cid, true))
+              for rcid, _ in child_counts {
+                dfs_stack.push((rcid, false))
+              }
+            }
+          }
+        }
+    }
+  }
+  let acc : Map[Int32, Int32] = Map([])
+  for rcid, rw in root_weights {
+    if rw > 0 && adj.contains(rcid) {
+      acc.set(rcid, sat_add_pos(acc.get(rcid).unwrap_or(0), rw))
+    }
+  }
+  let mut idx = post_order.length() - 1
+  while idx >= 0 {
+    let cid = post_order[idx]
+    idx -= 1
+    let w = acc.get(cid).unwrap_or(0)
+    if w > 0 {
+      counts.set(cid, sat_add_pos(counts.get(cid).unwrap_or(0), w))
+      match adj.get(cid) {
+        Some(child_counts) =>
+          for rcid, mult in child_counts {
+            if adj.contains(rcid) {
+              let nw = sat_mul_pos(w, mult)
+              acc.set(rcid, sat_add_pos(acc.get(rcid).unwrap_or(0), nw))
+            }
+          }
+        None => ()
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+/// Iterative (O(1) host call stack) check whether `cid` (in `post_agg_computes` /
+/// `stage_computes`) transitively references any `cid` in `targets`.
 fn stage_compute_depends_on_set(
   stage : StageState,
   cid : Int32,
   targets : Map[Int32, Bool],
-  visiting : Map[Int32, Bool],
+  visited : Map[Int32, Bool],
 ) -> Bool {
-  if targets.contains(cid) {
-    return true
-  }
-  if visiting.contains(cid) {
-    return false
-  }
-  let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cid) {
-    Some(c) => Some(c)
-    None => stage.stage_computes.get(cid)
-  }
-  match comp_opt {
-    Some(comp) => {
-      visiting.set(cid, true)
-      let refs : Array[Int32] = []
-      let rseen : Map[Int32, Bool] = Map([])
-      collect_expr_cids(comp.expr, refs, rseen)
-      let mut found = false
-      for rcid in refs {
-        if stage_compute_depends_on_set(stage, rcid, targets, visiting) {
-          found = true
-          break
+  let stack : Array[Int32] = [cid]
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some(cur) => {
+        if targets.contains(cur) {
+          return true
+        }
+        if visited.contains(cur) {
+          continue
+        }
+        let comp_opt : @rq.Compute? = match stage.post_agg_computes.get(cur) {
+          Some(c) => Some(c)
+          None => stage.stage_computes.get(cur)
+        }
+        if comp_opt is Some(comp) {
+          visited.set(cur, true)
+          let refs : Array[Int32] = []
+          let rseen : Map[Int32, Bool] = Map([])
+          collect_expr_cids(comp.expr, refs, rseen)
+          for rcid in refs {
+            if !visited.contains(rcid) {
+              stack.push(rcid)
+            }
+          }
         }
       }
-      visiting.remove(cid)
-      found
     }
-    None => false
   }
+  false
 }
 
 ///|
@@ -127,7 +195,12 @@ fn Planner::prepare_closed_left_setop_stage(
 ) -> Result[StageState, SqlError] {
   let mut cur = stage
   // 1. Split shared window computations (matching `compute_closed_cte_window_split`).
-  if stage_has_shared_window_on(cur, self.dialect, left_cids) {
+  let has_shared_win = match
+    stage_has_shared_window_on(cur, self.dialect, left_cids, sspan) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if has_shared_win {
     let (base_cids, next_deferred) = compute_closed_cte_window_split(
       cur,
       self.dialect,
@@ -204,8 +277,20 @@ fn Planner::prepare_closed_left_setop_stage(
     !cur.agg_computes.is_empty() ||
     !cur.post_agg_computes.is_empty() {
     let counts : Map[Int32, Int32] = Map([])
+    let root_weights : Map[Int32, Int32] = Map([])
     for cid in left_cids {
-      count_stage_compute_uses_inner(cur, self.dialect, cid, 1, counts, Map([]))
+      root_weights.set(cid, sat_add_pos(root_weights.get(cid).unwrap_or(0), 1))
+    }
+    match
+      count_stage_compute_uses_batch(
+        cur,
+        self.dialect,
+        root_weights,
+        counts,
+        sspan,
+      ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
     }
     let reused_ss : Map[Int32, Bool] = Map([])
     for cid, cnt in counts {
@@ -342,24 +427,28 @@ fn is_bare_source_col_ref(
   bindings : Map[Int32, ColBinding],
   visiting : Array[Int32],
 ) -> Bool {
-  match expr.kind {
-    ColumnRef(cid) =>
-      if visiting.contains(cid) {
-        false
-      } else {
-        match bindings.get(cid) {
-          Some(Source(_, _)) => true
-          Some(Inline(inlined)) => {
-            visiting.push(cid)
-            let res = is_bare_source_col_ref(inlined, bindings, visiting)
-            let _ = visiting.pop()
-            res
-          }
-          Some(InlineWindow(_)) | None => false
-        }
-      }
-    _ => false
+  let visited : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visited.set(v, true)
   }
+  let mut cur = expr
+  while true {
+    match cur.kind {
+      ColumnRef(cid) =>
+        if visited.contains(cid) {
+          return false
+        } else {
+          visited.set(cid, true)
+          match bindings.get(cid) {
+            Some(Source(_, _)) => return true
+            Some(Inline(inlined)) => cur = inlined
+            Some(InlineWindow(_)) | None => return false
+          }
+        }
+      _ => return false
+    }
+  }
+  false
 }
 
 ///|

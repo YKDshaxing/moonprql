@@ -18,6 +18,33 @@ test "interpolation scanner distinguishes format specifiers from named args and 
     ("coalesce a 'x:y'", "coalesce a 'x:y'", None),
     ("r\"\"\"a\":}b\"\"\":04d", "r\"\"\"a\":}b\"\"\"", Some("04d")),
     ("r'a\\':04d", "r'a\\'", Some("04d")),
+    ("ts:%H:%M", "ts", Some("%H:%M")),
+    ("ts:#04d", "ts", Some("#04d")),
+    (
+      "a # fake } : comment\n + b:%H:%M",
+      "a # fake } : comment\n + b",
+      Some("%H:%M"),
+    ),
+    (
+      "a # fake } : comment\r\n + b:#04d",
+      "a # fake } : comment\r\n + b",
+      Some("#04d"),
+    ),
+    ("func\r\n  side:left", "func\r\n  side:left", None),
+    ("func\n  side:left:%H:%M", "func\n  side:left", Some("%H:%M")),
+    (" ts:04d", " ts", Some("04d")),
+    (" ts:%H:%M", " ts", Some("%H:%M")),
+    ("a in b:%H", "a in b", Some("%H")),
+    ("a in (b):%H", "a in (b)", Some("%H")),
+    ("a + # comment\n b:%H", "a + # comment\n b", Some("%H")),
+    ("a + # !\n b:%H", "a + # !\n b", Some("%H")),
+    ("a + # comment\r\n b:#04d", "a + # comment\r\n b", Some("#04d")),
+    ("func a # comment\n side:left", "func a # comment\n side:left", None),
+    (
+      "func a # comment\n side:left:%H:%M",
+      "func a # comment\n side:left",
+      Some("%H:%M"),
+    ),
   ]
   for case in cases {
     let (source, expected_expr, expected_format) = case

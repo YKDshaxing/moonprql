@@ -125,6 +125,21 @@ test("lineage() standard and detailed mode (D6 URI redaction & D7 live rank wind
   const detLin = lineage(src, { detailed: true });
   assert.equal(detLin.kind, "detailed_lineage");
   assert.deepEqual(detLin.lineage, stdLin);
+  // Both detailed_lineage and detailedLineage aliases match `detailed: true`
+  assert.deepEqual(lineage(src, { detailed_lineage: true }), detLin);
+  assert.deepEqual(lineage(src, { detailedLineage: true }), detLin);
+  assert.deepEqual(lineage(src, { detailed_lineage: false }), stdLin);
+  assert.deepEqual(lineage(src, { detailedLineage: false }), stdLin);
+  assert.throws(
+    () => lineage(src, { detailed: true, detailedLineage: true }),
+    (err) => err instanceof MoonprqlError && err.stage === "options" && err.code === "invalid_options"
+  );
+  // target: null respects header/default target; invalid dialect string still raises MoonprqlError
+  assert.ok(compile("from t | select { id }", { target: null }).includes("SELECT"));
+  assert.throws(
+    () => compile("from t | select { id }", { target: "sql.nonexistent" }),
+    (err) => err instanceof MoonprqlError && err.code === "unsupported_dialect"
+  );
   assert.equal(detLin.file_sources.length, 1);
   assert.equal(detLin.file_sources[0].path, "https://***@lake.example.com/data.csv?token=***&env=prod");
   assert.equal(detLin.file_sources[0].credentials_redacted, true);
@@ -150,6 +165,112 @@ test("lineage() standard and detailed mode (D6 URI redaction & D7 live rank wind
   assert.equal(detCloudRaw.file_sources[0].credentials_redacted, false);
   assert.ok(detCloudRaw.file_sources[0].path.includes("X-Oss-Credential=fixture"));
   assert.ok(detCloudRaw.file_sources[0].path.includes("x-cos-security-token=fixture"));
+
+  // Fragment `?`, nested `;` userinfo, and mixed-encoded nested URI redaction + opt-out preservation
+  for (const [uri, secret] of [
+    ["https://h/f#access_token=SECRET1&next=https://a/?x=1", "SECRET1"],
+    ["https://h/f#token=SECRET2?x=1", "SECRET2"],
+    ["https://h/f?url=https://user:pass;word@host/path", "pass;word"],
+    ["https://h/f?url=https://host/path%3Ftoken%3DSECRET3", "SECRET3"],
+    ["https://h/f?url=https%3A%2F%2Fhost%2Fpath%253Ftoken%253DSECRET4", "SECRET4"],
+    ["https://h/f?next=https://u:123;x=SECRET5@host/path", "SECRET5"],
+    ["https://h/f?next=https%3A%2F%2Fuser%3ASECRET6;word%40host%2Fpath", "SECRET6"],
+    ["https://h/f?next=x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?token=SECRET7", "SECRET7"],
+    ["https://h/f?url=https://a.com&token=HEAD8@SECRET8/path", "SECRET8"],
+    ["https://h/f?url=https://a.com&token=HEAD9@SECRET9", "SECRET9"],
+    ["https://h/f?url=https://a.com&access_token=HEAD10@SECRET10/p", "SECRET10"],
+    ["https://h/f?url=https://a.com&password=HEAD11@SECRET11/p", "SECRET11"],
+    ["https://h/f?url=https://u:PASS12&token=HEAD12@SECRET12/path", "SECRET12"],
+    ["https://h/f?next=https://u:SECRET13;w%2Fx@host/p", "SECRET13"],
+    ["https://h/f?next=https://u:SECRET14;w%3Fx@host/p", "SECRET14"],
+    ["https://h/f?next=https://u:SECRET15;w%23x@host/p", "SECRET15"],
+    ["https://h/f?next=https%3A%2F%2Fu%3ASECRET16;w%252Fx%40host%2Fp", "SECRET16"],
+    ["https://h/f?https://user:SECRET17@host/path?x=1", "SECRET17"],
+    ["https://h/f?https://user:SECRET18;word@host/path", "SECRET18"],
+    ["https://h/f#https://user:SECRET19@host/path?x=1", "SECRET19"],
+    ["https://h/f#token%3DSECRET20?env=prod", "SECRET20"],
+    ["https://h/f?token%3DSECRET21?env=prod", "SECRET21"],
+    ["https://h/f?route%3Ftoken=SECRET22", "SECRET22"],
+    ["https://h/f#route%3Ftoken=SECRET23", "SECRET23"],
+    ["https://h/f?route%23token=SECRET24", "SECRET24"],
+    ["https://h/f?a%26token=SECRET25", "SECRET25"],
+    ["https://h/f?token=https://secret26.example/p", "secret26.example"],
+    ["https://h/f?token%3Dhttps://secret27.example/p", "secret27.example"],
+    ["https://h/f#token%3Dhttps://secret28.example/p?env=prod", "secret28.example"],
+    ["https://h/f?route%3Ftoken=https://secret29.example/p", "secret29.example"],
+    ["https://h/f?a%26token=https://secret30.example/p", "secret30.example"],
+    ["https://h/f?next=https://host/p%26token=https://secret31.example/p", "secret31.example"],
+  ]) {
+    const q = `from (read_parquet "${uri}") | select { id }`;
+    const red = lineage(q, { detailed: true });
+    assert.equal(red.file_sources[0].credentials_redacted, true, uri);
+    assert.ok(!red.file_sources[0].path.includes(secret), uri);
+    const raw = lineage(q, { detailed: true, redact_credentials: false });
+    assert.equal(raw.file_sources[0].credentials_redacted, false, uri);
+    assert.equal(raw.file_sources[0].path, uri);
+  }
+  // Verify sensitive param prefix AND suffix are both completely removed after nested URI
+  for (const [uri, head, tail] of [
+    ["https://h/f?url=https://a.com&token=HEAD_A@TAIL_A/path", "HEAD_A", "TAIL_A"],
+    ["https://h/f?url=https://u:PASS_B&token=HEAD_B@TAIL_B/path", "PASS_B", "TAIL_B"],
+  ]) {
+    const red = lineage(`from (read_parquet "${uri}") | select { id }`, { detailed: true });
+    assert.equal(red.file_sources[0].credentials_redacted, true, uri);
+    assert.ok(!red.file_sources[0].path.includes(head), uri);
+    assert.ok(!red.file_sources[0].path.includes(tail), uri);
+  }
+  // Full URI encoded 4, 5, 6, 10 times fails closed without leaking credentials
+  let multiEnc = "https://a/?token=SECRET_MULTI";
+  for (let rounds = 1; rounds <= 10; rounds++) {
+    multiEnc = encodeURIComponent(multiEnc);
+    if ([4, 5, 6, 10].includes(rounds)) {
+      const detEnc = lineage(`from (read_parquet "https://h/f?next=${multiEnc}")`, { detailed: true });
+      assert.equal(detEnc.file_sources[0].credentials_redacted, true, `rounds=${rounds}`);
+      assert.equal(detEnc.file_sources[0].path, "https://h/f?next=***", `rounds=${rounds}`);
+    }
+  }
+  // Benign host:port + separate email parameter remains unredacted
+  for (const benignUri of [
+    "https://h/f?url=https://a.com:443&email=bob@example.com",
+    "https://h/f?url=https%3A%2F%2Fa.com%3A443&email=bob%40example.com",
+    "https://h/f#route?env=prod",
+    "https://h/f#route/subpath",
+    "https://h/f?filter=a%3D1",
+    "https://h/f?name=a%20b",
+    "https://h/f?color=%23ff00aa",
+    "https://h/f?url=https://public.example/p",
+    "https://h/f?url%3Dhttps://public.example/p",
+    "https://h/f?url=https://host/a=b%20c?env=prod",
+  ]) {
+    const detBenign = lineage(`from (read_parquet "${benignUri}")`, { detailed: true });
+    assert.equal(detBenign.file_sources[0].credentials_redacted, false, benignUri);
+    assert.equal(detBenign.file_sources[0].path, benignUri, benignUri);
+  }
+  // 100-table open wildcard chain preserves read_parquet file source without false inlining overflow
+  const openChainSrc =
+    'let a0 = (from (read_parquet "https://h/file") | derive { k = x + 1 })\n' +
+    Array.from({ length: 100 }, (_, i) =>
+      `let a${i + 1} = (from a${i} ${"| filter true ".repeat(105)}| select {*})`
+    ).join("\n") +
+    "\nfrom a100";
+  const openDet = lineage(openChainSrc, {
+    detailed: true,
+    limits: { max_expansion_steps: 100000 },
+  });
+  assert.equal(openDet.lineage.is_incomplete, false);
+  assert.equal(openDet.file_sources.length, 1);
+  assert.equal(openDet.file_sources[0].path, "https://h/file");
+  // Runtime lineage budget exhaustion clears file_sources & execution_dependencies
+  const deepDeriveSrc =
+    'from (read_parquet "https://h/file")\n' +
+    Array.from({ length: 1100 }, (_, i) => `derive { x${i} = ${i ? `x${i - 1}` : "a"} + 1 }`).join("\n");
+  const deepDet = lineage(deepDeriveSrc, { detailed: true, limits: { max_expansion_steps: 50000 } });
+  assert.equal(deepDet.lineage.is_incomplete, true);
+  assert.equal(deepDet.file_sources.length, 0);
+  assert.equal(deepDet.execution_dependencies.length, 0);
+  // Keyword `in` and `# comment` inside f-string interpolation format cleanly
+  const m4Fmt = format('from t | select { x = f"{a in b:%H}", y = f"{(a + # comment\n b):%H}" }');
+  assert.equal(format(m4Fmt), m4Fmt);
 
   // Cross-let `take 1..` inlining parity across decimal, hex, binary, and octal literals
   const radixPlans = ["1", "0x1", "0b1", "0o1"].map((lit) =>

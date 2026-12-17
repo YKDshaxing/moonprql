@@ -78,7 +78,277 @@ priv struct Analyzer {
   node_local_incomplete : Map[Int32, Bool]
   expanded_nodes : Map[Int32, Bool]
   worklist : Array[ExpandItem]
+  mut budget_steps : Int32
+  mut budget_exceeded : Bool
   stats : AnalyzeStats
+}
+
+///|
+const LINEAGE_HARD_MAX_DEPTH : Int32 = 512
+
+///|
+const LINEAGE_HARD_MAX_STEPS : Int32 = 500_000
+
+///|
+fn lineage_charge_steps(steps_ref : Array[Int32], count : Int32) -> Bool {
+  if count <= 0 {
+    return true
+  }
+  if count > LINEAGE_HARD_MAX_STEPS - steps_ref[0] {
+    steps_ref[0] = LINEAGE_HARD_MAX_STEPS + 1
+    return false
+  }
+  steps_ref[0] += count
+  true
+}
+
+///|
+fn lineage_expr_within_budget(
+  root : @rq.Expr,
+  steps_ref : Array[Int32],
+) -> Bool {
+  if !lineage_charge_steps(steps_ref, 1) {
+    return false
+  }
+  let stack : Array[(@rq.Expr, Int32)] = [(root, 1)]
+  let push_expr = fn(e : @rq.Expr, d : Int32) -> Bool {
+    if d > LINEAGE_HARD_MAX_DEPTH || !lineage_charge_steps(steps_ref, 1) {
+      return false
+    }
+    stack.push((e, d))
+    true
+  }
+  while !stack.is_empty() {
+    match stack.pop() {
+      None => break
+      Some((expr, d)) => {
+        if d > LINEAGE_HARD_MAX_DEPTH {
+          return false
+        }
+        match expr.kind {
+          ColumnRef(_) | Literal(_) | Param(_) => ()
+          Unary(_, inner) | Cast(inner, _) =>
+            if !push_expr(inner, d + 1) {
+              return false
+            }
+          Binary(_, l, r) =>
+            if !push_expr(r, d + 1) || !push_expr(l, d + 1) {
+              return false
+            }
+          BuiltinCall(_, args) | Array(args) => {
+            let mut i = args.length() - 1
+            while i >= 0 {
+              if !push_expr(args[i], d + 1) {
+                return false
+              }
+              i -= 1
+            }
+          }
+          Case(branches, otherwise) => {
+            if otherwise is Some(o) && !push_expr(o, d + 1) {
+              return false
+            }
+            for br in branches {
+              if !push_expr(br.1, d + 1) || !push_expr(br.0, d + 1) {
+                return false
+              }
+            }
+          }
+          SString(parts) | FString(parts) =>
+            for part in parts {
+              match part {
+                Literal(_) =>
+                  if !lineage_charge_steps(steps_ref, 1) {
+                    return false
+                  }
+                Expr(inner, _) => if !push_expr(inner, d + 1) { return false }
+              }
+            }
+          Range(s_opt, e_opt) => {
+            if e_opt is Some(e) && !push_expr(e, d + 1) {
+              return false
+            }
+            if s_opt is Some(s) && !push_expr(s, d + 1) {
+              return false
+            }
+          }
+        }
+      }
+    }
+  }
+  true
+}
+
+///|
+fn lineage_transforms_within_budget(
+  transforms : Array[@rq.Transform],
+  steps_ref : Array[Int32],
+) -> Bool {
+  for tr in transforms {
+    if !lineage_charge_steps(steps_ref, 1) {
+      return false
+    }
+    match tr {
+      Compute(comp) => {
+        if !lineage_expr_within_budget(comp.expr, steps_ref) {
+          return false
+        }
+        if comp.window is Some(win) {
+          if !lineage_charge_steps(
+              steps_ref,
+              win.partition.length() + win.sort.length(),
+            ) {
+            return false
+          }
+          if win.frame is Some(fr) {
+            if fr.start is Some(s) && !lineage_expr_within_budget(s, steps_ref) {
+              return false
+            }
+            if fr.end is Some(e) && !lineage_expr_within_budget(e, steps_ref) {
+              return false
+            }
+          }
+        }
+      }
+      Filter(pred) =>
+        if !lineage_expr_within_budget(pred, steps_ref) {
+          return false
+        }
+      Take(tk) => {
+        if !lineage_charge_steps(
+            steps_ref,
+            tk.partition.length() + tk.sort.length(),
+          ) {
+          return false
+        }
+        if tk.range_start is Some(s) &&
+          !lineage_expr_within_budget(s, steps_ref) {
+          return false
+        }
+        if tk.range_end is Some(e) && !lineage_expr_within_budget(e, steps_ref) {
+          return false
+        }
+      }
+      Join(_, right_tref, cond, _) =>
+        if !lineage_charge_steps(steps_ref, right_tref.columns.length()) ||
+          !lineage_expr_within_budget(cond, steps_ref) {
+          return false
+        }
+      From(tref) =>
+        if !lineage_charge_steps(steps_ref, tref.columns.length()) {
+          return false
+        }
+      Select(cids) =>
+        if !lineage_charge_steps(steps_ref, cids.length()) {
+          return false
+        }
+      Aggregate(part_cids, agg_cids) =>
+        if !lineage_charge_steps(
+            steps_ref,
+            part_cids.length() + agg_cids.length(),
+          ) {
+          return false
+        }
+      Sort(sorts) =>
+        if !lineage_charge_steps(steps_ref, sorts.length()) {
+          return false
+        }
+      SetOp(_, bottom_tref, mapping, _) =>
+        if !lineage_charge_steps(
+            steps_ref,
+            bottom_tref.columns.length() + mapping.length(),
+          ) {
+          return false
+        }
+    }
+  }
+  true
+}
+
+///|
+fn lineage_relation_within_budget(
+  rel : @rq.Relation,
+  steps_ref : Array[Int32],
+) -> Bool {
+  if !lineage_charge_steps(steps_ref, 1 + rel.columns.length()) {
+    return false
+  }
+  match rel.kind {
+    ExternRef(_) => true
+    Literal(_, rows) => {
+      for row in rows {
+        if !lineage_charge_steps(steps_ref, 1) {
+          return false
+        }
+        for cell in row {
+          if !lineage_expr_within_budget(cell, steps_ref) {
+            return false
+          }
+        }
+      }
+      true
+    }
+    SString(parts) => {
+      for part in parts {
+        if !lineage_charge_steps(steps_ref, 1) {
+          return false
+        }
+        if part is Expr(inner, _) &&
+          !lineage_expr_within_budget(inner, steps_ref) {
+          return false
+        }
+      }
+      true
+    }
+    Pipeline(transforms) =>
+      lineage_transforms_within_budget(transforms, steps_ref)
+    Loop(initial, self_ref, transforms) =>
+      lineage_charge_steps(
+        steps_ref,
+        initial.columns.length() + self_ref.columns.length(),
+      ) &&
+      lineage_transforms_within_budget(transforms, steps_ref)
+  }
+}
+
+///|
+/// Non-recursive structural height (`<= 512`) and cumulative node budget (`<= 500,000`)
+/// precheck for direct-IR `@rq.Query` lineage entrypoints.
+fn lineage_query_within_budget(query : @rq.Query) -> Bool {
+  let steps_ref : Array[Int32] = [0]
+  if !lineage_relation_within_budget(query.relation, steps_ref) {
+    return false
+  }
+  for tbl in query.tables {
+    if !lineage_relation_within_budget(tbl.relation, steps_ref) {
+      return false
+    }
+  }
+  for col in query.columns {
+    if !lineage_charge_steps(steps_ref, 1) {
+      return false
+    }
+    if col.origin is Computed(expr, _) &&
+      !lineage_expr_within_budget(expr, steps_ref) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn empty_incomplete_lineage(query : @rq.Query) -> QueryLineage {
+  {
+    target: query.def.target,
+    source_tables: [],
+    columns: [],
+    predicate_sources: [],
+    predicate_params: [],
+    has_opaque_predicate: false,
+    is_incomplete: true,
+    nodes: [],
+    edges: [],
+  }
 }
 
 ///|
@@ -383,12 +653,31 @@ fn Analyzer::new(query : @rq.Query) -> Analyzer {
     node_local_incomplete: Map([]),
     expanded_nodes: Map([]),
     worklist: [],
+    budget_steps: 0,
+    budget_exceeded: false,
     stats: {
       expanded_col_states: 0,
       expanded_rowset_states: 0,
       summary_visits: 0,
     },
   }
+}
+
+///|
+fn Analyzer::charge_budget(self : Analyzer, count : Int32) -> Bool {
+  if self.budget_exceeded {
+    return false
+  }
+  if count <= 0 {
+    return true
+  }
+  if count > LINEAGE_HARD_MAX_STEPS - self.budget_steps {
+    self.budget_steps = LINEAGE_HARD_MAX_STEPS + 1
+    self.budget_exceeded = true
+    return false
+  }
+  self.budget_steps += count
+  true
 }
 
 ///|
@@ -727,7 +1016,11 @@ fn Analyzer::get_or_create_col_node(
   })
   if !self.expanded_nodes.contains(node_id) {
     self.expanded_nodes.set(node_id, true)
-    self.worklist.push(ColState(node_id, cid, projected_col))
+    if self.charge_budget(1) {
+      self.worklist.push(ColState(node_id, cid, projected_col))
+    } else {
+      self.mark_node_incomplete(node_id)
+    }
   }
   node_id
 }
@@ -785,7 +1078,11 @@ fn Analyzer::get_or_create_rowset_node(
   })
   if !self.expanded_nodes.contains(node_id) {
     self.expanded_nodes.set(node_id, true)
-    self.worklist.push(RowsetState(node_id, rowset_id))
+    if self.charge_budget(1) {
+      self.worklist.push(RowsetState(node_id, rowset_id))
+    } else {
+      self.mark_node_incomplete(node_id)
+    }
   }
   node_id
 }
@@ -2479,9 +2776,10 @@ fn Analyzer::expand_rowset_state(
 }
 
 ///|
-/// Drain the iterative expansion worklist until all reachable graph nodes are expanded.
+/// Drain the iterative expansion worklist until all reachable graph nodes are expanded
+/// or the traversal safety budget is exhausted.
 fn Analyzer::drain_worklist(self : Analyzer) -> Unit {
-  while !self.worklist.is_empty() {
+  while !self.worklist.is_empty() && !self.budget_exceeded {
     match self.worklist.pop() {
       None => break
       Some(ColState(node_id, cid, projected_col)) =>
@@ -2631,10 +2929,18 @@ fn Analyzer::summarize_from_seeds(
   let stack : Array[(Int32, DependencyRole)] = []
   let mut i = seed_nodes.length() - 1
   while i >= 0 {
+    if !self.charge_budget(1) {
+      is_incomplete = true
+      break
+    }
     stack.push((seed_nodes[i], initial_role))
     i -= 1
   }
   while !stack.is_empty() {
+    if self.budget_exceeded {
+      is_incomplete = true
+      break
+    }
     match stack.pop() {
       None => break
       Some((nid, cur_role)) => {
@@ -2692,6 +2998,10 @@ fn Analyzer::summarize_from_seeds(
             is_opaque = true
           }
           let next_role = combine_role(cur_role, edge.role)
+          if !self.charge_budget(1) {
+            is_incomplete = true
+            break
+          }
           stack.push((edge.to_node, next_role))
           ei -= 1
         }
@@ -2706,6 +3016,10 @@ fn Analyzer::summarize_from_seeds(
 
 ///|
 fn Analyzer::run(self : Analyzer) -> QueryLineage {
+  if !lineage_query_within_budget(self.query) {
+    self.budget_exceeded = true
+    return empty_incomplete_lineage(self.query)
+  }
   let (root_pid, root_epoch, _root_rs) = self.build_index()
   let mut query_incomplete = false
   let output_specs : Array[(Int32, Int32, Int32?, String?, Bool, @syntax.Span)] = []
@@ -3059,6 +3373,9 @@ fn Analyzer::run(self : Analyzer) -> QueryLineage {
     }
   }
 
+  if self.budget_exceeded {
+    query_incomplete = true
+  }
   {
     target: self.query.def.target,
     source_tables: self.source_tables,
@@ -3077,6 +3394,15 @@ fn analyze_with_stats(query : @rq.Query) -> (QueryLineage, AnalyzeStats) {
   let analyzer = Analyzer::new(query)
   let lineage = analyzer.run()
   (lineage, analyzer.stats)
+}
+
+///|
+/// Package-private entrypoint exposing whether any structural or runtime graph/summary
+/// budget overflow occurred during lineage analysis (zero public `.mbti` change).
+fn analyze_with_budget_status(query : @rq.Query) -> (QueryLineage, Bool) {
+  let analyzer = Analyzer::new(query)
+  let lineage = analyzer.run()
+  (lineage, analyzer.budget_exceeded)
 }
 
 ///|

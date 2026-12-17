@@ -74,60 +74,72 @@ test "wb: 30-level diamond DAG runs in strictly linear expanded states (no expon
 }
 
 ///|
-test "wb: 500-deep nested Expr chain runs iteratively without stack overflow" {
+test "wb: deep nested Expr chains stay iterative within 512 depth and degrade safely above 512" {
   let sp = empty_span()
-  let mut expr : @rq.Expr = { kind: ColumnRef(0), span: sp, }
-  for _ in 0..<500 {
-    expr = {
-      kind: Binary(Add, { kind: Unary(Neg, expr), span: sp, }, {
-        kind: Literal(Int("1")),
-        span: sp,
-      }),
-      span: sp,
-    }
-  }
-  let tref : @rq.TableRef = {
-    id: 0,
-    source: 0,
-    columns: [(Single(Some("x")), 0)],
-    name: Some("t"),
-  }
-  let query : @rq.Query = {
-    def: @rq.QueryDef::empty(),
-    tables: [
-      {
-        id: 0,
-        name: Some("t"),
-        relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: sp, },
-        prefer_cte: false,
-      },
-    ],
-    columns: [
-      { id: 0, name: Some("x"), origin: TableColumn(0, 0, "x"), span: sp, },
-      { id: 1, name: Some("deep"), origin: Computed(expr, Derived), span: sp, },
-    ],
-    relation: {
-      kind: Pipeline([
-        From(tref),
-        Compute({
-          id: 1,
-          expr,
-          window: None,
-          is_aggregation: false,
-          name: Some("deep"),
+  let make_deep_query = fn(iters : Int32) -> @rq.Query {
+    let mut expr : @rq.Expr = { kind: ColumnRef(0), span: sp, }
+    for _ in 0..<iters {
+      expr = {
+        kind: Binary(Add, { kind: Unary(Neg, expr), span: sp, }, {
+          kind: Literal(Int("1")),
           span: sp,
         }),
-        Select([1]),
-      ]),
-      columns: [Single(Some("deep"))],
-      span: sp,
-    },
+        span: sp,
+      }
+    }
+    let tref : @rq.TableRef = {
+      id: 0,
+      source: 0,
+      columns: [(Single(Some("x")), 0)],
+      name: Some("t"),
+    }
+    {
+      def: @rq.QueryDef::empty(),
+      tables: [
+        {
+          id: 0,
+          name: Some("t"),
+          relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: sp, },
+          prefer_cte: false,
+        },
+      ],
+      columns: [
+        { id: 0, name: Some("x"), origin: TableColumn(0, 0, "x"), span: sp, },
+        {
+          id: 1,
+          name: Some("deep"),
+          origin: Computed(expr, Derived),
+          span: sp,
+        },
+      ],
+      relation: {
+        kind: Pipeline([
+          From(tref),
+          Compute({
+            id: 1,
+            expr,
+            window: None,
+            is_aggregation: false,
+            name: Some("deep"),
+            span: sp,
+          }),
+          Select([1]),
+        ]),
+        columns: [Single(Some("deep"))],
+        span: sp,
+      },
+    }
   }
-  let lin = analyze(query)
-  assert_false(lin.is_incomplete)
-  assert_eq(lin.columns[0].sources.length(), 1)
-  assert_eq(lin.columns[0].sources[0].qualified_name(), "t.x")
-  assert_eq(lin.columns[0].transforms, [Derived])
+  // 250 iterations => depth 501 <= LINEAGE_HARD_MAX_DEPTH (512): traced completely
+  let lin_ok = analyze(make_deep_query(250))
+  assert_false(lin_ok.is_incomplete)
+  assert_eq(lin_ok.columns[0].sources.length(), 1)
+  assert_eq(lin_ok.columns[0].sources[0].qualified_name(), "t.x")
+  assert_eq(lin_ok.columns[0].transforms, [Derived])
+  // 500 iterations => depth 1001 > LINEAGE_HARD_MAX_DEPTH (512): degrades cleanly to incomplete
+  let lin_over = analyze(make_deep_query(500))
+  assert_true(lin_over.is_incomplete)
+  assert_eq(lin_over.columns.length(), 0)
 }
 
 ///|
@@ -572,4 +584,331 @@ test "wb: malformed, cyclic, sparse-ID, and multi-wildcard synthetic RQ degrade 
   assert_eq(l_pcnt.predicate_sources.length(), 1)
   assert_eq(l_pcnt.predicate_sources[0].qualified_name(), "t.*")
   assert_eq(l_pcnt.predicate_sources[0].role, Predicate)
+}
+
+///|
+test "wb: lineage_should_inline_from_table_decl_budgeted matches @rq.should_inline_from_table_decl across all inlining conditions" {
+  let sp = empty_span()
+  let base_tbl : @rq.TableDecl = {
+    id: 0,
+    name: Some("t"),
+    relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: sp, },
+    prefer_cte: false,
+  }
+  let check_parity = fn(
+    query : @rq.Query,
+    decl : @rq.TableDecl,
+    tref : @rq.TableRef,
+    transforms : Array[@rq.Transform],
+    expected : Bool,
+  ) -> Unit raise {
+    let rq_res = @rq.should_inline_from_table_decl(
+      query, decl, tref, transforms,
+    )
+    let (lin_res, ok) = lineage_should_inline_from_table_decl_budgeted(
+      query,
+      decl,
+      tref,
+      transforms,
+      Map([]),
+      Map([]),
+      Map([]),
+      [0],
+    )
+    assert_true(ok)
+    assert_eq(rq_res, expected)
+    assert_eq(lin_res, rq_res)
+  }
+
+  // Case 1: Open consumer selecting [Wildcard, k] over wildcard+single decl (no sort, no window, no shadow) -> false
+  let d1 : @rq.TableDecl = {
+    id: 1,
+    name: Some("d1"),
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 1,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: None,
+        }),
+        Compute({
+          id: 2,
+          expr: { kind: ColumnRef(1), span: sp, },
+          window: None,
+          is_aggregation: false,
+          name: Some("k"),
+          span: sp,
+        }),
+        Select([0, 2]),
+      ]),
+      columns: [Wildcard, Single(Some("k"))],
+      span: sp,
+    },
+    prefer_cte: false,
+  }
+  let tref1 : @rq.TableRef = {
+    id: 2,
+    source: 1,
+    columns: [(Wildcard, 3), (Single(Some("k")), 4)],
+    name: None,
+  }
+  let q_base : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [base_tbl, d1],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 1), span: sp, },
+      { id: 1, name: Some("x"), origin: TableColumn(0, 1, "x"), span: sp, },
+      {
+        id: 2,
+        name: Some("k"),
+        origin: Computed({ kind: ColumnRef(1), span: sp, }, Derived),
+        span: sp,
+      },
+      { id: 3, name: None, origin: TableWildcard(1, 2), span: sp, },
+      { id: 4, name: Some("k"), origin: TableColumn(1, 2, "k"), span: sp, },
+    ],
+    relation: {
+      kind: Pipeline([
+        From(tref1),
+        Filter({ kind: Literal(Bool(true)), span: sp, }),
+        Select([3, 4]),
+      ]),
+      columns: [Wildcard, Single(Some("k"))],
+      span: sp,
+    },
+  }
+  check_parity(
+    q_base,
+    d1,
+    tref1,
+    [
+      From(tref1),
+      Filter({ kind: Literal(Bool(true)), span: sp, }),
+      Select([3, 4]),
+    ],
+    false,
+  )
+
+  // Case 2: Closed consumer selecting only [k] -> true
+  check_parity(q_base, d1, tref1, [From(tref1), Select([4])], true)
+
+  // Case 3: Open consumer referencing extra single column `k` in Filter -> true
+  check_parity(
+    q_base,
+    d1,
+    tref1,
+    [
+      From(tref1),
+      Filter({
+        kind: Binary(Gt, { kind: ColumnRef(4), span: sp, }, {
+          kind: Literal(Int("0")),
+          span: sp,
+        }),
+        span: sp,
+      }),
+      Select([3, 4]),
+    ],
+    true,
+  )
+
+  // Case 4: Open consumer with reordered Select([4, 3]) -> true
+  check_parity(q_base, d1, tref1, [From(tref1), Select([4, 3])], true)
+
+  // Case 5: Decl with trailing untaken sort -> true
+  let d_sort : @rq.TableDecl = {
+    id: 1,
+    name: Some("d_sort"),
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 1,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: None,
+        }),
+        Sort([{ direction: Asc, column: 1, }]),
+        Select([0]),
+      ]),
+      columns: [Wildcard],
+      span: sp,
+    },
+    prefer_cte: false,
+  }
+  let q_sort : @rq.Query = { ..q_base, tables: [base_tbl, d_sort], }
+  check_parity(q_sort, d_sort, tref1, [From(tref1), Select([3])], true)
+
+  // Case 6: Decl with sort followed by empty Take(None, None) (NOT noop in rq::take_is_noop_rq!) -> false
+  let d_take_none : @rq.TableDecl = {
+    id: 1,
+    name: Some("d_take_none"),
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 1,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: None,
+        }),
+        Sort([{ direction: Asc, column: 1, }]),
+        Take({ range_start: None, range_end: None, partition: [], sort: [], }),
+        Select([0]),
+      ]),
+      columns: [Wildcard],
+      span: sp,
+    },
+    prefer_cte: false,
+  }
+  let q_take_none : @rq.Query = { ..q_base, tables: [base_tbl, d_take_none], }
+  check_parity(
+    q_take_none,
+    d_take_none,
+    tref1,
+    [From(tref1), Select([3])],
+    false,
+  )
+
+  // Case 7: Decl with sort followed by noop Take(Some(0x1), None) -> true
+  let d_take_noop : @rq.TableDecl = {
+    id: 1,
+    name: Some("d_take_noop"),
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 1,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: None,
+        }),
+        Sort([{ direction: Asc, column: 1, }]),
+        Take({
+          range_start: Some({ kind: Literal(Int("0x1")), span: sp, }),
+          range_end: None,
+          partition: [],
+          sort: [],
+        }),
+        Select([0]),
+      ]),
+      columns: [Wildcard],
+      span: sp,
+    },
+    prefer_cte: false,
+  }
+  let q_take_noop : @rq.Query = { ..q_base, tables: [base_tbl, d_take_noop], }
+  check_parity(
+    q_take_noop,
+    d_take_noop,
+    tref1,
+    [From(tref1), Select([3])],
+    true,
+  )
+
+  // Case 8: Decl with wildcard+single AND window compute under open consumer -> true
+  let d_win : @rq.TableDecl = {
+    id: 1,
+    name: Some("d_win"),
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 1,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: None,
+        }),
+        Compute({
+          id: 2,
+          expr: { kind: ColumnRef(1), span: sp, },
+          window: Some({
+            frame: None,
+            partition: [],
+            sort: [{ direction: Asc, column: 1, }],
+          }),
+          is_aggregation: false,
+          name: Some("k"),
+          span: sp,
+        }),
+        Select([0, 2]),
+      ]),
+      columns: [Wildcard, Single(Some("k"))],
+      span: sp,
+    },
+    prefer_cte: false,
+  }
+  let q_win : @rq.Query = { ..q_base, tables: [base_tbl, d_win], }
+  check_parity(q_win, d_win, tref1, [From(tref1), Select([3, 4])], true)
+
+  // Case 9: Decl whose inner compute references column `k` shadowing extra single `k` -> true
+  let d_shadow : @rq.TableDecl = {
+    id: 1,
+    name: Some("d_shadow"),
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 1,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("k")), 1)],
+          name: None,
+        }),
+        Compute({
+          id: 2,
+          expr: { kind: ColumnRef(1), span: sp, },
+          window: None,
+          is_aggregation: false,
+          name: Some("k"),
+          span: sp,
+        }),
+        Select([0, 2]),
+      ]),
+      columns: [Wildcard, Single(Some("k"))],
+      span: sp,
+    },
+    prefer_cte: false,
+  }
+  let q_shadow : @rq.Query = {
+    ..q_base,
+    tables: [base_tbl, d_shadow],
+    columns: [
+      { id: 0, name: None, origin: TableWildcard(0, 1), span: sp, },
+      { id: 1, name: Some("k"), origin: TableColumn(0, 1, "k"), span: sp, },
+      {
+        id: 2,
+        name: Some("k"),
+        origin: Computed({ kind: ColumnRef(1), span: sp, }, Derived),
+        span: sp,
+      },
+      { id: 3, name: None, origin: TableWildcard(1, 2), span: sp, },
+      { id: 4, name: Some("k"), origin: TableColumn(1, 2, "k"), span: sp, },
+    ],
+  }
+  check_parity(q_shadow, d_shadow, tref1, [From(tref1), Select([3, 4])], true)
+
+  // Case 10: Decl with anonymous Single(None) column under open consumer -> true
+  let d_anon : @rq.TableDecl = {
+    id: 1,
+    name: Some("d_anon"),
+    relation: {
+      kind: Pipeline([
+        From({
+          id: 1,
+          source: 0,
+          columns: [(Wildcard, 0), (Single(Some("x")), 1)],
+          name: None,
+        }),
+        Compute({
+          id: 2,
+          expr: { kind: ColumnRef(1), span: sp, },
+          window: None,
+          is_aggregation: false,
+          name: None,
+          span: sp,
+        }),
+        Select([0, 2]),
+      ]),
+      columns: [Wildcard, Single(None)],
+      span: sp,
+    },
+    prefer_cte: false,
+  }
+  let q_anon : @rq.Query = { ..q_base, tables: [base_tbl, d_anon], }
+  check_parity(q_anon, d_anon, tref1, [From(tref1), Select([3, 4])], true)
 }

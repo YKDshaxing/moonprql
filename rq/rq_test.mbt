@@ -1129,3 +1129,561 @@ test "Batch 3 rq analysis: parse_read_file_sstring validation and redact_uri_cre
   assert_eq(files[0].0, Some(0))
   assert_eq(files[0].2.path, "live.csv")
 }
+
+///|
+test "v0.3.1 M-2 & M-3 & Int64: URI credential redaction hardening, RQ budget guards, and 4-radix Int64::MIN" {
+  // 1. All existing hyphenated cloud keys stay redacted after `-` -> `_` key normalization
+  let cloud_uri = "https://example.test/data.parquet?X-Amz-Credential=S1&X-Amz-Signature=S2&X-Amz-Security-Token=S3&X-Goog-Credential=S4&X-Goog-Signature=S5&X-Oss-Credential=S6&X-Oss-Signature=S7&X-Oss-Security-Token=S8&X-Cos-Credential=S9&X-Cos-Signature=S10&X-Cos-Security-Token=S11&q-signature=S12&q-ak=S13&q-key-time=S14&security-token=S15&api-key=S16&Env=ProdCase"
+  let (cloud_red, cloud_flag) = @rq.redact_uri_credentials(cloud_uri)
+  assert_true(cloud_flag)
+  for idx in 1..<=16 {
+    assert_false(cloud_red.contains("=S\{idx}"))
+  }
+  // Non-sensitive values preserve original casing!
+  assert_true(cloud_red.contains("Env=ProdCase"))
+
+  // 2. Fragment secrets, SPA hash-route queries, semicolon delimiters, trailing delimiters, scheme-relative userinfo
+  let bypass_cases : Array[(String, String)] = [
+    ("https://host/a.csv#access_token=SECRET1", "SECRET1"),
+    ("https://host/a.csv#route?access_token=SECRET2&env=Prod", "SECRET2"),
+    ("https://host/a.csv?fmt=csv;token=SECRET3", "SECRET3"),
+    ("https://host/a.csv?api-key=SECRET4&", "SECRET4"),
+    ("//user:SECRET5@host/a.parquet", "SECRET5"),
+    ("https://host/a.csv?%2561ccess_token=SECRET6", "SECRET6"),
+    (
+      "https://host/a.csv?redirect=https://u:SECRET7@inner.test/x?token=SECRET8",
+      "SECRET7",
+    ),
+    (
+      "https://host/a.csv?next=https%3A%2F%2Fu%3ASECRET9%40inner.test%2Fx", "SECRET9",
+    ),
+  ]
+  for pair in bypass_cases {
+    let (raw, secret) = pair
+    let (red, flag) = @rq.redact_uri_credentials(raw)
+    assert_true(flag)
+    assert_false(red.contains(secret))
+  }
+  // Nested depth > 2 fails closed to `***`
+  let deep_nested = "https://h0/a.csv?r1=https://h1/b?r2=https://h2/c?r3=https://u:DEEPSECRET@h3/d"
+  let (deep_red, deep_flag) = @rq.redact_uri_credentials(deep_nested)
+  assert_true(deep_flag)
+  assert_false(deep_red.contains("DEEPSECRET"))
+  // Local paths and Windows UNC paths are NOT falsely redacted
+  assert_eq(
+    @rq.redact_uri_credentials("\\\\fileserver\\share\\sales.csv"),
+    ("\\\\fileserver\\share\\sales.csv", false),
+  )
+  assert_eq(
+    @rq.redact_uri_credentials("C:/data/sales.csv"),
+    ("C:/data/sales.csv", false),
+  )
+
+  // 3. Four-radix Int64::MIN / MAX / off-by-1 / underscores / uppercase / double-negation
+  let z = @syntax.Span::empty(0)
+  let neg_lit = fn(s : String) -> @rq.Expr {
+    { kind: Unary(Neg, { kind: Literal(Int(s)), span: z, }), span: z, }
+  }
+  assert_eq(
+    @rq.eval_const_int64(neg_lit("9223372036854775808")),
+    Some(-9223372036854775808L),
+  )
+  assert_eq(
+    @rq.eval_const_int64(neg_lit("0x8000_0000_0000_0000")),
+    Some(-9223372036854775808L),
+  )
+  assert_eq(
+    @rq.eval_const_int64(neg_lit("0X008000000000000000")),
+    Some(-9223372036854775808L),
+  )
+  assert_eq(
+    @rq.eval_const_int64(neg_lit("0o1000000000000000000000")),
+    Some(-9223372036854775808L),
+  )
+  assert_eq(
+    @rq.eval_const_int64(neg_lit("0O1000000000000000000000")),
+    Some(-9223372036854775808L),
+  )
+  assert_eq(
+    @rq.eval_const_int64(
+      neg_lit(
+        "0b1000000000000000000000000000000000000000000000000000000000000000",
+      ),
+    ),
+    Some(-9223372036854775808L),
+  )
+  assert_eq(
+    @rq.eval_const_int64(
+      neg_lit(
+        "0B1000000000000000000000000000000000000000000000000000000000000000",
+      ),
+    ),
+    Some(-9223372036854775808L),
+  )
+  // Off-by-1 overflows return None
+  assert_eq(@rq.eval_const_int64(neg_lit("9223372036854775809")), None)
+  assert_eq(@rq.eval_const_int64(neg_lit("0x8000000000000001")), None)
+  assert_eq(@rq.eval_const_int64(neg_lit("0o1000000000000000000001")), None)
+  assert_eq(
+    @rq.eval_const_int64(
+      neg_lit(
+        "0b1000000000000000000000000000000000000000000000000000000000000001",
+      ),
+    ),
+    None,
+  )
+  // Negating Int64::MIN overflows back to None
+  assert_eq(
+    @rq.eval_const_int64({
+      kind: Unary(Neg, neg_lit("9223372036854775808")),
+      span: z,
+    }),
+    None,
+  )
+
+  // 4. M-3: Deep (>512) and wide (>500,000) hand-built RQ queries fail safe to empty arrays
+  let mut deep_expr : @rq.Expr = { kind: Literal(Int("1")), span: z, }
+  for _ in 0..<520 {
+    deep_expr = { kind: Unary(Neg, deep_expr), span: z, }
+  }
+  let deep_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [],
+    columns: [
+      { id: 0, name: Some("x"), origin: Computed(deep_expr, Derived), span: z, },
+    ],
+    relation: {
+      kind: Pipeline([
+        Compute({
+          id: 0,
+          expr: deep_expr,
+          window: None,
+          is_aggregation: false,
+          name: Some("x"),
+          span: z,
+        }),
+        Select([0]),
+      ]),
+      columns: [Single(Some("x"))],
+      span: z,
+    },
+  }
+  assert_eq(@rq.inspect_file_sources(deep_q).length(), 0)
+  assert_eq(@rq.inspect_rank_execution_deps(deep_q).length(), 0)
+
+  let wide_cids : Array[Int32] = Array::make(500_001, 0)
+  let wide_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [],
+    columns: [],
+    relation: { kind: Pipeline([Select(wide_cids)]), columns: [], span: z, },
+  }
+  assert_eq(@rq.inspect_file_sources(wide_q).length(), 0)
+  assert_eq(@rq.inspect_rank_execution_deps(wide_q).length(), 0)
+
+  // 5. Astra Stage 2 R1 Blocking #1 & #2: fragment `?`, nested `;`/`&` userinfo, and mixed-encoded nested URIs
+  let extra_bypasses : Array[(String, String)] = [
+    ("https://h/f#access_token=SECRET_F1&next=https://a/?x=1", "SECRET_F1"),
+    ("https://h/f#token=SECRET_F2?x=1", "SECRET_F2"),
+    ("https://h/f#foo=bar?token=SECRET_F3", "SECRET_F3"),
+    ("https://h/f?url=https://user:pass;word@host/path", "pass;word"),
+    ("https://h/f?url=https://user:p&w@host/path", "p&w"),
+    ("https://h/f?url=https://host/path%3Ftoken%3DSECRET_E1", "SECRET_E1"),
+    (
+      "https://h/f?url=https%3A%2F%2Fhost%2Fpath%253Ftoken%253DSECRET_E2", "SECRET_E2",
+    ),
+  ]
+  for pair in extra_bypasses {
+    let (raw, secret) = pair
+    let (red, flag) = @rq.redact_uri_credentials(raw)
+    assert_true(flag)
+    assert_false(red.contains(secret))
+  }
+  // Benign controls remain untouched with credentials_redacted = false
+  assert_eq(
+    @rq.redact_uri_credentials("https://h/f#route?env=prod"),
+    ("https://h/f#route?env=prod", false),
+  )
+  assert_eq(
+    @rq.redact_uri_credentials("https://h/f#route/subpath"),
+    ("https://h/f#route/subpath", false),
+  )
+  assert_eq(
+    @rq.redact_uri_credentials("https://h/f?url=https://host/a%20b?env=prod"),
+    ("https://h/f?url=https://host/a%20b?env=prod", false),
+  )
+  assert_eq(
+    @rq.redact_uri_credentials(
+      "https://h/f?url=https://a.com:443&email=bob@example.com",
+    ),
+    ("https://h/f?url=https://a.com:443&email=bob@example.com", false),
+  )
+
+  // 6. Astra Stage 2 R1 Blocking #3: 16,000-table shallow From+Select chain (wildcard + single)
+  //    runs iteratively without stack overflow or quadratic hang
+  let chain_n : Int32 = 16000
+  let chain_tables : Array[@rq.TableDecl] = [
+    {
+      id: 0,
+      name: Some("base"),
+      relation: {
+        kind: ExternRef(["base"]),
+        columns: [Wildcard, Single(Some("x"))],
+        span: z,
+      },
+      prefer_cte: false,
+    },
+  ]
+  let chain_cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+    { id: 1, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+  ]
+  for i in 1..<chain_n {
+    let wc_cid = i * 2
+    let s_cid = i * 2 + 1
+    chain_cols.push({
+      id: wc_cid,
+      name: None,
+      origin: TableWildcard(i - 1, i),
+      span: z,
+    })
+    chain_cols.push({
+      id: s_cid,
+      name: Some("x"),
+      origin: TableColumn(i - 1, i, "x"),
+      span: z,
+    })
+    chain_tables.push({
+      id: i,
+      name: Some("t_\{i}"),
+      relation: {
+        kind: Pipeline([
+          From({
+            id: i,
+            source: i - 1,
+            columns: [(Wildcard, wc_cid), (Single(Some("x")), s_cid)],
+            name: None,
+          }),
+          Select([wc_cid, s_cid]),
+        ]),
+        columns: [Wildcard, Single(Some("x"))],
+        span: z,
+      },
+      prefer_cte: false,
+    })
+  }
+  let top_wc = chain_n * 2
+  let top_s = chain_n * 2 + 1
+  chain_cols.push({
+    id: top_wc,
+    name: None,
+    origin: TableWildcard(chain_n - 1, chain_n),
+    span: z,
+  })
+  chain_cols.push({
+    id: top_s,
+    name: Some("x"),
+    origin: TableColumn(chain_n - 1, chain_n, "x"),
+    span: z,
+  })
+  let chain_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: chain_tables,
+    columns: chain_cols,
+    relation: {
+      kind: Pipeline([
+        From({
+          id: chain_n,
+          source: chain_n - 1,
+          columns: [(Wildcard, top_wc), (Single(Some("x")), top_s)],
+          name: None,
+        }),
+        Select([top_wc, top_s]),
+      ]),
+      columns: [Wildcard, Single(Some("x"))],
+      span: z,
+    },
+  }
+  assert_eq(@rq.inspect_file_sources(chain_q).length(), 0)
+  assert_eq(@rq.inspect_rank_execution_deps(chain_q).length(), 0)
+
+  // 7. Astra Stage 2 R2 Blocking #1, #2, #3.1:
+  //    5x/6x/10x full-URI encoding, 5x encoded sensitive keys, numeric-password & mixed-encoded
+  //    authority separators, 10-deep non-URI `?k=v` depth cap, and benign controls.
+  let hex_digit = fn(v : Int32) -> Char {
+    if v < 10 {
+      ('0'.to_int() + v).unsafe_to_char()
+    } else {
+      ('A'.to_int() + v - 10).unsafe_to_char()
+    }
+  }
+  let encode_uri_component = fn(s : String) -> String {
+    let sb = StringBuilder()
+    for ch in s {
+      let c = ch.to_int()
+      let unreserved = (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        ch == '-' ||
+        ch == '_' ||
+        ch == '.' ||
+        ch == '~'
+      if unreserved {
+        sb.write_char(ch)
+      } else {
+        sb.write_char('%')
+        sb.write_char(hex_digit((c >> 4) & 0xF))
+        sb.write_char(hex_digit(c & 0xF))
+      }
+    }
+    sb.to_string()
+  }
+  let mut enc_uri = "https://a/?token=FULL_SECRET"
+  for rounds in 1..<=10 {
+    enc_uri = encode_uri_component(enc_uri)
+    if rounds == 1 ||
+      rounds == 2 ||
+      rounds == 4 ||
+      rounds == 5 ||
+      rounds == 6 ||
+      rounds == 10 {
+      let full_url = "https://h/f?next=" + enc_uri
+      let (red, flag) = @rq.redact_uri_credentials(full_url)
+      assert_true(flag)
+      assert_eq(red, "https://h/f?next=***")
+      assert_false(red.contains("FULL_SECRET"))
+    }
+  }
+  // 4x and 5x encoded sensitive keys + `%09` tab-prefixed key
+  for
+    raw_key_url in [
+      "https://h/f?%25252574oken=KEY_SECRET4", "https://h/f?%2525252574oken=KEY_SECRET5",
+      "https://h/f?%09token=TAB_SECRET",
+    ] {
+    let (red, flag) = @rq.redact_uri_credentials(raw_key_url)
+    assert_true(flag)
+    assert_false(red.contains("SECRET"))
+  }
+  // Authority separator bridging & mixed-encoding attacks + route `?` + bare URI/encoded params
+  let r2_attacks : Array[(String, String)] = [
+    ("https://h/f?next=https://u:123;x=SECRET_A1@host/path", "SECRET_A1"),
+    (
+      "https://h/f?next=https%3A%2F%2Fuser%3ASECRET_A2;word%40host%2Fpath", "SECRET_A2",
+    ),
+    ("https://h/f?next=https://u:123&x=SECRET_A3@host/path", "SECRET_A3"),
+    ("https://h/f?next=https://a.com:123&x=SECRET_A4@host/path", "SECRET_A4"),
+    ("https://h/f?next=https://a.com:123;x=SECRET_A5@host.com", "SECRET_A5"),
+    ("https://h/f?next=https://a.com:99999&x=SECRET_A6@host.com", "SECRET_A6"),
+    ("https://h/f?next=https://a.com:123&x=SECRET_A7@host:5432", "SECRET_A7"),
+    (
+      "https://h/f?next=https%253A%252F%252Fuser%253ASECRET_A8;word%2540host%252Fpath",
+      "SECRET_A8",
+    ),
+    ("https://h/f?next=//u:123;x=SECRET_A9@host/path", "SECRET_A9"),
+    ("https://h/f?route?token=SECRET_A10", "SECRET_A10"),
+    ("https://h/f?token%3DSECRET_A11", "SECRET_A11"),
+    ("https://h/f?https://user:SECRET_A12@host/path", "SECRET_A12"),
+    (
+      "https://h/f?next=x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?token=SECRET_A13",
+      "SECRET_A13",
+    ),
+  ]
+  for pair in r2_attacks {
+    let (raw, secret) = pair
+    let (red, flag) = @rq.redact_uri_credentials(raw)
+    assert_true(flag)
+    assert_false(red.contains(secret))
+  }
+  // 10-deep non-URI `?k=v` stops at depth 2 and fails closed
+  let (d10_red, d10_flag) = @rq.redact_uri_credentials(
+    "https://h/f?next=x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?x=r?token=SECRET_D10",
+  )
+  assert_true(d10_flag)
+  assert_eq(d10_red, "https://h/f?next=x=r?x=r?x=***")
+
+  // Benign controls MUST remain completely untouched (`credentials_redacted == false`)
+  for
+    benign in [
+      "https://h/f?url=https://a.com:443&email=bob@example.com", "https://h/f?url=https://a.com&email=bob@example.com",
+      "https://h/f?url=https://a.com:443&env=prod&email=bob@example.com", "https://h/f?url=https%3A%2F%2Fa.com%3A443&email=bob%40example.com",
+      "https://h/f?url=https://host/a%20b?env=prod", "https://h/f?filter=a%3D1&env=prod",
+      "https://h/f?route?env=prod", "https://h/f#foo=bar?env=prod",
+    ] {
+    assert_eq(@rq.redact_uri_credentials(benign), (benign, false))
+  }
+
+  // 8. Astra Stage 2 R3 Blocking #1, #2, #3:
+  //    #1: Sensitive params containing `@` after a nested URI must NEVER leak prefix or suffix
+  let r3_sens_at : Array[(String, String, String)] = [
+    (
+      "https://h/f?url=https://a.com&token=HEAD1@SECRET1/path", "HEAD1", "SECRET1",
+    ),
+    ("https://h/f?url=https://a.com&token=HEAD2@SECRET2", "HEAD2", "SECRET2"),
+    (
+      "https://h/f?url=https://a.com&access_token=HEAD3@SECRET3/p", "HEAD3", "SECRET3",
+    ),
+    (
+      "https://h/f?url=https://a.com&password=HEAD4@SECRET4/p", "HEAD4", "SECRET4",
+    ),
+    (
+      "https://h/f?url=https://a.com&%74oken=HEAD5%40SECRET5/p", "HEAD5", "SECRET5",
+    ),
+    (
+      "https://h/f?url=https://u:PASS6&token=HEAD6@SECRET6/path", "PASS6", "SECRET6",
+    ),
+    (
+      "https://h/f?url=https://a.com:12345&token=HEAD7@SECRET7/path", "12345", "SECRET7",
+    ),
+    (
+      "https://h/f?url=https://a.com;token=HEAD8@SECRET8/path", "HEAD8", "SECRET8",
+    ),
+  ]
+  for item in r3_sens_at {
+    let (raw, s1, s2) = item
+    let (red, flag) = @rq.redact_uri_credentials(raw)
+    assert_true(flag)
+    assert_false(red.contains(s1))
+    assert_false(red.contains(s2))
+  }
+  assert_eq(
+    @rq.redact_uri_credentials(
+      "https://h/f?url=https://a.com&token=abc@SECRET/path",
+    ),
+    ("https://h/f?url=https://a.com&token=***", true),
+  )
+
+  //    #2: Encoded structural chars (`%2F`, `%3F`, `%23` and double-encoded) inside userinfo
+  let r3_enc_struct : Array[(String, String)] = [
+    ("https://h/f?next=https://u:SECRET_S1;w%2Fx@host/p", "SECRET_S1"),
+    ("https://h/f?next=https://u:SECRET_S2;w%3Fx@host/p", "SECRET_S2"),
+    ("https://h/f?next=https://u:SECRET_S3;w%23x@host/p", "SECRET_S3"),
+    ("https://h/f?next=https://u:SECRET_S4;w%252Fx@host/p", "SECRET_S4"),
+    ("https://h/f?next=https://u:SECRET_S5;w%253Fx@host/p", "SECRET_S5"),
+    ("https://h/f?next=https://u:SECRET_S6;w%2523x@host/p", "SECRET_S6"),
+    (
+      "https://h/f?next=https%3A%2F%2Fu%3ASECRET_S7;w%252Fx%40host%2Fp", "SECRET_S7",
+    ),
+    (
+      "https://h/f?next=https%3A%2F%2Fu%3ASECRET_S8;w%253Fx%40host%2Fp", "SECRET_S8",
+    ),
+    (
+      "https://h/f?next=https%3A%2F%2Fu%3ASECRET_S9;w%2523x%40host%2Fp", "SECRET_S9",
+    ),
+  ]
+  for pair in r3_enc_struct {
+    let (raw, secret) = pair
+    let (red, flag) = @rq.redact_uri_credentials(raw)
+    assert_true(flag)
+    assert_false(red.contains(secret))
+  }
+
+  //    #3: Bare URI segments carrying `?x=1`, `;word@host`, `#frag`, or percent-encoding
+  let r3_bare_uris : Array[(String, String)] = [
+    ("https://h/f?https://user:SECRET_B1@host/path?x=1", "SECRET_B1"),
+    ("https://h/f?https://user:SECRET_B2;word@host/path", "SECRET_B2"),
+    (
+      "https://h/f?https://user:SECRET_B3;word@host/path?token=SECRET_B3T", "SECRET_B3",
+    ),
+    ("https://h/f?https://user:SECRET_B4=1@host/path", "SECRET_B4"),
+    (
+      "https://h/f?https%3A%2F%2Fuser%3ASECRET_B5%40host%2Fpath?x=1", "SECRET_B5",
+    ),
+    (
+      "https://h/f?https%3A%2F%2Fuser%3ASECRET_B6;word%40host%2Fpath", "SECRET_B6",
+    ),
+    ("https://h/f#https://user:SECRET_B7@host/path?x=1", "SECRET_B7"),
+    (
+      "https://h/f#https%3A%2F%2Fuser%3ASECRET_B8%40host%2Fpath?x=1", "SECRET_B8",
+    ),
+    (
+      "https://h/f?https://user:SECRET_B9@host/path#token=SECRET_B9T", "SECRET_B9",
+    ),
+  ]
+  for pair in r3_bare_uris {
+    let (raw, secret) = pair
+    let (red, flag) = @rq.redact_uri_credentials(raw)
+    assert_true(flag)
+    assert_false(red.contains(secret))
+  }
+  let (b3_red, b3_flag) = @rq.redact_uri_credentials(
+    "https://h/f?https://user:SECRET_B3;word@host/path?token=SECRET_B3T",
+  )
+  assert_true(b3_flag)
+  assert_false(b3_red.contains("SECRET_B3"))
+  assert_false(b3_red.contains("SECRET_B3T"))
+  let (b9_red, b9_flag) = @rq.redact_uri_credentials(
+    "https://h/f?https://user:SECRET_B9@host/path#token=SECRET_B9T",
+  )
+  assert_true(b9_flag)
+  assert_false(b9_red.contains("SECRET_B9"))
+  assert_false(b9_red.contains("SECRET_B9T"))
+
+  // 9. Astra Stage 2 R4 Blocking: mixed encoded/unencoded `?`, `=`, `&`, `#` parameter
+  //    classification monotonicity (appending `?env=prod` or changing delimiter encoding
+  //    must never re-expose an already detectable credential) + benign controls
+  let r4_mixed : Array[(String, String)] = [
+    ("https://h/f#token%3DSECRET_M1?env=prod", "SECRET_M1"),
+    ("https://h/f?token%3DSECRET_M2?env=prod", "SECRET_M2"),
+    ("https://h/f?route%3Ftoken=SECRET_M3", "SECRET_M3"),
+    ("https://h/f#route%3Ftoken=SECRET_M4", "SECRET_M4"),
+    ("https://h/f#route%3Ftoken%3DSECRET_M5?env=prod", "SECRET_M5"),
+    ("https://h/f?token%253DSECRET_M6?env=prod", "SECRET_M6"),
+    ("https://h/f?route%253Ftoken=SECRET_M7", "SECRET_M7"),
+    ("https://h/f?a%26token=SECRET_M8", "SECRET_M8"),
+    ("https://h/f?route%23token=SECRET_M9", "SECRET_M9"),
+    ("https://h/f?foo=bar%23token%3DSECRET_M10", "SECRET_M10"),
+    ("https://h/f#route#token=SECRET_M11", "SECRET_M11"),
+    ("https://h/f?x=1%26token=SECRET_M12", "SECRET_M12"),
+  ]
+  for pair in r4_mixed {
+    let (raw, secret) = pair
+    let (red, flag) = @rq.redact_uri_credentials(raw)
+    assert_true(flag)
+    assert_false(red.contains(secret))
+  }
+  for
+    benign_r4 in [
+      "https://h/f#route?env=prod", "https://h/f#route/subpath", "https://h/f#route%20a?env=prod",
+      "https://h/f?filter=a%3D1", "https://h/f?name=a%20b", "https://h/f?color=%23ff00aa",
+      "https://h/f?route%3Fenv=prod", "https://h/f?%78=1&env=prod", "https://h/f?url=https://a.com:443&email=bob@example.com",
+    ] {
+    assert_eq(@rq.redact_uri_credentials(benign_r4), (benign_r4, false))
+  }
+
+  // 10. Astra Stage 2 R5 Blocking: RFC 3986 scheme tightening + complementary URI/param
+  //     checks — sensitive params whose value is a URL MUST stay redacted consistently
+  //     under both plain and encoded separators, while benign non-sensitive URL params stay untouched.
+  let r5_sens_url_vals : Array[(String, String)] = [
+    ("https://h/f?token=https://secret1.example/p", "secret1.example"),
+    ("https://h/f?token%3Dhttps://secret2.example/p", "secret2.example"),
+    ("https://h/f?token%3Dhttps%3A%2F%2Fsecret3.example%2Fp", "secret3.example"),
+    ("https://h/f#token%3Dhttps://secret4.example/p", "secret4.example"),
+    (
+      "https://h/f#token%3Dhttps://secret5.example/p?env=prod", "secret5.example",
+    ),
+    ("https://h/f?route%3Ftoken=https://secret6.example/p", "secret6.example"),
+    ("https://h/f#route%3Ftoken=https://secret7.example/p", "secret7.example"),
+    ("https://h/f?a%26token=https://secret8.example/p", "secret8.example"),
+    ("https://h/f?a%3Btoken=https://secret9.example/p", "secret9.example"),
+    ("https://h/f?route%23token=https://secret10.example/p", "secret10.example"),
+    (
+      "https://h/f?next=https://host/p%26token=https://secret11.example/p", "secret11.example",
+    ),
+    ("https://h/f?token%253Dhttps://secret12.example/p", "secret12.example"),
+  ]
+  for pair in r5_sens_url_vals {
+    let (raw, secret) = pair
+    let (red, flag) = @rq.redact_uri_credentials(raw)
+    assert_true(flag)
+    assert_false(red.contains(secret))
+  }
+  // Benign non-sensitive URL values remain unredacted under both plain and encoded separators
+  for
+    benign_r5 in [
+      "https://h/f?url=https://public.example/p", "https://h/f?url=https%3A%2F%2Fpublic.example%2Fp",
+      "https://h/f?url%3Dhttps://public.example/p", "https://h/f?route%3Furl=https://public.example/p",
+      "https://h/f?url=https://host/a=b%20c?env=prod",
+    ] {
+    assert_eq(@rq.redact_uri_credentials(benign_r5), (benign_r5, false))
+  }
+}

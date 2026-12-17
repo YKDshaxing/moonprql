@@ -405,7 +405,7 @@ def values_equal(
         if isinstance(a, Decimal) and isinstance(b, Decimal):
             if _is_non_finite_number(a) or _is_non_finite_number(b):
                 return False
-            return abs(a - b) <= float_tol
+            return a == b
         if _is_numeric_non_bool(a) or _is_numeric_non_bool(b):
             return False
     else:

@@ -89,21 +89,59 @@ test "wb: Frame lookup, disambiguation, upsert_derived, and exclude invariants" 
 }
 
 ///|
-test "wb: parse_int64_literal handles decimal, hex, binary, octal, underscores, and invalid inputs" {
-  assert_eq(parse_int64_literal("42"), Some(42L))
-  assert_eq(parse_int64_literal("1_000_000"), Some(1000000L))
-  assert_eq(parse_int64_literal("0xFF"), Some(255L))
-  assert_eq(parse_int64_literal("0b1010"), Some(10L))
-  assert_eq(parse_int64_literal("0o755"), Some(493L))
+test "wb: @rq.parse_uint64_literal, @rq.eval_const_int64, and make_signed_int_expr handle all radices and Int64::MIN" {
+  let z = @syntax.Span::empty(0)
+  assert_eq(@rq.parse_uint64_literal("42"), Some(42L))
+  assert_eq(@rq.parse_uint64_literal("1_000_000"), Some(1000000L))
+  assert_eq(@rq.parse_uint64_literal("0xFF"), Some(255L))
+  assert_eq(@rq.parse_uint64_literal("0XFF"), Some(255L))
+  assert_eq(@rq.parse_uint64_literal("0b1010"), Some(10L))
+  assert_eq(@rq.parse_uint64_literal("0B1010"), Some(10L))
+  assert_eq(@rq.parse_uint64_literal("0o755"), Some(493L))
+  assert_eq(@rq.parse_uint64_literal("0O755"), Some(493L))
   assert_eq(
-    parse_int64_literal("9223372036854775807"),
+    @rq.parse_uint64_literal("9223372036854775807"),
     Some(9223372036854775807L),
   )
-  assert_eq(parse_int64_literal("9223372036854775808"), None)
-  assert_eq(parse_int64_literal("18446744073709551617"), None)
-  assert_eq(parse_int64_literal(""), None)
-  assert_eq(parse_int64_literal("0x"), None)
-  assert_eq(parse_int64_literal("12z"), None)
+  assert_eq(@rq.parse_uint64_literal("9223372036854775808"), None)
+  assert_eq(@rq.parse_uint64_literal("0x8000000000000000"), None)
+  assert_eq(@rq.parse_uint64_literal("18446744073709551617"), None)
+  assert_eq(@rq.parse_uint64_literal(""), None)
+  assert_eq(@rq.parse_uint64_literal("0x"), None)
+  assert_eq(@rq.parse_uint64_literal("12z"), None)
+  // Full-radix Int64::MIN, leading zeros, underscores, and off-by-one overflows
+  let neg = fn(raw : String) -> @rq.Expr {
+    { kind: Unary(Neg, { kind: Literal(Int(raw)), span: z, }), span: z, }
+  }
+  let min_i64 : Int64 = -9223372036854775808L
+  assert_eq(@rq.eval_const_int64(neg("9223372036854775808")), Some(min_i64))
+  assert_eq(@rq.eval_const_int64(neg("0009223372036854775808")), Some(min_i64))
+  assert_eq(@rq.eval_const_int64(neg("0x8000_0000_0000_0000")), Some(min_i64))
+  assert_eq(@rq.eval_const_int64(neg("0X8000000000000000")), Some(min_i64))
+  assert_eq(
+    @rq.eval_const_int64(neg("0o1000000000000000000000")),
+    Some(min_i64),
+  )
+  assert_eq(
+    @rq.eval_const_int64(
+      neg("0b1000000000000000000000000000000000000000000000000000000000000000"),
+    ),
+    Some(min_i64),
+  )
+  assert_eq(@rq.eval_const_int64(neg("9223372036854775809")), None)
+  assert_eq(@rq.eval_const_int64(neg("0x8000000000000001")), None)
+  assert_eq(@rq.eval_const_int64(neg("0o1000000000000000000001")), None)
+  // Negating MIN back to positive overflows and must return None
+  assert_eq(
+    @rq.eval_const_int64({
+      kind: Unary(Neg, neg("9223372036854775808")),
+      span: z,
+    }),
+    None,
+  )
+  // make_signed_int_expr(Int64::MIN) must produce valid unsigned magnitude without overflow
+  let min_expr = make_signed_int_expr(min_i64, z)
+  assert_eq(@rq.eval_const_int64(min_expr), Some(min_i64))
 }
 
 ///|

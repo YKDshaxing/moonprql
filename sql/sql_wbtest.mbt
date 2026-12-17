@@ -1455,3 +1455,370 @@ test "Commit 8 wbtest: 7-dialect quoting, string escaping, params, casts, limits
     assert_eq(sel.group_by, [exp_gb])
   }
 }
+
+///|
+test "v0.3.1 B-2 & B-3 wb: pair-memoized setop/loop wildcard, weighted DAG propagation, cycles, and Oracle TO_CHAR" {
+  let z = @syntax.Span::empty(0)
+  let c = fn(id : Int32) -> @rq.Expr { { kind: ColumnRef(id), span: z, } }
+  let add = fn(a : @rq.Expr, b : @rq.Expr) -> @rq.Expr {
+    { kind: Binary(Add, a, b), span: z, }
+  }
+
+  // 1. B-3: Oracle TO_CHAR allowlist, FM toggle, compound suffixes, quotes, non-ASCII, >64 byte guard
+  assert_eq(
+    translate_chrono_to_oracle_to_char("%Y_%m_%d", z),
+    Ok("YYYY\"_\"MM\"_\"DD"),
+  )
+  assert_eq(
+    translate_chrono_to_oracle_to_char("%A, %B %d", z),
+    Ok("FMDay, Month FMDD"),
+  )
+  assert_eq(
+    translate_chrono_to_oracle_to_char("%B %d %A", z),
+    Ok("FMMonth FMDD FMDay"),
+  )
+  assert_eq(translate_chrono_to_oracle_to_char("%B%d", z), Ok("FMMonthFMDD"))
+  assert_eq(translate_chrono_to_oracle_to_char("%B%B", z), Ok("FMMonthMonth"))
+  assert_eq(
+    translate_chrono_to_oracle_to_char("%A%F", z),
+    Ok("FMDayFMYYYY-MM-DD"),
+  )
+  assert_eq(translate_chrono_to_oracle_to_char("%%", z), Ok("\"%\""))
+  assert_eq(translate_chrono_to_oracle_to_char("%Y'%m", z), Ok("YYYY\"'\"MM"))
+  assert_eq(
+    translate_chrono_to_oracle_to_char("%Y年%m月", z),
+    Ok("YYYY\"年\"MM\"月\""),
+  )
+  assert_true(translate_chrono_to_oracle_to_char("%F%d", z) is Err(_))
+  assert_true(translate_chrono_to_oracle_to_char("%F%a", z) is Err(_))
+  assert_true(translate_chrono_to_oracle_to_char("%T%S", z) is Err(_))
+  assert_true(translate_chrono_to_oracle_to_char("%Y\"%m", z) is Err(_))
+  // Overlong (>64 bytes) Oracle format model rejected conservatively
+  let long_fmt = "%Y-%m-%d %H:%M:%S %Y-%m-%d %H:%M:%S %Y-%m-%d %H:%M:%S %Y-%m-%d %H:%M:%S"
+  guard translate_chrono_to_oracle_to_char(long_fmt, z) is Err(long_err) else {
+    fail("expected UnsupportedFeature for overlong Oracle TO_CHAR model")
+  }
+  assert_eq(long_err.code, UnsupportedFeature)
+
+  // 2. B-2: `cid_matches_setop_wildcard` paired SetOp/LoopCol diamond + distinct wildcards
+  // Build a 32-level paired SetOp diamond for (col_k, wc_k) AND a distinct wildcard wc_other
+  let cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: Some("a"), origin: TableColumn(0, 0, "a"), span: z, },
+    { id: 1, name: None, origin: TableWildcard(0, 0), span: z, },
+    { id: 2, name: None, origin: TableWildcard(1, 1), span: z, },
+  ]
+  let mut cur_col : Int32 = 0
+  let mut cur_wc : Int32 = 1
+  let mut next_id : Int32 = 3
+  for lvl in 0..<32 {
+    let nc = next_id
+    next_id += 1
+    let nw = next_id
+    next_id += 1
+    if lvl % 2 == 0 {
+      cols.push({
+        id: nc,
+        name: Some("a"),
+        origin: SetOp(Append, cur_col, cur_col),
+        span: z,
+      })
+      cols.push({
+        id: nw,
+        name: None,
+        origin: SetOp(Append, cur_wc, cur_wc),
+        span: z,
+      })
+    } else {
+      cols.push({
+        id: nc,
+        name: Some("a"),
+        origin: LoopCol(cur_col, cur_col),
+        span: z,
+      })
+      cols.push({
+        id: nw,
+        name: None,
+        origin: LoopCol(cur_wc, cur_wc),
+        span: z,
+      })
+    }
+    cur_col = nc
+    cur_wc = nw
+  }
+  let q_wc : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [],
+    columns: cols,
+    relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: z, },
+  }
+  let planner_wc = Planner::new(q_wc, Generic, @rq.CompileLimits::default())
+  let st_wc : StageState = {
+    from_sql: "t",
+    joins: [],
+    has_join_on_sstring: false,
+    used_stage_aliases: Map([("t", true)]),
+    active_tref_quals: Map([(0, "t")]),
+    inlined_tref_map: Map([]),
+    inlined_remapped_cids: Map([]),
+    setop_wc_owners: Map([]),
+    inlined_setop_trefs: Map([]),
+    unmat_sstring_source: NoUnmatSString,
+    source_cols: Map([]),
+    wildcard_cids: Map([]),
+    wildcard_has_extra_cols: Map([]),
+    stage_computes: Map([]),
+    window_computes: Map([]),
+    wheres: [],
+    has_aggregate: false,
+    group_by: [],
+    agg_computes: Map([]),
+    post_agg_computes: Map([]),
+    havings: [],
+    qualifies: [],
+    distinct_on: [],
+    distinct_on_order: [],
+    order_by: [],
+    take: None,
+    has_local_order: false,
+    has_take: false,
+  }
+  assert_true(planner_wc.cid_matches_setop_wildcard(st_wc, cur_col, cur_wc))
+  // Same `cur_col` against a DIFFERENT wildcard `2` must NOT return true
+  assert_false(planner_wc.cid_matches_setop_wildcard(st_wc, cur_col, 2))
+  assert_true(planner_wc.cid_matches_setop_wildcard(st_wc, 0, 1))
+  assert_false(planner_wc.cid_matches_setop_wildcard(st_wc, 0, 2))
+
+  // 3. B-2: Weighted compute/window/source-ref DAG propagation equivalence, saturation, and cycle errors
+  // DAG: c10 = c0 + c0 (weight 2 to c0), c11 = c10 + c10 (weight 2 to c10 => 4 to c0),
+  //      w12 = win(sum c10, partition:[c0], sort:[c10]), c13 = w12 + c11
+  let comp10 : @rq.Compute = {
+    id: 10,
+    expr: add(c(0), c(0)),
+    window: None,
+    is_aggregation: false,
+    name: Some("c10"),
+    span: z,
+  }
+  let comp11 : @rq.Compute = {
+    id: 11,
+    expr: add(c(10), c(10)),
+    window: None,
+    is_aggregation: false,
+    name: Some("c11"),
+    span: z,
+  }
+  let win12 : @rq.Compute = {
+    id: 12,
+    expr: { kind: BuiltinCall("std.sum", [c(10)]), span: z, },
+    window: Some({
+      frame: None,
+      partition: [0],
+      sort: [{ direction: Asc, column: 10, }],
+    }),
+    is_aggregation: false,
+    name: Some("w12"),
+    span: z,
+  }
+  let comp13 : @rq.Compute = {
+    id: 13,
+    expr: add(c(12), c(11)),
+    window: None,
+    is_aggregation: false,
+    name: Some("c13"),
+    span: z,
+  }
+  let st_dag : StageState = {
+    ..st_wc,
+    stage_computes: Map([(10, comp10), (11, comp11), (13, comp13)]),
+    window_computes: Map([(12, win12)]),
+  }
+  // Multi-root compute uses from roots {13: 1, 11: 1}:
+  //   c13 -> 1, c11 -> 1 (from c13) + 1 (root) = 2, c10 -> 2*2 = 4 (note: w12 is NOT in stage/agg/post_agg!)
+  let comp_counts : Map[Int32, Int32] = Map([])
+  guard count_stage_compute_uses_batch(
+      st_dag,
+      Generic,
+      Map([(13, 1), (11, 1)]),
+      comp_counts,
+      z,
+    )
+    is Ok(_) else {
+    fail("expected acyclic compute uses batch Ok")
+  }
+  assert_eq(comp_counts.get(13), Some(1))
+  assert_eq(comp_counts.get(11), Some(2))
+  assert_eq(comp_counts.get(10), Some(4))
+  assert_eq(comp_counts.get(12), None)
+
+  // Window uses from roots {13: 2}: w12 hit twice (stops at window_computes!)
+  let win_counts : Map[Int32, Int32] = Map([])
+  assert_false(
+    count_stage_window_uses_batch(st_dag, Generic, Map([(13, 2)]), win_counts),
+  )
+  assert_eq(win_counts.get(12), Some(2))
+  assert_eq(win_counts.get(10), None)
+
+  // Source ref propagation from root {13: 1}:
+  //   c13 -> w12 (1) + c11 (1)
+  //   w12 -> c10 (1 in expr + 1 in sort = 2) + c0 (1 in partition)
+  //   c11 -> c10 (2)
+  //   total c10 = 4 -> c0 (8), plus direct c0 (1 from w12 partition) => c0 = 9!
+  let src_counts : Map[Int32, Int32] = Map([])
+  let had_ss = propagate_stage_source_refs(
+    st_dag,
+    Generic,
+    Map([(13, 1)]),
+    src_counts,
+  )
+  assert_false(had_ss)
+  assert_eq(src_counts.get(0), Some(9))
+
+  // Saturation to Int32::MAX on a 35-level doubling DAG (2^35 > 2^31 - 1)
+  let sat_comps : Map[Int32, @rq.Compute] = Map([])
+  for i in 1..<=35 {
+    let prev = i - 1
+    sat_comps.set(i, {
+      id: i,
+      expr: add(c(prev), c(prev)),
+      window: None,
+      is_aggregation: false,
+      name: None,
+      span: z,
+    })
+  }
+  let st_sat : StageState = { ..st_wc, stage_computes: sat_comps, }
+  let sat_counts : Map[Int32, Int32] = Map([])
+  guard count_stage_compute_uses_batch(
+      st_sat,
+      Generic,
+      Map([(35, 1)]),
+      sat_counts,
+      z,
+    )
+    is Ok(_) else {
+    fail("expected 35-level doubling DAG to succeed with Int32::MAX saturation")
+  }
+  assert_eq(sat_counts.get(1), Some(1_000_000))
+
+  // Illegal compute cycle rejected with InvalidIr (and fail-safe `true` for propagate_stage_source_refs)
+  let cyc_comps : Map[Int32, @rq.Compute] = Map([
+    (
+      1,
+      {
+        id: 1,
+        expr: c(2),
+        window: None,
+        is_aggregation: false,
+        name: None,
+        span: z,
+      },
+    ),
+    (
+      2,
+      {
+        id: 2,
+        expr: c(1),
+        window: None,
+        is_aggregation: false,
+        name: None,
+        span: z,
+      },
+    ),
+  ])
+  let st_cyc : StageState = { ..st_wc, stage_computes: cyc_comps, }
+  guard count_stage_compute_uses_batch(
+      st_cyc,
+      Generic,
+      Map([(1, 1)]),
+      Map([]),
+      z,
+    )
+    is Err(cyc_ce) else {
+    fail("expected InvalidIr on cyclic stage_computes")
+  }
+  assert_eq(cyc_ce.code, InvalidIr)
+  assert_true(
+    count_stage_window_uses_batch(st_cyc, Generic, Map([(1, 1)]), Map([])),
+  )
+  assert_true(
+    propagate_stage_source_refs(st_cyc, Generic, Map([(1, 1)]), Map([])),
+  )
+
+  // 4. Astra Stage 2 R1 Blocking #3: 16,000-deep chains run iteratively without stack overflow
+  let deep_n : Int32 = 16000
+  let deep_cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: Some("a"), origin: TableColumn(0, 0, "a"), span: z, },
+    { id: 1, name: None, origin: TableWildcard(0, 0), span: z, },
+  ]
+  for i in 1..<=deep_n {
+    let cid_a = i * 2
+    let cid_w = i * 2 + 1
+    let prev_a = (i - 1) * 2
+    let prev_w = (i - 1) * 2 + 1
+    deep_cols.push({
+      id: cid_a,
+      name: Some("a"),
+      origin: SetOp(Append, prev_a, 0),
+      span: z,
+    })
+    deep_cols.push({
+      id: cid_w,
+      name: None,
+      origin: SetOp(Append, prev_w, 1),
+      span: z,
+    })
+  }
+  let q_deep_wc : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [],
+    columns: deep_cols,
+    relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: z, },
+  }
+  let pl_deep = Planner::new(q_deep_wc, Generic, @rq.CompileLimits::default())
+  assert_true(pl_deep.is_wildcard_cid(deep_n * 2 + 1))
+  assert_false(pl_deep.is_wildcard_cid(deep_n * 2))
+  assert_true(pl_deep.validate_setop_origin_acyclic(deep_n * 2 + 1, z) is Ok(_))
+  assert_true(
+    pl_deep.cid_matches_setop_wildcard(st_wc, deep_n * 2, deep_n * 2 + 1),
+  )
+
+  let deep_comps : Map[Int32, @rq.Compute] = Map([])
+  for i in 1..<=deep_n {
+    deep_comps.set(i, {
+      id: i,
+      expr: c(i - 1),
+      window: None,
+      is_aggregation: false,
+      name: None,
+      span: z,
+    })
+  }
+  let st_deep_c : StageState = { ..st_wc, stage_computes: deep_comps, }
+  let deep_cc : Map[Int32, Int32] = Map([])
+  assert_true(
+    count_stage_compute_uses_batch(
+      st_deep_c,
+      Generic,
+      Map([(deep_n, 1)]),
+      deep_cc,
+      z,
+    )
+    is Ok(_),
+  )
+  assert_eq(deep_cc.get(1), Some(1))
+  let deep_wc_map : Map[Int32, Int32] = Map([])
+  assert_false(
+    count_stage_window_uses_batch(
+      st_deep_c,
+      Generic,
+      Map([(deep_n, 1)]),
+      deep_wc_map,
+    ),
+  )
+  let deep_sc : Map[Int32, Int32] = Map([])
+  assert_false(
+    propagate_stage_source_refs(st_deep_c, Generic, Map([(deep_n, 1)]), deep_sc),
+  )
+  assert_eq(deep_sc.get(0), Some(1))
+  assert_false(depends_on_window(st_deep_c, deep_n))
+}

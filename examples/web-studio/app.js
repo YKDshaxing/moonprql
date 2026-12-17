@@ -1062,9 +1062,6 @@ function renderSqlPlanCards(container, sqlPlan) {
     head.appendChild(makeEl("strong", null, msg("xray.cteTitle", { index: idx + 1, name: cte.name })));
 
     const tags = [];
-    if (sqlPlan.is_recursive) {
-      tags.push(msg("xray.cteRecursive"));
-    }
     if (cte.materialized) {
       tags.push(msg("xray.cteMaterialized"));
     }
@@ -1931,7 +1928,7 @@ function handleWorkerMessage(msgData, gen) {
     state.workerReady = true;
     state.lastBanner = null;
     renderBannerState();
-    dom.versionBadge.textContent = `v${msgData.payload.version || "0.3.0"}`;
+    dom.versionBadge.textContent = `v${msgData.payload.version || "0.3.1"}`;
     if (msgData.payload.limits_default && typeof msgData.payload.limits_default === "object") {
       state.limitsDefault = msgData.payload.limits_default;
     }

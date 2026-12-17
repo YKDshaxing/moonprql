@@ -43,20 +43,31 @@ fn expr_is_statically_decimal(
   bindings : Map[Int32, ColBinding],
   visiting : Array[Int32],
 ) -> Bool {
+  let visited : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visited.set(v, true)
+  }
+  expr_is_statically_decimal_memo(expr, bindings, visited)
+}
+
+///|
+fn expr_is_statically_decimal_memo(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visited : Map[Int32, Bool],
+) -> Bool {
   match expr.kind {
     Cast(_, ty) => is_decimal_cast_type(ty)
     Unary(Neg | Pos, inner) =>
-      expr_is_statically_decimal(inner, bindings, visiting)
+      expr_is_statically_decimal_memo(inner, bindings, visited)
     ColumnRef(cid) =>
-      if visiting.contains(cid) {
+      if visited.contains(cid) {
         false
       } else {
         match bindings.get(cid) {
           Some(Inline(inner)) => {
-            visiting.push(cid)
-            let res = expr_is_statically_decimal(inner, bindings, visiting)
-            let _ = visiting.pop()
-            res
+            visited.set(cid, true)
+            expr_is_statically_decimal_memo(inner, bindings, visited)
           }
           _ => false
         }
@@ -75,14 +86,28 @@ fn expr_is_statically_float(
   known_float_cids : Map[Int32, Bool],
   visiting : Array[Int32],
 ) -> Bool {
+  let visited : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visited.set(v, true)
+  }
+  expr_is_statically_float_memo(expr, bindings, known_float_cids, visited)
+}
+
+///|
+fn expr_is_statically_float_memo(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  known_float_cids : Map[Int32, Bool],
+  visited : Map[Int32, Bool],
+) -> Bool {
   match expr.kind {
     Literal(Float(_)) => true
     Unary(Neg | Pos, inner) =>
-      expr_is_statically_float(inner, bindings, known_float_cids, visiting)
+      expr_is_statically_float_memo(inner, bindings, known_float_cids, visited)
     Binary(DivFloat | Pow, _, _) => true
     Binary(Add | Sub | Mul | Mod | Coalesce, l, r) =>
-      expr_is_statically_float(l, bindings, known_float_cids, visiting) ||
-      expr_is_statically_float(r, bindings, known_float_cids, visiting)
+      expr_is_statically_float_memo(l, bindings, known_float_cids, visited) ||
+      expr_is_statically_float_memo(r, bindings, known_float_cids, visited)
     Cast(_, ty) => is_float_cast_type(ty)
     BuiltinCall(name, args) =>
       match name {
@@ -121,7 +146,9 @@ fn expr_is_statically_float(
           )
         "std.coalesce" => {
           for a in args {
-            if expr_is_statically_float(a, bindings, known_float_cids, visiting) {
+            if expr_is_statically_float_memo(
+                a, bindings, known_float_cids, visited,
+              ) {
               return true
             }
           }
@@ -134,60 +161,56 @@ fn expr_is_statically_float(
         | "std.first"
         | "std.last" =>
           args.length() == 1 &&
-          expr_is_statically_float(
+          expr_is_statically_float_memo(
             args[0],
             bindings,
             known_float_cids,
-            visiting,
+            visited,
           )
         "std.lag" | "std.lead" =>
           args.length() == 2 &&
-          expr_is_statically_float(
+          expr_is_statically_float_memo(
             args[1],
             bindings,
             known_float_cids,
-            visiting,
+            visited,
           )
         _ => false
       }
     Case(branches, otherwise) => {
       for br in branches {
         let (_, v) = br
-        if expr_is_statically_float(v, bindings, known_float_cids, visiting) {
+        if expr_is_statically_float_memo(v, bindings, known_float_cids, visited) {
           return true
         }
       }
       match otherwise {
         Some(o) =>
-          expr_is_statically_float(o, bindings, known_float_cids, visiting)
+          expr_is_statically_float_memo(o, bindings, known_float_cids, visited)
         None => false
       }
     }
     ColumnRef(cid) =>
       if known_float_cids.contains(cid) {
         true
-      } else if visiting.contains(cid) {
+      } else if visited.contains(cid) {
         false
       } else {
         match bindings.get(cid) {
           Some(Inline(inner)) => {
-            visiting.push(cid)
-            let res = expr_is_statically_float(
-              inner, bindings, known_float_cids, visiting,
+            visited.set(cid, true)
+            expr_is_statically_float_memo(
+              inner, bindings, known_float_cids, visited,
             )
-            let _ = visiting.pop()
-            res
           }
           Some(InlineWindow(comp)) => {
-            visiting.push(cid)
-            let res = expr_is_statically_float(
+            visited.set(cid, true)
+            expr_is_statically_float_memo(
               comp.expr,
               bindings,
               known_float_cids,
-              visiting,
+              visited,
             )
-            let _ = visiting.pop()
-            res
           }
           _ => false
         }
@@ -497,6 +520,7 @@ fn translate_chrono_to_oracle_to_char(
   let lit_buf : Array[Char] = []
   let mut lit_needs_quote = false
   let mut prev_tok = ""
+  let mut fm_active = false
   let flush_lit = fn() -> Result[Unit, SqlError] {
     if lit_buf.is_empty() {
       return Ok(())
@@ -548,37 +572,51 @@ fn translate_chrono_to_oracle_to_char(
         i += 2
         continue
       }
-      let ora_tok : String? = match spec {
-        'Y' => Some("YYYY")
-        'y' => Some("YY")
-        'm' => Some("MM")
-        'd' => Some("DD")
-        'H' => Some("HH24")
-        'I' => Some("HH12")
-        'M' => Some("MI")
-        'S' => Some("SS")
-        'p' => Some("AM")
-        'b' => Some("Mon")
-        'B' => Some("FMMonth")
-        'a' => Some("Dy")
-        'A' => Some("FMDay")
-        'j' => Some("DDD")
-        'F' => Some("YYYY-MM-DD")
-        'T' => Some("HH24:MI:SS")
-        'R' => Some("HH24:MI")
-        'V' => Some("IW")
-        'G' => Some("IYYY")
+      // Oracle `FM` is a stateful toggle: track `fm_active` so `%B`/`%A` enable
+      // fill mode (suppressing trailing blank padding) and subsequent zero-padded
+      // tokens toggle it back off instead of flipping it on/off every time.
+      let ora_spec : (String, Bool)? = match spec {
+        'Y' => Some(("YYYY", false))
+        'y' => Some(("YY", false))
+        'm' => Some(("MM", false))
+        'd' => Some(("DD", false))
+        'H' => Some(("HH24", false))
+        'I' => Some(("HH12", false))
+        'M' => Some(("MI", false))
+        'S' => Some(("SS", false))
+        'p' => Some(("AM", false))
+        'b' => Some(("Mon", false))
+        'B' => Some(("Month", true))
+        'a' => Some(("Dy", false))
+        'A' => Some(("Day", true))
+        'j' => Some(("DDD", false))
+        'F' => Some(("YYYY-MM-DD", false))
+        'T' => Some(("HH24:MI:SS", false))
+        'R' => Some(("HH24:MI", false))
+        'V' => Some(("IW", false))
+        'G' => Some(("IYYY", false))
         _ => None
       }
-      match ora_tok {
-        Some(tok) => {
+      match ora_spec {
+        Some((tok, wants_fm)) => {
           match flush_lit() {
             Ok(_) => ()
             Err(e) => return Err(e)
           }
+          if wants_fm != fm_active {
+            out.write_string("FM")
+            fm_active = wants_fm
+            prev_tok = ""
+          }
           let ambiguous_merge = (prev_tok == "YY" && tok.has_prefix("Y")) ||
-            (prev_tok == "DD" && tok.has_prefix("D")) ||
-            (prev_tok == "SS" && tok.has_prefix("S"))
+            (
+              (prev_tok == "DD" || prev_tok == "YYYY-MM-DD") &&
+              tok.has_prefix("D")
+            ) ||
+            (
+              (prev_tok == "SS" || prev_tok == "HH24:MI:SS") &&
+              tok.has_prefix("S")
+            )
           if ambiguous_merge {
             return Err(
               SqlError::new(
@@ -612,7 +650,15 @@ fn translate_chrono_to_oracle_to_char(
           ),
         )
       }
-      if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '\\' {
+      // Oracle Datetime Format Models allow only `- / , . ; :` and space unquoted.
+      let is_oracle_unquoted_punct = ch == '-' ||
+        ch == '/' ||
+        ch == ',' ||
+        ch == '.' ||
+        ch == ';' ||
+        ch == ':' ||
+        ch == ' '
+      if !is_oracle_unquoted_punct {
         lit_needs_quote = true
       }
       lit_buf.push(ch)
@@ -620,7 +666,24 @@ fn translate_chrono_to_oracle_to_char(
     }
   }
   match flush_lit() {
-    Ok(_) => Ok(out.to_string())
+    Ok(_) => {
+      let result = out.to_string()
+      // Oracle `ORA-01801` rejects overlong datetime format models (official docs warn of a
+      // 22-unit model bound while real Oracle 19c/21c still accepts ISO-8601
+      // `YYYY-MM-DD"T"HH24:MI:SS` at 23 bytes). Reject excessively long models conservatively
+      // rather than splitting into multiple `TO_CHAR` calls that would re-evaluate the operand.
+      if utf8_byte_len(result) > 64 {
+        return Err(
+          SqlError::new(
+            UnsupportedFeature,
+            "translated `date.to_text` format model exceeds `sql.oracle` `TO_CHAR` length safety limit (64 bytes)",
+            span,
+            hint="shorten the format model or split static text with string concatenation outside `date.to_text`",
+          ),
+        )
+      }
+      Ok(result)
+    }
     Err(e) => Err(e)
   }
 }

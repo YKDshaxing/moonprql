@@ -45,7 +45,7 @@ The tables below record SQL lowering rules and compile-time boundaries; live eng
 | Table alias syntax | `t AS a` | `t AS a` | `"t" AS "a"` | `t AS a` | `t AS a` | `"t" "a"` (no `AS`; column aliases keep `AS`) |
 | String literals | `'...'` | `N'...'` (Unicode-safe) | `'...'` (`\`-escaped) | `'...'` (`\|\| CHR(...)` for `\`/ctrl) | `'...'` (standard single-quote; live engine escape check pending) | `'...'` |
 | Pagination (`take`) | `OFFSET ... ROWS FETCH FIRST/NEXT ... ROWS ONLY` | `TOP (N)` / `TOP (@n)`; `OFFSET..FETCH` (adds `ORDER BY (SELECT NULL)` if unsorted; wraps compound `TOP` and unsorted compound `OFFSET..FETCH` in CTE) | `LIMIT` / `LIMIT NULL OFFSET M` | `LIMIT` / `OFFSET` | `LIMIT` / `OFFSET` | `FETCH FIRST N ROWS ONLY` / `OFFSET..FETCH NEXT` (unsorted allowed) |
-| Booleans (`SELECT` vs `WHERE`) | Native `TRUE`/`FALSE` | 3-valued separation (`1`/`0` + `CASE` in `Scalar`, `1 = 1`/`1 = 0` + `x <> 0` in `Predicate`; rejects `SString` in 2-eval scalarization; enforces 10-level `CASE` nesting limit) | Native `TRUE`/`FALSE` | Native `TRUE`/`FALSE` | Native `TRUE`/`FALSE` | 3-valued separation (same as `sql.mssql`; `as bool` normalizes numeric input via `ABS(SIGN(x))` and rejects non-numeric inputs) |
+| Booleans (`SELECT` vs `WHERE`) | Native `TRUE`/`FALSE` | 3-valued separation (`1`/`0` + `CASE` in `Scalar`, `1 = 1`/`1 = 0` + `x <> 0` in `Predicate`; rejects `SString` in 2-eval scalarization; enforces MSSQL's 10-level `CASE` nesting limit) | Native `TRUE`/`FALSE` | Native `TRUE`/`FALSE` | Native `TRUE`/`FALSE` | 3-valued separation (`1`/`0` + `CASE` in `Scalar`, `1 = 1`/`1 = 0` + `x <> 0` in `Predicate`; rejects `SString` in 2-eval scalarization; no 10-level `CASE` cap; `as bool` normalizes numeric input via `ABS(SIGN(x))` and rejects non-numeric inputs) |
 | `/` and `//` | `CAST(l AS DOUBLE PRECISION) / r`; exact `CAST((l - MOD(l, r)) / r AS BIGINT)` for integers, `CEIL`/`FLOOR` for floats | `CAST(l AS FLOAT) / r`; `CAST(l / r AS BIGINT)` | `l / r`; `CAST(TRUNC(l / r) AS BIGINT)` | `CAST(l AS DOUBLE PRECISION) / r`; `CAST(TRUNC(l / r) AS BIGINT)` | `CAST(l AS DOUBLE PRECISION) / r`; `CAST(TRUNC(l / r) AS BIGINT)` | `l / r`; `TRUNC(l / r)` |
 | `%` | `MOD(l, r)` | `l % r` | `l % r` | `l % r` | `l % r` | `MOD(l, r)` |
 | Regex `~=` | `REGEXP(a, b)` (`prqlc` compat) | **Rejected** (`unsupported_feature`) | `REGEXP_INSTR(s, p) > 0` (empty/NULL guarded) | `a ~ b` | `a ~ b` (`prqlc` compat) | `REGEXP_LIKE(a, b)` |
@@ -70,18 +70,18 @@ The tables below record SQL lowering rules and compile-time boundaries; live eng
 
 `map_cast_type` (`sql/dialect.mbt`) validates cast targets against an explicit whitelist and parameterized numeric/string grammar (`VARCHAR(N)`, `DECIMAL(P, S)`, etc.), rejecting arbitrary SQL payloads with `invalid_identifier`.
 
-| PRQL Type | `generic` / `ansi` | `sqlite` | `postgres` / `redshift` / `glaredb` | `mysql` | `duckdb` | `clickhouse` | `bigquery` | `mssql` | `snowflake` | `oracle` |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `int` / `int32` | `INT` / `INTEGER` | `INTEGER` | `INTEGER` | `SIGNED` | `INTEGER` | `Int32` | `INT64` | `INT` | `INTEGER` | `NUMBER(10)` |
-| `int64` / `bigint` | `BIGINT` | `INTEGER` | `BIGINT` | `SIGNED` | `BIGINT` | `Int64` | `INT64` | `BIGINT` | `BIGINT` | `NUMBER(19)` |
-| `float` / `float32` | `FLOAT` / `REAL` | `REAL` | `REAL` | `FLOAT` | `FLOAT` | `Float32` | `FLOAT64` | `REAL` | `FLOAT` | `BINARY_FLOAT` |
-| `float64` / `double` | `DOUBLE PRECISION` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` | `DOUBLE` | `Float64` | `FLOAT64` | `FLOAT` | `DOUBLE` | `BINARY_DOUBLE` |
-| `text` / `string` | `TEXT` / `VARCHAR` | `TEXT` | `TEXT` / `VARCHAR` (`redshift`) | `CHAR` | `VARCHAR` | `String` | `STRING` | `NVARCHAR(MAX)` | `VARCHAR` | `VARCHAR2(4000)` |
-| `bool` / `boolean` | `BOOLEAN` | `INTEGER` | `BOOLEAN` | `SIGNED` | `BOOLEAN` | `Bool` | `BOOL` | `BIT` | `BOOLEAN` | `ABS(SIGN(x))` (`NUMBER(1)` for `NULL`) |
-| `numeric` / `decimal` | `NUMERIC` / `DECIMAL` | `NUMERIC` | `NUMERIC` / `DECIMAL` | `DECIMAL` | `DECIMAL` | `Decimal(38, 9)` | `NUMERIC` | `DECIMAL` | `DECIMAL` | `NUMBER` |
-| `date` | `DATE` | `TEXT` | `DATE` | `DATE` | `DATE` | `Date` | `DATE` | `DATE` | `DATE` | `DATE` |
-| `time` | `TIME` | `TEXT` | `TIME` | `TIME` | `TIME` | `String` | `TIME` | `TIME` | `TIME` | **Rejected** (`unsupported_feature`) |
-| `timestamp` | `TIMESTAMP` | `TEXT` | `TIMESTAMP` | `DATETIME` | `TIMESTAMP` | `DateTime` | `TIMESTAMP` | `DATETIME2` | `TIMESTAMP_NTZ` | `TIMESTAMP` |
+| PRQL Type | `generic` / `ansi` | `sqlite` | `postgres` | `redshift` | `glaredb` | `mysql` | `duckdb` | `clickhouse` | `bigquery` | `mssql` | `snowflake` | `oracle` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `int` / `int32` | `INT` / `INTEGER` | `INTEGER` | `INTEGER` | `INTEGER` | `INTEGER` | `SIGNED` | `INTEGER` | `Int32` | `INT64` | `INT` | `INTEGER` | `NUMBER(10)` |
+| `int64` / `bigint` | `BIGINT` | `INTEGER` | `BIGINT` | `BIGINT` | `BIGINT` | `SIGNED` | `BIGINT` | `Int64` | `INT64` | `BIGINT` | `BIGINT` | `NUMBER(19)` |
+| `float` / `float32` | `FLOAT` / `REAL` | `REAL` | `REAL` | `REAL` | `REAL` | `FLOAT` | `FLOAT` | `Float32` | `FLOAT64` | `REAL` | `FLOAT` | `BINARY_FLOAT` |
+| `float64` / `double` | `DOUBLE PRECISION` | `REAL` | `DOUBLE PRECISION` | `DOUBLE PRECISION` | `DOUBLE PRECISION` | `DOUBLE` | `DOUBLE` | `Float64` | `FLOAT64` | `FLOAT` | `DOUBLE` | `BINARY_DOUBLE` |
+| `text` / `string` | `TEXT` / `VARCHAR` | `TEXT` | `TEXT` | `VARCHAR` | `VARCHAR` | `CHAR` | `VARCHAR` | `String` | `STRING` | `NVARCHAR(MAX)` | `VARCHAR` | `VARCHAR2(4000)` |
+| `bool` / `boolean` | `BOOLEAN` | `INTEGER` | `BOOLEAN` | `BOOLEAN` | `BOOLEAN` | `SIGNED` | `BOOLEAN` | `Bool` | `BOOL` | `BIT` | `BOOLEAN` | `ABS(SIGN(x))` (`NUMBER(1)` for `NULL`) |
+| `numeric` / `decimal` | `NUMERIC` / `DECIMAL` | `NUMERIC` | `NUMERIC` / `DECIMAL` | `DECIMAL(38, 9)` | `DECIMAL` | `DECIMAL` | `DECIMAL` | `Decimal(38, 9)` | `NUMERIC` | `NUMERIC` / `DECIMAL` | `NUMBER` | `NUMBER` |
+| `date` | `DATE` | `TEXT` | `DATE` | `DATE` | `DATE` | `DATE` | `DATE` | `Date` | `DATE` | `DATE` | `DATE` | `DATE` |
+| `time` | `TIME` | `TEXT` | `TIME` | `TIME` | `TIME` | `TIME` | `TIME` | `String` | `TIME` | `TIME` | `TIME` | **Rejected** (`unsupported_feature`) |
+| `timestamp` | `TIMESTAMP` | `TEXT` | `TIMESTAMP` | `TIMESTAMP` | `TIMESTAMP` | `DATETIME` | `TIMESTAMP` | `DateTime` | `TIMESTAMP` | `DATETIME2` | `TIMESTAMP_NTZ` | `TIMESTAMP` |
 
 ---
 

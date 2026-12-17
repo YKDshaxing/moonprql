@@ -203,133 +203,190 @@ fn Resolver::resolve_callable_inner(
   shadow : StaticFrameShadow,
   validate_types : Bool,
 ) -> Result[Callable?, SemanticError] {
-  let u = strip_parens(expr)
-  match u.kind {
-    Func(pos_p, named_p, ret_ty, body) =>
-      Ok(
-        Some(
-          UserClosure(
-            -1,
-            "<lambda>",
-            ctx.env,
-            ctx.env,
-            pos_p,
-            named_p,
-            ret_ty,
-            body,
+  let mut cur_u = strip_parens(expr)
+  let mut cur_ctx = ctx
+  let mut active_vars_copied = false
+  while true {
+    match cur_u.kind {
+      Func(pos_p, named_p, ret_ty, body) =>
+        return Ok(
+          Some(
+            UserClosure(
+              -1,
+              "<lambda>",
+              cur_ctx.env,
+              cur_ctx.env,
+              pos_p,
+              named_p,
+              ret_ty,
+              body,
+            ),
           ),
-        ),
-      )
-    Ident(parts) => {
-      if parts.length() == 1 {
-        match ctx.env.lookup(parts) {
-          Some(Param(bound)) => {
-            match self.step(u.span) {
+        )
+      Ident(parts) => {
+        if parts.length() == 1 {
+          match cur_ctx.env.lookup(parts) {
+            Some(Param(bound)) => {
+              match self.step(cur_u.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              cur_ctx = {
+                env: bound.env,
+                active_calls: bound.active_calls,
+                active_vars: bound.active_vars,
+              }
+              active_vars_copied = false
+              cur_u = strip_parens(bound.expr)
+              continue
+            }
+            _ => ()
+          }
+          if !validate_types && shadow.shadows_single(parts[0]) {
+            return Ok(None)
+          }
+        }
+        match self.resolve_env_lookup(cur_ctx.env, parts, cur_u.span) {
+          Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
+            return Ok(
+              Some(
+                UserClosure(
+                  bid, fname, fenv, fenv, pos_p, named_p, ret_ty, body,
+                ),
+              ),
+            )
+          Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
+            if cur_ctx.active_vars.contains(bid) {
+              return Err(
+                SemanticError::new(
+                  RecursionDetected,
+                  "cyclic variable expansion detected for `\{vname}`",
+                  cur_u.span,
+                ),
+              )
+            }
+            match self.step(cur_u.span) {
               Ok(_) => ()
               Err(e) => return Err(e)
             }
-            let bound_ctx : EvalCtx = {
-              env: bound.env,
-              active_calls: bound.active_calls,
-              active_vars: bound.active_vars,
+            let next_vars = if active_vars_copied {
+              cur_ctx.active_vars
+            } else {
+              active_vars_copied = true
+              cur_ctx.active_vars.copy()
             }
-            return self.resolve_callable_inner(
-              bound.expr,
-              bound_ctx,
-              shadow,
-              validate_types,
-            )
-          }
-          _ => ()
-        }
-        if !validate_types && shadow.shadows_single(parts[0]) {
-          return Ok(None)
-        }
-      }
-      match self.resolve_env_lookup(ctx.env, parts, u.span) {
-        Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
-          Ok(
-            Some(
-              UserClosure(bid, fname, fenv, fenv, pos_p, named_p, ret_ty, body),
-            ),
-          )
-        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
-          if ctx.active_vars.contains(bid) {
-            return Err(
-              SemanticError::new(
-                RecursionDetected,
-                "cyclic variable expansion detected for `\{vname}`",
-                u.span,
-              ),
-            )
-          }
-          match self.step(u.span) {
-            Ok(_) => ()
-            Err(e) => return Err(e)
-          }
-          let next_vars = ctx.active_vars.copy()
-          next_vars.push(bid)
-          let var_ctx : EvalCtx = {
-            env: venv,
-            active_calls: ctx.active_calls,
-            active_vars: next_vars,
-          }
-          self.resolve_callable_inner(vexpr, var_ctx, shadow, validate_types)
-        }
-        Ok(Some(StdBuiltin(spec))) => Ok(Some(StdBuiltinPartial(spec, [])))
-        Ok(Some(StdCast)) => Ok(Some(StdCastPartial([])))
-        Ok(Some(StdTransform(tr))) => Ok(Some(StdTransformPartial(tr, [], [])))
-        Ok(Some(_)) => Ok(None)
-        Ok(None) =>
-          if is_cast_ident(parts) {
-            Ok(Some(StdCastPartial([])))
-          } else {
-            match lookup_builtin(parts) {
-              Some(spec) => Ok(Some(StdBuiltinPartial(spec, [])))
-              None =>
-                match lookup_transform_name(parts) {
-                  Some(tr) => Ok(Some(StdTransformPartial(tr, [], [])))
-                  None => Ok(None)
-                }
+            next_vars.push(bid)
+            cur_ctx = {
+              env: venv,
+              active_calls: cur_ctx.active_calls,
+              active_vars: next_vars,
             }
+            cur_u = strip_parens(vexpr)
+            continue
           }
-        Err(e) => Err(e)
+          Ok(Some(StdBuiltin(spec))) =>
+            return Ok(Some(StdBuiltinPartial(spec, [])))
+          Ok(Some(StdCast)) => return Ok(Some(StdCastPartial([])))
+          Ok(Some(StdTransform(tr))) =>
+            return Ok(Some(StdTransformPartial(tr, [], [])))
+          Ok(Some(_)) => return Ok(None)
+          Ok(None) =>
+            if is_cast_ident(parts) {
+              return Ok(Some(StdCastPartial([])))
+            } else {
+              match lookup_builtin(parts) {
+                Some(spec) => return Ok(Some(StdBuiltinPartial(spec, [])))
+                None =>
+                  match lookup_transform_name(parts) {
+                    Some(tr) => return Ok(Some(StdTransformPartial(tr, [], [])))
+                    None => return Ok(None)
+                  }
+              }
+            }
+          Err(e) => return Err(e)
+        }
       }
-    }
-    FuncCall(callee, raw_args, named_args) => {
-      match self.step(u.span) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-      let base = match
-        self.resolve_callable_inner(callee, ctx, shadow, validate_types) {
-        Ok(Some(c)) => c
-        Ok(None) => return Ok(None)
-        Err(e) => return Err(e)
-      }
-      let bound_args : Array[BoundExpr] = []
-      for a in raw_args {
-        bound_args.push({
-          expr: a,
-          env: ctx.env,
-          active_calls: ctx.active_calls,
-          active_vars: ctx.active_vars,
-        })
-      }
-      match base {
-        UserClosure(
-          bid,
-          fname,
-          decl_env,
-          bound_env,
-          rem_pos,
-          rem_named,
-          ret_ty,
-          body,
-        ) =>
-          if bound_args.length() < rem_pos.length() {
-            match
-              self.apply_partial_user_closure(
+      FuncCall(callee, raw_args, named_args) => {
+        match self.step(cur_u.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match self.enter_eval_depth(cur_u.span) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        let base_res = self.resolve_callable_inner(
+          callee, cur_ctx, shadow, validate_types,
+        )
+        self.leave_eval_depth()
+        let base = match base_res {
+          Ok(Some(c)) => c
+          Ok(None) => return Ok(None)
+          Err(e) => return Err(e)
+        }
+        let bound_args : Array[BoundExpr] = []
+        for a in raw_args {
+          bound_args.push({
+            expr: a,
+            env: cur_ctx.env,
+            active_calls: cur_ctx.active_calls,
+            active_vars: cur_ctx.active_vars,
+          })
+        }
+        let ctx = cur_ctx
+        let u = cur_u
+        return match base {
+          UserClosure(
+            bid,
+            fname,
+            decl_env,
+            bound_env,
+            rem_pos,
+            rem_named,
+            ret_ty,
+            body,
+          ) =>
+            if bound_args.length() < rem_pos.length() {
+              match
+                self.apply_partial_user_closure(
+                  bid,
+                  fname,
+                  decl_env,
+                  bound_env,
+                  rem_pos,
+                  rem_named,
+                  ret_ty,
+                  body,
+                  bound_args,
+                  named_args,
+                  ctx,
+                  shadow,
+                  validate_types,
+                  u.span,
+                ) {
+                Ok(next_c) => Ok(Some(next_c))
+                Err(e) => Err(e)
+              }
+            } else if bound_args.length() == rem_pos.length() {
+              // Saturated call in callable position: only resolves further if the body itself
+              // evaluates to a function/callable (e.g. `let mk = a -> (b -> a + b); mk 1`).
+              if !validate_types {
+                return Ok(None)
+              }
+              if bid >= 0 && ctx.active_calls.contains(bid) {
+                return Err(
+                  SemanticError::new(
+                    RecursionDetected,
+                    "recursive call detected for function `\{fname}`",
+                    u.span,
+                  ),
+                )
+              }
+              match self.enter_call(u.span) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+              let partial_res = self.apply_partial_user_closure(
                 bid,
                 fname,
                 decl_env,
@@ -342,182 +399,146 @@ fn Resolver::resolve_callable_inner(
                 named_args,
                 ctx,
                 shadow,
-                validate_types,
+                true,
                 u.span,
-              ) {
-              Ok(next_c) => Ok(Some(next_c))
-              Err(e) => Err(e)
+              )
+              let final_res = match partial_res {
+                Err(e) => Err(e)
+                Ok(
+                  UserClosure(
+                    _,
+                    _,
+                    c_decl_env,
+                    c_bound_env,
+                    _,
+                    unbound_named,
+                    c_ret_ty,
+                    c_body,
+                  ),
+                ) => {
+                  let body_calls = ctx.active_calls.copy()
+                  if bid >= 0 {
+                    body_calls.push(bid)
+                  }
+                  let mut def_err : SemanticError? = None
+                  for np in unbound_named {
+                    match np.default_value {
+                      Some(def_expr) =>
+                        c_bound_env.bindings.set(
+                          np.name,
+                          Param({
+                            expr: def_expr,
+                            env: c_decl_env,
+                            active_calls: body_calls,
+                            active_vars: ctx.active_vars,
+                          }),
+                        )
+                      None => {
+                        def_err = Some(
+                          SemanticError::new(
+                            InvalidArgument,
+                            "missing default value for named parameter `\{np.name}`",
+                            np.span,
+                          ),
+                        )
+                        break
+                      }
+                    }
+                  }
+                  match def_err {
+                    Some(e) => Err(e)
+                    None =>
+                      match
+                        self.validate_func_return_type(
+                          fname,
+                          c_ret_ty,
+                          c_decl_env,
+                          u.span,
+                        ) {
+                        Err(e) => Err(e)
+                        Ok(_) => {
+                          let body_ctx : EvalCtx = {
+                            env: c_bound_env,
+                            active_calls: body_calls,
+                            active_vars: ctx.active_vars,
+                          }
+                          self.resolve_callable_inner(
+                            c_body, body_ctx, shadow, validate_types,
+                          )
+                        }
+                      }
+                  }
+                }
+                Ok(_) => Ok(None)
+              }
+              self.leave_call()
+              final_res
+            } else {
+              Ok(None)
             }
-          } else if bound_args.length() == rem_pos.length() {
-            // Saturated call in callable position: only resolves further if the body itself
-            // evaluates to a function/callable (e.g. `let mk = a -> (b -> a + b); mk 1`).
-            if !validate_types {
-              return Ok(None)
-            }
-            if bid >= 0 && ctx.active_calls.contains(bid) {
+          StdBuiltinPartial(spec, prev_bound) => {
+            if !named_args.is_empty() {
               return Err(
                 SemanticError::new(
-                  RecursionDetected,
-                  "recursive call detected for function `\{fname}`",
-                  u.span,
+                  UnknownNamedArg,
+                  "built-in function `\{spec.canonical}` does not accept named argument `\{named_args[0].name}`",
+                  named_args[0].span,
                 ),
               )
             }
-            match self.enter_call(u.span) {
-              Ok(_) => ()
-              Err(e) => return Err(e)
+            let merged = prev_bound.copy()
+            for ba in bound_args {
+              merged.push(ba)
             }
-            let partial_res = self.apply_partial_user_closure(
-              bid,
-              fname,
-              decl_env,
-              bound_env,
-              rem_pos,
-              rem_named,
-              ret_ty,
-              body,
-              bound_args,
-              named_args,
-              ctx,
-              shadow,
-              true,
-              u.span,
-            )
-            let final_res = match partial_res {
-              Err(e) => Err(e)
-              Ok(
-                UserClosure(
-                  _,
-                  _,
-                  c_decl_env,
-                  c_bound_env,
-                  _,
-                  unbound_named,
-                  c_ret_ty,
-                  c_body,
+            match spec.max_args {
+              Some(max_n) if merged.length() < max_n =>
+                Ok(Some(StdBuiltinPartial(spec, merged)))
+              None => Ok(Some(StdBuiltinPartial(spec, merged)))
+              _ => Ok(None)
+            }
+          }
+          StdCastPartial(prev_bound) => {
+            if !named_args.is_empty() {
+              return Err(
+                SemanticError::new(
+                  UnknownNamedArg,
+                  "`as` does not accept named argument `\{named_args[0].name}`",
+                  named_args[0].span,
                 ),
-              ) => {
-                let body_calls = ctx.active_calls.copy()
-                if bid >= 0 {
-                  body_calls.push(bid)
-                }
-                let mut def_err : SemanticError? = None
-                for np in unbound_named {
-                  match np.default_value {
-                    Some(def_expr) =>
-                      c_bound_env.bindings.set(
-                        np.name,
-                        Param({
-                          expr: def_expr,
-                          env: c_decl_env,
-                          active_calls: body_calls,
-                          active_vars: ctx.active_vars,
-                        }),
-                      )
-                    None => {
-                      def_err = Some(
-                        SemanticError::new(
-                          InvalidArgument,
-                          "missing default value for named parameter `\{np.name}`",
-                          np.span,
-                        ),
-                      )
-                      break
-                    }
-                  }
-                }
-                match def_err {
-                  Some(e) => Err(e)
-                  None =>
-                    match
-                      self.validate_func_return_type(
-                        fname,
-                        c_ret_ty,
-                        c_decl_env,
-                        u.span,
-                      ) {
-                      Err(e) => Err(e)
-                      Ok(_) => {
-                        let body_ctx : EvalCtx = {
-                          env: c_bound_env,
-                          active_calls: body_calls,
-                          active_vars: ctx.active_vars,
-                        }
-                        self.resolve_callable_inner(
-                          c_body, body_ctx, shadow, validate_types,
-                        )
-                      }
-                    }
-                }
-              }
-              Ok(_) => Ok(None)
+              )
             }
-            self.leave_call()
-            final_res
-          } else {
-            Ok(None)
+            let merged = prev_bound.copy()
+            for ba in bound_args {
+              merged.push(ba)
+            }
+            if merged.length() < 2 {
+              Ok(Some(StdCastPartial(merged)))
+            } else {
+              Ok(None)
+            }
           }
-        StdBuiltinPartial(spec, prev_bound) => {
-          if !named_args.is_empty() {
-            return Err(
-              SemanticError::new(
-                UnknownNamedArg,
-                "built-in function `\{spec.canonical}` does not accept named argument `\{named_args[0].name}`",
-                named_args[0].span,
-              ),
-            )
+          StdTransformPartial(tr, prev_pos, prev_named) => {
+            let merged_pos = prev_pos.copy()
+            for ba in bound_args {
+              merged_pos.push(ba)
+            }
+            let merged_named = prev_named.copy()
+            for na in named_args {
+              merged_named.push({
+                name: na.name,
+                expr: na.value,
+                ctx,
+                span: na.span,
+              })
+            }
+            Ok(Some(StdTransformPartial(tr, merged_pos, merged_named)))
           }
-          let merged = prev_bound.copy()
-          for ba in bound_args {
-            merged.push(ba)
-          }
-          match spec.max_args {
-            Some(max_n) if merged.length() < max_n =>
-              Ok(Some(StdBuiltinPartial(spec, merged)))
-            None => Ok(Some(StdBuiltinPartial(spec, merged)))
-            _ => Ok(None)
-          }
-        }
-        StdCastPartial(prev_bound) => {
-          if !named_args.is_empty() {
-            return Err(
-              SemanticError::new(
-                UnknownNamedArg,
-                "`as` does not accept named argument `\{named_args[0].name}`",
-                named_args[0].span,
-              ),
-            )
-          }
-          let merged = prev_bound.copy()
-          for ba in bound_args {
-            merged.push(ba)
-          }
-          if merged.length() < 2 {
-            Ok(Some(StdCastPartial(merged)))
-          } else {
-            Ok(None)
-          }
-        }
-        StdTransformPartial(tr, prev_pos, prev_named) => {
-          let merged_pos = prev_pos.copy()
-          for ba in bound_args {
-            merged_pos.push(ba)
-          }
-          let merged_named = prev_named.copy()
-          for na in named_args {
-            merged_named.push({
-              name: na.name,
-              expr: na.value,
-              ctx,
-              span: na.span,
-            })
-          }
-          Ok(Some(StdTransformPartial(tr, merged_pos, merged_named)))
         }
       }
+      _ => return Ok(None)
     }
-    _ => Ok(None)
   }
+  Ok(None)
 }
 
 ///|

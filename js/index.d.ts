@@ -42,7 +42,7 @@ export interface SqlPolicyInput {
 }
 
 export interface CompileOptions {
-  target?: SqlDialect;
+  target?: SqlDialect | (string & {}) | null;
   compact?: boolean;
   signature_comment?: boolean;
   signatureComment?: boolean;
@@ -76,6 +76,8 @@ export interface ResolveOptions {
 
 export interface LineageOptions extends ResolveOptions {
   detailed?: boolean;
+  detailed_lineage?: boolean;
+  detailedLineage?: boolean;
   redact_credentials?: boolean;
   redactCredentials?: boolean;
 }
@@ -209,10 +211,22 @@ export declare function resolve(source: string, options?: ResolveOptions): Recor
 export declare function format(source: string, options?: ParseOptions): string;
 export declare function lineage(
   source: string,
-  options: LineageOptions & { detailed: true }
+  options: LineageOptions & (
+    | { detailed: true }
+    | { detailed_lineage: true }
+    | { detailedLineage: true }
+  )
 ): DetailedLineage;
 export declare function lineage(
   source: string,
-  options?: LineageOptions & { detailed?: false }
+  options?: LineageOptions & {
+    detailed?: false;
+    detailed_lineage?: false;
+    detailedLineage?: false;
+  }
 ): QueryLineage;
+export declare function lineage(
+  source: string,
+  options?: LineageOptions
+): QueryLineage | DetailedLineage;
 export declare function inspectPlan(source: string, options?: CompileOptions): SqlPlanSummary;

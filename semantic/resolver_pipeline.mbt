@@ -102,7 +102,15 @@ fn Resolver::resolve_pipeline_start(
 ) -> Result[PipelineState, SemanticError] {
   let unwrapped = strip_parens(stage)
   match unwrapped.kind {
-    Pipeline(_) => self.resolve_pipeline_state(unwrapped, ctx, None)
+    Pipeline(_) => {
+      match self.enter_eval_depth(unwrapped.span) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let res = self.resolve_pipeline_state(unwrapped, ctx, None)
+      self.leave_eval_depth()
+      res
+    }
     FuncCall(callee, args, named_args) => {
       let callee_u = strip_parens(callee)
       match callee_u.kind {
@@ -366,12 +374,18 @@ fn Resolver::resolve_pipeline_start(
           })
         }
         Ok(Some(User(Param(bound)))) => {
+          match self.enter_eval_depth(unwrapped.span) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
           let bound_ctx : EvalCtx = {
             env: bound.env,
             active_calls: bound.active_calls,
             active_vars: bound.active_vars,
           }
-          self.resolve_pipeline_state(bound.expr, bound_ctx, None)
+          let res = self.resolve_pipeline_state(bound.expr, bound_ctx, None)
+          self.leave_eval_depth()
+          res
         }
         Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
           self.call_user_func_relation(
@@ -443,17 +457,88 @@ fn Resolver::apply_pipeline_stage(
   stage : @syntax.Expr,
   ctx : EvalCtx,
 ) -> Result[PipelineState, SemanticError] {
-  let unwrapped = strip_parens(stage)
+  // Iteratively unwind `let` variable and parameter alias chains without growing
+  // the host call stack, preserving distinct `Let` vs `Param` context semantics.
+  let mut cur_stage = strip_parens(stage)
+  let mut cur_ctx = ctx
+  let mut active_vars_copied = false
+  while true {
+    match cur_stage.kind {
+      Ident(parts) =>
+        match self.resolve_env_lookup(cur_ctx.env, parts, cur_stage.span) {
+          Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
+            if cur_ctx.active_vars.contains(bid) {
+              return Err(
+                SemanticError::new(
+                  RecursionDetected,
+                  "cyclic variable expansion detected for `\{vname}`",
+                  cur_stage.span,
+                ),
+              )
+            }
+            match self.step(cur_stage.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            let next_vars = if active_vars_copied {
+              cur_ctx.active_vars
+            } else {
+              active_vars_copied = true
+              cur_ctx.active_vars.copy()
+            }
+            next_vars.push(bid)
+            cur_ctx = {
+              env: venv,
+              active_calls: cur_ctx.active_calls,
+              active_vars: next_vars,
+            }
+            cur_stage = strip_parens(vexpr)
+            continue
+          }
+          Ok(Some(User(Param(bound)))) => {
+            match self.step(cur_stage.span) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+            cur_ctx = {
+              env: bound.env,
+              active_calls: bound.active_calls,
+              active_vars: bound.active_vars,
+            }
+            active_vars_copied = false
+            cur_stage = strip_parens(bound.expr)
+            continue
+          }
+          Err(e) => return Err(e)
+          _ => break
+        }
+      _ => break
+    }
+  }
+  let unwrapped = cur_stage
+  let ctx = cur_ctx
   match unwrapped.kind {
     Pipeline(sub_stages) => {
+      match self.enter_eval_depth(unwrapped.span) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
       let mut cur = state
+      let mut err_out : SemanticError? = None
       for s in sub_stages {
-        cur = match self.apply_pipeline_stage(cur, s, ctx) {
-          Ok(next) => next
-          Err(e) => return Err(e)
+        match self.apply_pipeline_stage(cur, s, ctx) {
+          Ok(next) => cur = next
+          Err(e) => {
+            err_out = Some(e)
+            break
+          }
         }
       }
-      Ok(cur)
+      self.leave_eval_depth()
+      match err_out {
+        Some(e) => Err(e)
+        None => Ok(cur)
+      }
     }
     Ident(parts) =>
       match self.resolve_env_lookup(ctx.env, parts, unwrapped.span) {
@@ -473,41 +558,6 @@ fn Resolver::apply_pipeline_stage(
             ctx,
             unwrapped.span,
           )
-        Ok(Some(User(Var(bid, vname, vexpr, Let, venv, _)))) => {
-          if ctx.active_vars.contains(bid) {
-            return Err(
-              SemanticError::new(
-                RecursionDetected,
-                "cyclic variable expansion detected for `\{vname}`",
-                unwrapped.span,
-              ),
-            )
-          }
-          match self.step(unwrapped.span) {
-            Ok(_) => ()
-            Err(e) => return Err(e)
-          }
-          let next_vars = ctx.active_vars.copy()
-          next_vars.push(bid)
-          let sub_ctx : EvalCtx = {
-            env: venv,
-            active_calls: ctx.active_calls,
-            active_vars: next_vars,
-          }
-          self.apply_pipeline_stage(state, vexpr, sub_ctx)
-        }
-        Ok(Some(User(Param(bound)))) => {
-          match self.step(unwrapped.span) {
-            Ok(_) => ()
-            Err(e) => return Err(e)
-          }
-          let bound_ctx : EvalCtx = {
-            env: bound.env,
-            active_calls: bound.active_calls,
-            active_vars: bound.active_vars,
-          }
-          self.apply_pipeline_stage(state, bound.expr, bound_ctx)
-        }
         Ok(Some(User(TypeDef(_, _, _, _, _)))) | Ok(Some(StdType(_))) =>
           Err(
             SemanticError::new(
@@ -1913,33 +1963,107 @@ fn Resolver::apply_select(
   let input_frame = state.frame
   let new_cols : Array[FrameColumn] = []
   let local_computes : Map[Int32, Int32] = Map([])
+  let append_wildcard_col = fn(
+    fc : FrameColumn,
+    wspan : @syntax.Span,
+  ) -> Result[Unit, SemanticError] {
+    match self.step(wspan) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match fc {
+      Single(col_name_opt, cid, tbl_alias) => {
+        // Symmetric same-source deduplication for closed columns expanded via `*` / `alias.*`
+        // (matching `Ident` selection and `prqlc 0.13.14`).
+        let mut already_selected = false
+        for existing in new_cols {
+          match existing {
+            Single(_, existing_cid, _) if existing_cid == cid => {
+              already_selected = true
+              break
+            }
+            _ => ()
+          }
+        }
+        if already_selected {
+          if self.policy.strict_duplicate_aliases {
+            let dup_label = match col_name_opt {
+              Some(n) => n
+              None =>
+                match self.columns[cid].name {
+                  Some(n) => n
+                  None => "*"
+                }
+            }
+            return Err(
+              SemanticError::new(
+                DuplicateColumn,
+                "duplicate column name `\{dup_label}` in `select`",
+                wspan,
+              ),
+            )
+          }
+          return Ok(())
+        }
+        match col_name_opt {
+          Some(col_name) =>
+            match
+              self.demote_conflicting_select_cols(
+                new_cols,
+                local_computes,
+                state.transforms,
+                col_name,
+                tbl_alias,
+                Some(cid),
+                wspan,
+              ) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          None => ()
+        }
+        new_cols.push(fc)
+        Ok(())
+      }
+      All(all_alias, _, tref_id, wc_cid) => {
+        if self.policy.strict_duplicate_aliases {
+          for existing in new_cols {
+            match existing {
+              All(_, _, existing_tref_id, existing_wc_cid) if existing_tref_id ==
+                tref_id &&
+                existing_wc_cid == wc_cid => {
+                let dup_label = match all_alias {
+                  Some(a) => "\{a}.*"
+                  None => "*"
+                }
+                return Err(
+                  SemanticError::new(
+                    DuplicateColumn,
+                    "duplicate wildcard `\{dup_label}` in `select`",
+                    wspan,
+                  ),
+                )
+              }
+              _ => ()
+            }
+          }
+        }
+        // In default mode, preserve open-table wildcard projection order and count
+        // (upstream `prqlc` allows `SELECT *, *`); same-source ambiguity is resolved in `Frame`.
+        new_cols.push(fc)
+        Ok(())
+      }
+    }
+  }
   for pair in items {
     let (item_u, item_ctx) = pair
     match item_u.kind {
       Ident(["*"]) | Ident(["this", "*"]) =>
         for fc in input_frame.columns {
-          match self.step(item_u.span) {
+          match append_wildcard_col(fc, item_u.span) {
             Ok(_) => ()
             Err(e) => return Err(e)
           }
-          match fc {
-            Single(Some(col_name), cid, tbl_alias) =>
-              match
-                self.demote_conflicting_select_cols(
-                  new_cols,
-                  local_computes,
-                  state.transforms,
-                  col_name,
-                  tbl_alias,
-                  Some(cid),
-                  item_u.span,
-                ) {
-                Ok(_) => ()
-                Err(e) => return Err(e)
-              }
-            _ => ()
-          }
-          new_cols.push(fc)
         }
       Ident([alias_name, "*"]) => {
         let matched = input_frame.columns_for_alias(alias_name)
@@ -1953,28 +2077,10 @@ fn Resolver::apply_select(
           )
         }
         for fc in matched {
-          match self.step(item_u.span) {
+          match append_wildcard_col(fc, item_u.span) {
             Ok(_) => ()
             Err(e) => return Err(e)
           }
-          match fc {
-            Single(Some(col_name), cid, tbl_alias) =>
-              match
-                self.demote_conflicting_select_cols(
-                  new_cols,
-                  local_computes,
-                  state.transforms,
-                  col_name,
-                  tbl_alias,
-                  Some(cid),
-                  item_u.span,
-                ) {
-                Ok(_) => ()
-                Err(e) => return Err(e)
-              }
-            _ => ()
-          }
-          new_cols.push(fc)
         }
       }
       Assign(alias_name, rhs) => {
@@ -2435,80 +2541,13 @@ fn Resolver::apply_sort(
 }
 
 ///|
-/// Parse an integer literal string (supporting decimal, `0x`, `0b`, `0o`, and `_` separators).
-fn parse_int64_literal(raw : String) -> Int64? {
-  let chars : Array[Char] = []
-  for ch in raw {
-    if ch != '_' {
-      chars.push(ch)
-    }
-  }
-  if chars.is_empty() {
-    return None
-  }
-  let mut base : Int64 = 10
-  let mut start = 0
-  if chars.length() >= 2 && chars[0] == '0' {
-    match chars[1] {
-      'x' | 'X' => {
-        base = 16
-        start = 2
-      }
-      'b' | 'B' => {
-        base = 2
-        start = 2
-      }
-      'o' | 'O' => {
-        base = 8
-        start = 2
-      }
-      _ => ()
-    }
-  }
-  if start >= chars.length() {
-    return None
-  }
-  let mut acc : Int64 = 0
-  for i in start..<chars.length() {
-    let ch = chars[i]
-    let digit : Int64 = if ch >= '0' && ch <= '9' {
-      (ch.to_int() - '0'.to_int()).to_int64()
-    } else if ch >= 'a' && ch <= 'f' {
-      (ch.to_int() - 'a'.to_int() + 10).to_int64()
-    } else if ch >= 'A' && ch <= 'F' {
-      (ch.to_int() - 'A'.to_int() + 10).to_int64()
-    } else {
-      return None
-    }
-    if digit >= base {
-      return None
-    }
-    if acc > (9223372036854775807L - digit) / base {
-      return None
-    }
-    acc = acc * base + digit
-  }
-  Some(acc)
-}
-
-///|
-/// Evaluate a lowered `@rq.Expr` as a constant signed 64-bit integer if possible.
-fn eval_const_int64(expr : @rq.Expr) -> Int64? {
-  match expr.kind {
-    Literal(Int(s)) => parse_int64_literal(s)
-    Unary(Pos, inner) => eval_const_int64(inner)
-    Unary(Neg, inner) =>
-      match eval_const_int64(inner) {
-        Some(v) => Some(-v)
-        None => None
-      }
-    _ => None
-  }
-}
-
-///|
 fn make_signed_int_expr(val : Int64, span : @syntax.Span) -> @rq.Expr {
-  if val < 0 {
+  if val == -9223372036854775808L {
+    {
+      kind: Unary(Neg, { kind: Literal(Int("9223372036854775808")), span, }),
+      span,
+    }
+  } else if val < 0L {
     let mag = (-val).to_string()
     { kind: Unary(Neg, { kind: Literal(Int(mag)), span, }), span, }
   } else {
@@ -2562,7 +2601,7 @@ fn Resolver::apply_take(
           match s.kind {
             Param(_) => None
             _ =>
-              match eval_const_int64(s) {
+              match @rq.eval_const_int64(s) {
                 Some(v) if v >= 1 => Some(v)
                 Some(v) =>
                   return Err(
@@ -2589,7 +2628,7 @@ fn Resolver::apply_take(
           match e.kind {
             Param(_) => None
             _ =>
-              match eval_const_int64(e) {
+              match @rq.eval_const_int64(e) {
                 Some(v) if v >= 0 => Some(v)
                 Some(v) =>
                   return Err(
@@ -2626,7 +2665,7 @@ fn Resolver::apply_take(
     }
     Param(_) => (None, Some(lowered.expr))
     _ =>
-      match eval_const_int64(lowered.expr) {
+      match @rq.eval_const_int64(lowered.expr) {
         Some(v) if v >= 0 => (None, Some(lowered.expr))
         Some(v) =>
           return Err(

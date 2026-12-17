@@ -237,6 +237,8 @@ fn render_builtin_call(
                   match ascii_to_lower(trim_ascii_ws(ty)) {
                     "date" => "FORMAT_DATE"
                     "time" => "FORMAT_TIME"
+                    // Defensive dispatch for direct-IR `@rq.Expr::Cast(_, "datetime")`
+                    // (`map_cast_type` does not expose bare `datetime` from PRQL syntax).
                     "datetime" => "FORMAT_DATETIME"
                     _ => "FORMAT_TIMESTAMP"
                   }

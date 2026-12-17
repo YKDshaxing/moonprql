@@ -1,11 +1,27 @@
 ///|
 /// Return `true` if `expr` contains a raw `SString` directly, via an inlined compute,
-/// or via a CTE/table column in `sstring_source_cids`.
+/// or via a CTE/table column in `sstring_source_cids` (monotonic visited set).
 fn expr_contains_opaque_sstring(
   expr : @rq.Expr,
   bindings : Map[Int32, ColBinding],
   sstring_source_cids : Map[Int32, Bool],
   visiting : Array[Int32],
+) -> Bool {
+  let visited : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visited.set(v, true)
+  }
+  expr_contains_opaque_sstring_memo(
+    expr, bindings, sstring_source_cids, visited,
+  )
+}
+
+///|
+fn expr_contains_opaque_sstring_memo(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  sstring_source_cids : Map[Int32, Bool],
+  visited : Map[Int32, Bool],
 ) -> Bool {
   match expr.kind {
     SString(_) => true
@@ -13,35 +29,33 @@ fn expr_contains_opaque_sstring(
     ColumnRef(cid) =>
       if sstring_source_cids.contains(cid) {
         true
-      } else if visiting.contains(cid) {
+      } else if visited.contains(cid) {
         false
       } else {
         match bindings.get(cid) {
           Some(Inline(inner)) => {
-            visiting.push(cid)
-            let found = expr_contains_opaque_sstring(
-              inner, bindings, sstring_source_cids, visiting,
+            visited.set(cid, true)
+            expr_contains_opaque_sstring_memo(
+              inner, bindings, sstring_source_cids, visited,
             )
-            let _ = visiting.pop()
-            found
           }
           Some(InlineWindow(comp)) => {
-            visiting.push(cid)
-            let mut found = expr_contains_opaque_sstring(
+            visited.set(cid, true)
+            let mut found = expr_contains_opaque_sstring_memo(
               comp.expr,
               bindings,
               sstring_source_cids,
-              visiting,
+              visited,
             )
             if !found {
               match comp.window {
                 Some(win) => {
                   for pcid in win.partition {
-                    if expr_contains_opaque_sstring(
+                    if expr_contains_opaque_sstring_memo(
                         { kind: ColumnRef(pcid), span: comp.span, },
                         bindings,
                         sstring_source_cids,
-                        visiting,
+                        visited,
                       ) {
                       found = true
                       break
@@ -49,11 +63,11 @@ fn expr_contains_opaque_sstring(
                   }
                   if !found {
                     for cs in win.sort {
-                      if expr_contains_opaque_sstring(
+                      if expr_contains_opaque_sstring_memo(
                           { kind: ColumnRef(cs.column), span: comp.span, },
                           bindings,
                           sstring_source_cids,
-                          visiting,
+                          visited,
                         ) {
                         found = true
                         break
@@ -64,23 +78,26 @@ fn expr_contains_opaque_sstring(
                 None => ()
               }
             }
-            let _ = visiting.pop()
             found
           }
           Some(Source(_, _)) | None => false
         }
       }
     Unary(_, inner) | Cast(inner, _) =>
-      expr_contains_opaque_sstring(
-        inner, bindings, sstring_source_cids, visiting,
+      expr_contains_opaque_sstring_memo(
+        inner, bindings, sstring_source_cids, visited,
       )
     Binary(_, lhs, rhs) =>
-      expr_contains_opaque_sstring(lhs, bindings, sstring_source_cids, visiting) ||
-      expr_contains_opaque_sstring(rhs, bindings, sstring_source_cids, visiting)
+      expr_contains_opaque_sstring_memo(
+        lhs, bindings, sstring_source_cids, visited,
+      ) ||
+      expr_contains_opaque_sstring_memo(
+        rhs, bindings, sstring_source_cids, visited,
+      )
     BuiltinCall(_, args) | Array(args) => {
       for a in args {
-        if expr_contains_opaque_sstring(
-            a, bindings, sstring_source_cids, visiting,
+        if expr_contains_opaque_sstring_memo(
+            a, bindings, sstring_source_cids, visited,
           ) {
           return true
         }
@@ -90,19 +107,19 @@ fn expr_contains_opaque_sstring(
     Case(branches, otherwise) => {
       for br in branches {
         let (c, v) = br
-        if expr_contains_opaque_sstring(
-            c, bindings, sstring_source_cids, visiting,
+        if expr_contains_opaque_sstring_memo(
+            c, bindings, sstring_source_cids, visited,
           ) ||
-          expr_contains_opaque_sstring(
-            v, bindings, sstring_source_cids, visiting,
+          expr_contains_opaque_sstring_memo(
+            v, bindings, sstring_source_cids, visited,
           ) {
           return true
         }
       }
       match otherwise {
         Some(o) =>
-          expr_contains_opaque_sstring(
-            o, bindings, sstring_source_cids, visiting,
+          expr_contains_opaque_sstring_memo(
+            o, bindings, sstring_source_cids, visited,
           )
         None => false
       }
@@ -112,8 +129,8 @@ fn expr_contains_opaque_sstring(
         match p {
           Literal(_) => ()
           Expr(e, _) =>
-            if expr_contains_opaque_sstring(
-                e, bindings, sstring_source_cids, visiting,
+            if expr_contains_opaque_sstring_memo(
+                e, bindings, sstring_source_cids, visited,
               ) {
               return true
             }
@@ -124,15 +141,15 @@ fn expr_contains_opaque_sstring(
     Range(s_opt, e_opt) => {
       let s_hit = match s_opt {
         Some(s) =>
-          expr_contains_opaque_sstring(
-            s, bindings, sstring_source_cids, visiting,
+          expr_contains_opaque_sstring_memo(
+            s, bindings, sstring_source_cids, visited,
           )
         None => false
       }
       let e_hit = match e_opt {
         Some(e) =>
-          expr_contains_opaque_sstring(
-            e, bindings, sstring_source_cids, visiting,
+          expr_contains_opaque_sstring_memo(
+            e, bindings, sstring_source_cids, visited,
           )
         None => false
       }
@@ -148,6 +165,21 @@ fn expr_is_known_boolean(
   expr : @rq.Expr,
   bindings : Map[Int32, ColBinding],
   visiting : Array[Int32],
+) -> Bool {
+  let visiting_map : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visiting_map.set(v, true)
+  }
+  expr_is_known_boolean_memo(expr, bindings, visiting_map, Map([]), [false])
+}
+
+///|
+fn expr_is_known_boolean_memo(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visiting : Map[Int32, Bool],
+  memo : Map[Int32, Bool],
+  hit_cycle : Array[Bool],
 ) -> Bool {
   match expr.kind {
     Literal(Bool(_)) | Unary(Not, _) => true
@@ -168,36 +200,53 @@ fn expr_is_known_boolean(
       let lower = ascii_to_lower(ty)
       lower == "bool" || lower == "boolean"
     }
-    ColumnRef(cid) =>
+    ColumnRef(cid) => {
+      match memo.get(cid) {
+        Some(v) => return v
+        None => ()
+      }
       if visiting.contains(cid) {
+        hit_cycle[0] = true
         false
       } else {
         match bindings.get(cid) {
           Some(Inline(inner)) => {
-            visiting.push(cid)
-            let res = expr_is_known_boolean(inner, bindings, visiting)
-            let _ = visiting.pop()
+            let prev_cycle = hit_cycle[0]
+            hit_cycle[0] = false
+            visiting.set(cid, true)
+            let res = expr_is_known_boolean_memo(
+              inner, bindings, visiting, memo, hit_cycle,
+            )
+            visiting.remove(cid)
+            if !hit_cycle[0] {
+              memo.set(cid, res)
+            }
+            hit_cycle[0] = prev_cycle || hit_cycle[0]
             res
           }
           _ => false
         }
       }
+    }
     Case(branches, otherwise) => {
       if branches.is_empty() {
         return match otherwise {
-          Some(o) => expr_is_known_boolean(o, bindings, visiting)
+          Some(o) =>
+            expr_is_known_boolean_memo(o, bindings, visiting, memo, hit_cycle)
           None => false
         }
       }
       for br in branches {
         let (_, v) = br
-        if !(is_null_literal(v) || expr_is_known_boolean(v, bindings, visiting)) {
+        if !(is_null_literal(v) ||
+          expr_is_known_boolean_memo(v, bindings, visiting, memo, hit_cycle)) {
           return false
         }
       }
       match otherwise {
         Some(o) =>
-          is_null_literal(o) || expr_is_known_boolean(o, bindings, visiting)
+          is_null_literal(o) ||
+          expr_is_known_boolean_memo(o, bindings, visiting, memo, hit_cycle)
         None => true
       }
     }
@@ -298,6 +347,31 @@ fn classify_oracle_static_type(
   visiting : Array[Int32],
   resolve_missing_as_unknown : Bool,
 ) -> OracleStaticType? {
+  let visiting_map : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visiting_map.set(v, true)
+  }
+  classify_oracle_static_type_memo(
+    expr,
+    bindings,
+    col_types,
+    visiting_map,
+    Map([]),
+    [false],
+    resolve_missing_as_unknown,
+  )
+}
+
+///|
+fn classify_oracle_static_type_memo(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  col_types : Map[Int32, OracleStaticType],
+  visiting : Map[Int32, Bool],
+  memo : Map[Int32, OracleStaticType?],
+  hit_cycle : Array[Bool],
+  resolve_missing_as_unknown : Bool,
+) -> OracleStaticType? {
   match expr.kind {
     Literal(Int(_)) | Literal(Float(_)) | Literal(Bool(_)) => Some(Numeric)
     Literal(Null) => Some(NullOnly)
@@ -326,8 +400,8 @@ fn classify_oracle_static_type(
     Unary(Not, _) => Some(Numeric)
     Unary(Neg | Pos, inner) =>
       match
-        classify_oracle_static_type(
-          inner, bindings, col_types, visiting, resolve_missing_as_unknown,
+        classify_oracle_static_type_memo(
+          inner, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
         ) {
         None => None
         Some(Numeric | NullOnly) => Some(Numeric)
@@ -352,15 +426,15 @@ fn classify_oracle_static_type(
         | Pow => Some(Numeric)
         Coalesce => {
           let lk = match
-            classify_oracle_static_type(
-              lhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              lhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
           }
           let rk = match
-            classify_oracle_static_type(
-              rhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              rhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
@@ -369,15 +443,15 @@ fn classify_oracle_static_type(
         }
         Add => {
           let lk = match
-            classify_oracle_static_type(
-              lhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              lhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
           }
           let rk = match
-            classify_oracle_static_type(
-              rhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              rhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
@@ -412,15 +486,15 @@ fn classify_oracle_static_type(
         }
         Sub => {
           let lk = match
-            classify_oracle_static_type(
-              lhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              lhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
           }
           let rk = match
-            classify_oracle_static_type(
-              rhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              rhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
@@ -456,15 +530,15 @@ fn classify_oracle_static_type(
         }
         Mul => {
           let lk = match
-            classify_oracle_static_type(
-              lhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              lhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
           }
           let rk = match
-            classify_oracle_static_type(
-              rhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              rhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
@@ -483,15 +557,15 @@ fn classify_oracle_static_type(
         }
         DivFloat => {
           let lk = match
-            classify_oracle_static_type(
-              lhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              lhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
           }
           let rk = match
-            classify_oracle_static_type(
-              rhs, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              rhs, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(v) => v
             None => return None
@@ -512,8 +586,8 @@ fn classify_oracle_static_type(
       for br in branches {
         let (_, v) = br
         let vk = match
-          classify_oracle_static_type(
-            v, bindings, col_types, visiting, resolve_missing_as_unknown,
+          classify_oracle_static_type_memo(
+            v, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
           ) {
           Some(k) => k
           None => return None
@@ -526,8 +600,8 @@ fn classify_oracle_static_type(
       match otherwise {
         Some(o) => {
           let ok = match
-            classify_oracle_static_type(
-              o, bindings, col_types, visiting, resolve_missing_as_unknown,
+            classify_oracle_static_type_memo(
+              o, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
             ) {
             Some(k) => k
             None => return None
@@ -591,11 +665,13 @@ fn classify_oracle_static_type(
         | "std.math.log" => Some(Numeric)
         "std.min" | "std.max" | "std.first" | "std.last" =>
           if args.length() == 1 {
-            classify_oracle_static_type(
+            classify_oracle_static_type_memo(
               args[0],
               bindings,
               col_types,
               visiting,
+              memo,
+              hit_cycle,
               resolve_missing_as_unknown,
             )
           } else {
@@ -603,11 +679,13 @@ fn classify_oracle_static_type(
           }
         "std.lag" | "std.lead" =>
           if args.length() == 2 {
-            classify_oracle_static_type(
+            classify_oracle_static_type_memo(
               args[1],
               bindings,
               col_types,
               visiting,
+              memo,
+              hit_cycle,
               resolve_missing_as_unknown,
             )
           } else {
@@ -619,36 +697,60 @@ fn classify_oracle_static_type(
       match col_types.get(cid) {
         Some(k) => Some(k)
         None =>
-          if visiting.contains(cid) {
-            if resolve_missing_as_unknown {
-              Some(Unknown)
-            } else {
-              None
-            }
-          } else {
-            match bindings.get(cid) {
-              Some(Inline(inner)) => {
-                visiting.push(cid)
-                let res = classify_oracle_static_type(
-                  inner, bindings, col_types, visiting, resolve_missing_as_unknown,
-                )
-                let _ = visiting.pop()
-                res
+          match memo.get(cid) {
+            Some(cached) => cached
+            None =>
+              if visiting.contains(cid) {
+                hit_cycle[0] = true
+                if resolve_missing_as_unknown {
+                  Some(Unknown)
+                } else {
+                  None
+                }
+              } else {
+                match bindings.get(cid) {
+                  Some(Inline(inner)) => {
+                    let prev_cycle = hit_cycle[0]
+                    hit_cycle[0] = false
+                    visiting.set(cid, true)
+                    let res = classify_oracle_static_type_memo(
+                      inner, bindings, col_types, visiting, memo, hit_cycle, resolve_missing_as_unknown,
+                    )
+                    visiting.remove(cid)
+                    if !hit_cycle[0] {
+                      memo.set(cid, res)
+                    }
+                    hit_cycle[0] = prev_cycle || hit_cycle[0]
+                    res
+                  }
+                  Some(InlineWindow(comp)) => {
+                    let prev_cycle = hit_cycle[0]
+                    hit_cycle[0] = false
+                    visiting.set(cid, true)
+                    let res = classify_oracle_static_type_memo(
+                      comp.expr,
+                      bindings,
+                      col_types,
+                      visiting,
+                      memo,
+                      hit_cycle,
+                      resolve_missing_as_unknown,
+                    )
+                    visiting.remove(cid)
+                    if !hit_cycle[0] {
+                      memo.set(cid, res)
+                    }
+                    hit_cycle[0] = prev_cycle || hit_cycle[0]
+                    res
+                  }
+                  _ =>
+                    if resolve_missing_as_unknown {
+                      Some(Unknown)
+                    } else {
+                      None
+                    }
+                }
               }
-              Some(InlineWindow(comp)) => {
-                visiting.push(cid)
-                let res = classify_oracle_static_type(
-                  comp.expr,
-                  bindings,
-                  col_types,
-                  visiting,
-                  resolve_missing_as_unknown,
-                )
-                let _ = visiting.pop()
-                res
-              }
-              _ => if resolve_missing_as_unknown { Some(Unknown) } else { None }
-            }
           }
       }
     Array(_) | Range(_, _) => Some(OtherNonNumeric)
@@ -1192,7 +1294,7 @@ fn is_aggregate_builtin(name : String) -> Bool {
 }
 
 ///|
-/// Check whether `expr` (expanding any inlined bindings transitively with cycle detection)
+/// Check whether `expr` (expanding any inlined bindings transitively with monotonic visited set)
 /// contains at least one SQL aggregate function call or raw `SString`.
 /// Used to detect 0-key global aggregates whose `SELECT` list lacks any aggregate call (B4.2).
 fn expr_contains_aggregate_or_sstring(
@@ -1200,35 +1302,44 @@ fn expr_contains_aggregate_or_sstring(
   bindings : Map[Int32, ColBinding],
   visiting : Array[Int32],
 ) -> Bool {
+  let visited : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visited.set(v, true)
+  }
+  expr_contains_aggregate_or_sstring_memo(expr, bindings, visited)
+}
+
+///|
+fn expr_contains_aggregate_or_sstring_memo(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visited : Map[Int32, Bool],
+) -> Bool {
   match expr.kind {
     ColumnRef(cid) =>
-      if visiting.contains(cid) {
+      if visited.contains(cid) {
         false
       } else {
         match bindings.get(cid) {
           Some(Inline(inlined)) => {
-            visiting.push(cid)
-            let found = expr_contains_aggregate_or_sstring(
-              inlined, bindings, visiting,
-            )
-            let _ = visiting.pop()
-            found
+            visited.set(cid, true)
+            expr_contains_aggregate_or_sstring_memo(inlined, bindings, visited)
           }
           _ => false
         }
       }
     Literal(_) | Param(_) => false
     Unary(_, inner) | Cast(inner, _) =>
-      expr_contains_aggregate_or_sstring(inner, bindings, visiting)
+      expr_contains_aggregate_or_sstring_memo(inner, bindings, visited)
     Binary(_, lhs, rhs) =>
-      expr_contains_aggregate_or_sstring(lhs, bindings, visiting) ||
-      expr_contains_aggregate_or_sstring(rhs, bindings, visiting)
+      expr_contains_aggregate_or_sstring_memo(lhs, bindings, visited) ||
+      expr_contains_aggregate_or_sstring_memo(rhs, bindings, visited)
     BuiltinCall(name, args) => {
       if is_aggregate_builtin(name) {
         return true
       }
       for a in args {
-        if expr_contains_aggregate_or_sstring(a, bindings, visiting) {
+        if expr_contains_aggregate_or_sstring_memo(a, bindings, visited) {
           return true
         }
       }
@@ -1237,13 +1348,13 @@ fn expr_contains_aggregate_or_sstring(
     Case(branches, otherwise) => {
       for br in branches {
         let (cond, val) = br
-        if expr_contains_aggregate_or_sstring(cond, bindings, visiting) ||
-          expr_contains_aggregate_or_sstring(val, bindings, visiting) {
+        if expr_contains_aggregate_or_sstring_memo(cond, bindings, visited) ||
+          expr_contains_aggregate_or_sstring_memo(val, bindings, visited) {
           return true
         }
       }
       match otherwise {
-        Some(o) => expr_contains_aggregate_or_sstring(o, bindings, visiting)
+        Some(o) => expr_contains_aggregate_or_sstring_memo(o, bindings, visited)
         None => false
       }
     }
@@ -1253,7 +1364,7 @@ fn expr_contains_aggregate_or_sstring(
         match p {
           Literal(_) => ()
           Expr(e, _) =>
-            if expr_contains_aggregate_or_sstring(e, bindings, visiting) {
+            if expr_contains_aggregate_or_sstring_memo(e, bindings, visited) {
               return true
             }
         }
@@ -1262,7 +1373,7 @@ fn expr_contains_aggregate_or_sstring(
     }
     Array(items) => {
       for it in items {
-        if expr_contains_aggregate_or_sstring(it, bindings, visiting) {
+        if expr_contains_aggregate_or_sstring_memo(it, bindings, visited) {
           return true
         }
       }
@@ -1270,11 +1381,11 @@ fn expr_contains_aggregate_or_sstring(
     }
     Range(start_opt, end_opt) => {
       let s_hit = match start_opt {
-        Some(s) => expr_contains_aggregate_or_sstring(s, bindings, visiting)
+        Some(s) => expr_contains_aggregate_or_sstring_memo(s, bindings, visited)
         None => false
       }
       let e_hit = match end_opt {
-        Some(e) => expr_contains_aggregate_or_sstring(e, bindings, visiting)
+        Some(e) => expr_contains_aggregate_or_sstring_memo(e, bindings, visited)
         None => false
       }
       s_hit || e_hit
@@ -1283,41 +1394,48 @@ fn expr_contains_aggregate_or_sstring(
 }
 
 ///|
-/// Check whether `expr` (expanding any inlined `stage_computes` transitively with cycle
-/// detection) contains at least one raw `SString` expression (potentially volatile UDF).
+/// Check whether `expr` (expanding any inlined `stage_computes` transitively with monotonic
+/// visited set) contains at least one raw `SString` expression (potentially volatile UDF).
 fn expr_contains_sstring(
   expr : @rq.Expr,
   stage_computes : Map[Int32, @rq.Compute],
   visiting : Array[Int32],
 ) -> Bool {
+  let visited : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visited.set(v, true)
+  }
+  expr_contains_sstring_memo(expr, stage_computes, visited)
+}
+
+///|
+fn expr_contains_sstring_memo(
+  expr : @rq.Expr,
+  stage_computes : Map[Int32, @rq.Compute],
+  visited : Map[Int32, Bool],
+) -> Bool {
   match expr.kind {
     ColumnRef(cid) =>
-      if visiting.contains(cid) {
+      if visited.contains(cid) {
         false
       } else {
         match stage_computes.get(cid) {
           Some(comp) => {
-            visiting.push(cid)
-            let found = expr_contains_sstring(
-              comp.expr,
-              stage_computes,
-              visiting,
-            )
-            let _ = visiting.pop()
-            found
+            visited.set(cid, true)
+            expr_contains_sstring_memo(comp.expr, stage_computes, visited)
           }
           None => false
         }
       }
     Literal(_) | Param(_) => false
     Unary(_, inner) | Cast(inner, _) =>
-      expr_contains_sstring(inner, stage_computes, visiting)
+      expr_contains_sstring_memo(inner, stage_computes, visited)
     Binary(_, lhs, rhs) =>
-      expr_contains_sstring(lhs, stage_computes, visiting) ||
-      expr_contains_sstring(rhs, stage_computes, visiting)
+      expr_contains_sstring_memo(lhs, stage_computes, visited) ||
+      expr_contains_sstring_memo(rhs, stage_computes, visited)
     BuiltinCall(_, args) => {
       for a in args {
-        if expr_contains_sstring(a, stage_computes, visiting) {
+        if expr_contains_sstring_memo(a, stage_computes, visited) {
           return true
         }
       }
@@ -1326,13 +1444,13 @@ fn expr_contains_sstring(
     Case(branches, otherwise) => {
       for br in branches {
         let (cond, val) = br
-        if expr_contains_sstring(cond, stage_computes, visiting) ||
-          expr_contains_sstring(val, stage_computes, visiting) {
+        if expr_contains_sstring_memo(cond, stage_computes, visited) ||
+          expr_contains_sstring_memo(val, stage_computes, visited) {
           return true
         }
       }
       match otherwise {
-        Some(o) => expr_contains_sstring(o, stage_computes, visiting)
+        Some(o) => expr_contains_sstring_memo(o, stage_computes, visited)
         None => false
       }
     }
@@ -1342,7 +1460,7 @@ fn expr_contains_sstring(
         match p {
           Literal(_) => ()
           Expr(e, _) =>
-            if expr_contains_sstring(e, stage_computes, visiting) {
+            if expr_contains_sstring_memo(e, stage_computes, visited) {
               return true
             }
         }
@@ -1351,7 +1469,7 @@ fn expr_contains_sstring(
     }
     Array(items) => {
       for it in items {
-        if expr_contains_sstring(it, stage_computes, visiting) {
+        if expr_contains_sstring_memo(it, stage_computes, visited) {
           return true
         }
       }
@@ -1359,11 +1477,11 @@ fn expr_contains_sstring(
     }
     Range(start_opt, end_opt) => {
       let s_hit = match start_opt {
-        Some(s) => expr_contains_sstring(s, stage_computes, visiting)
+        Some(s) => expr_contains_sstring_memo(s, stage_computes, visited)
         None => false
       }
       let e_hit = match end_opt {
-        Some(e) => expr_contains_sstring(e, stage_computes, visiting)
+        Some(e) => expr_contains_sstring_memo(e, stage_computes, visited)
         None => false
       }
       s_hit || e_hit
@@ -1456,38 +1574,73 @@ fn needs_order_by_qualification(
 }
 
 ///|
-/// Return `true` when `expr` (expanding `Inline` bindings cycle-safely) contains no
-/// column/window/s-string reference — i.e. is a pure constant forbidden in BigQuery `PARTITION BY`.
+/// Return `true` when `expr` (expanding `Inline` bindings cycle-safely with DAG memoization)
+/// contains no column/window/s-string reference — i.e. is a pure constant forbidden in BigQuery `PARTITION BY`.
 fn binding_expr_is_pure_constant(
   expr : @rq.Expr,
   bindings : Map[Int32, ColBinding],
   visiting : Array[Int32],
 ) -> Bool {
+  let visiting_map : Map[Int32, Bool] = Map([])
+  for v in visiting {
+    visiting_map.set(v, true)
+  }
+  binding_expr_is_pure_constant_memo(expr, bindings, visiting_map, Map([]), [
+    false,
+  ])
+}
+
+///|
+fn binding_expr_is_pure_constant_memo(
+  expr : @rq.Expr,
+  bindings : Map[Int32, ColBinding],
+  visiting : Map[Int32, Bool],
+  memo : Map[Int32, Bool],
+  hit_cycle : Array[Bool],
+) -> Bool {
   match expr.kind {
     Literal(_) | Param(_) => true
     SString(_) => false
-    ColumnRef(cid) =>
+    ColumnRef(cid) => {
+      match memo.get(cid) {
+        Some(v) => return v
+        None => ()
+      }
       if visiting.contains(cid) {
+        hit_cycle[0] = true
         false
       } else {
         match bindings.get(cid) {
           Some(Inline(inner)) => {
-            visiting.push(cid)
-            let res = binding_expr_is_pure_constant(inner, bindings, visiting)
-            let _ = visiting.pop()
+            let prev_cycle = hit_cycle[0]
+            hit_cycle[0] = false
+            visiting.set(cid, true)
+            let res = binding_expr_is_pure_constant_memo(
+              inner, bindings, visiting, memo, hit_cycle,
+            )
+            visiting.remove(cid)
+            if !hit_cycle[0] {
+              memo.set(cid, res)
+            }
+            hit_cycle[0] = prev_cycle || hit_cycle[0]
             res
           }
           Some(Source(_, _)) | Some(InlineWindow(_)) | None => false
         }
       }
+    }
     Unary(_, inner) | Cast(inner, _) =>
-      binding_expr_is_pure_constant(inner, bindings, visiting)
+      binding_expr_is_pure_constant_memo(
+        inner, bindings, visiting, memo, hit_cycle,
+      )
     Binary(_, l, r) =>
-      binding_expr_is_pure_constant(l, bindings, visiting) &&
-      binding_expr_is_pure_constant(r, bindings, visiting)
+      binding_expr_is_pure_constant_memo(l, bindings, visiting, memo, hit_cycle) &&
+      binding_expr_is_pure_constant_memo(r, bindings, visiting, memo, hit_cycle)
     BuiltinCall(_, args) | Array(args) => {
       for a in args {
-        if !binding_expr_is_pure_constant(a, bindings, visiting) {
+        if !binding_expr_is_pure_constant_memo(
+            a, bindings, visiting, memo, hit_cycle,
+          ) {
           return false
         }
       }
@@ -1496,13 +1649,20 @@ fn binding_expr_is_pure_constant(
     Case(branches, otherwise) => {
       for br in branches {
         let (c, v) = br
-        if !binding_expr_is_pure_constant(c, bindings, visiting) ||
-          !binding_expr_is_pure_constant(v, bindings, visiting) {
+        if !binding_expr_is_pure_constant_memo(
+            c, bindings, visiting, memo, hit_cycle,
+          ) ||
+          !binding_expr_is_pure_constant_memo(
+            v, bindings, visiting, memo, hit_cycle,
+          ) {
           return false
         }
       }
       match otherwise {
-        Some(o) => binding_expr_is_pure_constant(o, bindings, visiting)
+        Some(o) =>
+          binding_expr_is_pure_constant_memo(
+            o, bindings, visiting, memo, hit_cycle,
+          )
         None => true
       }
     }
@@ -1511,7 +1671,9 @@ fn binding_expr_is_pure_constant(
         match p {
           Literal(_) => ()
           Expr(e, _) =>
-            if !binding_expr_is_pure_constant(e, bindings, visiting) {
+            if !binding_expr_is_pure_constant_memo(
+                e, bindings, visiting, memo, hit_cycle,
+              ) {
               return false
             }
         }
@@ -1520,11 +1682,17 @@ fn binding_expr_is_pure_constant(
     }
     Range(s_opt, e_opt) => {
       let s_ok = match s_opt {
-        Some(s) => binding_expr_is_pure_constant(s, bindings, visiting)
+        Some(s) =>
+          binding_expr_is_pure_constant_memo(
+            s, bindings, visiting, memo, hit_cycle,
+          )
         None => true
       }
       let e_ok = match e_opt {
-        Some(e) => binding_expr_is_pure_constant(e, bindings, visiting)
+        Some(e) =>
+          binding_expr_is_pure_constant_memo(
+            e, bindings, visiting, memo, hit_cycle,
+          )
         None => true
       }
       s_ok && e_ok

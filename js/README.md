@@ -3,8 +3,8 @@
 Standalone ES Module JavaScript & TypeScript SDK for [MoonPRQL](https://github.com/YKDshaxing/moonprql), built directly from the pure MoonBit PRQL 0.13 compiler (`cmd/studio`).
 
 - **Zero runtime npm dependencies**, **zero DOM assumptions** (works in Node.js 20+ and browser ESM/Workers).
-- Exposes `info`, `compile`, `compileAllDialects`, `parse`, `resolve`, `format`, `lineage` (`{ detailed: true }` supported), `inspectPlan`, and `MoonprqlError`.
-- Full support for all 13 SQL dialects, all 6 compiler policies (`semantic_policy` / `sql_policy`), and all 8 `CompileLimits` guardrails.
+- Exposes `info`, `compile`, `compileAllDialects`, `parse`, `resolve`, `format`, `lineage` (`{ detailed: true }` / `{ detailed_lineage: true }` / `{ detailedLineage: true }` supported with exact TypeScript overload narrowing), `inspectPlan`, and `MoonprqlError`.
+- Full support for all 13 SQL dialects (`target` accepts `SqlDialect`, custom strings validated at runtime, or `null` to defer to the PRQL header), all 6 compiler policies (`semantic_policy` / `sql_policy`), and all 8 `CompileLimits` guardrails.
 
 ## Usage (Node.js 20+ / Browser ESM)
 

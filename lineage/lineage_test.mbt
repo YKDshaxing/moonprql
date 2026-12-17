@@ -1072,3 +1072,268 @@ test "Batch 3 detailed lineage D7: live rank/rank_dense nested window execution 
     assert_true(dep.sources.iter().any(fn(s) { s.qualified_name() == "b.y" }))
   }
 }
+
+///|
+test "v0.3.1 M-3: deep, wide, and shared-DAG hand-built RQ queries degrade safely in lineage and detailed lineage" {
+  let z = @syntax.Span::empty(0)
+  let base_tbl : @rq.TableDecl = {
+    id: 0,
+    name: Some("t"),
+    relation: { kind: ExternRef(["t"]), columns: [Wildcard], span: z, },
+    prefer_cte: false,
+  }
+  let mk_q = fn(expr : @rq.Expr) -> @rq.Query {
+    {
+      def: @rq.QueryDef::empty(),
+      tables: [base_tbl],
+      columns: [
+        { id: 0, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+        { id: 1, name: Some("y"), origin: Computed(expr, Derived), span: z, },
+      ],
+      relation: {
+        kind: Pipeline([
+          From({
+            id: 0,
+            source: 0,
+            columns: [(Single(Some("x")), 0)],
+            name: Some("t"),
+          }),
+          Compute({
+            id: 1,
+            expr,
+            window: None,
+            is_aggregation: false,
+            name: Some("y"),
+            span: z,
+          }),
+          Select([1]),
+        ]),
+        columns: [Single(Some("y"))],
+        span: z,
+      },
+    }
+  }
+
+  // 1. Deep (>512) expression
+  let mut deep_e : @rq.Expr = { kind: ColumnRef(0), span: z, }
+  for _ in 0..<520 {
+    deep_e = { kind: Unary(Neg, deep_e), span: z, }
+  }
+  let q_deep = mk_q(deep_e)
+  let lin_deep = @lineage.analyze(q_deep)
+  assert_true(lin_deep.is_incomplete)
+  let det_deep = @lineage.analyze_detailed(q_deep)
+  assert_true(det_deep.lineage.is_incomplete)
+  assert_eq(det_deep.file_sources.length(), 0)
+  assert_eq(det_deep.execution_dependencies.length(), 0)
+
+  // 2. Shared-DAG exponential expression (2^25 nodes)
+  let mut dag_e : @rq.Expr = { kind: ColumnRef(0), span: z, }
+  for _ in 0..<25 {
+    dag_e = { kind: Binary(Add, dag_e, dag_e), span: z, }
+  }
+  let q_dag = mk_q(dag_e)
+  assert_true(@lineage.analyze(q_dag).is_incomplete)
+  let det_dag = @lineage.analyze_detailed(q_dag)
+  assert_true(det_dag.lineage.is_incomplete)
+  assert_eq(det_dag.file_sources.length(), 0)
+  assert_eq(det_dag.execution_dependencies.length(), 0)
+
+  // 3. Wide Select array (500,001 columns)
+  let wide_cids : Array[Int32] = Array::make(500_001, 0)
+  let q_wide : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: [base_tbl],
+    columns: [
+      { id: 0, name: Some("x"), origin: TableColumn(0, 0, "x"), span: z, },
+    ],
+    relation: { kind: Pipeline([Select(wide_cids)]), columns: [], span: z, },
+  }
+  assert_true(@lineage.analyze(q_wide).is_incomplete)
+  let det_wide = @lineage.analyze_detailed(q_wide)
+  assert_true(det_wide.lineage.is_incomplete)
+  assert_eq(det_wide.file_sources.length(), 0)
+  assert_eq(det_wide.execution_dependencies.length(), 0)
+
+  // 4. B-2: 35-level `derive` diamond resolves and runs linearly in detailed lineage
+  let sb_der = StringBuilder()
+  sb_der.write_string("from t\nderive { d0 = x }\n")
+  for i in 1..<=35 {
+    sb_der.write_string("derive { d\{i} = d\{i - 1} + d\{i - 1} }\n")
+  }
+  sb_der.write_string("select { d35 }\n")
+  guard @semantic.resolve(sb_der.to_string()) is Ok(der_q) else {
+    fail("expected 35-level derive diamond to resolve")
+  }
+  let der_lin = @lineage.analyze_detailed(der_q)
+  assert_false(der_lin.lineage.is_incomplete)
+  assert_eq(der_lin.lineage.columns.length(), 1)
+  assert_true(
+    der_lin.lineage.columns[0].sources
+    .iter()
+    .any(fn(s) { s.qualified_name() == "t.x" }),
+  )
+
+  // 5. Astra Stage 2 R1 Blocking #4a: runtime lineage budget exhaustion clears file_sources & execution_dependencies
+  let sb_1100 = StringBuilder()
+  sb_1100.write_string("from (read_parquet \"https://h/file\")\n")
+  for i in 0..<1100 {
+    if i == 0 {
+      sb_1100.write_string("derive { x0 = a + 1 }\n")
+    } else {
+      sb_1100.write_string("derive { x\{i} = x\{i - 1} + 1 }\n")
+    }
+  }
+  let big_limits : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 50_000,
+  }
+  guard @semantic.resolve_with_limits(sb_1100.to_string(), big_limits)
+    is Ok(q_1100) else {
+    fail("expected 1100-derive query to resolve")
+  }
+  let det_1100 = @lineage.analyze_detailed(q_1100)
+  assert_true(det_1100.lineage.is_incomplete)
+  assert_eq(det_1100.file_sources.length(), 0)
+  assert_eq(det_1100.execution_dependencies.length(), 0)
+  assert_false(det_1100.has_opaque_execution_dependency)
+
+  // 6. Astra Stage 2 R1 Blocking #4b: structural precheck passes, but inlining budget overflows -> clears detailed deps
+  let inl_n : Int32 = 250
+  let inl_tables : Array[@rq.TableDecl] = [
+    {
+      id: 0,
+      name: Some("fsrc"),
+      relation: {
+        kind: SString([
+          Expr(
+            {
+              kind: BuiltinCall("std.read_parquet", [
+                { kind: Literal(String("https://h/f.parquet")), span: z, },
+              ]),
+              span: z,
+            },
+            None,
+          ),
+        ]),
+        columns: [Wildcard],
+        span: z,
+      },
+      prefer_cte: false,
+    },
+  ]
+  let inl_cols : Array[@rq.ColumnMeta] = [
+    { id: 0, name: None, origin: TableWildcard(0, 0), span: z, },
+  ]
+  let pad_filter : @rq.Transform = Filter({
+    kind: Literal(Bool(true)),
+    span: z,
+  })
+  for i in 1..<=inl_n {
+    let wc_cid = i * 2
+    let s_cid = i * 2 + 1
+    inl_cols.push({
+      id: wc_cid,
+      name: None,
+      origin: TableWildcard(i - 1, i),
+      span: z,
+    })
+    inl_cols.push({
+      id: s_cid,
+      name: Some("k"),
+      origin: TableColumn(i - 1, i, "k"),
+      span: z,
+    })
+    let trs : Array[@rq.Transform] = [
+      From({
+        id: i,
+        source: i - 1,
+        columns: if i == 1 {
+          [(Wildcard, wc_cid)]
+        } else {
+          [(Wildcard, wc_cid), (Single(Some("k")), s_cid)]
+        },
+        name: None,
+      }),
+    ]
+    for _ in 0..<25 {
+      trs.push(pad_filter)
+    }
+    trs.push(Select([wc_cid, s_cid]))
+    inl_tables.push({
+      id: i,
+      name: Some("m_\{i}"),
+      relation: {
+        kind: Pipeline(trs),
+        columns: [Wildcard, Single(Some("k"))],
+        span: z,
+      },
+      prefer_cte: false,
+    })
+  }
+  let top_w = (inl_n + 1) * 2
+  let top_k = top_w + 1
+  inl_cols.push({
+    id: top_w,
+    name: None,
+    origin: TableWildcard(inl_n, inl_n + 1),
+    span: z,
+  })
+  inl_cols.push({
+    id: top_k,
+    name: Some("k"),
+    origin: TableColumn(inl_n, inl_n + 1, "k"),
+    span: z,
+  })
+  let inl_q : @rq.Query = {
+    def: @rq.QueryDef::empty(),
+    tables: inl_tables,
+    columns: inl_cols,
+    relation: {
+      kind: Pipeline([
+        From({
+          id: inl_n + 1,
+          source: inl_n,
+          columns: [(Wildcard, top_w), (Single(Some("k")), top_k)],
+          name: None,
+        }),
+        Select([top_k]),
+      ]),
+      columns: [Single(Some("k"))],
+      span: z,
+    },
+  }
+  let det_inl = @lineage.analyze_detailed(inl_q)
+  assert_true(det_inl.lineage.is_incomplete)
+  assert_eq(det_inl.file_sources.length(), 0)
+  assert_eq(det_inl.execution_dependencies.length(), 0)
+
+  // 7. Astra Stage 2 R2 Blocking #4: 100-table open wildcard chain with 105 filters per table
+  //    must NOT falsely trigger inlining overflow and MUST preserve the read_parquet file source!
+  let sb_open = StringBuilder()
+  sb_open.write_string(
+    "let a0 = (from (read_parquet \"https://h/file\") | derive { k = x + 1 })\n",
+  )
+  for i in 0..<100 {
+    sb_open.write_string("let a\{i + 1} = (from a\{i} ")
+    for _ in 0..<105 {
+      sb_open.write_string("| filter true ")
+    }
+    sb_open.write_string("| select {*})\n")
+  }
+  sb_open.write_string("from a100\n")
+  let open_limits : @rq.CompileLimits = {
+    ..@rq.CompileLimits::default(),
+    max_expansion_steps: 100_000,
+  }
+  guard @semantic.resolve_with_limits(sb_open.to_string(), open_limits)
+    is Ok(q_open) else {
+    fail("expected 100-table open wildcard chain to resolve")
+  }
+  let det_open = @lineage.analyze_detailed(q_open)
+  assert_false(det_open.lineage.is_incomplete)
+  assert_eq(det_open.file_sources.length(), 1)
+  assert_eq(det_open.file_sources[0].reader, "std.read_parquet")
+  assert_eq(det_open.file_sources[0].path, "https://h/file")
+  assert_eq(det_open.execution_dependencies.length(), 0)
+}

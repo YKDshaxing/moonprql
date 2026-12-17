@@ -239,6 +239,64 @@ def run_self_test() -> int:
     # Large integer precision preserved without float64 rounding
     assert not values_equal(9007199254740993, 9007199254740992, numeric_mode="compatible")
     assert not values_equal(9007199254740993, float(9007199254740992), numeric_mode="compatible")
+    # Strict Decimal exactness vs float tolerance and Decimal-vs-float rejection (ordered, unordered, nested)
+    d_a = Decimal("1.0")
+    d_b = Decimal("1.0000000001")
+    assert not values_equal(d_a, d_b, numeric_mode="strict"), "strict mode MUST compare Decimal exactly"
+    assert values_equal(d_a, d_b, numeric_mode="compatible"), "compatible mode allows 1e-10 Decimal tolerance"
+    assert values_equal(1.0, 1.0 + 1e-10, numeric_mode="strict"), "strict mode preserves 1e-9 float tolerance"
+    assert not values_equal(d_a, 1.0, numeric_mode="strict"), "strict mode MUST reject Decimal == float"
+    assert values_equal(d_a, 1.0, numeric_mode="compatible"), "compatible mode allows Decimal == float"
+    for ordered in (True, False):
+        assert (
+            compare_result_sets("st_dec_strict", ["v"], [(d_a,)], ["v"], [(d_b,)], ordered, True, numeric_mode="strict")
+            is not None
+        )
+        assert (
+            compare_result_sets(
+                "st_dec_compat", ["v"], [(d_a,)], ["v"], [(d_b,)], ordered, True, numeric_mode="compatible"
+            )
+            is None
+        )
+        assert (
+            compare_result_sets(
+                "st_dec_nested_dict",
+                ["m"],
+                [({"k": (d_a,)},)],
+                ["m"],
+                [({"k": (d_b,)},)],
+                ordered,
+                True,
+                numeric_mode="strict",
+            )
+            is not None
+        )
+        assert (
+            compare_result_sets(
+                "st_dec_flt_strict",
+                ["m"],
+                [({"k": (d_a,)},)],
+                ["m"],
+                [({"k": (1.0,)},)],
+                ordered,
+                True,
+                numeric_mode="strict",
+            )
+            is not None
+        )
+        assert (
+            compare_result_sets(
+                "st_flt_tol_strict",
+                ["m"],
+                [({"k": (1.0,)},)],
+                ["m"],
+                [({"k": (1.0 + 1e-10,)},)],
+                ordered,
+                True,
+                numeric_mode="strict",
+            )
+            is None
+        )
 
     # 2. Unordered matching must reassign exact warm-start matches when needed for tolerance pairing
     rm = [(0.0,), (7.5e-10,)]

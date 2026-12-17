@@ -899,7 +899,7 @@ fn studio_compile_all_dialects_impl(
 }
 
 ///|
-/// Return Studio metadata, supported SQL dialects, default limits, ceilings, and the 6 canonical presets.
+/// Return Studio metadata, supported SQL dialects, default limits, ceilings, and canonical presets.
 #export_name("studio_info")
 pub fn studio_info() -> String {
   js_safe_invoke(studio_info_impl, fn(msg) {
@@ -968,7 +968,7 @@ pub fn studio_format(source : String, max_source_bytes : Int32) -> String {
 }
 
 ///|
-/// Parse and resolve PRQL once, then compile across all 7 SQL dialects using unified effective limits.
+/// Parse and resolve PRQL once, then compile across all supported SQL dialects using unified effective limits.
 /// Per-dialect SQL failures are recorded inside each dialect item without aborting the remaining dialects.
 #export_name("studio_compile_all_dialects")
 pub fn studio_compile_all_dialects(
