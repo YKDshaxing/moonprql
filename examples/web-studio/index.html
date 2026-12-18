@@ -6,7 +6,7 @@
     <title>MoonPRQL 网页工作台 · 离线 PRQL 到 SQL 编译器</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
-  <body>
+  <body data-view="compiler">
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
@@ -28,7 +28,7 @@
         </span>
         <div class="brand-text">
           <h1 class="brand-title">MoonPRQL</h1>
-          <span class="brand-sub" data-i18n="brand.subtitle">PRQL 编译器工作台</span>
+          <span class="brand-sub" data-i18n="brand.subtitle">Studio</span>
           <span class="meta-sep brand-sep" aria-hidden="true">·</span>
           <span id="version-badge" class="brand-version">v0.3.1</span>
         </div>
@@ -78,6 +78,8 @@
       </nav>
 
       <div class="topbar-actions">
+        <button id="source-switch" class="action-link" type="button" data-i18n="view.source" aria-pressed="false">源码</button>
+        <button id="theme" class="action-link" type="button" data-i18n-title="view.theme" data-i18n-aria="view.theme"></button>
         <div
           id="lang-switcher"
           class="segmented-control"
@@ -104,16 +106,6 @@
             EN
           </button>
         </div>
-        <button
-          id="run-btn"
-          class="btn btn-primary"
-          type="button"
-          data-i18n="toolbar.run"
-          data-i18n-title="toolbar.runTitle"
-          title="立即编译当前查询（Ctrl/Cmd + Enter）"
-        >
-          编译运行
-        </button>
       </div>
     </header>
 
@@ -144,18 +136,21 @@
           </select>
         </label>
 
-        <div class="switch-group">
-          <label class="switch-control">
-            <input id="compact-toggle" type="checkbox" />
-            <span class="switch-track" aria-hidden="true"></span>
-            <span class="switch-label" data-i18n="toolbar.compact">紧凑 SQL</span>
-          </label>
-          <label class="switch-control">
-            <input id="signature-toggle" type="checkbox" />
-            <span class="switch-track" aria-hidden="true"></span>
-            <span class="switch-label" data-i18n="toolbar.signature">签名注释</span>
-          </label>
-        </div>
+        <details class="options">
+          <summary class="action-link" data-i18n="view.options">输出选项</summary>
+          <div class="switch-group">
+            <label class="switch-control">
+              <input id="compact-toggle" type="checkbox" />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-label" data-i18n="toolbar.compact">紧凑 SQL</span>
+            </label>
+            <label class="switch-control">
+              <input id="signature-toggle" type="checkbox" />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-label" data-i18n="toolbar.signature">签名注释</span>
+            </label>
+          </div>
+        </details>
 
         <div class="inline-actions">
           <button
@@ -178,22 +173,19 @@
             type="button"
             data-i18n="toolbar.share"
           >
-            分享链接
+            分享
+          </button>
+          <button
+            id="run-btn"
+            class="btn btn-primary"
+            type="button"
+            data-i18n="toolbar.run"
+            data-i18n-title="toolbar.runTitle"
+            title="立即编译当前查询（Ctrl/Cmd + Enter）"
+          >
+            编译
           </button>
         </div>
-      </div>
-
-      <div class="status-readout" role="status" aria-live="polite">
-        <span
-          id="status-pill"
-          class="status-text"
-          data-tone="muted"
-          data-i18n="status.initializing"
-        >
-          正在初始化
-        </span>
-        <span class="meta-sep" aria-hidden="true">·</span>
-        <span id="latency-pill" class="latency-text">0.0 ms</span>
       </div>
     </section>
 
@@ -229,8 +221,8 @@ python -m http.server -d examples/web-studio 8080</pre>
       <section class="editor-pane">
         <div class="pane-head">
           <div class="pane-head-left">
-            <h2 class="pane-title" data-i18n="editor.heading">PRQL 0.13 源码</h2>
-            <span id="editor-meta" class="meta-text">1 行 · 0 字节 · v0</span>
+            <h2 class="pane-title" data-i18n="editor.heading">PRQL</h2>
+            <span id="editor-meta" class="meta-text">1 行 · 0 字节</span>
           </div>
           <div class="pane-head-right">
             <button
@@ -241,23 +233,27 @@ python -m http.server -d examples/web-studio 8080</pre>
             >
               清空
             </button>
+            <button class="action-link expand" type="button" data-expand="source" data-i18n-title="view.expand" data-i18n-aria="view.expand" aria-pressed="false"></button>
           </div>
         </div>
 
         <div class="editor-shell">
           <pre id="line-numbers" class="line-numbers" aria-hidden="true">1</pre>
-          <textarea
-            id="prql-editor"
-            class="code-editor"
-            spellcheck="false"
-            autocapitalize="off"
-            autocomplete="off"
-            autocorrect="off"
-            aria-label="PRQL 源码编辑器"
-            data-i18n-aria="editor.aria"
-            data-i18n-placeholder="editor.placeholder"
-            placeholder="输入 PRQL 0.13 查询语句，例如：from orders | filter status != &quot;cancelled&quot;"
-          ></textarea>
+          <div class="source-stack">
+            <pre id="prql-colors" aria-hidden="true"></pre>
+            <textarea
+              id="prql-editor"
+              class="code-editor"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              autocorrect="off"
+              aria-label="PRQL 源码编辑器"
+              data-i18n-aria="editor.aria"
+              data-i18n-placeholder="editor.placeholder"
+              placeholder="输入 PRQL 0.13 查询语句，例如：from orders | filter status != &quot;cancelled&quot;"
+            ></textarea>
+          </div>
         </div>
 
         <section id="diag-panel" class="diag-panel hidden" aria-live="polite">
@@ -282,6 +278,8 @@ python -m http.server -d examples/web-studio 8080</pre>
         </section>
       </section>
 
+      <div id="splitter" role="separator" aria-orientation="vertical" tabindex="0"
+        data-i18n-aria="view.split" aria-valuemin="25" aria-valuemax="70" aria-valuenow="46" aria-controls="prql-editor"></div>
       <section class="output-pane">
         <section id="tab-compiler" class="tab-panel active" role="tabpanel">
           <div class="pane-head">
@@ -316,7 +314,7 @@ python -m http.server -d examples/web-studio 8080</pre>
                 disabled
                 data-i18n="sql.copyBtn"
               >
-                复制完整 SQL
+                复制 SQL
               </button>
               <button
                 id="export-sql-btn"
@@ -327,6 +325,7 @@ python -m http.server -d examples/web-studio 8080</pre>
               >
                 导出 .sql
               </button>
+              <button class="action-link expand" type="button" data-expand="output" data-i18n-title="view.expand" data-i18n-aria="view.expand" aria-pressed="false"></button>
             </div>
           </div>
 
@@ -349,6 +348,11 @@ python -m http.server -d examples/web-studio 8080</pre>
         </section>
 
         <section id="tab-xray" class="tab-panel" role="tabpanel">
+          <div class="stage-nav">
+            <button type="button" data-stage="0" aria-pressed="true">PL AST</button>
+            <button type="button" data-stage="1" aria-pressed="false">RQ IR</button>
+            <button type="button" data-stage="2" aria-pressed="false" data-i18n="view.cte">CTE 计划</button>
+          </div>
           <div class="xray-grid">
             <article class="stage-section">
               <div class="pane-head">
@@ -550,6 +554,13 @@ python -m http.server -d examples/web-studio 8080</pre>
                     </button>
                   </div>
                 </div>
+              </div>
+              <div id="graph-tools">
+                <button type="button" class="action-link" data-zoom="out" data-i18n-aria="view.minus">−</button>
+                <button type="button" class="action-link" data-zoom="actual" data-i18n-title="view.resetZoom">100%</button>
+                <button type="button" class="action-link" data-zoom="in" data-i18n-aria="view.plus">+</button>
+                <button type="button" class="action-link" data-zoom="fit" data-i18n="view.fit">适应画布</button>
+                <button type="button" class="action-link" id="toggle-detail" data-i18n="view.detail" aria-expanded="true">依赖明细</button>
               </div>
               <div id="lineage-svg-host" class="svg-host lineage-svg-host"></div>
               <div id="lineage-detail-table" class="lineage-detail-table"></div>
@@ -754,6 +765,19 @@ python -m http.server -d examples/web-studio 8080</pre>
     </main>
 
     <footer class="studio-footer">
+      <div class="status-readout" role="status" aria-live="polite">
+        <span
+          id="status-pill"
+          class="status-text"
+          data-tone="muted"
+          data-i18n="status.initializing"
+        >
+          正在初始化
+        </span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span id="latency-pill" class="latency-text">0.0 ms</span>
+      </div>
+      <span id="cursor-pos"></span>
       <a
         href="./LICENSE"
         data-i18n-aria="footer.license"

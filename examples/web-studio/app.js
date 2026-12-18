@@ -422,13 +422,15 @@ function updateCompareToggleLabel() {
 
 function updateEditorChrome() {
   const text = dom.editor.value;
+  paintSource(text);
+  markLine();
+  syncPreset();
   const lineCount = text.length === 0 ? 1 : text.split("\n").length;
   const bytes = new TextEncoder().encode(text).length;
   const metaKey = lineCount === 1 ? "editor.metaSingle" : "editor.meta";
   dom.editorMeta.textContent = msg(metaKey, {
     lines: lineCount,
     bytes,
-    version: state.docVersion,
   });
   const nums = [];
   for (let i = 1; i <= lineCount; i += 1) {
@@ -491,7 +493,7 @@ function applyLanguage(newLang) {
   renderBannerState();
 
   if (state.presets.length > 0) {
-    renderPresetLibrary(dom.presetSelect.value);
+    renderPresetLibrary();
   }
   if (state.lastAnalyze) {
     renderAnalyzeResult(
@@ -633,7 +635,9 @@ function renderHighlightedSql(
         j += 1;
       }
       const word = sqlText.slice(i, j);
-      if (SQL_KEYWORDS.has(word.toUpperCase())) {
+      if (sqlText[j] === "(" && !["IN", "AS", "OVER"].includes(word.toUpperCase())) {
+        frag.appendChild(makeEl("span", "tok-fn", word));
+      } else if (SQL_KEYWORDS.has(word.toUpperCase())) {
         frag.appendChild(makeEl("span", "tok-kw", word));
       } else {
         frag.appendChild(document.createTextNode(word));
@@ -752,6 +756,9 @@ function jumpToLastErrorSpan() {
   );
   dom.editor.focus();
   dom.editor.setSelectionRange(start, end);
+  markLine();
+  const row = parseFloat(dom.editor.style.getPropertyValue("--row"));
+  dom.editor.scrollTop = Math.max(0, row - dom.editor.clientHeight / 2);
 }
 
 // ---------- View 2A: PL AST Budgeted Collapsible Tree ----------
@@ -1188,24 +1195,29 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     columns.get(c).push(n);
   }
 
-  const nodeW = 216;
-  const nodeH = 54;
-  const gapX = 112;
+  const nodeW = 194;
+  const nodeH = 68;
+  const gapX = 102;
   const gapY = 24;
   const padX = 20;
-  const padY = 26;
+  const padY = 36;
 
+  // Align inputs with their first consumer to reduce crossed edges.
+  const consumer = new Map();
+  for (const e of subEdges) {
+    if (!consumer.has(e.to_node)) consumer.set(e.to_node, e.from_node);
+  }
   const pos = new Map();
   let maxRows = 1;
-  for (const [c, list] of columns.entries()) {
-    list.sort((a, b) => a.id - b.id);
-    if (list.length > maxRows) {
-      maxRows = list.length;
-    }
+  for (const list of columns.values()) maxRows = Math.max(maxRows, list.length);
+  for (const c of [...columns.keys()].sort((a, b) => b - a)) {
+    const list = columns.get(c);
+    const row = (node) => pos.get(consumer.get(node.id))?.y ?? 0;
+    list.sort((a, b) => row(a) - row(b) || a.id - b.id);
     list.forEach((n, idx) => {
       pos.set(n.id, {
         x: padX + c * (nodeW + gapX),
-        y: padY + idx * (nodeH + gapY),
+        y: padY + (idx + (maxRows - list.length) / 2) * (nodeH + gapY),
       });
     });
   }
@@ -1259,6 +1271,7 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
   defs.appendChild(loopMarker);
   svg.appendChild(defs);
 
+  const edges = [];
   for (const e of subEdges) {
     const srcPos = pos.get(e.to_node);
     const dstPos = pos.get(e.from_node);
@@ -1266,6 +1279,9 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
       continue;
     }
 
+    const edge = makeSvgEl("g");
+    svg.appendChild(edge);
+    edges.push({ edge, from: e.to_node, to: e.from_node });
     const parts = [];
     if (e.via_table_alias) {
       parts.push(`as ${e.via_table_alias}`);
@@ -1281,7 +1297,7 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     if (e.to_node === e.from_node) {
       const cx = srcPos.x + nodeW / 2;
       const topY = srcPos.y;
-      svg.appendChild(
+      edge.appendChild(
         makeSvgEl("path", {
           d: `M ${cx - 20} ${topY} C ${cx - 28} ${topY - 24}, ${cx + 28} ${topY - 24}, ${cx + 20} ${topY}`,
           fill: "none",
@@ -1305,7 +1321,7 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
       ? `M ${srcPos.x + nodeW / 2} ${srcPos.y} C ${srcPos.x + nodeW / 2} ${srcPos.y - 32}, ${dstPos.x + nodeW / 2} ${dstPos.y - 32}, ${dstPos.x + nodeW / 2} ${dstPos.y}`
       : `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
 
-    svg.appendChild(
+    edge.appendChild(
       makeSvgEl("path", {
         d: pathD,
         fill: "none",
@@ -1321,17 +1337,8 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     );
 
     if (edgeLabel) {
-      const isDiagonal = !isBackEdge && Math.abs(y1 - y2) > 4;
-      const lblX = isBackEdge
-        ? (srcPos.x + dstPos.x + nodeW) / 2
-        : isDiagonal
-          ? x1 + (x2 - x1) * 0.28
-          : midX;
-      const lblY = isBackEdge
-        ? Math.min(srcPos.y, dstPos.y) - 22
-        : isDiagonal
-          ? y1 + (y2 - y1) * 0.16 - 8
-          : (y1 + y2) / 2 - 7;
+      const lblX = isBackEdge ? (srcPos.x + dstPos.x + nodeW) / 2 : midX;
+      const lblY = isBackEdge ? Math.min(srcPos.y, dstPos.y) - 22 : (y1 + y2) / 2 - 8;
       const lbl = makeSvgEl("text", {
         x: lblX,
         y: lblY,
@@ -1343,11 +1350,13 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
         "font-size": "11.5",
         "font-family": "monospace",
       });
-      lbl.textContent = edgeLabel;
-      svg.appendChild(lbl);
+      lbl.textContent = edgeLabel.length > 13 ? edgeLabel.slice(0, 12) + "…" : edgeLabel;
+      edge.appendChild(makeSvgEl("title")).textContent = edgeLabel;
+      edge.appendChild(lbl);
     }
   }
 
+  const nodes = new Map();
   for (const n of subNodes) {
     const p = pos.get(n.id);
     let fill = "#f8fafc";
@@ -1360,14 +1369,15 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
       stroke = "#0b5d69";
     }
 
-    const g = makeSvgEl("g");
+    const g = makeSvgEl("g", { class: "node-" + n.kind });
+    nodes.set(n.id, g);
     g.appendChild(
       makeSvgEl("rect", {
         x: p.x,
         y: p.y,
         width: nodeW,
         height: nodeH,
-        rx: "6",
+        rx: "11",
         fill,
         stroke,
         "stroke-width": n.id === selectedCol.node_id ? "2.2" : "1.4",
@@ -1375,8 +1385,8 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     );
 
     const kindTxt = makeSvgEl("text", {
-      x: p.x + 12,
-      y: p.y + 19,
+      x: p.x + 16,
+      y: p.y + 24,
       fill: "#495869",
       "font-size": "11.5",
       "font-family": "sans-serif",
@@ -1385,20 +1395,54 @@ function renderLineageSvg(host, detailHost, lineage, selectedCol) {
     g.appendChild(kindTxt);
 
     const lblTxt = makeSvgEl("text", {
-      x: p.x + 12,
-      y: p.y + 39,
+      x: p.x + 16,
+      y: p.y + 49,
       fill: "#111822",
       "font-size": "12.5",
       "font-weight": "700",
       "font-family": "monospace",
     });
     const fullLabel = formatLineageNodeLabel(n);
-    lblTxt.textContent = fullLabel.length > 24 ? `${fullLabel.slice(0, 23)}…` : fullLabel;
+    const label = n.table_alias && n.table_alias === n.table_path?.at(-1)
+      ? fullLabel.replace(/ \[[^\]]+\]$/, "")
+      : fullLabel;
+    g.appendChild(makeSvgEl("title")).textContent = fullLabel;
+    lblTxt.textContent = label.length > 20 ? label.slice(0, 19) + "…" : label;
     g.appendChild(lblTxt);
     svg.appendChild(g);
   }
 
+  // Traverse each direction separately so siblings stay dimmed.
+  const upstream = new Map();
+  const downstream = new Map();
+  for (const { from, to } of edges) {
+    if (!upstream.has(to)) upstream.set(to, []);
+    if (!downstream.has(from)) downstream.set(from, []);
+    upstream.get(to).push(from);
+    downstream.get(from).push(to);
+  }
+  function trace(start, links) {
+    const found = new Set([start]);
+    for (const id of found) {
+      for (const next of links.get(id) || []) found.add(next);
+    }
+    return found;
+  }
+  function highlight(id) {
+    const path = id === null ? null : new Set([...trace(id, upstream), ...trace(id, downstream)]);
+    for (const [key, node] of nodes) node.classList.toggle("dim", !!path && !path.has(key));
+    for (const { edge, from, to } of edges) {
+      edge.classList.toggle("dim", !!path && (!path.has(from) || !path.has(to)));
+    }
+  }
+  for (const [id, node] of nodes) {
+    node.addEventListener("mouseenter", () => highlight(id));
+    node.addEventListener("mouseleave", () => highlight(null));
+  }
   host.appendChild(svg);
+  graphZoom = null;
+  sizeGraph();
+  host.scrollTo(0, 0);
   dom.exportLineageSvgBtn.disabled = !isCurrentAnalyzeFresh();
 
   const table = makeEl("table", "data-table");
@@ -1666,8 +1710,12 @@ function renderCompareResults(payload) {
   }
 }
 
-function renderPresetLibrary(selectedPresetId = null) {
+function renderPresetLibrary() {
   clearChildren(dom.presetSelect);
+  const custom = makeEl("option", null, msg("view.custom"));
+  custom.disabled = true;
+  custom.value = "";
+  dom.presetSelect.appendChild(custom);
   clearChildren(dom.presetCards);
 
   for (const preset of state.presets) {
@@ -1705,9 +1753,13 @@ function renderPresetLibrary(selectedPresetId = null) {
     dom.presetCards.appendChild(item);
   }
 
-  if (selectedPresetId && state.presets.some((p) => p.id === selectedPresetId)) {
-    dom.presetSelect.value = selectedPresetId;
-  }
+  syncPreset();
+}
+
+function syncPreset() {
+  const source = dom.editor.value;
+  const current = state.presets.find((preset) => preset.source === source);
+  dom.presetSelect.value = current?.id || "";
 }
 
 function renderBenchmarkResults(payload, totalMs, preserveRunning = false) {
@@ -2135,6 +2187,8 @@ function loadPresetById(presetId) {
 
 function activateTab(tabId) {
   state.activeTab = tabId;
+  document.body.dataset.view = tabId;
+  setPane(defaultPane());
   for (const btn of dom.tabBtns) {
     const active = btn.dataset.tab === tabId;
     btn.classList.toggle("active", active);
@@ -2207,6 +2261,7 @@ function exportLineageSvg() {
     return;
   }
   const clone = svgEl.cloneNode(true);
+  clone.removeAttribute("style");
   clone.setAttribute("xmlns", SVG_NS);
   const bgRect = makeSvgEl("rect", {
     x: "0",
@@ -2255,6 +2310,182 @@ function wireSegmentedMode(groupEl, primaryViews, jsonView) {
   }
 }
 
+// Keep the native textarea responsible for selection, IME and undo.
+const colors = document.getElementById("prql-colors");
+const keywords = new Set("from filter group aggregate sort take select derive join window loop let into module type import as case intersect remove append union".split(" "));
+const functions = new Set("sum average count min max abs rank rank_dense lag lead row_number round floor read_csv read_json read_parquet".split(" "));
+
+function paintSource(text) {
+  colors.replaceChildren();
+  const highlight = text.length <= MAX_SQL_HIGHLIGHT_CHARS;
+  dom.editor.classList.toggle("highlighted", highlight);
+  if (!highlight) return;
+  const tokens = /#[^\n]*|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|`[^`\n]*`?|\b\d+(?:\.\d+)?\b|[a-zA-Z_]\w*|[=><!+*/?|:-]+/g;
+  const fragment = document.createDocumentFragment();
+  let offset = 0;
+  for (const match of text.matchAll(tokens)) {
+    const word = match[0];
+    let kind;
+    if (word[0] === "#") kind = "comment";
+    else if (/^["']/.test(word)) kind = "str";
+    else if (/^\d/.test(word)) kind = "num";
+    else if (keywords.has(word)) kind = "kw";
+    else if (functions.has(word)) kind = "fn";
+    else if (/^[=><!+*/?|:-]/.test(word)) kind = "op";
+    else continue;
+    fragment.append(text.slice(offset, match.index), makeEl("span", "tok-" + kind, word));
+    offset = match.index + word.length;
+  }
+  fragment.append(text.slice(offset) + "\n");
+  colors.append(fragment);
+  syncSource();
+}
+
+function syncSource() {
+  colors.scrollTop = dom.editor.scrollTop;
+  colors.scrollLeft = dom.editor.scrollLeft;
+  dom.lineNumbers.scrollTop = dom.editor.scrollTop;
+}
+
+function markLine() {
+  const editor = dom.editor;
+  const end = editor.selectionDirection === "backward" ? editor.selectionStart : editor.selectionEnd;
+  const prefix = editor.value.slice(0, end);
+  let line = 1;
+  for (let i = prefix.indexOf("\n"); i >= 0; i = prefix.indexOf("\n", i + 1)) line++;
+  const height = parseFloat(getComputedStyle(editor).lineHeight);
+  editor.style.setProperty("--row", (line - 1) * height + "px");
+  document.getElementById("cursor-pos").textContent = line + " : " + (end - prefix.lastIndexOf("\n"));
+}
+
+dom.editor.addEventListener("selectionchange", markLine);
+dom.editor.addEventListener("focus", markLine);
+new ResizeObserver(() => {
+  colors.style.width = dom.editor.clientWidth + "px";
+  colors.style.height = dom.editor.clientHeight + "px";
+  syncSource();
+  markLine();
+}).observe(dom.editor);
+
+const root = document.documentElement;
+try {
+  root.dataset.theme = localStorage.getItem("moonprql.theme") === "light" ? "light" : "dark";
+} catch {
+  root.dataset.theme = "dark";
+}
+document.getElementById("theme").addEventListener("click", () => {
+  root.dataset.theme = root.dataset.theme === "light" ? "dark" : "light";
+  try {
+    localStorage.setItem("moonprql.theme", root.dataset.theme);
+  } catch {
+    // Storage may be unavailable in private browsing.
+  }
+});
+
+const workspace = document.querySelector(".workspace");
+const sourceSwitch = document.getElementById("source-switch");
+const options = document.querySelector(".options");
+const splitter = document.getElementById("splitter");
+
+function setPane(pane) {
+  workspace.dataset.pane = pane;
+  sourceSwitch.setAttribute("aria-pressed", String(!pane));
+  for (const button of document.querySelectorAll("[data-expand]")) {
+    button.setAttribute("aria-pressed", String(pane === button.dataset.expand));
+  }
+}
+
+function defaultPane() {
+  return ["lineage", "lab"].includes(state.activeTab) ? "output" : "";
+}
+
+for (const button of document.querySelectorAll("[data-expand]")) {
+  button.addEventListener("click", () => {
+    const pane = button.dataset.expand;
+    setPane(workspace.dataset.pane === pane ? "" : pane);
+  });
+}
+sourceSwitch.addEventListener("click", () => setPane(workspace.dataset.pane ? "" : "output"));
+document.addEventListener("pointerdown", (event) => {
+  if (!options.contains(event.target)) options.open = false;
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (options.open) options.open = false;
+  else setPane(defaultPane());
+});
+
+function resizePanels(percent) {
+  const size = Math.min(70, Math.max(25, Math.round(percent)));
+  splitter.setAttribute("aria-valuenow", String(size));
+  workspace.style.setProperty("--split", size + "%");
+}
+
+splitter.addEventListener("pointerdown", (event) => splitter.setPointerCapture(event.pointerId));
+splitter.addEventListener("pointermove", (event) => {
+  if (!splitter.hasPointerCapture(event.pointerId)) return;
+  const rect = workspace.getBoundingClientRect();
+  resizePanels(100 * (event.clientX - rect.left) / rect.width);
+});
+splitter.addEventListener("dblclick", () => resizePanels(46));
+splitter.addEventListener("keydown", (event) => {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault();
+  resizePanels(Number(splitter.getAttribute("aria-valuenow")) + (event.key === "ArrowLeft" ? -2 : 2));
+});
+
+const stages = document.querySelectorAll(".stage-section");
+const stageButtons = document.querySelectorAll("[data-stage]");
+function showStage(index) {
+  stages.forEach((stage, i) => stage.classList.toggle("hidden", i !== index));
+  stageButtons.forEach((btn, i) => btn.setAttribute("aria-pressed", String(i === index)));
+}
+stageButtons.forEach((btn, i) => btn.addEventListener("click", () => showStage(i)));
+showStage(0);
+
+// Only scale the on-screen drawing. Export uses the original viewBox.
+const graph = dom.lineageSvgHost;
+let graphZoom = null;
+function sizeGraph() {
+  const svg = graph.querySelector("svg");
+  if (!svg || graph.clientWidth <= 32 || graph.clientHeight <= 28) return;
+  const box = svg.viewBox.baseVal;
+  const fit = Math.min(1.2, (graph.clientWidth - 32) / box.width, (graph.clientHeight - 28) / box.height);
+  const scale = graphZoom === "fit" ? fit : graphZoom ?? Math.max(0.78, fit);
+  svg.style.width = box.width * scale + "px";
+  svg.style.height = box.height * scale + "px";
+  document.querySelector('[data-zoom="actual"]').textContent = Math.round(scale * 100) + "%";
+}
+new ResizeObserver(sizeGraph).observe(graph);
+for (const button of document.querySelectorAll("[data-zoom]")) {
+  button.addEventListener("click", () => {
+    const svg = graph.querySelector("svg");
+    if (!svg) return;
+    const action = button.dataset.zoom;
+    const current = svg.getBoundingClientRect().width / svg.viewBox.baseVal.width;
+    if (action === "fit") graphZoom = "fit";
+    else if (action === "actual") graphZoom = 1;
+    else graphZoom = Math.min(3, Math.max(0.25, current * (action === "in" ? 1.25 : 0.8)));
+    sizeGraph();
+  });
+}
+let panStart;
+graph.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0 || event.pointerType === "touch") return;
+  panStart = { x: event.clientX + graph.scrollLeft, y: event.clientY + graph.scrollTop };
+  graph.setPointerCapture(event.pointerId);
+});
+graph.addEventListener("pointermove", (event) => {
+  if (panStart && graph.hasPointerCapture(event.pointerId)) {
+    graph.scrollTo(panStart.x - event.clientX, panStart.y - event.clientY);
+  }
+});
+graph.addEventListener("lostpointercapture", () => { panStart = null; });
+document.getElementById("toggle-detail").addEventListener("click", (event) => {
+  const collapsed = dom.lineageDetailTable.classList.toggle("collapsed");
+  event.currentTarget.setAttribute("aria-expanded", String(!collapsed));
+});
+
 // ---------- Event Wiring ----------
 
 for (const btn of dom.langSwitcher.querySelectorAll(".seg-option")) {
@@ -2272,9 +2503,7 @@ dom.editor.addEventListener("input", () => {
   scheduleAnalyze();
 });
 
-dom.editor.addEventListener("scroll", () => {
-  dom.lineNumbers.scrollTop = dom.editor.scrollTop;
-});
+dom.editor.addEventListener("scroll", syncSource);
 
 dom.clearBtn.addEventListener("click", () => {
   dom.editor.value = "";
@@ -2483,7 +2712,7 @@ wireSegmentedMode(dom.rqJsonToggle, [dom.rqGraphView], dom.rqJsonView);
 wireSegmentedMode(dom.planJsonToggle, [dom.planCardsView], dom.planJsonView);
 wireSegmentedMode(
   dom.lineageJsonToggle,
-  [dom.lineageSvgHost, dom.lineageDetailTable],
+  [dom.lineageSvgHost, dom.lineageDetailTable, document.getElementById("graph-tools")],
   dom.lineageJsonView
 );
 
