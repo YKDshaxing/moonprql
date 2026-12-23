@@ -473,6 +473,65 @@ fn Planner::collect_reserved_internal_names(
 }
 
 ///|
+/// If lowercase `name` is a SQLite auto-renamed duplicate of an open-CTE helper
+/// (`_mp_expr_<digits>:<suffix>` whose suffix starts with a digit), return the
+/// helper family root `_mp_expr_<digits>`. Exact helper roots are reserved
+/// separately by `collect_reserved_internal_names`.
+fn sqlite_open_helper_family_root(name : String) -> String? {
+  if !name.has_prefix("_mp_expr_") {
+    return None
+  }
+  let chars : Array[Char] = []
+  for ch in name {
+    chars.push(ch)
+  }
+  let mut i : Int32 = 9
+  let mut digits = 0
+  while i < chars.length() && is_ascii_digit(chars[i]) {
+    digits += 1
+    i += 1
+  }
+  if digits == 0 || i >= chars.length() || chars[i] != ':' {
+    return None
+  }
+  let root_end = i
+  i += 1
+  if i >= chars.length() || !is_ascii_digit(chars[i]) {
+    return None
+  }
+  let sb = StringBuilder()
+  for j in 0..<root_end {
+    sb.write_char(chars[j])
+  }
+  Some(sb.to_string())
+}
+
+///|
+/// SQLite renames duplicate `SELECT` result names by appending `:N`. When an
+/// open-wildcard CTE projects a fresh `_mp_expr_k` before `*`, an input relation
+/// exposing both a historical `_mp_expr_k` and `_mp_expr_k:N` gets both renamed,
+/// so an explicit reference to `_mp_expr_k:N` silently binds another column.
+/// Reserve the whole `_mp_expr_<digits>` family root for every referenced
+/// suffixed name so the allocator skips that root; collect roots first to avoid
+/// mutating `reserved` while iterating it.
+fn reserve_sqlite_open_helper_family_roots(
+  reserved : Map[String, Bool],
+) -> Unit {
+  let roots : Array[String] = []
+  for name, flagged in reserved {
+    if flagged {
+      match sqlite_open_helper_family_root(name) {
+        Some(root) => if !reserved.contains(root) { roots.push(root) }
+        None => ()
+      }
+    }
+  }
+  for root in roots {
+    reserved.set(root, true)
+  }
+}
+
+///|
 /// Map a closed `right_cids` list from `mapping` onto `mat_r`'s positional CTE columns
 /// via `bottom_tref.columns` (supporting arbitrary positional alignment or hand-crafted RQ order).
 fn map_closed_right_cids_to_pos_cols(

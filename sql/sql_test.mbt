@@ -10037,9 +10037,9 @@ test "M2A Case C: open-wildcard partitioned take, window CTE, g6/g7 overwrites, 
     (
       #|WITH table_0 AS (
       #|  SELECT
-      #|    *,
       #|    amount AS _mp_expr_0,
-      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount) AS _mp_expr_1
+      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount) AS _mp_expr_1,
+      #|    *
       #|  FROM
       #|    sales
       #|)
@@ -10065,9 +10065,9 @@ test "M2A Case C: open-wildcard partitioned take, window CTE, g6/g7 overwrites, 
     (
       #|WITH table_0 AS (
       #|  SELECT
-      #|    *,
       #|    id AS _mp_expr_0,
-      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC, id) AS _mp_expr_1
+      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC, id) AS _mp_expr_1,
+      #|    *
       #|  FROM
       #|    sales
       #|)
@@ -10136,7 +10136,11 @@ test "M2A Case C: open-wildcard partitioned take, window CTE, g6/g7 overwrites, 
     "from e=employees | join d=departments (e.dept_id == d.id) | group d.name (sort {-e.salary, e.id} | take 1) | select { e.* }",
     options=sq_opts,
   )
-  assert_true(narrow_join_ptake.contains("SELECT\n    e.*,\n    ROW_NUMBER()"))
+  assert_true(
+    narrow_join_ptake.contains(
+      "SELECT\n    ROW_NUMBER() OVER (PARTITION BY d.name ORDER BY e.salary DESC, e.id) AS _mp_expr_0,\n    e.*",
+    ),
+  )
   let _ = compile_prql_err(
     "from e=employees | join d=departments (e.dept_id == d.id) | group d.name (sort {-e.salary, e.id} | take 1) | filter d.id == 20 | select { e.* }",
     UnsupportedFeature,
@@ -10197,8 +10201,8 @@ test "M2A review fixes: B1 open-wildcard set-op extra columns and B2 unreference
     (
       #|WITH table_0 AS (
       #|  SELECT
-      #|    *,
-      #|    ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0
+      #|    ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0,
+      #|    *
       #|  FROM
       #|    t
       #|)
@@ -10225,9 +10229,9 @@ test "M2A review fixes: B1 open-wildcard set-op extra columns and B2 unreference
     (
       #|WITH table_0 AS (
       #|  SELECT
-      #|    *,
       #|    id + 3 AS _mp_expr_0,
-      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id) AS _mp_expr_1
+      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id) AS _mp_expr_1,
+      #|    *
       #|  FROM
       #|    t
       #|)
@@ -10255,6 +10259,265 @@ test "M2A review fixes: B1 open-wildcard set-op extra columns and B2 unreference
   )
   assert_true(open_ptake.contains("AS _mp_expr_0"))
   assert_false(open_ptake.contains("AS _expr_0"))
+}
+
+///|
+test "Batch 1: open-wildcard CTE helper isolation places SQLite helpers before wildcard" {
+  let sq = @sql.CompileOptions::for_dialect(@sql.Dialect::Sqlite)
+  // Partitioned take on an input relation that may already expose a historical `_mp_expr_0`
+  // projects the fresh helper BEFORE `*` so SQLite keeps the fresh helper's name.
+  let stage_ptake = compile_prql_ok(
+    "from stage | group dept (sort {-id} | take 1)",
+    options=sq,
+  )
+  assert_true(
+    stage_ptake.contains(
+      "SELECT\n    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id DESC) AS _mp_expr_0,\n    *\n  FROM\n    stage",
+    ),
+  )
+  assert_false(stage_ptake.contains("*,\n    ROW_NUMBER()"))
+
+  // Ordinary window compute + post-window filter shares the same projection rule.
+  let win_filter = compile_prql_ok(
+    "from stage | sort id | derive { r = row_number this } | filter r == 1",
+    options=sq,
+  )
+  assert_true(
+    win_filter.contains(
+      "SELECT\n    ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_0,\n    *\n  FROM\n    stage",
+    ),
+  )
+  assert_true(
+    win_filter.contains(
+      "SELECT\n  *,\n  _mp_expr_0 AS r\nFROM\n  table_0\nWHERE\n  _mp_expr_0 = 1",
+    ),
+  )
+
+  // Multiple internal helpers preserve their deterministic generation order before `*`.
+  let multi = compile_prql_ok(
+    "from stage | derive { a = row_number this, b = lag id } | filter a <= 2",
+    options=sq,
+  )
+  assert_true(
+    multi.contains(
+      "SELECT\n    ROW_NUMBER() OVER () AS _mp_expr_0,\n    LAG(id, 1) OVER () AS _mp_expr_1,\n    *\n  FROM\n    stage",
+    ),
+  )
+
+  // Explicit user reference to a reserved-prefix column stays protected: helper skips `_mp_expr_0`.
+  let explicit = compile_prql_ok(
+    "from weird | derive { r = row_number this } | filter _mp_expr_0 > 0",
+    options=sq,
+  )
+  assert_true(
+    explicit.contains(
+      "ROW_NUMBER() OVER () AS _mp_expr_1,\n    *\n  FROM\n    weird",
+    ),
+  )
+  assert_true(explicit.contains("WHERE\n  _mp_expr_0 > 0"))
+  // Case-insensitive folding still reserves `_mp_expr_0`.
+  let folded = compile_prql_ok(
+    "from weird | derive { r = row_number this } | filter _MP_EXPR_0 > 0",
+    options=sq,
+  )
+  assert_true(
+    folded.contains(
+      "ROW_NUMBER() OVER () AS _mp_expr_1,\n    *\n  FROM\n    weird",
+    ),
+  )
+
+  // Closed projection and non-wildcard stages keep existing `_expr_*` naming untouched.
+  let closed = compile_prql_ok(
+    "from t | group dept (sort id | take 1) | select { id, dept }",
+    options=sq,
+  )
+  assert_true(closed.contains("AS _expr_0"))
+  assert_false(closed.contains("_mp_expr_"))
+
+  // Deterministic output across repeated compilation.
+  let det_src = "from stage | sort id | derive { r = row_number this } | filter r <= 2 | derive { z = r + 1 }"
+  assert_eq(
+    compile_prql_ok(det_src, options=sq),
+    compile_prql_ok(det_src, options=sq),
+  )
+
+  // Non-SQLite targets keep their original physical projection order (wildcard before helper).
+  for
+    d in [
+      @sql.Dialect::Generic,
+      @sql.Dialect::Postgres,
+      @sql.Dialect::Mysql,
+      @sql.Dialect::Clickhouse,
+      @sql.Dialect::Ansi,
+      @sql.Dialect::Mssql,
+      @sql.Dialect::Redshift,
+      @sql.Dialect::Glaredb,
+    ] {
+    let other = compile_prql_ok(
+      "from t | group dept (sort id | take 2)",
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    assert_true(other.contains("*,\n    ROW_NUMBER()"))
+    assert_false(
+      other.contains(
+        "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id) AS _mp_expr_0,\n    *",
+      ),
+    )
+  }
+  let ora = compile_prql_ok(
+    "from t | group dept (sort id | take 2)",
+    options=@sql.CompileOptions::for_dialect(@sql.Dialect::Oracle),
+  )
+  assert_true(ora.contains("\"t\".*,\n    ROW_NUMBER()"))
+  // QUALIFY-capable dialects keep emitting QUALIFY (no helper CTE introduced).
+  for
+    d in [@sql.Dialect::Duckdb, @sql.Dialect::Bigquery, @sql.Dialect::Snowflake] {
+    let q = compile_prql_ok(
+      "from t | group dept (sort id | take 2)",
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    assert_true(q.contains("QUALIFY"))
+    assert_false(q.contains("_mp_expr_0"))
+  }
+  // PostgreSQL top-1 DISTINCT ON path remains free of partitioned-take CTE.
+  let pg_pt1 = compile_prql_ok(
+    "from sales | group dept (sort {-amount, id} | take 1)",
+    options=@sql.CompileOptions::for_dialect(@sql.Dialect::Postgres),
+  )
+  assert_true(pg_pt1.contains("DISTINCT ON (dept)"))
+  assert_false(pg_pt1.contains("_mp_expr_0"))
+
+  // Existing open-wildcard set-op rejection remains intact.
+  let _ = compile_prql_err(
+    "from t | group dept (sort id | take 1) | append t",
+    UnsupportedFeature,
+    options=sq,
+  )
+}
+
+///|
+test "Batch 1 Round 2: SQLite helper family roots skip suffixed historical references" {
+  let sq = @sql.CompileOptions::for_dialect(@sql.Dialect::Sqlite)
+  // Explicit suffixed historical reference protects both the full name and its
+  // `_mp_expr_0` family root; the fresh helper moves to `_mp_expr_1`.
+  let suffix = compile_prql_ok(
+    "from w\ngroup dept (sort id | take 2)\nfilter `_mp_expr_0:1` == 1",
+    options=sq,
+  )
+  assert_true(
+    suffix.contains(
+      "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY id) AS _mp_expr_1,\n    *\n  FROM\n    w",
+    ),
+  )
+  assert_false(suffix.contains("AS _mp_expr_0,"))
+  assert_true(suffix.contains("\"_mp_expr_0:1\" = 1"))
+
+  // ASCII case folding: uppercase reference reserves the same lowercase root.
+  let suffix_upper = compile_prql_ok(
+    "from w\ngroup dept (sort id | take 2)\nfilter `_MP_EXPR_0:1` == 1",
+    options=sq,
+  )
+  assert_true(suffix_upper.contains("AS _mp_expr_1,"))
+  assert_false(suffix_upper.contains("AS _mp_expr_0,"))
+  assert_true(suffix_upper.contains("\"_MP_EXPR_0:1\" = 1"))
+
+  // Deeper numeric suffix `:2` also protects its root.
+  let suffix2 = compile_prql_ok(
+    "from w\ngroup dept (sort id | take 2)\nfilter `_mp_expr_0:2` == 1",
+    options=sq,
+  )
+  assert_true(suffix2.contains("AS _mp_expr_1,"))
+  assert_false(suffix2.contains("AS _mp_expr_0,"))
+
+  // Multiple referenced families reserve both roots 0 and 1; two fresh helpers
+  // allocated in one stage skip to `_mp_expr_2` / `_mp_expr_3`.
+  let multi = compile_prql_ok(
+    "from w\nfilter `_mp_expr_0:1` > 0 && `_mp_expr_1:1` > 0\nsort id\nderive { a = row_number this, b = rank this }\nfilter a <= 2",
+    options=sq,
+  )
+  assert_true(multi.contains("ROW_NUMBER() OVER (ORDER BY id) AS _mp_expr_2,"))
+  assert_true(multi.contains("RANK() OVER (ORDER BY id) AS _mp_expr_3,"))
+
+  // `_mp_expr_12:34` protects root `_mp_expr_12`: referencing roots 0..11 explicitly
+  // as well forces the allocator past the protected root to `_mp_expr_13`.
+  let roots12 = compile_prql_ok(
+    "from t\nfilter _mp_expr_0 > 0 && _mp_expr_1 > 0 && _mp_expr_2 > 0 && _mp_expr_3 > 0 && _mp_expr_4 > 0 && _mp_expr_5 > 0 && _mp_expr_6 > 0 && _mp_expr_7 > 0 && _mp_expr_8 > 0 && _mp_expr_9 > 0 && _mp_expr_10 > 0 && _mp_expr_11 > 0 && `_mp_expr_12:34` > 0\nsort id\nderive { r = row_number this }\nfilter r <= 2",
+    options=sq,
+  )
+  assert_true(roots12.contains("AS _mp_expr_13,"))
+  assert_false(roots12.contains("AS _mp_expr_12,"))
+  assert_true(roots12.contains("\"_mp_expr_12:34\" > 0"))
+
+  // Overlong decimal suffix must not overflow or panic; it protects only itself,
+  // leaving the short `_mp_expr_0` candidate available.
+  let long = compile_prql_ok(
+    "from t\nsort id\nderive { r = row_number this }\nfilter r <= 2 && `_mp_expr_999999999999999999999999999999:999999999999999999999999999999` > 0",
+    options=sq,
+  )
+  assert_true(long.contains("AS _mp_expr_0,"))
+  assert_true(
+    long.contains(
+      "\"_mp_expr_999999999999999999999999999999:999999999999999999999999999999\" > 0",
+    ),
+  )
+
+  // Ordinary colon-containing business fields and non-candidate lookalikes are
+  // not treated as helper families and do not shift helper numbering.
+  let colon = compile_prql_ok(
+    "from t\nfilter `price:usd` > 0 && `_mp_expr_0:abc` > 0 && `_mp_expr_x:1` > 0 && `_mp_expr_0:` > 0 && `business_mp_expr_0:1` > 0\nsort id\nderive { r = row_number this }\nfilter r <= 2",
+    options=sq,
+  )
+  assert_true(colon.contains("AS _mp_expr_0,"))
+  assert_true(colon.contains("\"price:usd\" > 0"))
+  assert_true(colon.contains("\"_mp_expr_0:abc\" > 0"))
+  assert_true(colon.contains("\"_mp_expr_x:1\" > 0"))
+  assert_true(colon.contains("\"_mp_expr_0:\" > 0"))
+  assert_true(colon.contains("\"business_mp_expr_0:1\" > 0"))
+
+  // Direct root references keep the pre-existing single-name protection.
+  let direct = compile_prql_ok(
+    "from weird\nsort id\nderive { r = row_number this }\nfilter _mp_expr_0 > 0",
+    options=sq,
+  )
+  assert_true(direct.contains("AS _mp_expr_1,"))
+  assert_false(direct.contains("AS _mp_expr_0,"))
+
+  // Closed projection still uses `_expr_*` and is unaffected by suffix protection.
+  let closed = compile_prql_ok(
+    "from t\nfilter `_mp_expr_0:1` > 0\ngroup dept (sort id | take 1)\nselect { id, dept }",
+    options=sq,
+  )
+  assert_true(closed.contains("AS _expr_0"))
+  assert_false(closed.contains("AS _mp_expr_"))
+  assert_true(closed.contains("\"_mp_expr_0:1\" > 0"))
+
+  // Non-SQLite dialects keep their original helper naming and wildcard-first shape.
+  for
+    d in [
+      @sql.Dialect::Generic,
+      @sql.Dialect::Postgres,
+      @sql.Dialect::Mysql,
+      @sql.Dialect::Clickhouse,
+      @sql.Dialect::Ansi,
+      @sql.Dialect::Mssql,
+      @sql.Dialect::Redshift,
+      @sql.Dialect::Glaredb,
+    ] {
+    let other = compile_prql_ok(
+      "from t\nfilter `_mp_expr_0:1` == 1\ngroup dept (sort id | take 2)",
+      options=@sql.CompileOptions::for_dialect(d),
+    )
+    assert_true(other.contains("*,\n    ROW_NUMBER()"))
+    assert_true(other.contains("AS _mp_expr_0"))
+    assert_false(other.contains("AS _mp_expr_1"))
+  }
+
+  // Deterministic output across repeated compilation of the new path.
+  let det_src = "from w\ngroup dept (sort id | take 2)\nfilter `_mp_expr_0:1` == 1"
+  assert_eq(
+    compile_prql_ok(det_src, options=sq),
+    compile_prql_ok(det_src, options=sq),
+  )
 }
 
 ///|

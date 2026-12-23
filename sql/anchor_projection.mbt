@@ -772,6 +772,14 @@ fn Planner::render_stage_select(
     has_windows,
   )
   let items : Array[SqlSelectItem] = []
+  // Parallel to `items`: `true` marks a synthesized internal helper projection
+  // (rank / hidden sort / forced-alias derived or window column) that is only
+  // plumbing for downstream stages, never an explicit user-visible output name.
+  let helper_flags : Array[Bool] = []
+  let push_item = fn(item : SqlSelectItem, is_helper : Bool) -> Unit {
+    items.push(item)
+    helper_flags.push(is_helper)
+  }
   let pos_cols : Array[CtePosCol?] = []
   let used_cte_names : Map[String, Bool] = Map([])
   // Collect known base/inherited column names belonging to selected wildcard tref(s)
@@ -813,6 +821,13 @@ fn Planner::render_stage_select(
   // so synthesized internal aliases (`_expr_N` / `_mp_expr_N`) never collide with existing
   // base-table columns or explicit output aliases in either CTE or final SELECT stages.
   let reserved_internal_names = self.collect_reserved_internal_names()
+  // SQLite renames duplicate `SELECT` output names with `:N`; if an explicit
+  // input reference is `_mp_expr_k:N`, a fresh open-CTE helper named
+  // `_mp_expr_k` projected before `*` would shift the historical names and
+  // rebind that reference. Reserve the family root as well (SQLite only).
+  if is_cte && select_has_wildcard && self.dialect == Sqlite {
+    reserve_sqlite_open_helper_family_roots(reserved_internal_names)
+  }
   let alloc_cte_internal = fn() -> String {
     if is_cte && select_has_wildcard {
       self.alloc_open_cte_col_name(used_cte_names, reserved_internal_names)
@@ -843,9 +858,9 @@ fn Planner::render_stage_select(
       Err(e) => return Err(e)
     }
     if stage.has_aggregate && stage.group_by.is_empty() {
-      items.push(Expr("COUNT(*)", Some(q_guard)))
+      push_item(Expr("COUNT(*)", Some(q_guard)), true)
     } else {
-      items.push(Expr("1", Some(q_guard)))
+      push_item(Expr("1", Some(q_guard)), true)
     }
   }
   for cid in select_cids {
@@ -875,8 +890,10 @@ fn Planner::render_stage_select(
               (select_cids.length() > 1 || extra_rank_proj is Some(_))
             ) {
             items.push(TableWildcard(q_alias))
+            helper_flags.push(false)
           } else {
             items.push(Wildcard)
+            helper_flags.push(false)
           }
       }
       pos_cols.push(None)
@@ -909,8 +926,10 @@ fn Planner::render_stage_select(
               Err(e) => return Err(e)
             }
         }
+        let mut target_is_helper = false
         let target_name : String? = if is_cte {
           if force_alias_extra_singles && select_has_wildcard {
+            target_is_helper = true
             Some(alloc_cte_internal())
           } else {
             match comp.name {
@@ -921,7 +940,10 @@ fn Planner::render_stage_select(
                 used_cte_names.set(ascii_to_lower(n), true)
                 Some(n)
               }
-              _ => Some(alloc_cte_internal())
+              _ => {
+                target_is_helper = true
+                Some(alloc_cte_internal())
+              }
             }
           }
         } else {
@@ -935,6 +957,7 @@ fn Planner::render_stage_select(
             None =>
               if comp.window is None &&
                 is_bare_source_col_ref(comp.expr, select_ctx.bindings, []) {
+                target_is_helper = true
                 Some(
                   self.alloc_internal_col_name(
                     used_cte_names, reserved_internal_names,
@@ -957,9 +980,9 @@ fn Planner::render_stage_select(
               _ => false
             }
             if is_redundant_alias {
-              items.push(Expr(rendered.sql, None))
+              push_item(Expr(rendered.sql, None), target_is_helper)
             } else {
-              items.push(Expr(rendered.sql, Some(q_alias)))
+              push_item(Expr(rendered.sql, Some(q_alias)), target_is_helper)
             }
             record_output_alias(out_name, cid)
             let (aff_p, coll_p, lost_a) = self.stage_col_provenance(
@@ -979,7 +1002,7 @@ fn Planner::render_stage_select(
             )
           }
           None => {
-            items.push(Expr(rendered.sql, None))
+            push_item(Expr(rendered.sql, None), target_is_helper)
             pos_cols.push(None)
           }
         }
@@ -1040,8 +1063,10 @@ fn Planner::render_stage_select(
     } else {
       q_phys
     }
+    let mut out_is_helper = false
     let desired_name : String? = if is_cte {
       if force_alias_extra_singles && select_has_wildcard {
+        out_is_helper = true
         Some(alloc_cte_internal())
       } else {
         let preferred = match meta.name {
@@ -1053,6 +1078,7 @@ fn Planner::render_stage_select(
           used_cte_names.set(ascii_to_lower(preferred), true)
           Some(preferred)
         } else {
+          out_is_helper = true
           Some(alloc_cte_internal())
         }
       }
@@ -1073,9 +1099,9 @@ fn Planner::render_stage_select(
           Err(e) => return Err(e)
         }
         if out_name == src_info.phys_name {
-          items.push(Expr(col_expr_sql, None))
+          push_item(Expr(col_expr_sql, None), out_is_helper)
         } else {
-          items.push(Expr(col_expr_sql, Some(q_out)))
+          push_item(Expr(col_expr_sql, Some(q_out)), out_is_helper)
         }
         record_output_alias(out_name, cid)
         pos_cols.push(
@@ -1090,7 +1116,7 @@ fn Planner::render_stage_select(
         )
       }
       None => {
-        items.push(Expr(col_expr_sql, None))
+        push_item(Expr(col_expr_sql, None), out_is_helper)
         record_output_alias(src_info.phys_name, cid)
         pos_cols.push(
           Some({
@@ -1130,7 +1156,7 @@ fn Planner::render_stage_select(
         Ok(q) => q
         Err(e) => return Err(e)
       }
-      items.push(Expr("COUNT(*)", Some(q_guard)))
+      push_item(Expr("COUNT(*)", Some(q_guard)), true)
     }
   }
   // Optional synthesized rank column (`ROW_NUMBER() OVER (...) AS _expr_k` or `_mp_expr_k`
@@ -1143,7 +1169,7 @@ fn Planner::render_stage_select(
         Ok(q) => q
         Err(e) => return Err(e)
       }
-      items.push(Expr(rank_sql, Some(q_rank)))
+      push_item(Expr(rank_sql, Some(q_rank)), true)
       record_output_alias(rank_name, rank_cid)
       extra_rank_phys = Some(rank_name)
     }
@@ -1219,7 +1245,7 @@ fn Planner::render_stage_select(
             Ok(q) => q
             Err(e) => return Err(e)
           }
-          items.push(Expr(rendered.sql, Some(q_hidden)))
+          push_item(Expr(rendered.sql, Some(q_hidden)), true)
           record_output_alias(hidden_name, ow_cid)
         }
         if self.dialect == Oracle && items.length() > 1 {
@@ -1534,11 +1560,39 @@ fn Planner::render_stage_select(
     Some(clause) => plan_pagination(clause, self.dialect)
     None => NoPagination
   }
+  // SQLite names a `SELECT` result column after its alias and appends `:N` to later
+  // duplicate names. In an open-wildcard CTE, projecting `*` before an internal helper
+  // (`SELECT *, ROW_NUMBER() AS _mp_expr_k FROM ...`) lets a surviving historical helper
+  // column of the same name inside the input relation keep `_mp_expr_k`, pushing the new
+  // helper to `_mp_expr_k:1`; downstream `WHERE`/`ORDER BY` references to `_mp_expr_k`
+  // then silently bind the stale value. Emit internal helper projections BEFORE the
+  // wildcard so the new helper owns the expected name and SQLite renames the inherited
+  // duplicate instead. Only `items` (physical SQL projection order) is reordered;
+  // `pos_cols` stays aligned with the logical `select_cids` order.
+  let final_items : Array[SqlSelectItem] = if is_cte &&
+    select_has_wildcard &&
+    self.dialect == Sqlite &&
+    helper_flags.contains(true) {
+    let reordered : Array[SqlSelectItem] = []
+    for idx in 0..<items.length() {
+      if helper_flags[idx] {
+        reordered.push(items[idx])
+      }
+    }
+    for idx in 0..<items.length() {
+      if !helper_flags[idx] {
+        reordered.push(items[idx])
+      }
+    }
+    reordered
+  } else {
+    items
+  }
   Ok(
     (
       {
         distinct_on: distinct_on_sqls,
-        items,
+        items: final_items,
         from: Some(stage.from_sql),
         joins: stage.joins.copy(),
         wheres: where_sqls,

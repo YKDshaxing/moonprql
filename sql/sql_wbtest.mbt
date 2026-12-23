@@ -1822,3 +1822,72 @@ test "v0.3.1 B-2 & B-3 wb: pair-memoized setop/loop wildcard, weighted DAG propa
   assert_eq(deep_sc.get(0), Some(1))
   assert_false(depends_on_window(st_deep_c, deep_n))
 }
+
+///|
+test "Batch 1 Round 2 wb: sqlite_open_helper_family_root and reservation rules" {
+  // Numeric `:N` suffixes on `_mp_expr_<digits>` map back to their family root.
+  assert_eq(sqlite_open_helper_family_root("_mp_expr_0:1"), Some("_mp_expr_0"))
+  assert_eq(sqlite_open_helper_family_root("_mp_expr_0:2"), Some("_mp_expr_0"))
+  assert_eq(
+    sqlite_open_helper_family_root("_mp_expr_12:34"),
+    Some("_mp_expr_12"),
+  )
+  // Conservative extras: any first colon suffix beginning with a digit protects
+  // the root (leading zeros, zero, multi-segment, trailing segment text).
+  assert_eq(sqlite_open_helper_family_root("_mp_expr_0:0"), Some("_mp_expr_0"))
+  assert_eq(sqlite_open_helper_family_root("_mp_expr_0:01"), Some("_mp_expr_0"))
+  assert_eq(
+    sqlite_open_helper_family_root("_mp_expr_0:1:2"),
+    Some("_mp_expr_0"),
+  )
+  assert_eq(sqlite_open_helper_family_root("_mp_expr_0:1x"), Some("_mp_expr_0"))
+  // Non-canonical leading-zero root is protected literally; allocator never emits it.
+  assert_eq(
+    sqlite_open_helper_family_root("_mp_expr_000:1"),
+    Some("_mp_expr_000"),
+  )
+  // Long decimal runs require no integer conversion and cannot overflow.
+  assert_eq(
+    sqlite_open_helper_family_root(
+      "_mp_expr_999999999999999999999999999999:999999999999999999999999999999",
+    ),
+    Some("_mp_expr_999999999999999999999999999999"),
+  )
+  // Exact roots are reserved verbatim by collect_reserved_internal_names; this
+  // helper only handles the suffixed duplicates.
+  assert_true(sqlite_open_helper_family_root("_mp_expr_0") is None)
+  // Non-numeric or malformed suffix does not indicate an auto-renamed helper.
+  assert_true(sqlite_open_helper_family_root("_mp_expr_0:") is None)
+  assert_true(sqlite_open_helper_family_root("_mp_expr_0:-1") is None)
+  assert_true(sqlite_open_helper_family_root("_mp_expr_0:abc") is None)
+  assert_true(sqlite_open_helper_family_root("_mp_expr_:1") is None)
+  assert_true(sqlite_open_helper_family_root("_mp_expr_x:1") is None)
+  assert_true(sqlite_open_helper_family_root("business_mp_expr_0:1") is None)
+  assert_true(sqlite_open_helper_family_root("_expr_0:1") is None)
+  assert_true(sqlite_open_helper_family_root("price:usd") is None)
+  assert_true(sqlite_open_helper_family_root("unexpected:column") is None)
+
+  // Reserving roots mutates the map only after iteration and preserves existing keys.
+  let reserved : Map[String, Bool] = Map([
+    ("_mp_expr_0:1", true),
+    ("_mp_expr_12:34", true),
+    ("price:usd", true),
+    ("_mp_expr_0:abc", true),
+    ("_mp_expr_x:1", true),
+    ("_expr_0:1", true),
+    ("_mp_expr_0", true),
+  ])
+  reserve_sqlite_open_helper_family_roots(reserved)
+  assert_true(reserved.contains("_mp_expr_0"))
+  assert_true(reserved.contains("_mp_expr_12"))
+  assert_true(reserved.contains("_mp_expr_0:1"))
+  assert_true(reserved.contains("_mp_expr_12:34"))
+  assert_true(reserved.contains("price:usd"))
+  assert_true(reserved.contains("_mp_expr_0:abc"))
+  assert_true(reserved.contains("_mp_expr_x:1"))
+  assert_true(reserved.contains("_expr_0:1"))
+  assert_false(reserved.contains("_mp_expr_1"))
+  assert_false(reserved.contains("_mp_expr_x"))
+  assert_false(reserved.contains("_expr_0"))
+  assert_eq(reserved.length(), 8)
+}
