@@ -666,6 +666,22 @@ fn Planner::check_open_select_no_dup_window_or_wc(
 }
 
 ///|
+/// Build the structured target diagnostic for an overwrite that must keep an
+/// open wildcard: the old field stays inside `*` and shadows the new value.
+fn Planner::schema_required_overwrite_error(
+  self : Planner,
+  field_name : String,
+  span : @syntax.Span,
+) -> SqlError {
+  SqlError::new(
+    SchemaRequiredForOverwrite,
+    "cannot safely overwrite field '\{field_name}' after an open wildcard on target \{self.dialect.as_str()}: the old field remains inside `*` and would shadow the new value because the relation's complete field set is unknown",
+    span,
+    hint="supply the relation schema with `--schema-json`, or close the projection with an explicit column list (or rename the overwritten field)",
+  )
+}
+
+///|
 /// - B6 `allow_aggregates` context guardrails.
 fn Planner::render_stage_select(
   self : Planner,
@@ -863,6 +879,15 @@ fn Planner::render_stage_select(
       push_item(Expr("1", Some(q_guard)), true)
     }
   }
+  // Exact known field names physically exposed by wildcard items emitted
+  // earlier in this SELECT list. A later explicit item with the same output
+  // name after such a wildcard cannot be represented safely while the
+  // wildcard's complete field set is unknown: SQL would keep the old field
+  // first under that name and shadow the new value (Batch 1D).
+  let emitted_wc_known_fields : Map[String, Bool] = Map([])
+  let emitted_wc_inst_cache : Map[String, Array[String]] = Map([])
+  let emitted_wc_cid_cache : Map[Int32, Array[String]] = Map([])
+  let emitted_wc_visiting : Map[String, Bool] = Map([])
   for cid in select_cids {
     let meta = match self.require_column_meta(cid, span) {
       Ok(m) => m
@@ -895,6 +920,16 @@ fn Planner::render_stage_select(
             items.push(Wildcard)
             helper_flags.push(false)
           }
+      }
+      for field_name in self.known_wildcard_cid_field_names(
+        cid,
+        emitted_wc_inst_cache,
+        emitted_wc_cid_cache,
+        emitted_wc_visiting,
+      ) {
+        if !field_name.is_empty() {
+          emitted_wc_known_fields.set(field_name, true)
+        }
       }
       pos_cols.push(None)
       continue
@@ -970,6 +1005,11 @@ fn Planner::render_stage_select(
         }
         match target_name {
           Some(out_name) => {
+            if !target_is_helper && emitted_wc_known_fields.contains(out_name) {
+              return Err(
+                self.schema_required_overwrite_error(out_name, meta.span),
+              )
+            }
             let q_alias = match self.quote_ident(out_name, comp.span) {
               Ok(q) => q
               Err(e) => return Err(e)
@@ -1094,6 +1134,20 @@ fn Planner::render_stage_select(
     }
     match desired_name {
       Some(out_name) => {
+        let same_direct_field = match src_info.owner_tref_id {
+          Some(tid) =>
+            selected_wc_trefs.contains(
+                resolve_inlined_tref_id(tid, stage.inlined_tref_map),
+              ) &&
+              out_name == src_info.phys_name
+          None => false
+        }
+        if !out_is_helper && !same_direct_field &&
+          emitted_wc_known_fields.contains(out_name) {
+          return Err(
+            self.schema_required_overwrite_error(out_name, meta.span),
+          )
+        }
         let q_out = match self.quote_ident(out_name, meta.span) {
           Ok(q) => q
           Err(e) => return Err(e)

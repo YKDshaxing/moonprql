@@ -506,6 +506,7 @@ priv struct Planner {
   dialect : Dialect
   limits : @rq.CompileLimits
   policy : SqlPolicy
+  open_output_policy : OpenOutputPolicy
   budget : RenderBudget
   /// Lowercased last segments of all `ExternRef` tables to prevent SQLite `circular reference`.
   reserved_table_names : Map[String, Bool]
@@ -551,6 +552,7 @@ fn Planner::new(
   dialect : Dialect,
   limits : @rq.CompileLimits,
   policy~ : SqlPolicy = SqlPolicy::default(),
+  open_output_policy~ : OpenOutputPolicy = OpenOutputPolicy::default(),
 ) -> Planner {
   let reserved : Map[String, Bool] = Map([])
   for decl in query.tables {
@@ -568,6 +570,7 @@ fn Planner::new(
     dialect,
     limits,
     policy,
+    open_output_policy,
     budget: RenderBudget::new(limits),
     reserved_table_names: reserved,
     ctes: [],
@@ -1094,6 +1097,128 @@ fn Planner::final_output_slot_span(
 }
 
 ///|
+/// Best-effort label for an open wildcard column's source relation, used only
+/// in strict open-output diagnostics (never affects generated SQL).
+fn Planner::open_wildcard_source_label(self : Planner, cid : Int32) -> String {
+  match self.query.column_meta(cid) {
+    Some(meta) =>
+      match meta.origin {
+        TableWildcard(tid, _) =>
+          match self.query.table_decl(tid) {
+            Some(decl) =>
+              match decl.relation.kind {
+                ExternRef(parts) =>
+                  if parts.length() > 0 {
+                    parts[parts.length() - 1] + ".*"
+                  } else {
+                    "open wildcard"
+                  }
+                _ => "open wildcard"
+              }
+            None => "open wildcard"
+          }
+        _ => "open wildcard"
+      }
+    None => "open wildcard"
+  }
+}
+
+///|
+/// Strict open-output safety check: when enabled, a final output that keeps an
+/// open wildcard while adding explicit business output columns (or exposing two
+/// independent open wildcards) cannot prove name uniqueness and is rejected
+/// with a dedicated diagnostic. Pure open passthrough and closed projections
+/// remain allowed; existing deterministic diagnostics take priority because
+/// they are raised before this check.
+fn Planner::check_strict_open_output(self : Planner) -> Result[Unit, SqlError] {
+  if !self.open_output_policy.strict_open_outputs {
+    return Ok(())
+  }
+  let rel_cols = self.query.relation.columns
+  let last_cids_opt : Array[Int32]? = match self.query.relation.kind {
+    Pipeline(trs) =>
+      if trs.length() > 0 {
+        match trs[trs.length() - 1] {
+          Select(cids) if cids.length() == rel_cols.length() => Some(cids)
+          _ => None
+        }
+      } else {
+        None
+      }
+    _ => None
+  }
+  let wc_keys : Array[String] = []
+  let wc_labels : Array[String] = []
+  let wc_spans : Array[@syntax.Span] = []
+  let named : Array[(String, @syntax.Span)] = []
+  for i in 0..<rel_cols.length() {
+    match rel_cols[i] {
+      Wildcard => {
+        let mut key = "slot:\{i}"
+        let mut label = "open wildcard"
+        let mut span = self.final_output_slot_span(i)
+        match last_cids_opt {
+          Some(cids) => {
+            let cid = cids[i]
+            key = "cid:\{cid}"
+            label = self.open_wildcard_source_label(cid)
+            match self.query.column_meta(cid) {
+              Some(meta) => span = meta.span
+              None => ()
+            }
+          }
+          None => ()
+        }
+        let mut seen = false
+        for existing in wc_keys {
+          if existing == key {
+            seen = true
+          }
+        }
+        if !seen {
+          wc_keys.push(key)
+          wc_labels.push(label)
+          wc_spans.push(span)
+        }
+      }
+      Single(name_opt) => {
+        let nm = match name_opt {
+          Some(n) if !n.is_empty() => n
+          _ => "<anonymous>"
+        }
+        named.push((nm, self.final_output_slot_span(i)))
+      }
+    }
+  }
+  if wc_keys.is_empty() {
+    return Ok(())
+  }
+  if named.length() > 0 {
+    let (name, span) = named[0]
+    let label = wc_labels[0]
+    return Err(
+      SqlError::new(
+        UnprovenOpenOutput,
+        "cannot prove output name uniqueness on target \{self.dialect.as_str()} in strict open-output mode: open wildcard output '\{label}' may contain a hidden field that collides with explicit output column '\{name}' because the relation's complete field set is unknown",
+        span,
+        hint="supply the relation schema with `--schema-json`, close the projection with an explicit column list, or disable `--strict-open-outputs`",
+      ),
+    )
+  }
+  if wc_keys.length() >= 2 {
+    return Err(
+      SqlError::new(
+        UnprovenOpenOutput,
+        "cannot prove output name uniqueness on target \{self.dialect.as_str()} in strict open-output mode: open wildcard outputs '\{wc_labels[0]}' and '\{wc_labels[1]}' may expose hidden columns with the same name because their complete field sets are unknown",
+        wc_spans[1],
+        hint="supply the relation schema with `--schema-json`, close the projection with an explicit column list, or disable `--strict-open-outputs`",
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
 /// Entry point: plan the root `@rq.Query` into a `SqlPlan`.
 fn Planner::plan_query(self : Planner) -> Result[SqlPlan, SqlError] {
   let main_body = match self.plan_relation(self.query.relation, false) {
@@ -1137,6 +1262,10 @@ fn Planner::plan_query(self : Planner) -> Result[SqlPlan, SqlError] {
         )
       None => ()
     }
+  }
+  match self.check_strict_open_output() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   Ok({ ctes: self.ctes, is_recursive: self.has_recursive_cte, main: main_body, })
 }

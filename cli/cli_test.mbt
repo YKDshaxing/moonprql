@@ -1229,12 +1229,23 @@ test "Batch 1B: --schema-json parse, execution, and rejection rules" {
     assert_eq(h.read_calls, 0)
   }
 
-  // Enabled only when schema is supplied; legacy behavior is unchanged without it.
+  // Schema-free non-overwriting derive keeps legacy `*` projection; an open
+  // known overwrite now requires schema/projection instead of emitting a
+  // duplicate output column that shadows the new value.
   let plain_host = MockHost::new()
-  plain_host.stdin_result = Ok("from t\nderive {amount = amount * 2}\n")
+  plain_host.stdin_result = Ok("from t\nderive {doubled = amount * 2}\n")
   assert_eq(@cli.run(["compile", "--target", "sql.sqlite", "--no-signature"], plain_host.io()), @cli.EXIT_OK)
-  assert_true(plain_host.stdout_buf.to_string().contains("SELECT\n  *,\n  amount * 2 AS amount"))
+  assert_true(plain_host.stdout_buf.to_string().contains("SELECT\n  *,\n  amount * 2 AS doubled"))
   assert_eq(plain_host.files.length(), 0)
+
+  let overwrite_host = MockHost::new()
+  overwrite_host.stdin_result = Ok("from t\nderive {amount = amount * 2}\n")
+  assert_eq(
+    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature", "--error-format", "json"], overwrite_host.io()),
+    @cli.EXIT_ERROR,
+  )
+  assert_eq(overwrite_host.stdout_buf.to_string(), "")
+  assert_true(overwrite_host.stderr_buf.to_string().contains("schema_required_for_overwrite"))
 
   let schema_host = MockHost::new()
   schema_host.stdin_result = Ok("from t\nderive {amount = amount * 2}\n")
@@ -1265,4 +1276,70 @@ test "Batch 1B: --schema-json parse, execution, and rejection rules" {
   )
   assert_eq(injection_host.stdout_buf.to_string(), "SELECT\n  id\nFROM\n  t\n")
   assert_false(injection_host.stdout_buf.to_string().contains("tables"))
+}
+
+///|
+test "Batch 1D R2: --strict-open-outputs policy flag and CLI entry" {
+  let open_src = "from t\nselect {*, amount = id}\n"
+  // Default compatibility: unchanged legacy behavior.
+  let default_host = MockHost::new()
+  default_host.stdin_result = Ok(open_src)
+  assert_eq(
+    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature"], default_host.io()),
+    @cli.EXIT_OK,
+  )
+  assert_true(default_host.stdout_buf.to_string().contains("id AS amount"))
+  // Strict rejection produces no executable SQL and a structured diagnostic.
+  let strict_host = MockHost::new()
+  strict_host.stdin_result = Ok(open_src)
+  assert_eq(
+    @cli.run([
+      "compile", "--target", "sql.sqlite", "--no-signature", "--strict-open-outputs",
+      "--error-format", "json",
+    ], strict_host.io()),
+    @cli.EXIT_ERROR,
+  )
+  assert_eq(strict_host.stdout_buf.to_string(), "")
+  let err = strict_host.stderr_buf.to_string()
+  assert_true(err.contains("\"code\":\"unproven_open_output\""))
+  assert_true(err.contains("--strict-open-outputs"))
+  // Complete schema keeps strict mode usable and safe.
+  let schema = "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\",\"amount\",\"dept\"]}]}"
+  let schema_host = MockHost::new()
+  schema_host.stdin_result = Ok(open_src)
+  assert_eq(
+    @cli.run([
+      "compile", "--target", "sql.sqlite", "--no-signature", "--strict-open-outputs",
+      "--schema-json", schema,
+    ], schema_host.io()),
+    @cli.EXIT_OK,
+  )
+  assert_false(schema_host.stdout_buf.to_string().contains("SELECT\n  *"))
+  // plan accepts the flag; other subcommands reject it as inapplicable before I/O.
+  let plan_host = MockHost::new()
+  plan_host.stdin_result = Ok(open_src)
+  assert_eq(
+    @cli.run(["plan", "--target", "sql.sqlite", "--strict-open-outputs"], plan_host.io()),
+    @cli.EXIT_ERROR,
+  )
+  assert_eq(plan_host.stdout_buf.to_string(), "")
+  let bad_argv : Array[Array[String]] = [
+    ["resolve", "--strict-open-outputs"],
+    ["lineage", "--strict-open-outputs"],
+    ["parse", "--strict-open-outputs"],
+    ["fmt", "--strict-open-outputs"],
+  ]
+  for argv in bad_argv {
+    let h = MockHost::new()
+    assert_eq(@cli.run(argv, h.io()), @cli.EXIT_USAGE)
+    assert_eq(h.read_calls, 0)
+  }
+  // Policy is per-call: a strict compile never contaminates a subsequent default compile.
+  let after_host = MockHost::new()
+  after_host.stdin_result = Ok(open_src)
+  assert_eq(
+    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature"], after_host.io()),
+    @cli.EXIT_OK,
+  )
+  assert_true(after_host.stdout_buf.to_string().contains("id AS amount"))
 }

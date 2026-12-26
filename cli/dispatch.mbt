@@ -687,7 +687,8 @@ fn render_help(topic : String?) -> String {
     "      --first-last-explicit-frames Preserve explicit window frames on first()/last()\n" +
     "      --max-call-depth <N>       Limit nested user function call depth (1..256, default 32)\n" +
     "      --max-expansion-steps <N>  Limit macro/function expansion steps (1..100000, default 4096)\n"
-  let sql_help = "      --reject-format-specifiers Reject SQL interpolation format specifiers\n" +
+  let sql_help = "      --strict-open-outputs      Reject final outputs whose open wildcard names cannot be proven unique\n" +
+    "      --reject-format-specifiers Reject SQL interpolation format specifiers\n" +
     "      --sqlite-profile <MODE>    SQLite math/regexp profile: minimal, math, math-regexp\n" +
     "      --intersect-mode <MODE>    Intersect lowering mode: upstream, bag-all\n" +
     "      --max-cte-count <N>        Limit Anchor-split CTE stages (1..256, default 128)\n" +
@@ -831,6 +832,7 @@ fn run_compile(
         settings.semantic_policy,
         settings.sql_policy,
         cat,
+        open_output_policy=settings.open_output_policy,
       )
     None =>
       @moonprql.compile_with_policy(
@@ -838,6 +840,7 @@ fn run_compile(
         options,
         settings.semantic_policy,
         settings.sql_policy,
+        open_output_policy=settings.open_output_policy,
       )
   }
   match result {
@@ -907,6 +910,7 @@ fn run_plan(
         settings.semantic_policy,
         settings.sql_policy,
         cat,
+        open_output_policy=settings.open_output_policy,
       )
     None =>
       @moonprql.inspect_sql_plan_with_policy(
@@ -914,6 +918,7 @@ fn run_plan(
         options,
         settings.semantic_policy,
         settings.sql_policy,
+        open_output_policy=settings.open_output_policy,
       )
   }
   match result {

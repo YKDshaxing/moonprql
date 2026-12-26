@@ -10,13 +10,13 @@ import {
 // Values
 pub fn compile_query(@rq.Query, options? : CompileOptions) -> Result[String, SqlError]
 
-pub fn compile_query_with_policy(@rq.Query, CompileOptions, SqlPolicy) -> Result[String, SqlError]
+pub fn compile_query_with_policy(@rq.Query, CompileOptions, SqlPolicy, open_output_policy? : OpenOutputPolicy) -> Result[String, SqlError]
 
 pub fn implemented_dialects() -> Array[String]
 
 pub fn inspect_query_plan(@rq.Query, options? : CompileOptions) -> Result[SqlPlanSummary, SqlError]
 
-pub fn inspect_query_plan_with_policy(@rq.Query, CompileOptions, SqlPolicy) -> Result[SqlPlanSummary, SqlError]
+pub fn inspect_query_plan_with_policy(@rq.Query, CompileOptions, SqlPolicy, open_output_policy? : OpenOutputPolicy) -> Result[SqlPlanSummary, SqlError]
 
 pub fn parse_target_option(String) -> Result[Dialect?, SqlError]
 
@@ -67,6 +67,12 @@ pub(all) enum IntersectMode {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) struct OpenOutputPolicy {
+  strict_open_outputs : Bool
+}
+pub fn OpenOutputPolicy::default() -> Self
+
+#derive(Eq, @debug.Debug)
 pub(all) struct SqlError {
   code : SqlErrorCode
   message : String
@@ -89,6 +95,8 @@ pub(all) enum SqlErrorCode {
   InvalidTakeRange
   InvalidIdentifier
   TargetIdentifierCollision
+  SchemaRequiredForOverwrite
+  UnprovenOpenOutput
 }
 pub fn SqlErrorCode::as_str(Self) -> String
 

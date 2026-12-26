@@ -76,6 +76,7 @@ pub(all) struct CompilerSettings {
   limits : @rq.CompileLimits
   semantic_policy : @semantic.SemanticPolicy
   sql_policy : @sql.SqlPolicy
+  open_output_policy : @sql.OpenOutputPolicy
 }
 pub fn CompilerSettings::default() -> Self
 

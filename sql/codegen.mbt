@@ -436,6 +436,7 @@ fn compile_query_internal(
   query : @rq.Query,
   options : CompileOptions,
   policy : SqlPolicy,
+  open_output_policy : OpenOutputPolicy,
 ) -> Result[(Dialect, SqlPlan, String), SqlError] {
   match validate_rq_query_depth(query, options.limits.parse.max_parse_depth) {
     Ok(_) => ()
@@ -445,7 +446,13 @@ fn compile_query_internal(
     Ok(d) => d
     Err(e) => return Err(e)
   }
-  let planner = Planner::new(query, dialect, options.limits, policy~)
+  let planner = Planner::new(
+    query,
+    dialect,
+    options.limits,
+    policy~,
+    open_output_policy~,
+  )
   let plan = match planner.plan_query() {
     Ok(p) => p
     Err(e) => return Err(e)
@@ -489,8 +496,9 @@ pub fn compile_query_with_policy(
   query : @rq.Query,
   options : CompileOptions,
   policy : SqlPolicy,
+  open_output_policy~ : OpenOutputPolicy = OpenOutputPolicy::default(),
 ) -> Result[String, SqlError] {
-  match compile_query_internal(query, options, policy) {
+  match compile_query_internal(query, options, policy, open_output_policy) {
     Ok((_, _, final_sql)) => Ok(final_sql)
     Err(e) => Err(e)
   }

@@ -149,3 +149,39 @@ The tables below record SQL lowering rules and compile-time boundaries; live eng
    - Frozen acceptance compatibility was verified without editing frozen verifiers or baseline:
      historical Batch 1B CLI passes 801/67/51 untouched; current candidate differs only at the 14 B04
      IDs and `DIALECT-sql.sqlite-B`, each independently verified as a real collision diagnostic.
+10. **Open-Schema Overwrite Diagnostics Across Targets (Batch 1D)**:
+   - When a known field would be overwritten after an open wildcard on any dialect target, the
+     backend emits `schema_required_for_overwrite` (message names the actual target such as
+     `sql.postgres` or `sql.generic`), exits 1 and produces no executable SQL; `SELECT *, expr AS
+     same_name` is no longer emitted for proven overwrites. With `--schema-json` all 13 targets
+     compile explicit safe projections (`SELECT id, amount * 2 AS amount, dept FROM t` shape).
+     Without schema all 13 dialect-A spot probes return the diagnostic and remain
+     target-independent in contract.
+   - SQLite-specific case-collision behavior is unchanged: `sql.sqlite` rejects `x`/`X` output with
+     `target_identifier_collision`; other 12 targets compile the case-distinct aliases.  B03-D
+     JOIN alias-last expansion with schema preserves the left old value anonymously and binds the
+     right value; LEFT JOIN keeps unmatched NULLs.
+   - Truly unknown open wildcard columns (for example `select {*, x = id}` against a table with an
+     unobserved `X`) are not fabricated; the legacy open compatibility behavior and its documented
+     shadow-suffix limitation remain. `{"tables":[]}` is still equivalent to no schema and now
+     follows the same open-overwrite diagnostic path.
+
+11. **Strict Open-Output Policy across Targets (Batch 1D Round 2)**:
+    - `OpenOutputPolicy { strict_open_outputs: Bool }` (default `false`) adds an opt-in strict
+      mode at the final-output boundary, independent of target dialect. When enabled, a final output
+      keeping an open wildcard plus explicit named output columns, or exposing two independent open
+      wildcards, is rejected with `unproven_open_output`; the diagnostic names the actual target
+      (e.g. `sql.postgres`), the open relation label (`t.*`/`u.*` or `open wildcard`) and the
+      explicit business column, with a hint to supply `--schema-json`, close the projection, or
+      disable `--strict-open-outputs`.
+    - Default mode is unchanged on all 13 SQL targets: 123 B03 writes emit
+      `schema_required_for_overwrite`, dialect-A probes reject per target, and `sql.sqlite` keeps
+      `target_identifier_collision` priority; other dialects still compile case-distinct aliases.
+      In strict mode the 13 target probes with open `derive {doubled = amount * 2}` reject with
+      `unproven_open_output`; with a complete `--schema-json` the same queries compile to explicit
+      safe projections and execute correctly, including JOIN double-wildcard and alias-first forms.
+    - Pure open passthrough, `filter`, `sort`/`take`, `select {*}`, closed projections, resolved
+      internal conflicts, and duplicate wildcard slots from the same final CID remain allowed.
+      Existing deterministic diagnostics (`target_identifier_collision`,
+      `schema_required_for_overwrite`, `duplicate_column`, `ambiguous_column`) take priority over
+      the strict check.

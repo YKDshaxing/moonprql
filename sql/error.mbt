@@ -14,6 +14,14 @@ pub(all) enum SqlErrorCode {
   /// Two distinct visible output columns collide under SQLite's ASCII
   /// case-insensitive identifier comparison and cannot be addressed independently.
   TargetIdentifierCollision
+  /// An open wildcard would keep an existing field visible ahead of a newly
+  /// overwritten field of the same name; the target cannot safely express both
+  /// without knowing the relation's complete field set.
+  SchemaRequiredForOverwrite
+  /// Strict open-output mode cannot prove that explicit output columns do not
+  /// collide with hidden fields of an open wildcard (or with another open
+  /// wildcard's hidden fields).
+  UnprovenOpenOutput
 }
 
 ///|
@@ -30,6 +38,8 @@ pub fn SqlErrorCode::as_str(self : SqlErrorCode) -> String {
     InvalidTakeRange => "invalid_take_range"
     InvalidIdentifier => "invalid_identifier"
     TargetIdentifierCollision => "target_identifier_collision"
+    SchemaRequiredForOverwrite => "schema_required_for_overwrite"
+    UnprovenOpenOutput => "unproven_open_output"
   }
 }
 

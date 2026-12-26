@@ -124,3 +124,41 @@ Archives are written per platform under `_build/dist/<platform>/` (each bundling
 - `macos-arm64`: `moonprql-v0.3.1-macos-arm64.tar.gz` (contains `moonprql`, mode `0755`)
 
 Historical `v0.3.0` release verification details remain archived in [`docs/contest-acceptance.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/contest-acceptance.md) and [`docs/release-0.3.0.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/release-0.3.0.md); see [`docs/upstream.md`](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md) for compatibility and distribution verification.
+### Batch 1D Open-Overwrite Diagnostics
+
+Under `--schema-json` omission, a known overwritten field that must coexist with an open wildcard
+(e.g. `from t\nderive {amount = amount * 2}`) now exits `1` with the structured diagnostic below
+and emits no executable SQL (stdout empty), instead of printing `SELECT *, amount * 2 AS amount`:
+
+```json
+{"path":"<stdin>","code":"schema_required_for_overwrite","message":"cannot safely overwrite field 'amount' after an open wildcard on target sql.sqlite: the old field remains inside `*` and would shadow the new value because the relation's complete field set is unknown","span":{"start":19,"end":31},"hint":"supply the relation schema with `--schema-json`, or close the projection with an explicit column list (or rename the overwritten field)"}
+```
+
+Supplying a complete catalog (`--schema-json '{"tables":[{"path":["t"],"columns":["id","amount","dept"]}]}'`)
+makes the same query compile to an explicit safe projection (`SELECT id, amount * 2 AS amount,
+dept FROM t`); an explicit `select`/safe rename is also accepted. Internal conflict resolution
+(e.g. overwrite followed by `aggregate` or explicit projection), safe `derive` queries without a
+schema, and truly unknown open fields (e.g. `select {*, x = id}`) keep their prior behavior.
+`{"tables":[]}` remains equivalent to no schema and now produces the same structured diagnostic for
+that open overwrite. The frozen Batch 1A/1B/1C acceptance drift and replacement evidence are
+documented in `docs/semantic-contracts.md` §23 and checked by
+`python -B scripts/test_batch1d_baseline_compat.py`.
+
+### Batch 1D Round 2 Strict Open-Output Flag (`--strict-open-outputs`)
+
+`compile` and `plan` accept the opt-in boolean flag `--strict-open-outputs` (default `false`),
+threaded through `OpenOutputPolicy { strict_open_outputs }` without changing `SqlPolicy`.  Other
+subcommands reject the flag with exit code `2` before reading input.  In strict mode a final public
+output that keeps an open wildcard while adding explicit named business columns (or exposes two
+independent open wildcards) fails with exit code `1`, no stdout SQL, and the structured diagnostic:
+
+```json
+{"path":"<stdin>","code":"unproven_open_output","message":"cannot prove output name uniqueness on target sql.sqlite in strict open-output mode: open wildcard output 't.*' may contain a hidden field that collides with explicit output column 'amount' because the relation's complete field set is unknown","span":{"start":8,"end":21},"hint":"supply the relation schema with `--schema-json`, close the projection with an explicit column list, or disable `--strict-open-outputs`"}
+```
+
+For example, `from t\nselect {*, amount = id}` and `from t\nderive {amount = 100}` are rejected
+only with the flag; default mode keeps the legacy output (and the documented unknown-field limit).
+Supplying a complete schema (`--schema-json '{"tables":[{"path":["t"],"columns":["id","amount","dept"]}]}'`)
+compiles the same queries to safe explicit projections; pure `from t`, `filter`/`sort`/`take`,
+`select {*}`, explicit closed projections, and resolved internal conflicts remain accepted under the
+flag.  Strict mode is per-invocation and never leaks across calls.

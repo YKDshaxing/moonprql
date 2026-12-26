@@ -431,6 +431,19 @@ fn try_consume_compiler_setting(
     })
   }
 
+  // --- Boolean OpenOutputPolicy flag (Batch 1D R2) ---
+  if arg == "--strict-open-outputs" {
+    if !allow_sql {
+      return flag_inapplicable_err(
+        arg, subcommand, "compile, plan", fallback_ef,
+      )
+    }
+    return Consumed(i + 1, {
+      ..settings,
+      open_output_policy: { strict_open_outputs: true },
+    })
+  }
+
   // --- Boolean SqlPolicy flag ---
   if arg == "--reject-format-specifiers" {
     if !allow_sql {

@@ -1026,3 +1026,57 @@ test "Batch 1B: schema-aware facade compile, lineage, plan, and validation" {
   assert_eq(plan.dialect.as_str(), "sql.generic")
   assert_false(plan.full_sql.contains("*"))
 }
+
+///|
+test "batch1d r2: strict open-output policy preserves default and accepts full schema" {
+  let src = "from t\nselect {*, amount = id}\n"
+  guard @moonprql.compile(src) is Ok(default_sql) else {
+    fail("expected default compile to succeed")
+  }
+  assert_true(default_sql.contains("SELECT\n  *,\n  id AS amount"))
+  guard @moonprql.compile_with_policy(
+      src,
+      @moonprql.CompileOptions::for_dialect(Sqlite),
+      @moonprql.SemanticPolicy::default(),
+      @moonprql.SqlPolicy::default(),
+      open_output_policy={ strict_open_outputs: true },
+    ) is Err(strict_err) else {
+    fail("expected strict rejection without schema")
+  }
+  assert_eq(strict_err.code_str(), "unproven_open_output")
+  assert_true(strict_err.message().contains("cannot prove output name uniqueness"))
+  let catalog = @moonprql.SchemaCatalog::new([
+    @moonprql.TableSchema::new(["t"], ["id", "amount", "dept"]),
+  ])
+  guard @moonprql.compile_with_schema_and_policy(
+    src,
+    @moonprql.CompileOptions::for_dialect(Sqlite),
+    @moonprql.SemanticPolicy::default(),
+    @moonprql.SqlPolicy::default(),
+    catalog,
+    open_output_policy={ strict_open_outputs: true },
+  ) is Ok(schema_sql) else {
+    fail("expected strict compile with full schema to succeed")
+  }
+  assert_false(schema_sql.contains("SELECT\n  *"))
+  guard @moonprql.inspect_sql_plan_with_policy(
+    src,
+    @moonprql.CompileOptions::for_dialect(Sqlite),
+    @moonprql.SemanticPolicy::default(),
+    @moonprql.SqlPolicy::default(),
+    open_output_policy={ strict_open_outputs: true },
+  ) is Err(plan_err) else {
+    fail("expected strict plan rejection without schema")
+  }
+  assert_eq(plan_err.code_str(), "unproven_open_output")
+  // Default compatibility is unaffected by the new optional policy parameter.
+  guard @moonprql.inspect_sql_plan_with_policy(
+    src,
+    @moonprql.CompileOptions::for_dialect(Sqlite),
+    @moonprql.SemanticPolicy::default(),
+    @moonprql.SqlPolicy::default(),
+  ) is Ok(plan_default) else {
+    fail("expected default plan to succeed")
+  }
+  assert_true(plan_default.full_sql.contains("SELECT\n  *,\n  id AS amount"))
+}

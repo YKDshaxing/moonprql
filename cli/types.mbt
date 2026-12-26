@@ -210,6 +210,7 @@ pub(all) struct CompilerSettings {
   limits : @rq.CompileLimits
   semantic_policy : @semantic.SemanticPolicy
   sql_policy : @sql.SqlPolicy
+  open_output_policy : @sql.OpenOutputPolicy
 }
 
 ///|
@@ -219,6 +220,7 @@ pub fn CompilerSettings::default() -> CompilerSettings {
     limits: @rq.CompileLimits::default(),
     semantic_policy: @semantic.SemanticPolicy::default(),
     sql_policy: @sql.SqlPolicy::default(),
+    open_output_policy: @sql.OpenOutputPolicy::default(),
   }
 }
 

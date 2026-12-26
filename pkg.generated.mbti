@@ -15,17 +15,17 @@ pub fn compile(String) -> Result[String, CompileError]
 
 pub fn compile_query(@rq.Query, options? : @sql.CompileOptions) -> Result[String, @sql.SqlError]
 
-pub fn compile_query_with_policy(@rq.Query, @sql.CompileOptions, @sql.SqlPolicy) -> Result[String, @sql.SqlError]
+pub fn compile_query_with_policy(@rq.Query, @sql.CompileOptions, @sql.SqlPolicy, open_output_policy? : @sql.OpenOutputPolicy) -> Result[String, @sql.SqlError]
 
 pub fn compile_with_options(String, @sql.CompileOptions) -> Result[String, CompileError]
 
-pub fn compile_with_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy) -> Result[String, CompileError]
+pub fn compile_with_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy, open_output_policy? : @sql.OpenOutputPolicy) -> Result[String, CompileError]
 
 pub fn compile_with_schema(String, @semantic.SchemaCatalog) -> Result[String, CompileError]
 
 pub fn compile_with_schema_and_options(String, @sql.CompileOptions, @semantic.SchemaCatalog) -> Result[String, CompileError]
 
-pub fn compile_with_schema_and_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy, @semantic.SchemaCatalog) -> Result[String, CompileError]
+pub fn compile_with_schema_and_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy, @semantic.SchemaCatalog, open_output_policy? : @sql.OpenOutputPolicy) -> Result[String, CompileError]
 
 pub fn format(String) -> Result[String, @syntax.SyntaxError]
 
@@ -35,15 +35,15 @@ pub fn inspect_query_dependencies(@rq.Query) -> Array[@lineage.ExecutionDependen
 
 pub fn inspect_query_plan(@rq.Query, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, @sql.SqlError]
 
-pub fn inspect_query_plan_with_policy(@rq.Query, @sql.CompileOptions, @sql.SqlPolicy) -> Result[@sql.SqlPlanSummary, @sql.SqlError]
+pub fn inspect_query_plan_with_policy(@rq.Query, @sql.CompileOptions, @sql.SqlPolicy, open_output_policy? : @sql.OpenOutputPolicy) -> Result[@sql.SqlPlanSummary, @sql.SqlError]
 
 pub fn inspect_sql_plan(String, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, CompileError]
 
-pub fn inspect_sql_plan_with_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy) -> Result[@sql.SqlPlanSummary, CompileError]
+pub fn inspect_sql_plan_with_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy, open_output_policy? : @sql.OpenOutputPolicy) -> Result[@sql.SqlPlanSummary, CompileError]
 
 pub fn inspect_sql_plan_with_schema(String, @semantic.SchemaCatalog, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, CompileError]
 
-pub fn inspect_sql_plan_with_schema_and_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy, @semantic.SchemaCatalog) -> Result[@sql.SqlPlanSummary, CompileError]
+pub fn inspect_sql_plan_with_schema_and_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy, @semantic.SchemaCatalog, open_output_policy? : @sql.OpenOutputPolicy) -> Result[@sql.SqlPlanSummary, CompileError]
 
 pub fn lex(String) -> Result[@syntax.LexResult, @syntax.SyntaxError]
 
@@ -150,6 +150,8 @@ pub using @lineage {type LineageEdge}
 pub using @lineage {type LineageNode}
 
 pub using @lineage {type LineageNodeKind}
+
+pub using @sql {type OpenOutputPolicy}
 
 pub using @lineage {type OutputColumnLineage}
 

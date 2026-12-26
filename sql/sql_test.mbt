@@ -259,22 +259,16 @@ test "Anchor CTE (B1): closed derive+filter drops wildcard and avoids shadowing;
     #|  salary > 100000
   assert_eq(compile_prql_ok(closed_src), closed_expected)
 
-  // Open `*`: inlines scalar compute in WHERE without leaking `_expr_0`
+  // Open `*` with a known overwritten field cannot safely keep `*` without
+  // schema: Batch 1D reports a schema-required target diagnostic instead of
+  // emitting `SELECT *, salary * 1.1 AS salary`.
   let open_src =
     #|from employees
     #|derive { salary = salary * 1.1 }
     #|filter salary > 100000
-  let open_expected =
-    #|SELECT
-    #|  *,
-    #|  salary * 1.1 AS salary
-    #|FROM
-    #|  employees
-    #|WHERE
-    #|  salary * 1.1 > 100000
-  let open_sql = compile_prql_ok(open_src)
-  assert_eq(open_sql, open_expected)
-  assert_true(!open_sql.contains("_expr_"))
+  let open_err = compile_prql_err(open_src, SchemaRequiredForOverwrite)
+  assert_true(open_err.message.contains("salary"))
+  assert_true(open_err.hint is Some(_))
 
   // Open `*` crossing `take`: inner CTE selects `*` only, scalar derive deferred to outer stage
   let open_take_src =
@@ -383,20 +377,13 @@ test "Anchor CTE (B1): TableDecl let/into dedup, shadowing, and anonymous column
     #|  salary > 105000
   assert_eq(compile_prql_ok(shadowed_closed_src), shadowed_closed_expected)
 
-  // 3. Shadowing `let` with OPEN `*` outer consumer -> safely inlines `t` without `_expr_0` leak
+  // 3. Shadowing `let` with OPEN `*` outer consumer reports the Batch 1D
+  //    schema-required overwrite diagnostic instead of leaking a duplicate column
   let shadowed_open_src =
     #|let t = (from employees | derive { salary = salary * 1.1 })
     #|from t
     #|filter salary > 105000
-  let shadowed_open_expected =
-    #|SELECT
-    #|  *,
-    #|  salary * 1.1 AS salary
-    #|FROM
-    #|  employees
-    #|WHERE
-    #|  salary * 1.1 > 105000
-  assert_eq(compile_prql_ok(shadowed_open_src), shadowed_open_expected)
+  let _ = compile_prql_err(shadowed_open_src, SchemaRequiredForOverwrite)
 
   // 4. Anonymous column in `let` (`TableColumn(..., "")`) gets `_expr_0` instead of InvalidIdentifier
   let anon_let_src =
@@ -601,8 +588,7 @@ test "Anchor CTE (B2): ORDER BY across CTEs, consecutive takes, Alias Capture, a
     #|from employees
     #|derive { salary = salary * 1.1 }
     #|sort -salary
-  let ac3 = compile_prql_ok(ac3_src)
-  assert_true(ac3.contains("ORDER BY\n  employees.salary * 1.1 DESC"))
+  let _ = compile_prql_err(ac3_src, SchemaRequiredForOverwrite)
 
   let ac4_src =
     #|from employees
@@ -1402,6 +1388,7 @@ test "SqlError::render and SqlError::to_json cover all codes, empty source, span
     (InvalidTakeRange, "invalid_take_range"),
     (InvalidIdentifier, "invalid_identifier"),
     (TargetIdentifierCollision, "target_identifier_collision"),
+    (SchemaRequiredForOverwrite, "schema_required_for_overwrite"),
   ]
   for pair in all_codes {
     let (code, expected_str) = pair
@@ -1713,19 +1700,12 @@ test "Stage-2 regression (B4 & NB1): chained let wildcard dedup, _expr_0 collisi
     #|  _expr_0 > 10
   assert_eq(compile_prql_ok(expr0_anon_src), expr0_anon_expected)
 
-  // 3. NB1: `Filter` inside `let` references shadowed column `salary` before `derive { salary = 999 }`
+  // 3. NB1: `Filter` inside `let` references shadowed column `salary` before `derive { salary = 999 }`;
+  //    the open final output can no longer keep the old `salary` inside `*`
   let filter_shadow_src =
     #|let t = (from employees | filter salary > 0 | derive { salary = 999 })
     #|from t
-  let filter_shadow_expected =
-    #|SELECT
-    #|  *,
-    #|  999 AS salary
-    #|FROM
-    #|  employees
-    #|WHERE
-    #|  salary > 0
-  assert_eq(compile_prql_ok(filter_shadow_src), filter_shadow_expected)
+  let _ = compile_prql_err(filter_shadow_src, SchemaRequiredForOverwrite)
 }
 
 ///|
@@ -3869,7 +3849,6 @@ test "Commit 5: B3 open-wildcard window CTE boundaries (sound unknown-schema rej
     "from employees | window sort:id (derive { r = row_number this }) | filter r <= 5 | window sort:id (derive { s = sum salary }) | filter s > 100",
     "from e=employees | join d=depts (e.dept_id == d.id) | window partition:e.dept_id sort:e.id (derive { r = sum d.budget }) | filter r > 0 | select { e.*, r }",
     "from employees | window sort:id (filter (row_number this) <= 2)", "from employees | window sort:id (derive { nested = sum (lag 1 salary) })",
-    "from employees | window sort:id (derive { salary = sum salary }) | filter salary > 100",
     "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | select !{r}",
     "from employees | window sort:id (derive { r = row_number this }) | filter r <= 2 | derive { r = r * 10 }",
     "from employees | derive { a = salary * 2 } | window sort:id (derive { r = row_number this }) | filter r <= 2",
@@ -3902,6 +3881,13 @@ test "Commit 5: B3 open-wildcard window CTE boundaries (sound unknown-schema rej
     for src in open_cte_rejected {
       let _ = compile_prql_err(src, UnsupportedFeature, options=opts)
     }
+  }
+  for opts in dialects {
+    let _ = compile_prql_err(
+      "from employees | window sort:id (derive { salary = sum salary }) | filter salary > 100",
+      SchemaRequiredForOverwrite,
+      options=opts,
+    )
   }
 
   // 3. Closed-schema equivalents (explicit `select`, inline literal table, closed consumer of `let`)
@@ -7952,13 +7938,13 @@ test "Commit 7: Stage 2 c7-auditor regressions (B-1 open lost_affinity, B-2 shad
     UnsupportedFeature,
     options=g_opts,
   )
-  //   - open `from r` inlines `r` instead of emitting a duplicate-column shadowing CTE `table_1`
-  let b2_from_r = compile_prql_ok(
+  //   - open `from r` keeps the overwritten `id` plus wildcard in final output:
+  //     Batch 1D reports schema_required_for_overwrite instead of an unsafe duplicate-column CTE
+  let _ = compile_prql_err(
     "let r = (from nodes | loop (filter id < 0) | derive { id = id + 100 })\nfrom r | filter dept_id == 10",
+    SchemaRequiredForOverwrite,
     options=s_opts,
   )
-  assert_true(b2_from_r.contains("WITH RECURSIVE table_0 AS ("))
-  assert_false(b2_from_r.contains("table_1"))
 
   // B-3: SQLite `JOIN ON` containing `SString` and `sort s"..." | take 1` base propagate `unmat_sstring` / materialize
   let b3_join_on_loop = compile_prql_ok(
@@ -10041,71 +10027,26 @@ test "M2A Case C: open-wildcard partitioned take, window CTE, g6/g7 overwrites, 
 
   // 2. g6 and g7 open-`*` + `group` overwrite cases (all CTE computes isolated as `_mp_expr_k`; logical aliases restored in outer SELECT)
   let sq_opts = @sql.CompileOptions::for_dialect(Sqlite)
-  let g6_sql = compile_prql_ok(
+  // Open-`*` group overwrite with a known key `dept` must not emit `*, _mp_expr_0 AS dept`
+  // in final output (the old `dept` would shadow the new value): Batch 1D rejects with
+  // schema_required_for_overwrite. The same decision applies to the take-1 form.
+  let _ = compile_prql_err(
     "from sales | group dept (sort amount | derive { dept = amount, r = row_number amount }) | filter r == 1 | sort id",
+    SchemaRequiredForOverwrite,
     options=sq_opts,
   )
-  assert_eq(
-    g6_sql,
-    (
-      #|WITH table_0 AS (
-      #|  SELECT
-      #|    amount AS _mp_expr_0,
-      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount) AS _mp_expr_1,
-      #|    *
-      #|  FROM
-      #|    sales
-      #|)
-      #|SELECT
-      #|  *,
-      #|  _mp_expr_0 AS dept,
-      #|  _mp_expr_1 AS r
-      #|FROM
-      #|  table_0
-      #|WHERE
-      #|  _mp_expr_1 = 1
-      #|ORDER BY
-      #|  id
-    ),
-  )
-
-  let g7_sql = compile_prql_ok(
+  let _ = compile_prql_err(
     "from sales | group dept (derive { dept = id } | sort {-amount, id} | take 1) | sort id",
+    SchemaRequiredForOverwrite,
     options=sq_opts,
-  )
-  assert_eq(
-    g7_sql,
-    (
-      #|WITH table_0 AS (
-      #|  SELECT
-      #|    id AS _mp_expr_0,
-      #|    ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC, id) AS _mp_expr_1,
-      #|    *
-      #|  FROM
-      #|    sales
-      #|)
-      #|SELECT
-      #|  *,
-      #|  _mp_expr_0 AS dept
-      #|FROM
-      #|  table_0
-      #|WHERE
-      #|  _mp_expr_1 <= 1
-      #|ORDER BY
-      #|  id
-    ),
   )
 
-  // 3. Base-column collision, excluded window, rederived window, and reordered select { r, sales.* }
-  let shadow_sql = compile_prql_ok(
+  // 3. Base-column overwrite by a window compute in final open output is rejected
+  //    with schema_required_for_overwrite (old `amount` would stay inside `*`).
+  let _ = compile_prql_err(
     "from sales | window sort:id (derive { amount = sum amount }) | filter amount > 100 | sort id",
+    SchemaRequiredForOverwrite,
     options=sq_opts,
-  )
-  assert_true(shadow_sql.contains("AS _mp_expr_0"))
-  assert_true(
-    shadow_sql.contains(
-      "SELECT\n  *,\n  _mp_expr_0 AS amount\nFROM\n  table_0\nWHERE\n  _mp_expr_0 > 100",
-    ),
   )
 
   let excl_sql = compile_prql_ok(
@@ -12890,4 +12831,103 @@ test "Batch 1C: SQLite final-output case-insensitive identifier collision diagno
   )
   assert_true(helper.contains("AS _expr_1"))
   assert_true(helper.contains("AS \"_EXPR_0\""))
+}
+
+///|
+fn compile_r2_open_policy(
+  src : String,
+  strict : Bool,
+) -> Result[String, @sql.SqlError] raise {
+  let query = match @semantic.resolve(src) {
+    Ok(q) => q
+    Err(e) => fail("semantic.resolve failed: \{e.render(src)}")
+  }
+  @sql.compile_query_with_policy(
+    query,
+    @sql.CompileOptions::for_dialect(Sqlite),
+    @sql.SqlPolicy::default(),
+    open_output_policy={ strict_open_outputs: strict },
+  )
+}
+
+///|
+test "batch1d r2: strict open-output policy diagnostics and allowances" {
+  let default_policy = @sql.OpenOutputPolicy::default()
+  assert_false(default_policy.strict_open_outputs)
+  assert_eq(@sql.SqlErrorCode::UnprovenOpenOutput.as_str(), "unproven_open_output")
+  // Default compatibility is unchanged: an open wildcard with an explicit
+  // output column still compiles through the legacy path.
+  assert_true(
+    compile_r2_open_policy("from t\nselect {*, amount = id}\n", false) is Ok(_),
+  )
+  // Strict mode rejects open wildcard + explicit business column and two
+  // independent open wildcards.
+  let reject_cases = [
+    "from t\nderive {amount = 100}\n",
+    "from t\nselect {*, amount = id}\n",
+    "from t\nselect {amount = id, *}\n",
+    "from t\nselect {*, x = id}\n",
+    "from t\njoin u (t.id == u.k)\nselect {t.*, amount = u.amount}\n",
+    "from t\njoin u (t.id == u.k)\nselect {t.*, u.*}\n",
+  ]
+  for src in reject_cases {
+    let err = match compile_r2_open_policy(src, true) {
+      Ok(sql_out) => fail("expected strict rejection, got: \{sql_out}")
+      Err(e) => e
+    }
+    assert_eq(err.code, @sql.SqlErrorCode::UnprovenOpenOutput)
+    assert_true(err.message.contains("cannot prove output name uniqueness"))
+    assert_true(err.message.contains("strict open-output mode"))
+    assert_true(err.message.contains("sql.sqlite"))
+    assert_false(err.message.contains("cannot safely overwrite"))
+    match err.hint {
+      Some(hint) => {
+        assert_true(hint.contains("--schema-json"))
+        assert_true(hint.contains("--strict-open-outputs"))
+      }
+      None => fail("expected strict open-output hint")
+    }
+  }
+  // Single-wildcard diagnostics name the open relation and the business column,
+  // without claiming an already-determined overwrite.
+  let single = match compile_r2_open_policy("from t\nselect {*, x = id}\n", true) {
+    Ok(_) => fail("expected strict rejection")
+    Err(e) => e
+  }
+  assert_true(single.message.contains("open wildcard output 't.*'"))
+  assert_true(single.message.contains("'x'"))
+  assert_true(single.message.contains("may contain a hidden field that collides"))
+  let double = match
+    compile_r2_open_policy("from t\njoin u (t.id == u.k)\nselect {t.*, u.*}\n", true) {
+    Ok(_) => fail("expected strict rejection")
+    Err(e) => e
+  }
+  assert_true(double.message.contains("'t.*' and 'u.*'"))
+  assert_true(double.message.contains("may expose hidden columns with the same name"))
+  // Strict allowances: pure passthrough, filters/sorts/takes, select {*},
+  // closed projections, resolved internal conflicts, and duplicate wildcard
+  // slots from the same physical relation.
+  let allow_cases = [
+    "from t\n",
+    "from t\nfilter id > 0\n",
+    "from t\nsort id\ntake 10\n",
+    "from t\nselect {*}\n",
+    "from t\nselect {id, amount}\n",
+    "from t\nderive {amount = amount * 2}\nselect {id, amount}\n",
+    "from t\nderive {amount = 100}\naggregate {total = sum amount}\n",
+    "from t\nderive {x = id}\nselect {result = x}\n",
+    "from t\nselect {*, *}\n",
+  ]
+  for src in allow_cases {
+    match compile_r2_open_policy(src, true) {
+      Ok(_) => ()
+      Err(e) => fail("expected strict allowance for {src}: \{e.message}")
+    }
+  }
+  // Existing deterministic diagnostics keep priority over strict checks.
+  let collision = match compile_r2_open_policy("from t\nselect {x = id, X = amount}\n", true) {
+    Ok(_) => fail("expected sqlite identifier collision")
+    Err(e) => e
+  }
+  assert_eq(collision.code, @sql.SqlErrorCode::TargetIdentifierCollision)
 }

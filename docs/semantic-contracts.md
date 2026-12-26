@@ -3776,3 +3776,84 @@ as baseline).
   4. 兼容层自身 8 项负向自测（第 16 项未授权漂移、错误诊断码、缺失授权 ID、修改原始输入、
      历史候选缺失/SHA 不符、正常控制项退化、新候选退回旧静默错误、残缺诊断/SQL 残留）全部通过。
   结果报告写入 `_build/batch1c-r2-baseline-compat.json`，不覆盖任何历史报告。
+---
+
+## 23. Batch 1D：开放 Schema 安全边界、字段覆盖可表示性与 R01 语义裁决
+
+本批处理开放关系（无 `--schema-json`）下“已知字段被同名字段覆盖但仍保留 wildcard”的安全边界，并正式裁决 R01 开放/封闭 wildcard 的 alias-first / alias-last 契约。它不重开整体语义整改，也不宣称所有未知字段问题已解决。
+
+### 23.1 根因与四类边界
+
+- **根因（Stage 1 冻结 Batch 1C 最终 CLI 真实复现）**：无 schema 开放关系下，`derive {amount = amount * 2}`、`select {*, amount = id}`、JOIN 覆盖等最终仍生成 `SELECT *, <expr> AS <same_name>`；SQLite 物化（VIEW/CTAS）后旧列先取得 `<name>`，新计算列被重命名为 `<name>:1`，下游按 `<name>` 读取静默取旧值（D01 `SUM(amount)=30` 应为 60；B03C `SUM(amount)=30` 应为 10；B03D `SUM(amount)=30` 应为 300/240；D02 19/5/27/13；D05 hidden `X` + `select {*, x=id}` `SUM(x)=410` 应为 10）。内部已消解形态（`derive` 后 `aggregate`/显式投影，D07/D08）正确，不属于根因。
+- **分层状态**：
+  - `CLOSED`：关系字段集完整（显式 `select {id, amount, dept}` 或完整 `--schema-json`）。wildcard 必须展开为显式列投影，覆盖/重命名按已知逻辑身份安全生成 SQL；`WITH_SCHEMA` 下 Batch 1B 204 项 B03 clearing 全部 `FIXED_WITH_SCHEMA`。
+  - `PARTIALLY OPEN`：JOIN/多表中仅部分实例有 schema；有 schema 的实例可展开，缺 schema 的实例仍为开放 wildcard，潜在未知同名字段归入真实未知边界。
+  - `OPEN`：无 schema 的开放 `from t`。只有查询本身已引用/证明的字段（如 `amount` 出现在覆盖表达式中，或通过 Batch 1C R2 的已知字段传播可证明）进入静态已知集合；未知列不虚构。
+- **已知覆盖与未知字段区分**：已知字段被覆盖且必须保留开放 `*` 时，SQLite 无完整字段集就无法同时保留任意未知列并让新值占用同名输出；编译器不得生成已知错误 SQL，改为明确结构化诊断 `schema_required_for_overwrite`。未知开放字段（从未在查询中出现，例如 `select {*, x = id}` 的 `x`/`X`，或 `select {*, amount = id}` 中旧 `amount` 从未被引用）无法静态证明存在性，按 §5.4 默认保留开放兼容并记录为 `OPEN_UNKNOWN_DOCUMENTED` 限制，不伪造字段、不无条件拒绝所有 wildcard+alias 查询。
+
+### 23.2 诊断契约 `schema_required_for_overwrite`
+
+- 新增 `SqlErrorCode::SchemaRequiredForOverwrite`（`sql/error.mbt`，`as_str() = "schema_required_for_overwrite"`；`sql/pkg.generated.mbti` 由真实 `moon info --frozen` 生成）。
+- 触发条件：`render_stage_select` 中此前 wildcard 槽位已输出某个已知字段名，随后出现非 helper 计算列或非同一直接字段的改名具体源列，其目标输出名与该已知字段名相同；最终无法安全表达。
+- 输出与退出码：`compile --error-format json` 退出码 `1`，stdout 无任何可执行 SQL；stderr 为单条 NDJSON 诊断：
+  - `code`: `schema_required_for_overwrite`
+  - `message`: `cannot safely overwrite field '<name>' after an open wildcard on target <target>: the old field remains inside `*` and would shadow the new value because the relation's complete field set is unknown`
+  - `hint`: `supply the relation schema with `--schema-json`, or close the projection with an explicit column list (or rename the overwritten field)`
+  - `span`: 指向被覆盖/改名输出列在原始 PRQL 中的有效起止偏移。
+- 解决方式：提供完整 `--schema-json` 让 wildcard 安全展开（如 `SELECT id, amount * 2 AS amount, dept FROM t`），或改为显式列投影/显式安全重命名。不会因出现 `derive` 一词直接拒绝：内部可消解（后接 aggregate、显式 `select {id, amount}`、显式列出全部输出）仍编译并正确执行。
+- 诊断仅阻止“最终输出仍保留真实冲突风险”的形态；无冲突普通开放查询（`select {id, amount}`、`derive {doubled = amount * 2}`、`filter amount > 0` 等）继续无 schema 编译。
+
+### 23.3 R01 正式裁决 A–G 与证据
+
+本环境没有可用的 `prqlc 0.13.14`；`R01-UPSTREAM-PRQLC` 保持 `NOT_RUN`，不虚构上游输出、不安装依赖。以下区分历史公开契约/引擎实测证据与项目裁决：
+
+- **A** 保留历史 alias-last 覆盖行为（`select {*, amount = id}`）：提供 schema 时按既有投影顺序展开为 `id, amount AS _expr_0, dept, id AS amount`（旧字段匿名保留、新字段占用 `amount`，下游 `SUM(amount)=10`）；无 schema 裸 alias-last 仍是 `OPEN_UNKNOWN_DOCUMENTED`（物化旧 `amount` 在前，下游读 30 而非 10）。
+- **B** 已知封闭 wildcard 的 alias-first 保持历史契约：schema/closed 下 `select {amount = id, *}` 输出 `_expr_0, id, amount, dept`，旧 `amount` 可见（下游 30），新 alias 匿名；不推翻 Batch 1B `approved_b03d_alias_last` 与历史 alias-first 契约。
+- **C** 开放 wildcard 无静态同名字段证据时不凭空声明：open alias-first 新 alias 先占 `amount`（下游 10），旧 `amount` 作为历史阴影 `amount:1` 记录为 `OPEN_UNKNOWN_DOCUMENTED`；裸 open alias-last 仍属未知边界。
+- **D** 显式提供 schema 后行为与对应封闭关系一致：alias-first 30、alias-last 10，且不产生 `:1` 阴影。
+- **E** 同一实际已知字段信息不因等价 LET、关系函数、qualified wildcard 或不同 SQL 阶段边界发生无依据反转：`R01-*-LET`、`*-FUNC`、`*-QUALIFIED-*`、`R01-AF-DOWN` 按同一契约记录；已知字段经 Batch 1C R2 传播（跨 LET/filter）继续进入本批覆盖诊断（如前置 `filter amount > 0` 后 `select {*, amount = id}` 在无 schema 下报 `schema_required_for_overwrite`，schema 下得到 `id,_expr_0,dept,amount` 正确 10）。
+- **F** 开放与封闭之间有意保留的历史 alias-first 差异（open 10/旧值阴影 vs closed 30/旧字段可见）已文档化；推荐使用显式 schema 或显式列投影以消除差异。
+- **G** 不为了使 OPEN 与 CLOSED 输出相同而推翻 Batch 1B 验收的 B03-D alias-last 布局、strict duplicate aliases、精确同名重复列规则或既有 alias-first 契约。
+- 证据记录于 `scripts/test_sqlite_open_identity.py` 的 R01 段（19 个观察）：包含 R01 open/closed alias-first/last 物化列/值、aggregate 路径、LET/函数等价、qualified wildcard、前置引用、hidden-X 边界；上游对照明确 `NOT_RUN`。
+
+### 23.4 永久验收基础设施与结果
+
+- 新增独立验收 `scripts/test_sqlite_open_identity.py`（真实 CLI + 真实内存 SQLite 物化/执行，不使用被测输出作正确性 oracle；分类词汇固定为 `EXECUTION_CORRECT/TARGET_DIAGNOSTIC_CORRECT/SCHEMA_REQUIRED_CORRECT/OPEN_UNKNOWN_DOCUMENTED/REGRESSION/HARNESS_ERROR/UNRESOLVED`）：
+  - 固定 C01–C28：28/28 通过；覆盖算术/连续覆盖、wildcard alias-last/first、JOIN、LEFT JOIN NULL、大小写冲突、hidden-X、内部 aggregate 消解、显式 select、filter/sort/take、LET/多层 LET/关系函数、schema-aware 修复、部分开放、已退出字段、安全重命名、多实例隔离、helper 同名字段、窗口传播、同 CID 去重、strict duplicate aliases、普通开放安全查询、空表、NULL 与重复值、VIEW/CTAS 下游聚合。
+  - 12 组变形 MT-01–MT-12 全部通过（等价 LET、关系别名、列顺序、增加无关字段、schema 与等价封闭关系、alias-first/last 对照、显式重命名、删除 wildcard、连续覆盖等价、不同实例来源、INLINE 与合法物化、多阶段 CTE 传播）。
+  - 故障注入 FI01–FI14 全部通过：每组具备真实正向控制、故障检测与历史 Batch 1C 最终 CLI（SHA256 `5077b807c9907b47e91c7a8490627f1baee6932347522424a37c7b6d3b53bf61`）负向对照（旧 `SELECT *, expr AS same` 30/旧绑定/跨 LET 30 等），并验证历史候选缺失或缺哈希被拒绝、精确 ID 豁免不放行近似未授权 ID、只检查值不忽略物化阴影列身份、任意失败不冒充诊断修复。
+  - 204 项 Batch 1A B03 逐 ID 账本（原始输入、原失败签名/义务、WITH_SCHEMA/WITHOUT_SCHEMA 预期与实测、物化业务绑定、分类）：WITH_SCHEMA 204/204 真实正确 SQL 执行；WITHOUT_SCHEMA 0 项直接正确执行，123 项合法 `schema_required_for_overwrite` 诊断（`SCHEMA_REQUIRED_CORRECT`），81 项未知开放字段限制（`OPEN_UNKNOWN_DOCUMENTED`，单列不计入修复），0 未解决/回归。
+  - 13 个 SQL 方言 × A/B 抽查 26/26：A（无 schema 开放覆盖）全部得到目标相关的 `schema_required_for_overwrite`，带 schema 全部编译安全投影；B 在 `sql.sqlite` 为 `target_identifier_collision`，其余 12 方言正常编译。
+- 结果报告 `_build/batch1d-open-identity-report.json`（由脚本生成，不覆盖任何历史报告）。
+
+### 23.5 前序兼容与已知限制
+
+- 新增 `scripts/test_batch1d_baseline_compat.py`（不改冻结验证器/基线/历史 CLI/历史报告）：对冻结 Batch 1A `--mode baseline` 的 801 项验证精确 155 项授权漂移 = 123 项 B03 新诊断（`CHANGED_FAILURE`，含 96 matrix + 20 MID + 6 B03 专项 + 1 LINEAGE-AGREE）+ 14 项 B04 既有 `target_identifier_collision` + 4 项原“空结果巧合 MATCH”的 D1 T05/T08-C02 新诊断（`NEW_FAILURE`）+ 13 个非 SQLite 方言 A 新诊断 + `DIALECT-sql.sqlite-B`；其余 552 `EXPECTED_MATCH`、81 `KNOWN_FAILURE`（B03 未知边界）、13 `UNRESOLVED` 不变；不存在未授权漂移。
+- 冻结 Batch 1B 完整验收除 3 项旧“开放 `derive {amount=amount*2}` 须编译成功”期望（`DIAG-EMPTY-CATALOG-VALID`、`DIAG-EMPTY-CATALOG-EQUIVALENT`、`J-R06-EMPTY-CATALOG`）外全部通过：matrix 640、mid 64、b03_clearing 204 `FIXED_WITH_SCHEMA`、round3 1023、round4 551、round5a 519、round5a-r2 942、round5a-r3 93、round5b 99+36、batch1b closure 全部；3 项由独立兼容检查替代验证（空 catalog 与无 schema 等价产生同一 `schema_required_for_overwrite`，完整 schema 编译显式安全投影）。
+- Batch 1C 验收全部保持通过：identifier 25/25、变形 12/12、故障注入 12/12、B04 历史 14 `EXPECTED_REPAIR` + 7 `CURRENT_CORRECTNESS`、Round 2 17/17+9/9+6/6；helper isolation 全部通过。旧 `test_batch1c_baseline_compat.py` 因精确假定 15 项旧漂移，在 Batch 1D 下报 155 项差异而失败，其 15 项历史转换（14 B04 + `DIALECT-sql.sqlite-B`）已在 Batch 1D 兼容层中作为授权漂移子集重新验证并标注 `SUPERSEDED_BY_BATCH1D_COMPAT`；不修改其冻结文件/报告。
+- **真实未知字段限制（诚实计分 7/10，≥7 高影响阻塞记录）**：在无 `--schema-json` 且旧字段从未在 RQ 中被引用时，开放/部分开放关系上的同名覆盖仍可能静默算错（如 `from t\nselect {*, amount = id}`、`from t\njoin u (t.id == u.k)\nselect {t.*, amount = u.amount}`、`from t\nderive {amount = 100}`、不引用旧 amount 的窗口覆盖、以及 hidden `X` 表上的 `select {*, x = id}`）。这是编译器静态信息不足的明确边界：204 个历史 B03 项中 81 项在无 schema 下仍落入此限制；提供完整 `--schema-json` 时 204/204 正确执行，或使用显式列投影/安全重命名可消除风险。该残留使本轮范围评分按用户规则记为 7 分（不是全量语义整改完成），不得宣称未知开放字段已完全解决；除此之外没有发现新的 ≥7 问题。
+
+## 24. Batch 1D Round 2：严格开放输出策略与验收完整性
+
+### 24.1 可选严格开放输出策略（`OpenOutputPolicy`）
+
+- 公开类型：`pub(all) struct OpenOutputPolicy { strict_open_outputs : Bool }`（`sql/dialect.mbt`），`OpenOutputPolicy::default()` 返回 `{ strict_open_outputs: false }`；根包 `pub type OpenOutputPolicy = @sql.OpenOutputPolicy`。与 `SqlPolicy` 分离，**不修改** `SqlPolicy` 字段，既有 `SqlPolicy` 字面量与构造保持源码兼容。
+- 编译入口均通过带默认值的可选参数 `open_output_policy~ : OpenOutputPolicy = OpenOutputPolicy::default()` 透传：`sql.compile_query_with_policy`、`sql.inspect_query_plan_with_policy`、根包 `compile_with_policy`/`compile_with_schema_and_policy`/`inspect_sql_plan_with_policy`/`inspect_sql_plan_with_schema_and_policy`、CLI `CompilerSettings.open_output_policy` 与 `SqlPolicy` 并列。CLI 仅 `compile`/`plan` 接受 `--strict-open-outputs`，其余子命令以 `EXIT_USAGE`（rc=2）拒绝且不读取输入。默认值 `false`，不强制用户启用。
+- 严格模式契约：最终公开输出同时包含（a）开放 wildcard（无法由 schema 展开）与（b）额外引入的独立命名业务输出列时，无法证明业务列名不与 wildcard 中隐藏字段冲突，返回 `unproven_open_output` 并拒绝；两个独立开放关系产生的 wildcard 同时公开时同样因无法证明不相交而拒绝。检查覆盖 alias-last/alias-first、JOIN、LEFT JOIN、多层 LET、关系函数、窗口、部分开放关系与等价 wildcard 传播；同一最终 `Select` CID（或同槽位）的合法重复 `*`/`t.*` 去重，不误计为两个独立源。
+- 必须拒绝（无 schema，示例）：`derive {amount = 100}`、`select {*, amount = id}`、`select {amount = id, *}`、`select {*, x = id}`、`join` 后 `select {t.*, amount = u.amount}`、LEFT JOIN 同形、`select {t.*, u.*}`、多层 LET/函数/窗口/等价传播、部分开放关系中仍开放的表；带完整 schema 时上述安全可表达形态（含 JOIN 双 wildcard、alias-first）正确编译执行。
+- 必须允许（严格模式）：普通开放透传 `from t`、`filter`、`sort`/`take`、`select {*}`、显式闭合投影 `select {id, amount}`、内部冲突已消解（`derive {amount=100}` 后 `aggregate`，或 `derive {x=id}` 后 `select {result=x}`）、完整 schema 安全查询、同一 CID 重复 wildcard。普通编译错误/不存在表等仍按原语义错误报告，不伪造成 `unproven_open_output`。
+- 诊断优先级：既有确定性诊断优先——`target_identifier_collision`、`schema_required_for_overwrite`、`duplicate_column`、`ambiguous_column`（实际实现中 `schema_required_for_overwrite` 在 `render_stage_select` 阶段先于最终严格检查产生；SQLite 大小写冲突在 `plan_query` 中先于严格检查）。严格新增稳定码 `unproven_open_output`（`SqlErrorCode::UnprovenOpenOutput`）。诊断消息只说明“无法证明唯一性”与风险来源，不表述为已确定发生的字段覆盖：单命名列为 `cannot prove output name uniqueness on target <target> in strict open-output mode: open wildcard output '<label>' may contain a hidden field that collides with explicit output column '<name>' because the relation's complete field set is unknown`；双 wildcard 为 `... open wildcard outputs '<a>' and '<b>' may expose hidden columns with the same name because their complete field sets are unknown`；hint 同时给出 `--schema-json`、显式列投影、关闭 `--strict-open-outputs` 三种解决方式；span 指向对应输出槽位/wildcard 列。
+- 默认模式保持 Round 1 兼容：155 项授权漂移不变（123 B03 `schema_required_for_overwrite` + 14 B04 `target_identifier_collision` + 13 非 SQLite 方言 A + `DIALECT-sql.sqlite-B` + 4 个 B03C 新诊断），默认模式仍有 81 项 `OPEN_UNKNOWN_DOCUMENTED` 开放未知字段风险，不得宣称已消除。严格模式为需要该风险的调用方提供显式安全入口。
+
+### 24.2 B01 历史限制正向证据模型（默认模式）
+
+- `scripts/test_sqlite_open_identity.py` 的 `OPEN_UNKNOWN_DOCUMENTED` 不再由 `SELECT .* * AS` 宽松正则或仅凭历史 case_id + 执行错误判定；改为 fail-closed 正向证据 `_positive_open_evidence`，必须同时满足：case_id 在固定 81 个历史 ID 集合、原始输入/数据集/方法/fixture 身份一致、当前 CLI 真实编译成功且有有效 SQL、SQL 词法结构确认最终公开输出含真实顶层 wildcard（复用 Batch 1A 投影分析，区分 `*`/`t.*`/`"t".*` 与乘法、`COUNT(*)`、字符串/注释/标识符星号及内部 CTE）、存在别名冲突业务列 `amount`、表达式 token 形状符合历史签名、实际 SQLite 物化/VIEW/CTAS 与下游观察有效、旧值仍占 wildcard 列且新值落 shadow（`amount:1`）列、结果行/列/ID 与数据集一致、错误精确归因于该遮蔽、无额外漂移或错误；编译/物化/启动异常归 `HARNESS_ERROR`，观测缺失归 `UNRESOLVED`，任何不满足正向证据的回归/错误归 `REGRESSION`；若历史错误已正确修复则识别为 `EXECUTION_CORRECT`。新增 `UNPROVEN_OPEN_OUTPUT_CORRECT` 分类用于严格模式下经诊断校验的 `unproven_open_output`。三个 Astra 注入案例（乘法误认 wildcard、不存在表、计算表达式变化）已作为 R2 永久回归。
+
+### 24.3 NB01 兼容层完整性
+
+- `scripts/test_batch1d_baseline_compat.py` 重写为从明细重算的完整性验证：逐报告校验候选 CLI SHA 与磁盘真实 SHA 全局对齐；B03 报告 schema_version/格式/固定 204 ID 完整且无重复无缺失、results 与分类一一对应、汇总从明细重算、四模式计数契约（123/81、123/81、204、204）、诊断 code+target+field 精确校验、无错误 SQL、WITH/WITHOUT 不交换；B1A 801 结果与冻结 inventory 一一对应、155 漂移逐项真实诊断校验；B1B schema/mid/clearing/rounds/closure 与嵌套报告完整性；B1C identifier/round2 完整性；旧 Batch 1C 兼容报告仅可识别为过期候选并隔离（不得作为最终证据）；冻结基线与历史输入身份校验；必要的真实 CLI 重放（T05/T08/空 catalog）。
+- 兼容层内置三个单故障变异自检，必须均被检出：`metadata.cli_sha256` 置 64 个 0、删除实际 results 中 `B03C-CTAS`、保留诊断码但把字段改为 `wrong_field`。
+
+### 24.4 NB02 历史义务映射与报告隔离
+
+- 旧 `_build/batch1d-b1c-baseline-compat.json` 记录的 CLI SHA 为过期候选 `dd67d15f...`（非 Batch 1D Round 1 最终候选 `89f9878f...`），仅作历史记录，不作为最终候选证据。本轮以最终 R2 CLI 重新执行适用的历史验证：冻结 67 组 FI 与 51 组 repair 逐 ID 建立义务映射，区分历史实际通过、当前直接通过、当前由替代验证覆盖、当前未覆盖、非预期失败；不修改冻结脚本、不覆盖旧报告/日志，结果输出到 `_build/batch1d-r2-obligations.json`。

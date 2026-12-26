@@ -303,6 +303,26 @@ pub fn SqlPolicy::default() -> SqlPolicy {
 }
 
 ///|
+/// Opt-in safety policy for outputs of open (schema-less) relations.
+///
+/// Kept separate from `SqlPolicy` so existing `SqlPolicy` record literals stay
+/// source-compatible; pass it through the optional `open_output_policy~`
+/// parameter on compile entry points or via `--strict-open-outputs`.
+#derive(Eq, Debug)
+pub(all) struct OpenOutputPolicy {
+  /// When `true`, reject final outputs that combine an open wildcard with
+  /// explicit output columns whose names cannot be proven disjoint from the
+  /// wildcard's hidden fields, or that expose two independent open wildcards.
+  strict_open_outputs : Bool
+}
+
+///|
+/// Default open-output policy: preserve Batch 1D Round 1 compatibility.
+pub fn OpenOutputPolicy::default() -> OpenOutputPolicy {
+  { strict_open_outputs: false }
+}
+
+///|
 /// Compute the UTF-8 byte length of a string (not UTF-16 code units).
 fn utf8_byte_len(s : String) -> Int32 {
   let mut total : Int32 = 0

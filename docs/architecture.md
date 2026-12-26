@@ -310,3 +310,52 @@ old-contract assertions (FI-15, RI-14/26/37/41/42/46) are superseded with indepe
 verifications; 8 adapter self-tests reject unauthorized drift, wrong diagnostics, missing IDs,
 modified inputs, missing/mismatched historical CLI, degraded controls and reversion to the legacy
 silent error.
+### Open-Schema Overwrite Safety Diagnostics (Batch 1D)
+
+`render_stage_select` (`sql/anchor_projection.mbt`) now tracks the exact known field names
+physically emitted by earlier wildcard items (`emitted_wc_known_fields`), using the scoped
+`known_wildcard_cid_field_names` / instance/cid cache traversal (`sql/anchor.mbt`).  If a later
+non-helper computed column or a renamed concrete source column targets one of those output names,
+SQLite materialization would keep the old field under that name and rename the new value to
+`<name>:1`; planning returns the structured `SqlErrorCode::SchemaRequiredForOverwrite`
+(`schema_required_for_overwrite`) instead of emitting known-wrong SQL.  The same helper preserves
+direct same-field projections and internal conflict resolution (aggregate/select stages still
+compile and execute 60/10 correctly), and never rejects unrelated `derive` queries.
+
+The diagnostic is produced by `Planner::schema_required_overwrite_error` with target-specific
+message, overwritten field name, span, and hint (`--schema-json` or explicit column list/rename).
+With `--schema-json` the existing closed-schema expansion path generates explicit safe projections;
+without schema, fields never proven to exist are not fabricated and remain the documented
+`OPEN_UNKNOWN_DOCUMENTED` boundary.  `sql/pkg.generated.mbti` reflects only the new enum variant.
+Permanent coverage lives in `scripts/test_sqlite_open_identity.py` (C01-C28, 12 metamorphic,
+FI01-FI14, 204 B03 ledger, R01 record, 13-dialect probes) and
+`scripts/test_batch1d_baseline_compat.py` (155 exact authorized Batch 1A drift items and 3
+superseded Batch 1B empty-catalog expectations, without editing frozen verifiers or baselines).
+
+### Strict Open-Output Safety Policy (Batch 1D Round 2)
+
+`OpenOutputPolicy` (`sql/dialect.mbt`) is an opt-in policy kept deliberately separate from
+`SqlPolicy` so existing `SqlPolicy` record literals and constructors remain source-compatible.
+It carries a single `strict_open_outputs : Bool` flag with `OpenOutputPolicy::default() == { strict_open_outputs: false }`,
+preserving all Batch 1D Round 1 default behavior.  `Planner` stores the resolved policy; every SQL
+entry point threads it through an optional labelled parameter with the default value
+(`compile_query_with_policy`, `inspect_query_plan_with_policy`, root `compile_with_policy`,
+`compile_with_schema_and_policy`, `inspect_sql_plan_with_policy`, `inspect_sql_plan_with_schema_and_policy`,
+`CompilerSettings` and the CLI `--strict-open-outputs` flag for `compile`/`plan`).
+
+When strict mode is enabled, `Planner::plan_query` runs `check_strict_open_output` after the
+existing SQLite `target_identifier_collision` check (and other deterministic diagnostics), so
+proven errors keep priority.  The check inspects the final relation slots: open `Wildcard` slots are
+deduplicated by their final `Select` column CID (or slot index when no aligned final `Select` exists),
+preventing legitimate duplicate wildcard references to the same physical CID from being counted as
+two independent collision sources.  A final output containing an open wildcard plus explicit named
+business output columns is rejected with `SqlErrorCode::UnprovenOpenOutput`
+(`unproven_open_output`), and two independent open wildcard sources are rejected the same way.
+Diagnostics name the target, the open relation label (derived from `TableWildcard` extern relation
+metadata, falling back to `open wildcard`) and the conflicting explicit column, with hint to supply
+`--schema-json`, close the projection explicitly, or disable `--strict-open-outputs`.  Pure open
+passthrough, filters/sorts/takes, `select {*}`, closed projections, internally resolved conflicts
+(e.g. overwrite followed by aggregate or explicit projection), complete schema queries, and
+same-CID duplicate wildcard slots remain allowed.  The strict check never lowers an existing
+wire/API shape: the only added public symbols are `OpenOutputPolicy`, its `default()` and
+`SqlErrorCode::UnprovenOpenOutput`, plus optional labelled arguments defaulted to `OpenOutputPolicy::default()`.

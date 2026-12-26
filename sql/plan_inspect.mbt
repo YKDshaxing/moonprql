@@ -79,9 +79,10 @@ pub fn inspect_query_plan_with_policy(
   query : @rq.Query,
   options : CompileOptions,
   policy : SqlPolicy,
+  open_output_policy~ : OpenOutputPolicy = OpenOutputPolicy::default(),
 ) -> Result[SqlPlanSummary, SqlError] {
   let (dialect, plan, full_sql) = match
-    compile_query_internal(query, options, policy) {
+    compile_query_internal(query, options, policy, open_output_policy) {
     Ok(v) => v
     Err(e) => return Err(e)
   }
