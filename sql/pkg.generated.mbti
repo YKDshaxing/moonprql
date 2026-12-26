@@ -88,6 +88,7 @@ pub(all) enum SqlErrorCode {
   InvalidIr
   InvalidTakeRange
   InvalidIdentifier
+  TargetIdentifierCollision
 }
 pub fn SqlErrorCode::as_str(Self) -> String
 

@@ -751,11 +751,378 @@ fn Planner::require_table_decl(
 }
 
 ///|
+/// Detect the earliest pair of distinct visible output column names whose
+/// SQLite ASCII-case-folded identifier keys are equal. Anonymous slots
+/// (`Single(None)`), wildcards, and exact duplicate names are left to the
+/// existing duplicate-alias conventions.
+fn find_sqlite_final_output_collision(
+  columns : Array[@rq.RelationColumn],
+) -> Option[(String, String, Int32)] {
+  let seen : Map[String, String] = Map([])
+  for i in 0..<columns.length() {
+    match columns[i] {
+      Single(Some(name)) if !name.is_empty() => {
+        let key = ascii_to_lower(name)
+        match seen.get(key) {
+          Some(prev) =>
+            if prev != name {
+              return Some((prev, name, i))
+            }
+          None => seen.set(key, name)
+        }
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+/// Find the earliest case-folded name collision in a visible-output name list.
+fn find_visible_name_collision(
+  names : Array[(String, Int32)],
+) -> Option[(String, String, Int32)] {
+  let seen : Map[String, String] = Map([])
+  for pair in names {
+    let (name, slot_idx) = pair
+    let key = ascii_to_lower(name)
+    match seen.get(key) {
+      Some(prev) =>
+        if prev != name {
+          return Some((prev, name, slot_idx))
+        }
+      None => seen.set(key, name)
+    }
+  }
+  None
+}
+
+///|
+/// Append a non-empty known field name when not already present (exact logical
+/// name dedup; SQLite ASCII folding is applied only by the final collision check).
+fn add_known_field_name(out : Array[String], name : String) -> Unit {
+  if name.is_empty() {
+    return
+  }
+  for existing in out {
+    if existing == name {
+      return
+    }
+  }
+  out.push(name)
+}
+
+///|
+fn add_known_field_names(out : Array[String], names : Array[String]) -> Unit {
+  for name in names {
+    add_known_field_name(out, name)
+  }
+}
+
+///|
+/// Known columns materialized directly on one physical relation instance
+/// `(table_id, table_ref_id)` in the root RQ column registry.
+fn Planner::direct_instance_column_names(
+  self : Planner,
+  tid : Int32,
+  tref_id : Int32,
+) -> Array[String] {
+  let out : Array[String] = []
+  for meta in self.query.columns {
+    match meta.origin {
+      TableColumn(t, r, col_name) if t == tid && r == tref_id =>
+        add_known_field_name(out, col_name)
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+/// Known visible field names of a wildcard instance `(tid, tref_id)`: direct
+/// materialized columns on that instance plus the wildcard schema exported by
+/// the referenced `TableDecl` (recursively across LET/relation-export
+/// boundaries). `inst_cache` is keyed by `(tid, tref_id)` and `cid_cache` by
+/// wildcard column id so distinct instances never share cached results; the
+/// `visiting` set bounds recursive/cyclic `TableDecl` graphs (e.g. `loop`).
+fn Planner::known_wildcard_instance_field_names(
+  self : Planner,
+  tid : Int32,
+  tref_id : Int32,
+  inst_cache : Map[String, Array[String]],
+  cid_cache : Map[Int32, Array[String]],
+  visiting : Map[String, Bool],
+) -> Array[String] {
+  let key = "inst:\{tid}:\{tref_id}"
+  match inst_cache.get(key) {
+    Some(cached) => return cached.copy()
+    None => ()
+  }
+  let direct = self.direct_instance_column_names(tid, tref_id)
+  if visiting.contains(key) {
+    return direct
+  }
+  visiting.set(key, true)
+  let result : Array[String] = []
+  add_known_field_names(result, direct)
+  match self.query.table_decl(tid) {
+    Some(decl) =>
+      match decl.relation.kind {
+        Pipeline(transforms) =>
+          if transforms.length() > 0 {
+            match transforms[transforms.length() - 1] {
+              Select(cids) if cids.length() == decl.relation.columns.length() => {
+                for i in 0..<decl.relation.columns.length() {
+                  match decl.relation.columns[i] {
+                    Wildcard => {
+                      let inner = self.known_wildcard_cid_field_names(
+                        cids[i], inst_cache, cid_cache, visiting,
+                      )
+                      add_known_field_names(result, inner)
+                    }
+                    _ => ()
+                  }
+                }
+              }
+              _ => ()
+            }
+          }
+        Loop(initial_tref, _self_ref, step) => {
+          // Open recursive `loop` output wildcards come from the initial
+          // relation's wildcard schema plus the step's selected wildcard
+          // branch. Resolve both through their own instance/cid identities;
+          // the `visiting` guard breaks the self-reference cycle (returning
+          // only the direct columns already bound on the self-ref instance).
+          let init_wc_cids : Array[Int32] = []
+          for pair in initial_tref.columns {
+            let (rc, cid) = pair
+            match rc {
+              Wildcard => init_wc_cids.push(cid)
+              _ => ()
+            }
+          }
+          let step_last_cids : Array[Int32] = []
+          if step.length() > 0 {
+            match step[step.length() - 1] {
+              Select(cids) => {
+                for cid in cids {
+                  step_last_cids.push(cid)
+                }
+              }
+              _ => ()
+            }
+          }
+          let mut wc_ord = 0
+          for i in 0..<decl.relation.columns.length() {
+            match decl.relation.columns[i] {
+              Wildcard => {
+                if wc_ord < init_wc_cids.length() {
+                  add_known_field_names(
+                    result,
+                    self.known_wildcard_cid_field_names(
+                      init_wc_cids[wc_ord], inst_cache, cid_cache, visiting,
+                    ),
+                  )
+                }
+                if i < step_last_cids.length() {
+                  add_known_field_names(
+                    result,
+                    self.known_wildcard_cid_field_names(
+                      step_last_cids[i], inst_cache, cid_cache, visiting,
+                    ),
+                  )
+                }
+                wc_ord += 1
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    None => ()
+  }
+  visiting.remove(key)
+  inst_cache.set(key, result)
+  result
+}
+
+///|
+/// Known visible field names exposed by one wildcard column id: resolves
+/// `TableWildcard` through the table-declaration export chain, unions both
+/// branches of `append` and both loop branches (`LoopCol`), and bounds cycles
+/// through `visiting`. Unknown columns never appear here.
+fn Planner::known_wildcard_cid_field_names(
+  self : Planner,
+  cid : Int32,
+  inst_cache : Map[String, Array[String]],
+  cid_cache : Map[Int32, Array[String]],
+  visiting : Map[String, Bool],
+) -> Array[String] {
+  match cid_cache.get(cid) {
+    Some(cached) => return cached.copy()
+    None => ()
+  }
+  let key = "cid:\{cid}"
+  if visiting.contains(key) {
+    return []
+  }
+  visiting.set(key, true)
+  let result : Array[String] = []
+  match self.query.column_meta(cid) {
+    Some(meta) =>
+      match meta.origin {
+        TableWildcard(tid, tref_id) => {
+          let names = self.known_wildcard_instance_field_names(
+            tid, tref_id, inst_cache, cid_cache, visiting,
+          )
+          add_known_field_names(result, names)
+        }
+        SetOp(kind, left, right) => {
+          let left_names = self.known_wildcard_cid_field_names(
+            left, inst_cache, cid_cache, visiting,
+          )
+          add_known_field_names(result, left_names)
+          match kind {
+            Append => {
+              let right_names = self.known_wildcard_cid_field_names(
+                right, inst_cache, cid_cache, visiting,
+              )
+              add_known_field_names(result, right_names)
+            }
+            _ => ()
+          }
+        }
+        LoopCol(initial, step) => {
+          let initial_names = self.known_wildcard_cid_field_names(
+            initial, inst_cache, cid_cache, visiting,
+          )
+          add_known_field_names(result, initial_names)
+          let step_names = self.known_wildcard_cid_field_names(
+            step, inst_cache, cid_cache, visiting,
+          )
+          add_known_field_names(result, step_names)
+        }
+        _ => ()
+      }
+    None => ()
+  }
+  visiting.remove(key)
+  cid_cache.set(cid, result)
+  result
+}
+
+///|
+/// Expand final wildcard slots with known visible column names propagated
+/// through table-declaration / LET relation export chains (per-instance
+/// `(table_id, table_ref_id)` identity, no global same-name scan). Explicit
+/// overwritten/renamed/removed fields are represented only by the actual
+/// export graph: removed wildcards produce no entries, renamed columns appear
+/// under their new exported names, and truly unknown columns remain an
+/// explicit Batch 1D static guarantee boundary and are not fabricated.
+fn Planner::collect_final_visible_names_with_wildcards(
+  self : Planner,
+) -> Array[(String, Int32)] {
+  let out : Array[(String, Int32)] = []
+  let rel_cols = self.query.relation.columns
+  let last_cids_opt : Array[Int32]? = match self.query.relation.kind {
+    Pipeline(trs) =>
+      if trs.length() > 0 {
+        match trs[trs.length() - 1] {
+          Select(cids) if cids.length() == rel_cols.length() => Some(cids)
+          _ => None
+        }
+      } else {
+        None
+      }
+    _ => None
+  }
+  let inst_cache : Map[String, Array[String]] = Map([])
+  let cid_cache : Map[Int32, Array[String]] = Map([])
+  let visiting : Map[String, Bool] = Map([])
+  for i in 0..<rel_cols.length() {
+    match rel_cols[i] {
+      Single(Some(name)) if !name.is_empty() => out.push((name, i))
+      Wildcard =>
+        match last_cids_opt {
+          Some(cids) => {
+            let names = self.known_wildcard_cid_field_names(
+              cids[i], inst_cache, cid_cache, visiting,
+            )
+            for name in names {
+              out.push((name, i))
+            }
+          }
+          None => ()
+        }
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+/// Best-effort source span for a final output slot (the resolved `Select`
+/// column metadata span when the root relation is a pipeline, else the
+/// relation span).
+fn Planner::final_output_slot_span(
+  self : Planner,
+  slot_idx : Int32,
+) -> @syntax.Span {
+  match self.query.relation.kind {
+    Pipeline(trs) =>
+      if trs.length() > 0 {
+        match trs[trs.length() - 1] {
+          Select(cids) =>
+            if cids.length() == self.query.relation.columns.length() &&
+              slot_idx >= 0 &&
+              slot_idx < cids.length() {
+              match self.query.column_meta(cids[slot_idx]) {
+                Some(meta) => meta.span
+                None => self.query.relation.span
+              }
+            } else {
+              self.query.relation.span
+            }
+          _ => self.query.relation.span
+        }
+      } else {
+        self.query.relation.span
+      }
+    _ => self.query.relation.span
+  }
+}
+
+///|
 /// Entry point: plan the root `@rq.Query` into a `SqlPlan`.
 fn Planner::plan_query(self : Planner) -> Result[SqlPlan, SqlError] {
   let main_body = match self.plan_relation(self.query.relation, false) {
     Ok(b) => b
     Err(e) => return Err(e)
+  }
+  if self.dialect == Sqlite {
+    let collision = match
+      find_sqlite_final_output_collision(self.query.relation.columns) {
+      Some(c) => Some(c)
+      None =>
+        find_visible_name_collision(
+          self.collect_final_visible_names_with_wildcards(),
+        )
+    }
+    match collision {
+      Some((first, second, slot_idx)) => {
+        let span = self.final_output_slot_span(slot_idx)
+        return Err(
+          SqlError::new(
+            TargetIdentifierCollision,
+            "SQLite cannot expose both '\{first}' and '\{second}' as independently addressable output columns for target \{self.dialect.as_str()} because SQLite compares identifiers ASCII case-insensitively",
+            span,
+            hint="use distinct output aliases for '\{first}' and '\{second}' (rename one column explicitly)",
+          ),
+        )
+      }
+      None => ()
+    }
   }
   if self.dialect == Clickhouse && self.has_ch_outer_join {
     match self.ch_non_equi_join_span {

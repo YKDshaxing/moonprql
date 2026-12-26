@@ -115,3 +115,37 @@ The tables below record SQL lowering rules and compile-time boundaries; live eng
    - **Temporal Literal Bounds**: Lexing enforces proleptic Gregorian calendar dates (`0000..9999`), valid time components, no fractional seconds without `:SS` (`@12:30.5`), and TZ offsets within `±23:59`. On `sql.sqlite`, offsets outside SQLite's `±14:59` limit are rejected with `unsupported_feature`.
    - **BigQuery & MSSQL `std.math` Trig Helpers**: BigQuery GoogleSQL lacks native `PI()`, `DEGREES()`, and `RADIANS()` functions, so MoonPRQL lowers `std.math.pi` to `ACOS(-1)`, `std.math.degrees x` to `(x * (180.0 / ACOS(-1)))`, and `std.math.radians x` to `(x * (ACOS(-1) / 180.0))` (matching Oracle and avoiding `x * 180` integer overflow). On `sql.mssql`, `DEGREES` and `RADIANS` truncate integer inputs to integers, so MoonPRQL wraps the argument in `CAST(x AS FLOAT)` (evaluated once) to preserve float precision.
    - **MySQL (`sql.mysql`)**: `join side:full` is rejected with `unsupported_feature` because MySQL lacks native `FULL OUTER JOIN`.
+
+
+8. **SQLite Identifier Case Folding and Final-Output Collision Boundary (Batch 1C)**:
+   - SQLite compares identifiers ASCII case-insensitively (`x` and `X` refer to the same identifier
+     namespace; non-ASCII characters such as `É`/`é` are not folded). Double-quoting does not make two
+     case-only variants independently addressable in a materialized view/table.
+   - The backend keeps distinct logical column identities through internal stages/CTEs using
+     per-CID physical names (`SourceColInfo.phys_name`, `CtePosCol`), allocating deterministic internal
+     names (`_expr_N`/`_mp_expr_N`) only when an internal physical namespace would otherwise collide.
+   - For `sql.sqlite` final output that would expose two case-colliding visible columns, compilation
+     fails with structured error code `target_identifier_collision` (message names `sql.sqlite`, both
+     logical names and ASCII case-insensitivity; hint requests explicit distinct output aliases) and
+     emits no executable SQL. Safe renames, aggregates, filters, single-column projections, internal
+     collisions resolved before output, and the `x`/`xx` non-collision control compile and execute
+     normally. Other SQL dialects are not subject to this SQLite-specific diagnostic.
+   - Known columns in open/default schema and explicit wildcard-expanded columns are checked; truly
+     unknown wildcard columns are not fabricated and the existing open-schema availability contract is
+     retained.
+
+9. **SQLite Known-Field Propagation across Relation Boundaries (Batch 1C Round 2)**:
+   - The SQLite final-output collision check follows known fields through scoped wildcard export
+     chains: LET exports and chained LETs, relation/table aliases, relation functions, `select {*}`,
+     JOIN, open LOOP (`initial_tref`/`self_ref`/step) and APPEND. Propagation keys distinguish the
+     physical table (`table_id`), reference instance (`table_ref_id`) and wildcard output CID, with
+     per-check caches and a cycle guard; unrelated same-source instances remain isolated.
+   - Only fields actually exposed by the final relation slots are checked: a known `amount` removed by
+     `select {id, dept}` or safely renamed to `old_amount` does not conflict; a field still exposed
+     alongside explicit `AMOUNT` (case-fold equal under SQLite) yields structured
+     `target_identifier_collision` with target `sql.sqlite`, both names, span and distinct-alias hint,
+     non-zero exit and zero executable SQL. Truly unknown open-schema wildcard fields are not
+     fabricated (Batch 1D boundary); non-SQLite dialect lowering is unchanged.
+   - Frozen acceptance compatibility was verified without editing frozen verifiers or baseline:
+     historical Batch 1B CLI passes 801/67/51 untouched; current candidate differs only at the 14 B04
+     IDs and `DIALECT-sql.sqlite-B`, each independently verified as a real collision diagnostic.

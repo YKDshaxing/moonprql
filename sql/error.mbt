@@ -11,6 +11,9 @@ pub(all) enum SqlErrorCode {
   InvalidIr
   InvalidTakeRange
   InvalidIdentifier
+  /// Two distinct visible output columns collide under SQLite's ASCII
+  /// case-insensitive identifier comparison and cannot be addressed independently.
+  TargetIdentifierCollision
 }
 
 ///|
@@ -26,6 +29,7 @@ pub fn SqlErrorCode::as_str(self : SqlErrorCode) -> String {
     InvalidIr => "invalid_ir"
     InvalidTakeRange => "invalid_take_range"
     InvalidIdentifier => "invalid_identifier"
+    TargetIdentifierCollision => "target_identifier_collision"
   }
 }
 

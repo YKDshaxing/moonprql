@@ -245,3 +245,68 @@ All limits can be tightened or raised per call via `parse_with_limits`, `resolve
 ## Projection Conflict Adjudication and Wildcard Identity (Batch 1B Closure)
 
 `apply_select` in `semantic/resolver_pipeline.mbt` labels each projected item with the private `ProjectionOrigin` enum: `WildcardExpansion` for items appended by `x.*`/`*`/`this.*`, `ExplicitAssignment` for `name = expr`, `DirectReference` for bare column references, and `ComputedProjection` for computed expressions. `demote_conflicting_select_cols` uses this origin pair together with the incoming item: when both conflicting items are passive `WildcardExpansion`, the existing logical slot is preserved (same name, CID, physical source, and order) and is not anonymized merely because a relation-function re-alias created a distinct physical `TableRefId`. For every other pair the prior rule is unchanged: conflicting slots are anonymized to `_expr_*` unless `same_table_ref_source` proves both physical origins share `(table_id, table_ref_id)` (LET export), while explicit alias-last overwrite keeps anonymizing the shadowed old slot (B03-D). Same-CID dedup (`already_selected`), strict duplicate-alias diagnostics, and the R01 alias-first compatibility shape are preserved. The private `ProjectionOrigin` annotation does not change RQ/lineage public shapes or SQL codegen; `same_table_ref_source` remains in `semantic/binding.mbt` for its original responsibility.
+
+
+---
+
+## SQLite Identifier Boundary and Final-Output Collision Diagnostics (Batch 1C)
+
+The semantic layer keeps logical column identity case-sensitive (`x` and `X` are distinct CIDs, with
+distinct origins and lineage). The SQL backend separates three naming concerns:
+
+1. **Internal physical identity** — `SourceColInfo.phys_name` / `CtePosCol` / `StageState::new_from_cte`
+   carry a physical name per CID across stage and CTE boundaries. When two distinct logical fields enter
+   the same SQLite physical namespace inside an internal stage or CTE, the existing deterministic
+   helpers (`alloc_internal_col_name` -> `_expr_N`, `alloc_open_cte_col_name` -> `_mp_expr_N`) resolve
+   the physical name while the logical CID binding stays unchanged. Downstream `render_stage_select`
+   and expression emitters resolve references from that per-CID mapping rather than from a global
+   string-to-string alias table, so internal projections, aggregates, filters, windows, joins, LET
+   exports and multi-stage CTEs can still address the intended field. Quoting-only fixes and global
+   lowercasing are deliberately not used.
+2. **Final visible output** — `Planner::plan_query` (`sql/anchor.mbt`) checks the top-level relation for
+   `sql.sqlite` only after planning. `find_sqlite_final_output_collision` compares explicit output names
+   with ASCII folding; `collect_final_visible_names_with_wildcards` adds only known `TableColumn` entries
+   of wildcard slots from the same `(table_id, table_ref_id)` instance (never fabricated fields or
+   anonymous helper columns), and `find_visible_name_collision` checks the combined list. A collision
+   returns `SqlErrorCode::TargetIdentifierCollision` (`target_identifier_collision`, declared in
+   `sql/error.mbt`) with the target, both colliding logical names, the SQLite ASCII case-insensitivity
+   explanation and a distinct-alias hint; the span comes from the final output column metadata. The
+   generated `sql/pkg.generated.mbti` only reflects the new enum variant.
+3. **Other dialects** — the check is gated on `Dialect::Sqlite`; PostgreSQL, MySQL, ClickHouse, DuckDB,
+   BigQuery, ANSI, Snowflake, Oracle and MSSQL lowering output is unchanged.
+
+The check applies to known/default-schema fields and explicit references in open schemas. Truly unknown
+wildcard columns remain outside static guarantees; non-colliding open-schema queries remain available.
+Exact duplicate logical names and `--strict-duplicate-aliases` (`duplicate_column`) are unchanged.
+
+### Known Open-Field Propagation across LET/Wildcard Boundaries (Batch 1C Round 2)
+
+Round 1's final-output wildcard expansion matched only direct `TableColumn(tid, tref_id, col)`
+metadata of the current final relation instance.  LET relation exports, chained LETs, table/relation
+functions, JOINs, APPEND and LOOP establish fresh `TableRefId`s and output CIDs, so a known field
+observed on an earlier relation (`amount`) was not visible at the final relation boundary even
+though it remained logically propagated.  `sql/anchor.mbt` now performs scoped, memoized
+propagation of known wildcard fields before final-output collision checking:
+
+- instance cache keys include physical table `tid`, reference instance `tref_id` and wildcard output
+  CID; each final check starts with fresh caches and a `visiting` cycle guard;
+- `TableWildcard(tid, tref_id)` follows that instance's declared relation export through the
+  matching `Wildcard` slot: `Pipeline` expands the aligned CID of its terminal `Select`; `Loop`
+  expands `initial_tref` and the step terminal `Select` slot with `self_ref` bounded by `visiting`;
+  `SetOp(Append, left, right)` and `LoopCol(initial, step)` merge proven fields from both sides;
+  direct `TableColumn(tid, tref_id, col)` contributes only for its own instance;
+- only fields carried by the final relation slots are visible; fields removed by `select {id, dept}`,
+  replaced by explicit rename, or living only in internal/anonymous helpers never enter the check;
+- the semantic layer, RQ identity and lineage remain unchanged; unknown open-schema columns are
+  never fabricated (Batch 1D boundary).
+
+The independent compatibility layer `scripts/test_batch1c_baseline_compat.py` runs the frozen Batch
+1A verifier, 67-group contract harness and 51-group repair acceptance without modifying them.  It
+verifies the historical Batch 1B CLI against the legacy suites, proves the current candidate's raw
+801 drift is exactly the 14 B04 IDs plus `DIALECT-sql.sqlite-B`, independently re-compiles each
+original PRQL to a real structured `target_identifier_collision` on `sql.sqlite`, and wraps only
+those 15 exact IDs in memory.  Current results: 66/67 FI and 45/51 repair pass; the 7 groups containing
+old-contract assertions (FI-15, RI-14/26/37/41/42/46) are superseded with independent replacement
+verifications; 8 adapter self-tests reject unauthorized drift, wrong diagnostics, missing IDs,
+modified inputs, missing/mismatched historical CLI, degraded controls and reversion to the legacy
+silent error.

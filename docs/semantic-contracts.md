@@ -3608,3 +3608,171 @@ as baseline).
 6. **普通回归与历史对照的复现边界**：当前候选的固定语义回归、变形测试、真实 SQLite/RQ/lineage 验证与可移植受控注入不依赖本地历史 Windows 二进制；历史候选对照（冻结 R5B-R1 / R5A-R2 本地 CLI）是额外证据，仅在对应二进制存在且身份哈希匹配时真实执行。干净克隆缺少 `_build` 下历史候选时可以复现普通回归，但历史对照会明确标记 `unavailable`（无历史候选时套件不虚报 135/135 全通过），不能宣称整个历史审计体系已支持无历史二进制的完全复现。
 7. **`--round5b-only` 无 `--report` 时的行为**：不提供 `--report` 时正常执行 5B 专项并打印摘要，不生成主 JSON 报告、也不生成 injection side report，不写入或覆盖任何受保护历史报告；退出码遵循该专项实际验收结果。提供 `--report <path>` 时先校验主报告与其派生 `<stem>-injection-report.json` side report 是否命中冻结保护列表（5A、历史 R5B/R5B-R2、frozen R2），命中则在任何写入前以退出码 2 拒绝并准确标明保护对象（R5B 历史报告不再被称作 5A 报告），否则写入主报告与独立命名空间 side report。`--batch1b-closure-only` 与默认完整 Schema 验收均接入新收口专项（`batch1b_closure_ok` / `batch1b_closure`）。
 8. **本轮实际验证范围**：已验证固定语义案例 `C01..C20`（含 SQLite 真实数据、RQ 逻辑列、lineage/detailed 来源、strict 策略）、变形关系 `MT-C01..C10`、目标故障注入 `FI-C01..C08`、NB01 历史依赖状态矩阵与真实 5B 135 项（本地历史候选存在时真实执行，缺失时显式 `unavailable` 且不计通过）、NB02 报告路径保护与零写入行为、MoonBit 三目标测试与 Batch 1A 冻结验收基线。未声称覆盖所有未列出的高阶组合；SQL 后端实现、公共 API 与 `.mbti` 均未改动。
+
+
+---
+
+# 二十二、Batch 1C：SQLite 标识符大小写冲突与物理列身份安全整改
+
+本章记录 Batch 1C 对 B04 的增量裁决；§1–§21 的历史快照（含 B04 原“pending/已知失败”记录）
+保持原样，不回写成“当时已修复”。
+
+### 22.1 分层裁决与根因边界
+
+- **根因**：PRQL 逻辑列身份区分大小写（`x` 与 `X` 是两个不同列），而 SQLite 物理标识符按
+  ASCII 大小写不敏感方式比较。原先 SQL 后端把逻辑列名直接作为 SQLite 内部/最终物理名，导致
+  物化（VIEW/CTAS）后发生 `X:1`/`x:1` 阴影后缀或按名重绑到另一列。B04-01/02/03 分别对应
+  正序、逆序与 `derive` 覆盖场景；B04-04（`x`/`xx`）是无冲突正向对照。
+- **分层职责**：
+  - 逻辑语义层（RQ / resolver / lineage）不改：CID、逻辑字段名、来源实例、依赖、血缘与投影
+    顺序保持大小写敏感；`select {x = id, X = amount}` 在 `resolve` 中仍是两个不同逻辑字段，
+    `x -> t.id`、`X -> t.amount`。
+  - SQL 编译器内部物理层：当两个不同逻辑字段进入同一 SQLite 物理命名空间冲突时，沿用并依赖
+    按 CID 的物理名映射（`SourceColInfo.phys_name`、`CtePosCol`、`StageState::new_from_cte`）与
+    已有确定性内部别名分配（`_expr_N` / `_mp_expr_N`），使 CTE、子查询、窗口/聚合辅助列及
+    中间物化可按真实字段身份正确引用；后续阶段通过 `pos_cols` 传递各槽位的物理名，不以
+    `String -> String` 名称表合并不同 CID。不依赖 SQLite `:1`/`:2` 后缀，也不把用户字段静默
+    改名为内部辅助名。
+  - 最终公开输出层：SQLite 无法把仅大小写不同的两个逻辑列同时公开为可独立按名访问的列；
+    当最终投影（含已知 wildcard 展开列）出现此类冲突时，在 SQL 规划阶段返回稳定诊断
+    `target_identifier_collision`，而不是生成会静默错读的 SQL。
+
+### 22.2 SQLite 目标标识符等价规则（仅 `sql.sqlite`）
+
+- 等价规则是 ASCII 字母大小写折叠（仅 `A-Z` 与 `a-z` 等价），与 SQLite 对标识符的实际比较一致；
+  不采用广义 Unicode casefold/大小写折叠。非 ASCII 名称（如 `É` 与 `é`）按 SQLite 规则保持不同，
+  可同时作为最终输出并通过真实 SQLite 执行。
+- 双引号引用不改变 SQLite 对标识符的大小写不敏感比较，因此“只给冲突列加引号”不是修复。
+- 该规则只用于 `sql.sqlite` 的最终输出诊断；其他 SQL 目标仍保持原行为，不把 SQLite 规则扩散到
+  其他方言。已用旧/新 CLI 对 `sql.generic/sql.postgres/sql.mysql/sql.duckdb/sql.clickhouse/
+  sql.bigquery/sql.ansi/sql.snowflake/sql.mssql` 的编译输出逐项对比，非 SQLite 目标零差异。
+
+### 22.3 最终输出诊断契约
+
+- 公共错误码：`SqlErrorCode::TargetIdentifierCollision`（`sql/error.mbt`，`as_str()` 为
+  `target_identifier_collision`）。这是公开枚举的最小兼容新增；`sql/pkg.generated.mbti` 由
+  MoonBit 工具自动生成，不手改。
+- 检查位置：`sql/anchor.mbt` 的 `Planner::plan_query` 在关系规划成功后、仅对 `Sqlite` 调用：
+  1. `find_sqlite_final_output_collision` 按最终关系列顺序检查显式 `Single(Some(name))` 输出名，
+     以 ASCII 折叠等价比较，报告第一对冲突名与槽位；
+  2. 对包含 wildcard 槽位的顶层关系，`collect_final_visible_names_with_wildcards` 只展开当前关系中
+     已存在、已知归属同一 `(table_id, table_ref_id)` 实例的 `TableColumn`，再以
+     `find_visible_name_collision` 检查已知可见名；不虚构未知列，不把内部匿名 helper 列算作用户
+     可见输出。
+- 诊断内容：消息包含当前目标（`sql.sqlite`）、冲突的两个逻辑名、SQLite ASCII 大小写不敏感原因，
+  并给出建议 hint：显式使用不同输出别名重命名其中一列。span 取最终输出槽位对应 `ColumnMeta`
+  的语法 span（无槽位时退化为关系 span）。CLI `compile --error-format json` 输出结构化
+  `code/message/span/hint`；非零退出、stdout 不产生可执行 SQL。
+- 优先级与兼容：精确同名重复列仍按既有语义规则处理（非 strict 下沿用既有匿名化形状；strict 下
+  仍报 `duplicate_column`）；本诊断只处理“逻辑名不同但 SQLite 物理上大小写等价”的最终公开输出。
+  不提前在语义 Resolver 拒绝，因此 RQ/lineage 与安全重命名路径不受影响。
+
+### 22.4 必须成功的投影形态与开放 schema 边界
+
+- 冲突字段仅作为内部阶段字段、或最终不再同时公开时均正常编译并真实执行：冲突中间投影后
+  `aggregate {s = sum X}` / `sum x`、显式安全重命名 `select {left_value = x, right_value = X}`、
+  `derive {AMOUNT = amount * 2}` 后 `aggregate {s = sum AMOUNT}`、`filter`/`select` 仅输出其中一个
+  或改名、`select {x}` 单输出、JOIN/LET/关系函数/多级 CTE 的内部同大小写冲突、窗口/排序/分组
+  中间阶段等（见验收 C05–C19、C24–C25、MT01–MT12）。正向对照 B04-04 `x/xx` 保持正常编译、执行
+  与物化。
+- 开放/未知 schema：对请求中已确定的字段（显式列引用、已知 `TableColumn`、字面量表/闭 schema
+  已知列）执行上述最终诊断；对真正未知的 wildcard 列不虚构字段列表，也不因存在未知列就无条件
+  拒绝所有开放表查询。无 schema 的普通安全查询（如 `select {x = id, xx = amount}`、已知冲突但
+  后续改名/聚合、`select {*, zz = id}`）继续保持既有可用性。若未知 wildcard 中可能但无静态证据的
+  同折叠名同时暴露，仍属于已记录的静态保证边界（不在本轮假装完全覆盖）；有 schema 时已知列
+  碰撞会触发诊断。
+- **未提供 schema 且未知 wildcard 列与显式别名碰撞的最小残余边界**：实际表 `t` 含未在 RQ 中
+  出现的列 `X` 时，无 schema 编译 `from t\nselect {*, x = id}` 仍生成 `SELECT *, id AS x FROM t`；
+  VIEW 物化后列名为 `x:1`，下游 `aggregate {s = sum x}` 可能读到原 `X` 列而非别名 `x`（独立
+  复现为返回 300 而非 3）。该组合无法仅靠编译期静态证据判定（不得虚构字段列表或全局拒绝所有
+  开放表查询）；提供 schema 或显式列投影时已知碰撞会被本诊断拒绝或安全消解。此残余风险以静态
+  保证边界记录，不声称无 schema 未知 wildcard 与显式别名的所有大小写碰撞均已消除。
+
+### 22.5 B04 历史 21 项处理与验收分层
+
+- 历史 14 项 B04 失败（`B04-01/02/03` 的 MID-VIEW/CTAS/VIEW/CTAS 及 `B04-03-SELECT-VIEW/CTAS`）
+  的输入均在最终公开输出同时暴露大小写冲突列。按 22.1 的最终层裁决，这 14 项全部由“目标不可
+  表示”的显式 `target_identifier_collision` 诊断解决（0 项靠把冲突列静默改成可执行但错绑的 SQL
+  来“修复”）；新候选对其实际 `compile` 返回非零、结构化诊断且无 SQL，真实 SQLite 不执行该输出。
+- 历史通过的 7 项（`B04-01/02/03-INLINE` 与 `B04-04-MID-VIEW/MID-CTAS/VIEW/CTAS`）保持真实执行
+  与历史期望值不变；B04 中需要值正确性的安全形态（六个必须成功示例）均由独立回归在真实 SQLite
+  中验证得到 30/10/(1,9).../60/筛选值等。
+- 新旧验收分类：`scripts/test_sqlite_identifier_identity.py` 独立重放 21 个 B04 原始输入：
+  旧 Batch 1B CLI 真实复现历史 14 失败（`EXPECTED_REPAIR` 前置历史证据）；当前 CLI 的 14 项为
+  `DIAGNOSED_TARGET_IDENTIFIER_COLLISION`，7 项为 `CURRENT_CORRECTNESS`；0 `REGRESSION`、
+  0 `UNRESOLVED`、0 `HARNESS_ERROR`。Batch 1A 冻结的 14 项 baseline 语义差异全部为这 14 项
+  最终公开输出裁决变化；无其他 B04 或非 B04 放宽。
+- 对冻结 Batch 1A 基线的影响：`test_sqlite_column_identity.py --mode baseline` 报告 14 项
+  `CHANGED_FAILURE`（均为 B04 历史诊断变化）及 1 项 `NEW_FAILURE`：`DIALECT-sql.sqlite-B`
+  （输入恰为 `from t\nselect {x = id, X = amount}`，旧行为直接输出 `x,X`，新裁决按最终公开输出
+  冲突拒绝）。该变化属于同一最终公开输出契约的显式裁决，不是放宽比较器或漏判；非 B04 项无其他
+  漂移。`test_semantic_contract_harness.py` 与 `test_semantic_repair_acceptance.py` 因自身完整
+  801 基线种子要求与 14 项新诊断不一致而在 seed 阶段以退出码 2 报告 `SETUP ERROR`（此为用户要求
+  保留冻结基准的预期结果，不是生产回归或 harness 异常）；`test_sqlite_helper_isolation.py` 全部
+  通过。未修改任何冻结 Batch 1A 验收器、基线或历史报告。
+
+### 22.6 运行入口与验证记录
+
+- 新永久验收：`python -X utf8 -B scripts/test_sqlite_identifier_identity.py --cli
+  _build/cli-batch1c/moonprql.exe --out _build/batch1c-acceptance-final.json`（固定 C01–C25、
+  变形 MT01–MT12、故障注入 FI01–FI12、B04 历史 21 项与 RQ/lineage 检查；旧 CLI 缺失时显式标注
+  `UNAVAILABLE`，历史哈希以快照为准）。
+- `moon check --deny-warn`；`moon test --target wasm-gc|js|native --frozen` 均通过（本轮新增/更新
+  `sql/sql_test.mbt` 覆盖最终碰撞诊断、非 ASCII、非 SQLite 保留、内部消解与 strict/精确同名兼容）。
+- 详细命令行、候选 SHA256、验证器 SHA256、数据库版本与报告路径记录在最终交付报告与
+  `_build/batch1c-acceptance-final.json`；不宣称其他未列出的跨方言标识符规范或未知 wildcard
+  静态推断已被完整证明。
+
+### 22.7 Batch 1C Round 2：已知开放字段跨关系传播与冻结验收兼容（B01 / NB01）
+
+- **B01 根因**：Round 1 的 `Planner::collect_final_visible_names_with_wildcards` 只把当前最终关系
+  wildcard 槽位已有的 `TableColumn(tid, tref_id, name)` 与 `TableWildcard(tid, tref_id)` 做完全
+  相等匹配。LET 导出、连续 LET、关系/别名重绑定、关系函数、JOIN/APPEND/LOOP 导出会产生新的
+  `TableRef`（新的 `tref_id`）或新的输出 CID，导致已经观测到的已知字段（如 `amount`）在沿逻辑
+  关系透传后丢失，最终 `derive {AMOUNT = id}` 只看到 `AMOUNT` 而漏掉 `amount`，生成旧静默错列
+  SQL（Round 1 实测 `WITH table_0 AS (SELECT * FROM t WHERE amount > 0) SELECT *, id AS "AMOUNT"
+  FROM table_0`，`SUM("AMOUNT") = 30` 而非 10）。
+- **传播实现（作用域感知的已知 wildcard 字段追踪）**：`sql/anchor.mbt` 在最终输出检查前做纯
+  查询规划期递归追踪（不修改语义层、不依赖表名猜测、不扫描全局同源表、不删除 `tref_id` 隔离：
+  - 缓存键区分物理表 `tid` 与具体引用实例 `tref_id`（并区分 wildcard 输出 CID），每次最终检查
+    独立创建缓存与 `visiting` 集合；
+  - `TableWildcard(tid,tref_id)` 沿该实例对应表声明的关系导出 `Select` 槽位展开：`Pipeline`
+    取末端 `Select(cids)` 中与 `Wildcard` 导出槽位对齐的 CID，`Loop` 分别展开 `initial_tref`
+    与 step 末端 `Select` 对应槽位（`self_ref` 仅在 `visiting` 环保护下回看直接表列，不无界递归）；
+  - `SetOp(Append, left, right)` 合并左右两侧已证明的字段，`LoopCol` 合并 initial/step 的已证明
+    字段，`TableColumn` 只在该实例直接的 `(tid,tref_id)` 元数据中出现时贡献；
+  - 只有当前最终关系槽位真正承载的已知字段才进入可见性检查；被 `select {id, dept}` 移除、被
+    显式重命名替换（且旧名不再公开）、或仅存在于内部中间阶段/匿名 helper 的字段不会错误计入。
+    结构上只沿已记录的真实导出边传播，天然有界（每个实例/槽位最多访问一次）。
+- **四状态语义裁决**：
+  - A 已知字段仍与最终别名同时可见（如 LET+filter 后 `derive {AMOUNT = id}`、`select {*}`、
+    连续多层 LET、关系函数、别名、JOIN、合法开放 LOOP、闭合 APPEND）：必须拒绝为
+    `target_identifier_collision`；
+  - B 已知字段已退出最终输出（`select {id, dept}` 后 `derive {AMOUNT = id}`、`select {old_amount
+    = amount, ...}` 安全重命名、冲突仅内部存在后聚合/投影消解）：必须允许并真实执行；
+  - C 显式安全重命名（原 `amount` 投影为 `old_amount` 且原 `amount` 不再保留、`safe = id`）：
+    不得假冲突；
+  - D 真正无 schema 未知字段（`from t\nderive {AMOUNT = id}` 而 `amount` 从未在 RQ 静态出现）：
+    不虚构字段、强迫保留既有可用性，属 Batch 1D 边界；有 schema 或已知字段时执行上述裁决。
+- **Round 2 永久回归**：`scripts/test_batch1c_round2_regressions.py` 由
+  `scripts/test_sqlite_identifier_identity.py` 默认导入；固定 R2-C01–R2-C17（16 个规定形态 +
+  别名/JOIN/LOOP/APPEND 可达路径）、变形 MT-R2-01–MT-R2-09（含直接 vs LET、单层 vs 多层、
+  `select {*}` vs 自然透传、别名替换、过滤等价来源、安全别名、增加无关实例、删除字段行为转换、
+  关系函数等价）、故障注入 FI-R2-01–FI-R2-06（含真实 Round 1 CLI 四形态负向对照）。正向案例
+  真实执行 SQLite 并核验 VIEW/CTAS 物理列与下游消费者；负向案例校验真实错误码、两个冲突名、
+  `sql.sqlite` 目标、退出码非零及无可执行 SQL 输出。
+- **NB01 冻结验收兼容层**：新增 `scripts/test_batch1c_baseline_compat.py`，不修改冻结 Batch 1A
+  验证器/基线/历史 harness（67 FI / 51 repair）/历史 CLI/历史报告，逐项证明：
+  1. 冻结 Batch 1B CLI（SHA256 `e401e6...`）重跑原始历史验收全部通过：801 baseline matched
+     570/218/13、67/67 FI、51/51 repair；
+  2. 当前 Round 2 候选用冻结验证器真实产生 801 观测：恰好 14 个 B04 ID 为
+     `CHANGED_FAILURE`、`DIALECT-sql.sqlite-B` 为 `NEW_FAILURE`，其余 786 项零非预期漂移；
+     逐 ID 以原始 PRQL 重新编译核验非零退出、零可执行 SQL、结构化 `target_identifier_collision`、
+     目标 `sql.sqlite`、冲突名对、span 与 hint；拒绝未授权第 16 项漂移及 B04 前缀批量匹配；
+  3. 内存适配器仅对这 15 项精确 ID 生效。当前候选执行 67 FI/51 RI 组：66 FI + 45 RI 直接通过；
+     FI-15、RI-14/26/37/41/42/46 中依赖旧契约（sqlite-B 应 MATCH、B04 旧状态或旧 570/218
+     计数）的断言被明确标注 `SUPERSEDED_WITH_REPLACEMENT`，合计 7 组提供独立替代验证
+     （`NB01-REPL-FI15`、`NB01-REPL-RI14/26/37/41/42/46`）全部通过；0 非预期失败、0 未覆盖义务；
+  4. 兼容层自身 8 项负向自测（第 16 项未授权漂移、错误诊断码、缺失授权 ID、修改原始输入、
+     历史候选缺失/SHA 不符、正常控制项退化、新候选退回旧静默错误、残缺诊断/SQL 残留）全部通过。
+  结果报告写入 `_build/batch1c-r2-baseline-compat.json`，不覆盖任何历史报告。

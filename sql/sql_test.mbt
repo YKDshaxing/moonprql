@@ -1401,6 +1401,7 @@ test "SqlError::render and SqlError::to_json cover all codes, empty source, span
     (InvalidIr, "invalid_ir"),
     (InvalidTakeRange, "invalid_take_range"),
     (InvalidIdentifier, "invalid_identifier"),
+    (TargetIdentifierCollision, "target_identifier_collision"),
   ]
   for pair in all_codes {
     let (code, expected_str) = pair
@@ -7240,22 +7241,34 @@ test "Commit 7: Open-wildcard loop, B1/B2 let-inlining and set-op composition, a
     options=g_opts,
   )
 
-  // B4: Case-insensitive duplicate column names in 1-row Literal loop base & multi-row Literal CTE
+  // B4: Case-insensitive duplicate column names in 1-row Literal loop base & multi-row Literal CTE.
+  // SQLite cannot expose both `a` and `A` in a final public projection, so consumers
+  // rename them explicitly while the internal recursive CTE keeps distinct physical names.
   let b4_single =
     #|from [{a = 1, A = 2}]
     #|loop (filter a < 3 | select { a = a + 1, A = A + 10 })
+    #|select { low = a, high = A }
   let b4_single_sql = compile_prql_ok(b4_single, options=s_opts)
   assert_true(b4_single_sql.contains("2 AS _expr_0"))
   assert_true(b4_single_sql.contains("_expr_0 + 10"))
-  assert_true(b4_single_sql.contains("_expr_0 AS \"A\""))
+  assert_true(b4_single_sql.contains("a AS low"))
+  assert_true(b4_single_sql.contains("_expr_0 AS high"))
+  let b4_direct =
+    #|from [{a = 1, A = 2}]
+    #|loop (filter a < 3 | select { a = a + 1, A = A + 10 })
+  let _ = compile_prql_err(
+    b4_direct, TargetIdentifierCollision, options=s_opts,
+  )
 
   let b4_multi =
     #|from [{a = 1, A = 2}, {a = 10, A = 20}]
     #|loop (filter a < 2 | select { a = a + 1, A = A + 10 })
+    #|select { low = a, high = A }
   let b4_multi_sql = compile_prql_ok(b4_multi, options=s_opts)
   assert_true(b4_multi_sql.contains("2 AS _expr_0"))
   assert_true(b4_multi_sql.contains("_expr_0 + 10"))
-  assert_true(b4_multi_sql.contains("_expr_0 AS \"A\""))
+  assert_true(b4_multi_sql.contains("a AS low"))
+  assert_true(b4_multi_sql.contains("_expr_0 AS high"))
 
   // N5: `from e=employees | loop (join e=employees ...)` without prior filter (bare `From` reuse path)
   let n5_src =
@@ -12798,4 +12811,83 @@ test "v0.3.1 B-2, B-3, M-3, M-5: diamond DAG DoS bounds, Oracle TO_CHAR, wide RQ
   )
   assert_true(sq_mat.contains("AS MATERIALIZED ("))
   assert_eq(count_substr(sq_mat, "tick()"), 1)
+}
+
+///|
+test "Batch 1C: SQLite final-output case-insensitive identifier collision diagnostics" {
+  let sq = @sql.CompileOptions::for_dialect(Sqlite)
+  let pg = @sql.CompileOptions::for_dialect(Postgres)
+  let e1 = compile_prql_err(
+    "from t\nselect {x = id, X = amount}",
+    TargetIdentifierCollision,
+    options=sq,
+  )
+  assert_eq(e1.code.as_str(), "target_identifier_collision")
+  assert_true(e1.message.contains("'x'"))
+  assert_true(e1.message.contains("'X'"))
+  assert_true(e1.message.contains("sql.sqlite"))
+  assert_true(e1.message.contains("ASCII case-insensitively"))
+  match e1.hint {
+    Some(h) => assert_true(h.contains("distinct output aliases"))
+    None => fail("expected collision hint")
+  }
+  let e2 = compile_prql_err(
+    "from t\nselect {X = amount, x = id}",
+    TargetIdentifierCollision,
+    options=sq,
+  )
+  assert_true(e2.message.contains("'X'") && e2.message.contains("'x'"))
+  let _ = compile_prql_err(
+    "from t\nselect {foo = id, FOO = amount, Foo = dept}",
+    TargetIdentifierCollision,
+    options=sq,
+  )
+  let _ = compile_prql_err(
+    "from t\nselect {id, amount, dept}\nderive {AMOUNT = amount * 2}",
+    TargetIdentifierCollision,
+    options=sq,
+  )
+  let _ = compile_prql_err(
+    "from t\nselect {*, Amount = amount * 2}",
+    TargetIdentifierCollision,
+    options=sq,
+  )
+  // Non-ASCII names are not ASCII-case-folded by SQLite's identifier rule.
+  let non_ascii = compile_prql_ok(
+    "from t\nselect {É = id, é = amount}",
+    options=sq,
+  )
+  assert_true(non_ascii.contains("\"É\""))
+  assert_true(non_ascii.contains("\"é\""))
+  // Other dialects keep their own identifier semantics unchanged.
+  let pg_sql = compile_prql_ok(
+    "from t\nselect {x = id, X = amount}",
+    options=pg,
+  )
+  assert_true(pg_sql.contains("AS x"))
+  assert_true(pg_sql.contains("AS \"X\""))
+  // Internal CTE collision is resolved by per-CID physical naming, and the
+  // explicitly renamed downstream output stays addressable.
+  let ok = compile_prql_ok(
+    "from t\nselect {x = id, X = amount}\nselect {left_value = x, right_value = X}",
+    options=sq,
+  )
+  assert_true(ok.contains("id AS x"))
+  assert_true(ok.contains("amount AS _expr_0"))
+  assert_true(ok.contains("x AS left_value"))
+  assert_true(ok.contains("_expr_0 AS right_value"))
+  // Exact same-name duplicate aliases keep the pre-existing demotion convention.
+  let dup = compile_prql_ok(
+    "from t\nselect {x = id, x = amount}",
+    options=sq,
+  )
+  assert_true(dup.contains("AS _expr_0"))
+  assert_true(dup.contains("AS x"))
+  // Reserved helper names are compared case-insensitively under SQLite rules.
+  let helper = compile_prql_ok(
+    "from t\nselect {x = id, X = amount, _EXPR_0 = dept}\nselect {a = x, b = X, c = _EXPR_0}",
+    options=sq,
+  )
+  assert_true(helper.contains("AS _expr_1"))
+  assert_true(helper.contains("AS \"_EXPR_0\""))
 }
