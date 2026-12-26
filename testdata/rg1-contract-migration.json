@@ -1,0 +1,1140 @@
+{
+  "schema_version": 1,
+  "kind": "rg1_oracle_contract_migration_manifest",
+  "title": "Release Gate 1 Oracle Contract Migration Manifest",
+  "base_commit": "b39d0e67ad23cc568d30127857870d1cbb6665f5",
+  "base_oracle_total": 696,
+  "base_oracle_composition_at_v030": "696 = 462 live dual (328 SQLite core + 22 SQLite math + 56 DuckDB + 56 PostgreSQL) + 16 engine assertions (8 DuckDB + 8 PostgreSQL) + 107 dialect matrix + 63 shared negatives + 48 guardrails (published v0.3.0 contract; historical docs unchanged)",
+  "contract_migration_note": "Migrates 14 pre-existing failing IDs at commit b39d0e6 (caused by earlier accepted Batch 4d53ecc/Batch 1B/1D semantics) to current verified contracts without modifying production compiler code or historical release documents. Current-source formal total becomes 698 main Oracle cases; unpublished development work is not described as a published release.",
+  "prqlc_reference": {
+    "expected_version_prefix": "prqlc 0.13.14",
+    "sha256_observed_local": "4ef3184514ba2f5598e84acc63a7987c2cc5645aa8a4ce09d829fe2214fc6d23",
+    "note": "Verification enforces prqlc 0.13.14 version pin at runtime; sha256_observed_local records the audited local binary for audit reference only (CI/platform binaries may differ in packaging hash but must match 0.13.14 version)."
+  },
+  "migration_rules": {
+    "original_guardrail_ids_preserved_from_baseline": [
+      "guard_011_moonprql_strict_duplicate_column",
+      "guard_012_moonprql_cli_input_too_large",
+      "guard_013_moonprql_direct_recursion_detected",
+      "guard_014_moonprql_mutual_recursion_detected",
+      "guard_015_moonprql_expansion_steps_exceeded",
+      "guard_016_moonprql_parse_depth_exceeded",
+      "guard_017_moonprql_invalid_cast_type_injection_blocked",
+      "guard_018_moonprql_identifier_sqlite_safety",
+      "guard_051_moonprql_import_self_cycle",
+      "guard_052_moonprql_import_mutual_cycle",
+      "guard_053_moonprql_type_self_cycle",
+      "guard_054_moonprql_type_mutual_cycle",
+      "guard_055_moonprql_import_wildcard_rejected",
+      "guard_056_moonprql_let_then_duplicate_import",
+      "guard_057_moonprql_double_wildcard_partitioned_take",
+      "guard_070_moonprql_b1_open_win_excl_append",
+      "guard_071_moonprql_b1_open_ptake_right_append",
+      "guard_072_moonprql_b1_open_ptake_remove_generic",
+      "guard_073_moonprql_b1_open_ptake_intersect_right_postgres",
+      "guard_074_moonprql_b2_sqlite_window_shadow_unreferenced_col",
+      "guard_075_moonprql_b2_sqlite_scalar_shadow_unreferenced_col",
+      "guard_076_moonprql_case_c3_sqlite_open_post_window_filter",
+      "guard_077_moonprql_b2_sqlite_sales_amount_shadow_window",
+      "guard_078_moonprql_case_c_sqlite_g6_open_group_overwrite",
+      "guard_079_moonprql_case_c_sqlite_g7_open_group_overwrite_take1",
+      "guard_080_moonprql_case_c_sqlite_g7_closed_no_panic",
+      "guard_087_moonprql_b2r1_sqlite_base_expr_cols_window_filter",
+      "guard_088_moonprql_b2r1_sqlite_base_expr_cols_ptake",
+      "guard_089_moonprql_case_c_sqlite_open_group_take1",
+      "guard_090_moonprql_case_c_sqlite_open_group_take1_derive_filter",
+      "guard_091_moonprql_case_c_sqlite_open_win_filter_excl",
+      "guard_092_moonprql_case_c_sqlite_open_win_filter_rederive",
+      "guard_096_moonprql_invalid_calendar_leap_year",
+      "guard_097_moonprql_invalid_fractional_time_no_seconds",
+      "guard_098_moonprql_invalid_tz_offset_25h",
+      "guard_099_moonprql_sqlite_offset_15h_rejected",
+      "guard_100_moonprql_read_csv_empty_path_rejected",
+      "guard_101_moonprql_oracle_rank_time_validate_only_rejected",
+      "guard_102_moonprql_sqlite_rank_tz_15h_validate_only_rejected",
+      "guard_103_moonprql_read_csv_cyclic_var_recursion_detected",
+      "guard_104_moonprql_flat_binary_chain_parse_depth_exceeded",
+      "guard_105_moonprql_right_assoc_pow_chain_parse_depth_exceeded",
+      "guard_106_moonprql_oracle_year_zero_date_rejected",
+      "guard_107_moonprql_oracle_tz_2359_rejected",
+      "guard_107b_moonprql_oracle_tz_neg_1300_rejected",
+      "guard_107c_moonprql_oracle_tz_pos_1401_rejected",
+      "guard_108_moonprql_oracle_fractional_10_digits_rejected",
+      "guard_109_moonprql_oracle_interval_over_9_digits_rejected"
+    ],
+    "helper_bijection_formula": "new_expected[old_to_new[j]] = old_expected[j] for every old slot j, applied identically to expected_columns and every row of expected_rows",
+    "prohibited_comparator_weakenings": [
+      "deleting expected_columns",
+      "setting check_column_names=false",
+      "comparing column sets or sorting columns to hide order",
+      "dict-collapsing duplicate column names",
+      "runtime candidate-self-derived expectations",
+      "general automatic helper alignment in comparator"
+    ]
+  },
+  "original_cases": [
+    {
+      "case_id": "guard_074_moonprql_b2_sqlite_window_shadow_unreferenced_col",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "8f0d1a10c2eee9c9ee66983698bc5599df77839a3e031d4a803df3170436fbc6",
+      "original_prql": "from t | sort id | derive { x = row_number this } | filter x <= 2 | derive { z = x + 1 }\n",
+      "original_prql_sha256": "6f5e98bc03d6a15072a802fafa8a6198dfd53b2b9c38fdf6ed4f8b81e078fd93",
+      "original_setup_origin": "case_setup_sql",
+      "original_setup_sha256": "d016dfce904c0d32b0eabcd20ec6abab928df7ded560f5b32297d8ee8c2df835",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "x",
+          "_mp_expr_0",
+          "x",
+          "z"
+        ],
+        "expected_rows": [
+          [
+            1,
+            1,
+            7,
+            1,
+            1,
+            2
+          ],
+          [
+            2,
+            1,
+            9,
+            2,
+            2,
+            3
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        0,
+        4,
+        5
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_075_moonprql_b2_sqlite_scalar_shadow_unreferenced_col",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "e3f5159b13a08134a1facad65183dda1e5983325647884f1cdfada0568a5f2a6",
+      "original_prql": "from t | derive { x = id + 3 } | group dept (sort id | take 1) | filter x > 5\n",
+      "original_prql_sha256": "55f17d11de895c9443a16e8531f5e65f63f4b2384778af87d96ce56d734fc75b",
+      "original_setup_origin": "case_setup_sql",
+      "original_setup_sha256": "d016dfce904c0d32b0eabcd20ec6abab928df7ded560f5b32297d8ee8c2df835",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "x",
+          "_mp_expr_0",
+          "_mp_expr_1",
+          "x"
+        ],
+        "expected_rows": [
+          [
+            3,
+            2,
+            1,
+            6,
+            1,
+            6
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        2,
+        3,
+        4,
+        0,
+        1,
+        5
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_076_moonprql_case_c3_sqlite_open_post_window_filter",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "76036132f227897a11acefe053f074b26c9ea214fe7ddd4ed2958d561d665474",
+      "original_prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nsort id\n",
+      "original_prql_sha256": "54718153fee866ee7e7449eca55d0e43c7c344aeba054a8703acdadc9b4d8aa6",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "amount",
+          "_mp_expr_0",
+          "r"
+        ],
+        "expected_rows": [
+          [
+            1,
+            "A",
+            10,
+            1,
+            1
+          ],
+          [
+            3,
+            "B",
+            20,
+            1,
+            1
+          ],
+          [
+            4,
+            "C",
+            null,
+            1,
+            1
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        0,
+        4
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_077_moonprql_b2_sqlite_sales_amount_shadow_window",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "74c4ed17a27aee0f7410b2a5c07e51a4abad52acaef4923de6284f4bcac0074b",
+      "original_prql": "from sales\nsort id\nderive { amount = row_number this }\nfilter amount <= 2\nsort id\n",
+      "original_prql_sha256": "9f9713793a3b9e8c76c490d15657c5830122517c2bf99514be7341ca97eeb53a",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "amount",
+          "_mp_expr_0",
+          "amount"
+        ],
+        "expected_rows": [
+          [
+            1,
+            "A",
+            10,
+            1,
+            1
+          ],
+          [
+            2,
+            "A",
+            10,
+            2,
+            2
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        0,
+        4
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_087_moonprql_b2r1_sqlite_base_expr_cols_window_filter",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "b173be308bd66e0cced625caf28df0dd3aa88363daefb923a8e5c38c9a65ef2f",
+      "original_prql": "from t | sort id | derive { r = row_number this } | filter r <= 2\n",
+      "original_prql_sha256": "c63d1d62a9d7e64e3d3a53ff9699aa58fb901f44c0ac4a1f51daa0249f547fdf",
+      "original_setup_origin": "case_setup_sql",
+      "original_setup_sha256": "99a9e089080c1ccc7578519dc04338551a22ce89cc4a2653b9805cc6e835d821",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "x",
+          "_expr_0",
+          "_expr_1",
+          "_mp_expr_0",
+          "r"
+        ],
+        "expected_rows": [
+          [
+            1,
+            1,
+            7,
+            99,
+            99,
+            1,
+            1
+          ],
+          [
+            2,
+            1,
+            9,
+            99,
+            99,
+            2,
+            2
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        0,
+        6
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_088_moonprql_b2r1_sqlite_base_expr_cols_ptake",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "f111d3a2218b92d10e82ebe5c78169d090ad6a6004cf0b1bcb27ef224bcc0def",
+      "original_prql": "from t | group dept (sort id | take 1) | sort id\n",
+      "original_prql_sha256": "7b392ff2dbff56c5195232ed1aeed3caf920766352998893cb46abad9ab97624",
+      "original_setup_origin": "case_setup_sql",
+      "original_setup_sha256": "99a9e089080c1ccc7578519dc04338551a22ce89cc4a2653b9805cc6e835d821",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "x",
+          "_expr_0",
+          "_expr_1",
+          "_mp_expr_0"
+        ],
+        "expected_rows": [
+          [
+            1,
+            1,
+            7,
+            99,
+            99,
+            1
+          ],
+          [
+            3,
+            2,
+            1,
+            99,
+            99,
+            1
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        0
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_089_moonprql_case_c_sqlite_open_group_take1",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "cbcc11204ba61506325f950b0d101482f14b56eee124a88c543e3d9763f49df4",
+      "original_prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nsort id\n",
+      "original_prql_sha256": "010cd1eba720a9cbcbde050cef78d992115d67a8f0e2e63a9d6600be62bb8104",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "amount",
+          "_mp_expr_0"
+        ],
+        "expected_rows": [
+          [
+            1,
+            "A",
+            10,
+            1
+          ],
+          [
+            3,
+            "B",
+            20,
+            1
+          ],
+          [
+            4,
+            "C",
+            null,
+            1
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        0
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_090_moonprql_case_c_sqlite_open_group_take1_derive_filter",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "6d8a6252e7c28ca47d97c17771a3a89ae2998ed77d79d7314ad818b75ef126eb",
+      "original_prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nderive { doubled = (amount ?? 0) * 2 }\nfilter doubled >= 20\nsort id\n",
+      "original_prql_sha256": "1afc570bac3e3b20bb6fd2fb6cdc0e52425b1cc286ae4725a0cf32f2c1f2e29c",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "amount",
+          "_mp_expr_0",
+          "doubled"
+        ],
+        "expected_rows": [
+          [
+            1,
+            "A",
+            10,
+            1,
+            20
+          ],
+          [
+            3,
+            "B",
+            20,
+            1,
+            40
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        0,
+        4
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_091_moonprql_case_c_sqlite_open_win_filter_excl",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "5134fd5d1c7889cc8b78a20f1a2ffb3b94f60e0a5c280cd6f90eb7f7484c2021",
+      "original_prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nselect !{r}\nsort id\n",
+      "original_prql_sha256": "403f8b86dd40ee0a82a533c0e0dfcbeaec0f7bb3e8e3bdc707b326e6dc57f17b",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "amount",
+          "_mp_expr_0"
+        ],
+        "expected_rows": [
+          [
+            1,
+            "A",
+            10,
+            1
+          ],
+          [
+            3,
+            "B",
+            20,
+            1
+          ],
+          [
+            4,
+            "C",
+            null,
+            1
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        0
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "guard_092_moonprql_case_c_sqlite_open_win_filter_rederive",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "36177399e567b618e1f64ab298ba80be53e9e41f09c554b443537566b675fed4",
+      "original_prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nderive { r = r + 10 }\nsort id\n",
+      "original_prql_sha256": "59f8c11f4021dc35c2f9474f6d36a5aabf0be44a0b14583f89b232f48dcd8c90",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "amount",
+          "_mp_expr_0",
+          "r"
+        ],
+        "expected_rows": [
+          [
+            1,
+            "A",
+            10,
+            1,
+            11
+          ],
+          [
+            3,
+            "B",
+            20,
+            1,
+            11
+          ],
+          [
+            4,
+            "C",
+            null,
+            1,
+            11
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "helper_physical_position_change",
+      "migration_rationale": "Commit 4d53ecc moves SQLite open-wildcard internal _mp_expr_* helpers before '*' to avoid helper shadowing; migrate via proven bijection of frozen static expected slots only.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "moonprql_sqlite_assert",
+      "old_to_new": [
+        1,
+        2,
+        3,
+        0,
+        4
+      ],
+      "new_obligations": [
+        "keep original id/prql/setup_sql/numeric mode and exact ordered physical column list comparison",
+        "new expected_columns and expected_rows derived solely by frozen bijection new[j_pos]=old[old_to_new[j]] with slot-preserving values",
+        "require_guardrail_id retained in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Commit 4d53ecc helper-before-wildcard physical contract (docs/upstream.md Case C); Astra Release Gate 1 adjudication A."
+    },
+    {
+      "case_id": "pipe_087_group_open_projection_keeps_inner_alias",
+      "original_file": "03_sqlite_window_set_loop.json",
+      "original_case_kind": "sqlite_dual_execution",
+      "original_case_sha256": "64393a47940acfa738ee27959f8b3c88f79b46e5f94be0b4e626a5f0744f79fe",
+      "original_prql": "from t | group a (derive {a=\"changed\"})\n",
+      "original_prql_sha256": "7e5e6fb7437e6f0c254fcacb727e694cdaa691853f7653c6357eddfda842f1ac",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "ordered": false
+      },
+      "original_ordered": false,
+      "original_failure_class": "new_safety_diagnostic_schema_required_for_overwrite",
+      "migration_rationale": "Batch 1D schema_required_for_overwrite rejects unsafe open-wildcard overwrite without schema; preserve ID and original PRQL, verify diagnostic contract plus full-schema positive execution and closed-projection positive execution.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "open_overwrite_diagnostic_guardrail",
+      "expected_field": "a",
+      "new_obligations": [
+        "no-schema CLI compile --error-format json must exit rc=1 with empty stdout and JSON code=schema_required_for_overwrite on target sql.sqlite for expected_field with valid source span and schema/projection hint",
+        "full --schema-json positive compile and bounded SQLite execution matching frozen columns/rows plus source/partition invariants",
+        "closed explicit projection variant (without schema) compiles and executes matching static expected columns/rows",
+        "deterministic tie-break sort {amount,id} sub-check for guard_078",
+        "prqlc crash on guard_079 closed projection variant never counted as dual-equivalence pass",
+        "require_guardrail_id present in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Batch 1D Open-Schema Overwrite Safety (docs/semantic-contracts.md 23, docs/architecture.md Batch 1D); Astra Release Gate 1 adjudication B."
+    },
+    {
+      "case_id": "guard_078_moonprql_case_c_sqlite_g6_open_group_overwrite",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "4be45d5ccb7d6591509201caca599589dec9b8d18354fcc30054d8626d0cf25d",
+      "original_prql": "from sales\ngroup dept (sort amount | derive { dept = amount, r = row_number amount })\nfilter r == 1\nsort id\n",
+      "original_prql_sha256": "42f1dbec27782fc1d1514977a0e996f2bd1e85121402e03840f5488601ce63fd",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "amount",
+          "_mp_expr_0",
+          "_mp_expr_1",
+          "dept",
+          "r"
+        ],
+        "expected_rows": [
+          [
+            1,
+            "A",
+            10,
+            10,
+            1,
+            10,
+            1
+          ],
+          [
+            3,
+            "B",
+            20,
+            20,
+            1,
+            20,
+            1
+          ],
+          [
+            4,
+            "C",
+            null,
+            null,
+            1,
+            null,
+            1
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "new_safety_diagnostic_schema_required_for_overwrite",
+      "migration_rationale": "Batch 1D schema_required_for_overwrite rejects unsafe open-wildcard overwrite without schema; preserve ID and original PRQL, verify diagnostic contract plus full-schema positive execution and closed-projection positive execution.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "open_overwrite_diagnostic_guardrail",
+      "expected_field": "dept",
+      "new_obligations": [
+        "no-schema CLI compile --error-format json must exit rc=1 with empty stdout and JSON code=schema_required_for_overwrite on target sql.sqlite for expected_field with valid source span and schema/projection hint",
+        "full --schema-json positive compile and bounded SQLite execution matching frozen columns/rows plus source/partition invariants",
+        "closed explicit projection variant (without schema) compiles and executes matching static expected columns/rows",
+        "deterministic tie-break sort {amount,id} sub-check for guard_078",
+        "prqlc crash on guard_079 closed projection variant never counted as dual-equivalence pass",
+        "require_guardrail_id present in baseline required_guardrail_ids",
+        "partition_source_invariants on full-schema rows: r=1, exactly one row per source dept partition, (id, amount) membership from real source rows with NULL preserved, partition_source_check field mandatory"
+      ],
+      "contract_basis": "Batch 1D Open-Schema Overwrite Safety (docs/semantic-contracts.md 23, docs/architecture.md Batch 1D); Astra Release Gate 1 adjudication B."
+    },
+    {
+      "case_id": "guard_079_moonprql_case_c_sqlite_g7_open_group_overwrite_take1",
+      "original_file": "05_negative_and_guardrails.json",
+      "original_case_kind": "moonprql_sqlite_assert",
+      "original_case_sha256": "caeacfbd3bebf65cbf112ecf5f0948dacd3517a6d7a5d8fb9c129d70f6ef38d1",
+      "original_prql": "from sales\ngroup dept (derive { dept = id } | sort {-amount, id} | take 1)\nsort id\n",
+      "original_prql_sha256": "1d8ae756891087d00875635ca5c54a812b1a54a7dfdbe513a6e3b22c85e60652",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "expected_columns": [
+          "id",
+          "dept",
+          "amount",
+          "_mp_expr_0",
+          "_mp_expr_1",
+          "dept"
+        ],
+        "expected_rows": [
+          [
+            1,
+            "A",
+            10,
+            1,
+            1,
+            1
+          ],
+          [
+            3,
+            "B",
+            20,
+            3,
+            1,
+            3
+          ],
+          [
+            4,
+            "C",
+            null,
+            4,
+            1,
+            4
+          ]
+        ]
+      },
+      "original_ordered": true,
+      "original_failure_class": "new_safety_diagnostic_schema_required_for_overwrite",
+      "migration_rationale": "Batch 1D schema_required_for_overwrite rejects unsafe open-wildcard overwrite without schema; preserve ID and original PRQL, verify diagnostic contract plus full-schema positive execution and closed-projection positive execution.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "open_overwrite_diagnostic_guardrail",
+      "expected_field": "dept",
+      "new_obligations": [
+        "no-schema CLI compile --error-format json must exit rc=1 with empty stdout and JSON code=schema_required_for_overwrite on target sql.sqlite for expected_field with valid source span and schema/projection hint",
+        "full --schema-json positive compile and bounded SQLite execution matching frozen columns/rows plus source/partition invariants",
+        "closed explicit projection variant (without schema) compiles and executes matching static expected columns/rows",
+        "deterministic tie-break sort {amount,id} sub-check for guard_078",
+        "prqlc crash on guard_079 closed projection variant never counted as dual-equivalence pass",
+        "require_guardrail_id present in baseline required_guardrail_ids"
+      ],
+      "contract_basis": "Batch 1D Open-Schema Overwrite Safety (docs/semantic-contracts.md 23, docs/architecture.md Batch 1D); Astra Release Gate 1 adjudication B."
+    },
+    {
+      "case_id": "core_083_derive_new_tuple_qualified_read_restores_input",
+      "original_file": "01_sqlite_core.json",
+      "original_case_kind": "sqlite_dual_execution",
+      "original_case_sha256": "66115a15a8b2733ed2347876856542a4b95963fb60c100bc5cd7c0d5e80e6e3a",
+      "original_prql": "from t | derive {x=100} | derive {k=t.x,m=x} | select {x,k,m}\n",
+      "original_prql_sha256": "d67da29af6202d1d98c7996fee487769ae505387d1446269a9aeddbc04e0c84f",
+      "original_setup_origin": "testdata/sqlite_datasets/schema.sql",
+      "original_setup_sha256": "45371d8d47e492ab72edc2a43a57a503d26715dc693f31387356f49ce4e4052a",
+      "original_expected": {
+        "ordered": false
+      },
+      "original_ordered": false,
+      "original_failure_class": "upstream_semantic_divergence_stage_entry_binding",
+      "migration_rationale": "Approved stage-entry authority contract (docs/semantic-contracts.md 16.1 and 17.10): stage-entry derived x=100 governs unqualified m=x in second derive tuple while k=t.x reads input x; migrate to documented_divergence with dual real execution and independent frozen reference assertions.",
+      "new_file": "05_negative_and_guardrails.json",
+      "new_case_kind": "documented_divergence",
+      "new_obligations": [
+        "compile with both MoonPRQL and official prqlc (exact version pin) and execute both SQL on bounded SQLite",
+        "MoonPRQL result must match frozen contract columns [x,k,m] rows [(100,2,100),(100,4,100),(100,6,100)] under strict comparison",
+        "prqlc result must match pinned reference observation [(100,2,2),(100,4,4),(100,6,6)]; upstream drift fails",
+        "only authorized divergence column m differs while x and k columns match; overall divergence required",
+        "logical source proof: x constant derived 100, k lineage [t.x] and input values, m equals stage-entry derived x (not input x)",
+        "counted only in guardrails (never sqlite_dual_passed nor 462 dual executions); require_guardrail_id added to baseline"
+      ],
+      "contract_basis": "docs/semantic-contracts.md 16.1 stage-entry authority and 17.10 expectation change record; semantic/semantic_test.mbt qualified wildcard reads restore the input binding within a derive tuple."
+    }
+  ],
+  "diagnostic_contracts": [
+    {
+      "id": "pipe_087_group_open_projection_keeps_inner_alias",
+      "expected_field": "a",
+      "schema_json": {
+        "tables": [
+          {
+            "path": [
+              "t"
+            ],
+            "columns": [
+              "id",
+              "x",
+              "a"
+            ]
+          }
+        ]
+      },
+      "schema_expected_columns": [
+        "a",
+        "id",
+        "x"
+      ],
+      "schema_expected_rows": [
+        [
+          "A",
+          1,
+          2
+        ],
+        [
+          "B",
+          2,
+          4
+        ],
+        [
+          "A",
+          3,
+          6
+        ]
+      ],
+      "schema_ordered": false,
+      "closed_projection_prql": "from t\n  group a (\n    derive {a = \"changed\"}\n  )\nselect {id, a}\nsort id\n",
+      "projection_expected_columns": [
+        "id",
+        "a"
+      ],
+      "projection_expected_rows": [
+        [
+          1,
+          "A"
+        ],
+        [
+          2,
+          "B"
+        ],
+        [
+          3,
+          "A"
+        ]
+      ],
+      "projection_ordered": true,
+      "prqlc_closed_compile_rc_observed": 0,
+      "prqlc_closed_stderr_first_line": ""
+    },
+    {
+      "id": "guard_078_moonprql_case_c_sqlite_g6_open_group_overwrite",
+      "expected_field": "dept",
+      "schema_json": {
+        "tables": [
+          {
+            "path": [
+              "sales"
+            ],
+            "columns": [
+              "id",
+              "dept",
+              "amount"
+            ]
+          }
+        ]
+      },
+      "schema_expected_columns": [
+        "dept",
+        "id",
+        "amount",
+        "r"
+      ],
+      "schema_expected_rows": [
+        [
+          "A",
+          1,
+          10,
+          1
+        ],
+        [
+          "B",
+          3,
+          20,
+          1
+        ],
+        [
+          "C",
+          4,
+          null,
+          1
+        ]
+      ],
+      "schema_ordered": true,
+      "closed_projection_prql": "from sales\ngroup dept (\n  sort amount\n  derive { dept = amount, r = row_number amount }\n)\nfilter r == 1\nsort id\nselect {id, dept, amount, r}\n",
+      "projection_expected_columns": [
+        "id",
+        "dept",
+        "amount",
+        "r"
+      ],
+      "projection_expected_rows": [
+        [
+          1,
+          "A",
+          10,
+          1
+        ],
+        [
+          3,
+          "B",
+          20,
+          1
+        ],
+        [
+          4,
+          "C",
+          null,
+          1
+        ]
+      ],
+      "projection_ordered": true,
+      "prqlc_closed_compile_rc_observed": 0,
+      "prqlc_closed_stderr_first_line": "",
+      "tie_break_prql": "from sales\ngroup dept (\n  sort {amount, id}\n  derive { dept = amount, r = row_number amount }\n)\nfilter r == 1\nsort id\n",
+      "tie_break_expected_columns": [
+        "dept",
+        "id",
+        "amount",
+        "r"
+      ],
+      "tie_break_expected_rows": [
+        [
+          "A",
+          1,
+          10,
+          1
+        ],
+        [
+          "B",
+          3,
+          20,
+          1
+        ],
+        [
+          "C",
+          4,
+          null,
+          1
+        ]
+      ],
+      "tie_break_ordered": true,
+      "partition_source_check": {
+        "table": "sales",
+        "key_column": "dept",
+        "id_column": "id",
+        "amount_column": "amount",
+        "rank_column": "r"
+      }
+    },
+    {
+      "id": "guard_079_moonprql_case_c_sqlite_g7_open_group_overwrite_take1",
+      "expected_field": "dept",
+      "schema_json": {
+        "tables": [
+          {
+            "path": [
+              "sales"
+            ],
+            "columns": [
+              "id",
+              "dept",
+              "amount"
+            ]
+          }
+        ]
+      },
+      "schema_expected_columns": [
+        "dept",
+        "id",
+        "amount"
+      ],
+      "schema_expected_rows": [
+        [
+          "A",
+          1,
+          10
+        ],
+        [
+          "B",
+          3,
+          20
+        ],
+        [
+          "C",
+          4,
+          null
+        ]
+      ],
+      "schema_ordered": true,
+      "closed_projection_prql": "from sales\ngroup dept (\n  derive { dept = id }\n  sort {-amount, id}\n  take 1\n)\nsort id\nselect {id, dept, amount}\n",
+      "projection_expected_columns": [
+        "id",
+        "dept",
+        "amount"
+      ],
+      "projection_expected_rows": [
+        [
+          1,
+          "A",
+          10
+        ],
+        [
+          3,
+          "B",
+          20
+        ],
+        [
+          4,
+          "C",
+          null
+        ]
+      ],
+      "projection_ordered": true,
+      "prqlc_closed_compile_rc_observed": 101,
+      "prqlc_closed_stderr_first_line": "\u001b[31mThe application panicked (crashed).\u001b[0m"
+    }
+  ],
+  "compensation_dual_cases": [
+    {
+      "id": "core_rg1_derive_stage_entry_alias_order",
+      "file": "01_sqlite_core.json",
+      "kind": "sqlite_dual_execution",
+      "prql": "from t\nderive {x=100}\nderive {m=x,k=t.x}\nselect {x,k,m}\n",
+      "ordered": true,
+      "numeric": "strict",
+      "expected_columns": [
+        "x",
+        "k",
+        "m"
+      ],
+      "expected_rows": [
+        [
+          100,
+          2,
+          100
+        ],
+        [
+          100,
+          4,
+          100
+        ],
+        [
+          100,
+          6,
+          100
+        ]
+      ],
+      "contract_basis": "Stage-entry binding control to core_083: tuple order m before k must not change bindings; both compilers produce (100,x_orig,100)."
+    },
+    {
+      "id": "pipe_rg1_group_overwrite_closed_projection",
+      "file": "03_sqlite_window_set_loop.json",
+      "kind": "sqlite_dual_execution",
+      "prql": "from t\ngroup a (derive {a=\"changed\"})\nselect {id,a}\nsort id\n",
+      "ordered": true,
+      "numeric": "strict",
+      "expected_columns": [
+        "id",
+        "a"
+      ],
+      "expected_rows": [
+        [
+          1,
+          "A"
+        ],
+        [
+          2,
+          "B"
+        ],
+        [
+          3,
+          "A"
+        ]
+      ],
+      "contract_basis": "Closed projection compensation for pipe_087: explicit column list after open group overwrite compiles safely on both compilers without schema and executes identically."
+    }
+  ],
+  "statistics_contract": {
+    "oracle_diff_sqlite_core_dual": 328,
+    "oracle_diff_sqlite_math_dual": 22,
+    "oracle_diff_dialect_matrix": 107,
+    "oracle_diff_shared_negatives": 63,
+    "oracle_diff_guardrails": 50,
+    "oracle_diff_total_main_cases": 570,
+    "live_engines_duckdb_total": 64,
+    "live_engines_duckdb_dual": 56,
+    "live_engines_duckdb_assert": 8,
+    "live_engines_postgres_total": 64,
+    "live_engines_postgres_dual": 56,
+    "live_engines_postgres_assert": 8,
+    "combined_oracle_main_cases": 698,
+    "combined_real_equivalent_dual_db_executions": 462,
+    "combined_independent_engine_assertions": 16,
+    "documented_divergence_count": 1,
+    "note": "core_083 runs both compilers on SQLite but is counted strictly as 1 documented divergence (inside the 50 guardrails, never in 328 or 462). Sub-obligations and self-tests are counted separately and never added to main case totals."
+  }
+}

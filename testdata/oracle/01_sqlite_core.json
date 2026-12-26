@@ -413,9 +413,15 @@
       "prql": "from t | derive {x=100,k=t.x} | derive {m=x} | select {x,k,m}\n"
     },
     {
-      "id": "core_083_derive_new_tuple_qualified_read_restores_input",
-      "ordered": false,
-      "prql": "from t | derive {x=100} | derive {k=t.x,m=x} | select {x,k,m}\n"
+      "id": "core_rg1_derive_stage_entry_alias_order",
+      "ordered": true,
+      "prql": "from t\nderive {x=100}\nderive {m=x,k=t.x}\nselect {x,k,m}\n",
+      "expected_columns": ["x", "k", "m"],
+      "expected_rows": [
+        [100, 2, 100],
+        [100, 4, 100],
+        [100, 6, 100]
+      ]
     },
     {
       "id": "core_084_anonymous_projection_with_merged_takes",

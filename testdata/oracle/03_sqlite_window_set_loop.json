@@ -443,9 +443,15 @@
       "prql": "from [{id=1,v=4,d='A'},{id=2,v=8,d='B'}] | group d (select {id,v} | take 1)\n"
     },
     {
-      "id": "pipe_087_group_open_projection_keeps_inner_alias",
-      "ordered": false,
-      "prql": "from t | group a (derive {a=\"changed\"})\n"
+      "id": "pipe_rg1_group_overwrite_closed_projection",
+      "ordered": true,
+      "prql": "from t\ngroup a (derive {a=\"changed\"})\nselect {id,a}\nsort id\n",
+      "expected_columns": ["id", "a"],
+      "expected_rows": [
+        [1, "A"],
+        [2, "B"],
+        [3, "A"]
+      ]
     },
     {
       "id": "pipe_088_group_explicit_projection_reads_original_key",

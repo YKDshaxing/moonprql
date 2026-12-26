@@ -3854,6 +3854,94 @@ as baseline).
 - `scripts/test_batch1d_baseline_compat.py` 重写为从明细重算的完整性验证：逐报告校验候选 CLI SHA 与磁盘真实 SHA 全局对齐；B03 报告 schema_version/格式/固定 204 ID 完整且无重复无缺失、results 与分类一一对应、汇总从明细重算、四模式计数契约（123/81、123/81、204、204）、诊断 code+target+field 精确校验、无错误 SQL、WITH/WITHOUT 不交换；B1A 801 结果与冻结 inventory 一一对应、155 漂移逐项真实诊断校验；B1B schema/mid/clearing/rounds/closure 与嵌套报告完整性；B1C identifier/round2 完整性；旧 Batch 1C 兼容报告仅可识别为过期候选并隔离（不得作为最终证据）；冻结基线与历史输入身份校验；必要的真实 CLI 重放（T05/T08/空 catalog）。
 - 兼容层内置三个单故障变异自检，必须均被检出：`metadata.cli_sha256` 置 64 个 0、删除实际 results 中 `B03C-CTAS`、保留诊断码但把字段改为 `wrong_field`。
 
+## 25. Release Gate 1：Oracle 契约同步与三数据库回归（未发布源码）
+
+> 版本边界声明：本节仅描述**未发布** `v0.3.1` 源码树（基准提交 `b39d0e67ad23cc568d30127857870d1cbb6665f5`）的 Oracle 验收契约迁移，**不构成正式发布或大赛验收通过声明**。历史已发布版本 `v0.3.0` 的主案例口径仍为 **696**（`docs/release-0.3.0.md`、`docs/contest-acceptance.md` 中的历史 696 保持原样不改）；当前未发布源码在契约迁移后为 **698** 个 Oracle 主案例。本轮生产编译器代码（`.mbt`、`.mbti`、MoonBit 测试）相对 HEAD 零改动。
+
+### 25.1 原始 14 个失败稳定 ID 与新旧义务映射
+
+Release Gate 1 前，冻结编译器在原套件上精确产生 **14 个独立失败案例**（`oracle_diff` 的 `failures` 数组长度为 17，因为其中包含 3 条汇总门禁级失败信息；完整逐 ID 复现证据见 `_build/rg1-before-classification.json`）。迁移后 **14 个稳定 ID 全部保留，零删除**：
+
+| 类别 | 稳定 ID（14 个全部保留） | 原始义务 | 当前义务与 case kind |
+|---|---|---|---|
+| 辅助列物理槽位迁移（10） | `guard_074_moonprql_b2_sqlite_window_shadow_unreferenced_col`、`guard_075_moonprql_b2_sqlite_scalar_shadow_unreferenced_col`、`guard_076_moonprql_case_c3_sqlite_open_post_window_filter`、`guard_077_moonprql_b2_sqlite_sales_amount_shadow_window`、`guard_087_moonprql_b2r1_sqlite_base_expr_cols_window_filter`、`guard_088_moonprql_b2r1_sqlite_base_expr_cols_ptake`、`guard_089_moonprql_case_c_sqlite_open_group_take1`、`guard_090_moonprql_case_c_sqlite_open_group_take1_derive_filter`、`guard_091_moonprql_case_c_sqlite_open_win_filter_excl`、`guard_092_moonprql_case_c_sqlite_open_win_filter_rederive` | `moonprql_sqlite_assert`：对 MoonPRQL 生成 SQL 在 SQLite 的真实输出按旧物理列序比对冻结列名/行值 | 仍为 `moonprql_sqlite_assert`：原 PRQL、`setup_sql`、默认严格 `numeric_mode`、列数、列名多重集合完全不变；仅按已验证双射 `new_expected[old_to_new[j]] = old_expected[j]` 同步重排 `expected_columns` 与 `expected_rows`，正式执行严格按新物理列序与列名比对（`check_column_names` 保持开启） |
+| 开放覆盖安全诊断（2） | `guard_078_moonprql_case_c_sqlite_g6_open_group_overwrite`、`guard_079_moonprql_case_c_sqlite_g7_open_group_overwrite_take1` | 原为 `moonprql_sqlite_assert` 无 schema 直接执行 SQL 的断言（Batch 1D 后无 schema 已正确拒绝，旧义务失效） | 转为 `open_overwrite_diagnostic_guardrail`，冲突字段均为 `dept`；保留原无 schema PRQL 并验证 `schema_required_for_overwrite` 诊断，同时新增完整 schema 正向执行、闭合投影正向执行等强制子义务 |
+| 开放覆盖安全诊断（1） | `pipe_087_group_open_projection_keeps_inner_alias` | 原在 `03` 中为 `sqlite_dual_execution`（无 schema 双编译器执行比对） | 迁移至 `05` 原位腾出 `03` 主案例槽位给补偿 dual；`kind = open_overwrite_diagnostic_guardrail`，冲突字段 `a`，保留原无 schema PRQL 的诊断义务并扩展正向保护 |
+| 上游语义差异（1） | `core_083_derive_new_tuple_qualified_read_restores_input` | 原在 `01` 中为 `sqlite_dual_execution`（要求双方结果等价） | 迁移至 `05` 原位腾出 `01` 主案例槽位给补偿 dual；`kind = documented_divergence`，双方真实编译并在 SQLite 执行，各自比对独立冻结期望并证明差异来源，绝不计入双编译器结果等价通过数 |
+
+### 25.2 10 项双射映射与严格槽位保护
+
+公式统一为 `new_expected[old_to_new[j]] = old_expected[j]`（同时作用于 `expected_columns` 与每一行 `expected_rows`）：
+
+- `guard_074`：`[1,2,3,0,4,5]` → 新列序 `['_mp_expr_0','id','dept','x','x','z']`（两个 `x` 槽位独立：旧派生 `x` 与新派生/原表 `x` 值不混同）。
+- `guard_075`：`[2,3,4,0,1,5]` → 新列序 `['_mp_expr_0','_mp_expr_1','id','dept','x','x']`（重复 `x` 独立槽位保留）。
+- `guard_076`：`[1,2,3,0,4]` → `['_mp_expr_0','id','dept','amount','r']`。
+- `guard_077`：`[1,2,3,0,4]` → `['_mp_expr_0','id','dept','amount','amount']`（重复 `amount` 独立槽位保留）。
+- `guard_087`：`[1,2,3,4,5,0,6]` → `['_mp_expr_0','id','dept','x','_expr_0','_expr_1','r']`（用户 `_expr_0/_expr_1` 与内部 `_mp_expr_0` 严格区分）。
+- `guard_088`：`[1,2,3,4,5,0]` → `['_mp_expr_0','id','dept','x','_expr_0','_expr_1']`（用户 `_expr_0/_expr_1` 严格区分）。
+- `guard_089`：`[1,2,3,0]` → `['_mp_expr_0','id','dept','amount']`。
+- `guard_090`：`[1,2,3,0,4]` → `['_mp_expr_0','id','dept','amount','doubled']`。
+- `guard_091`：`[1,2,3,0]` → `['_mp_expr_0','id','dept','amount']`。
+- `guard_092`：`[1,2,3,0,4]` → `['_mp_expr_0','id','dept','amount','r']`。
+
+10 项双射均满足结构不变量：内部 `_mp_expr_*` helper 槽位按原相对顺序整体移至前缀位置，所有非 helper 业务槽位相对顺序完全不变，每槽列名不变，重排后列与行等于真实 SQLite 执行结果。禁止删除 `expected_columns`、设置 `check_column_names=false`、集合/排序后比较、按同名字典合并槽位、按候选 SQL 生成期望或使用通用自动 helper 对齐逻辑。
+
+### 25.3 三项开放覆盖安全诊断契约
+
+无 schema 时，三个查询必须以 `rc = 1` 拒绝，stdout 不含任何有效 SQL，stderr 为单行可解析 JSON（CLI JSON 诊断结构字段为 `path/code/message/span/hint`，target 与冲突字段位于 `message` 文本中，检查器据精确模式核验 target=`sql.sqlite` 与冲突字段）：
+
+- 冲突字段：`pipe_087` 为 `a`；`guard_078`、`guard_079` 为 `dept`。
+- `span` 必须在源 PRQL 的 `[start, end)` 合法范围内且切片指向相关源表达式；`hint` 必须给出可操作建议（提供 schema `--schema-json` 或显式投影/rename）。
+- 语法错误、其他诊断 code、错误 target/field、`rc=2` 用法错误、崩溃（`rc=101` 或信号码）、超时、非法 JSON 或 stdout 仍输出 SQL 均判失败。
+- 诊断优先级：追加 `--strict-open-outputs` 时仍先报 `schema_required_for_overwrite`，不被后阶段的 `unproven_open_output` 抢占。
+- 完整 schema 正向保护（传入 `--schema-json`）：
+  - `pipe_087`：列多重集 `["a","id","x"]`，行无序多重集匹配 `("A",1,2),("B",2,4),("A",3,6)`。
+  - `guard_078`：实际列序 `["dept","id","amount","r"]`，行 `["A",1,10,1],["B",3,20,1],["C",4,null,1]`。注意 `A` 组 `amount=10` 存在并列，原查询未显式 tie-break，故不把 `id=1` 宣称为跨实现绝对唯一赢家；另加 `sort {amount, id}` 确定性强断言，以及分区成员资格、`r=1`、每组行数、`amount` 值、`NULL` 和来源表（`sales` 表 `dept`/`id`/`amount`）不变量核验。
+  - `guard_079`：列 `["dept","id","amount"]`，行 `["A",1,10],["B",3,20],["C",4,null]`。
+- 闭合投影正向保护（无 schema，在原 PRQL 后追加闭合投影）：
+  - `pipe_087` 追加 `select {id,a} sort id`：期望列 `["id","a"]`、行 `(1,"A"),(2,"B"),(3,"A")`。
+  - `guard_078` 追加 `select {id,dept,amount,r}`、`guard_079` 追加 `select {id,dept,amount}`：均正常编译执行并按独立冻结期望比对。
+  - 上游观察：`pipe_087` 与 `guard_078` 闭合变体 `prqlc 0.13.14` 正常通过；`guard_079` 闭合变体触发上游 `prqlc 0.13.14` 崩溃（`rc=101`，`gen_expr.rs:687` panic）。契约设置 `prqlc_projection_policy = "independent_assertion"`，把上游崩溃记录为已知上游限制，绝不要求 MoonPRQL 复刻崩溃，也绝不计入双编译器通过数。
+- 每个主案例只有在全部强制子义务通过时才计 1 个通过的 guardrail；遗漏任一强制子义务会被完整性检查拦截。三者合计强制子义务为 `4 + 6 + 4 = 14` 项（`pipe_087` 4、`guard_078` 6、`guard_079` 4）。
+
+### 25.4 `core_083` 上游语义差异与独立证据链
+
+- PRQL 输入：`from t | derive {x=100} | derive {k=t.x,m=x} | select {x,k,m}`。
+- MoonPRQL 依据已批准的阶段入口（stage-entry）语义契约（本文件 §16.1、§17.10 以及 `semantic/semantic_test.mbt` 白盒用例 `qualified wildcard reads restore the input binding within a derive tuple`）：在同一 `derive` 元组内，非限定名 `x` 读取**阶段入口派生列 `x`**（常量 100），而限定名 `t.x` 显式读取**输入关系原列**（2/4/6）。因此 MoonPRQL 结果列 `["x","k","m"]` 为 `(100,2,100),(100,4,100),(100,6,100)`，SQL 采用分层 CTE 隔离内层派生与外层投影，且 `lineage` 显示 `x <- [] [derived]`、`k <- [t.x]`、`m <- [] [derived]`。
+- 上游 `prqlc 0.13.14` 实测（版本 `prqlc 0.13.14`，可执行文件 SHA256 `4ef3184514ba2f5598e84acc63a7987c2cc5645aa8a4ce09d829fe2214fc6d23`）生成扁平 SQL `SELECT 100 AS x, x AS k, x AS m FROM t`（SQL 内 `m` 的 `x` 解析为原表输入列），SQLite 实测结果为 `(100,2,2),(100,4,4),(100,6,6)`。
+- 契约执行方式（5 个强制子义务）：① 校验 `prqlc_version_pin = "prqlc 0.13.14"`；② MoonPRQL 真实编译并在有界资源 SQLite 上执行，严格比对冻结列序、行数、行值与重复槽位；③ `prqlc` 真实编译并在同一 SQLite 上执行，严格比对其固定参考观察；④ 精确差异形状检查（非分歧列 `x`、`k` 的值多重集一致，`m` 列值多重集确实不同且差异精确落在 `m`）；⑤ 逻辑来源证明（结合 `lineage` 解析与真实值验证 `x` 为常量 100、`k` 来源 `t.x`、`m` 来源阶段入口派生 `x`）。
+- 上游版本升级或 `prqlc` 观察漂移、编译崩溃/超时/空 SQL、非分歧列未授权差异或任意其他差异均显式失败，不会自动更新参考值。`core_083` 被标记为 `documented_divergence`，独立计数为 **1**，绝不混入 328 或 462 双执行通过数。
+
+### 25.5 新增补偿双执行主案例
+
+为保持普通双编译器等价执行覆盖不降低（仍为 328，而非 328-2=326），在 `core_083` 与 `pipe_087` 腾出的原套件槽位上原位补入两个独立 dual 主案例（规范化 PRQL 与全部现有 Oracle 主案例查重通过，子检查不在顶层重复统计）：
+
+1. `core_rg1_derive_stage_entry_alias_order`（`01_sqlite_core.json`）：`from t\nderive {x=100}\nderive {m=x,k=t.x}\nselect {x,k,m}\n`。与原 `core_083` 对照：同一 `derive` 元组内交换绑定书写顺序（先写 `m=x` 再写 `k=t.x`），验证元组内字段顺序不影响阶段入口解析。双方预期列 `["x","k","m"]`、行 `(100,2,100),(100,4,100),(100,6,100)`。运行器除比较 MoonPRQL 与 `prqlc` 结果外，还将双方分别与独立静态冻结期望做三方一致性校验。
+2. `pipe_rg1_group_overwrite_closed_projection`（`03_sqlite_window_set_loop.json`）：`from t\ngroup a (derive {a="changed"})\nselect {id,a}\nsort id\n`。在开放 `group` 内 `derive` 覆盖字段 `a` 后立即做闭合投影 `select {id,a}`（在默认与严格语义下均无需 schema 即可证明闭合安全），预期列 `["id","a"]`、`ordered = true`、行 `(1,"A"),(2,"B"),(3,"A")`，同样执行三方一致性校验。
+
+### 25.6 统计口径、门槛与 Schema / 严格模式使用边界
+
+| 指标 | 数值 | 说明 |
+|---|---|---|
+| 历史已发布 `v0.3.0` Oracle 主案例 | 696 | `328 + 22 + 107 + 63 + 48 + 64 + 64`（旧 328 含 `core_083` 与 `pipe_087`，旧 guardrail 为 48）；历史文档数字保持不变 |
+| 当前未发布 `v0.3.1` SQLite 核心等价双执行 | 328 | 含 2 个补偿 dual，不含 `core_083`/`pipe_087` |
+| 当前未发布 SQLite 数学扩展等价双执行 | 22 | `07` 套件；WSL SQLite 3.45.1 下 22/22 通过 |
+| 当前未发布方言编译矩阵 | 107 | 含 85 项双方编译/诊断一致 + 22 项既有授权跳过（15 `moonprql_stricter_reject` + 7 `prqlc_bug_or_incompatible_sql`），不混入数据库行结果双执行数 |
+| 当前未发布共享负例 | 63 | 不变 |
+| 当前未发布 guardrails | 50 | 46 经典 guardrail（34 `moonprql_guardrail` + 1 `identifier_sqlite_safety` + 11 `moonprql_sqlite_assert`）+ 3 `open_overwrite_diagnostic_guardrail` + 1 `documented_divergence`；`required_guardrail_ids` 由原 48 扩充到 50 |
+| `oracle_diff.py` 主案例合计 | **570** | `328 + 22 + 107 + 63 + 50`；WSL `--require-sqlite-math` 下 `total_passed = 570`、跳过 0 |
+| DuckDB 2.0.1 / PostgreSQL 活引擎主案例 | 64 + 64 | 每库严格为 **56 dual + 8 独立 assert**，不得把 64 全称为双对拍 |
+| 完整 Oracle 主案例总数 | **698** | `570 + 64 + 64`（仅用于未发布源码验收口径） |
+| 真实双编译器等价数据库执行 | **462** | `328 + 22 + 56 + 56` |
+| 独立引擎断言数据库执行 | **16** | `8 + 8` |
+| 已记录双方执行的上游差异 | **1** | `core_083`（双方均在 SQLite 真实执行，但不计入 462） |
+
+- 配套子义务独立统计：4 个特殊 guardrail 共 **19** 个强制子义务（`guard_078` 6 项、`pipe_087` 4 项、`guard_079` 4 项、`core_083` 5 项），在报告 `sub_obligation_summary` 中单列，绝不累加进主案例数。主案例计数全部由 `main_outcomes` 明细重算并与报告汇总自检一致。
+- 门槛只加强不降低：`min_sqlite_dual = 328`、`min_sqlite_math = 20`、`min_dialect_matrix = 107`、`min_shared_negatives = 63`、`min_guardrails` 由 48 加强为 **50**、`min_duckdb_live = 60`、`min_duckdb_dual = 52`、`min_postgres_live = 60`、`min_postgres_dual = 52`（注意 DuckDB/PG 的 live 门槛仍为原基线 60，正式验收命令行显式传入 `--min-duckdb 64 --min-duckdb-dual 56 --min-postgres 64 --min-postgres-dual 56` 执行更强的正式运行门槛）。`oracle_diff.py` 在正式运行前强制校验 baseline 完整性与有效门槛下限，任何降低门槛、删除原 48 个 required ID、新增宽松 skip reason 或未知 case kind 的行为均非零退出。
+- 无数学扩展的 Windows SQLite（如 `3.53.2`）核心回归不带 `--require-sqlite-math` 运行，`sqlite_math_skipped = 22` 属环境缺数学函数导致的显式记录跳过，其通过数 548 不与 WSL 的 570 累加；完整数学验收以支持数学扩展的 SQLite（WSL 3.45.1）为准。
+- **Schema 与 `--strict-open-outputs` 边界**：无 schema 且发生无法证明安全的开放覆盖时，编译器确定性地报 `schema_required_for_overwrite`（`rc=1`）；该诊断优先级高于严格开放输出检查，因此同时开启 `--strict-open-outputs` 时这三项仍报 `schema_required_for_overwrite` 而非 `unproven_open_output`。提供完整 `--schema-json` 后，编译器展开完整字段集，既不触发 `schema_required_for_overwrite` 也不触发 `unproven_open_output`，查询正常编译执行。反之，`--strict-open-outputs` **不能替代 schema**：它只在输出名称唯一性无法证明时额外拒绝部分开放输出形态，无法在无 schema 时证明隐藏字段集合；默认模式（`strict_open_outputs = false`）也仍保留已记录的开放未知字段边界（81 项 `OPEN_UNKNOWN_DOCUMENTED` 历史边界案例），不能宣称开放未知字段风险已在默认模式消除。
+- 静态迁移清单 `testdata/rg1-contract-migration.json` 保存全部 14 项原始义务身份/哈希与迁移后静态期望，不含机器绝对路径或时间戳，供仓库内永久回归与独立复核使用。
+
 ### 24.4 NB02 历史义务映射与报告隔离
 
 - 旧 `_build/batch1d-b1c-baseline-compat.json` 记录的 CLI SHA 为过期候选 `dd67d15f...`（非 Batch 1D Round 1 最终候选 `89f9878f...`），仅作历史记录，不作为最终候选证据。本轮以最终 R2 CLI 重新执行适用的历史验证：冻结 67 组 FI 与 51 组 repair 逐 ID 建立义务映射，区分历史实际通过、当前直接通过、当前由替代验证覆盖、当前未覆盖、非预期失败；不修改冻结脚本、不覆盖旧报告/日志，结果输出到 `_build/batch1d-r2-obligations.json`。

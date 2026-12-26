@@ -5,7 +5,7 @@
     "min_sqlite_math": 20,
     "min_dialect_matrix": 107,
     "min_shared_negatives": 63,
-    "min_guardrails": 48,
+    "min_guardrails": 50,
     "min_duckdb_live": 60,
     "min_duckdb_dual": 52,
     "min_postgres_live": 60,
@@ -91,7 +91,9 @@
       "guard_107b_moonprql_oracle_tz_neg_1300_rejected",
       "guard_107c_moonprql_oracle_tz_pos_1401_rejected",
       "guard_108_moonprql_oracle_fractional_10_digits_rejected",
-      "guard_109_moonprql_oracle_interval_over_9_digits_rejected"
+      "guard_109_moonprql_oracle_interval_over_9_digits_rejected",
+      "pipe_087_group_open_projection_keeps_inner_alias",
+      "core_083_derive_new_tuple_qualified_read_restores_input"
     ]
   },
   "native_cli": {

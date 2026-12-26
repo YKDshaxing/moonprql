@@ -47,3 +47,62 @@ To align MoonPRQL's defaults with `prqlc 0.13.14` while keeping earlier stricter
 | BigQuery `PI()` & MSSQL integer `DEGREES`/`RADIANS` | `prqlc 0.13.14` emits `PI()` on BigQuery (not a native GoogleSQL function) and bare `DEGREES(x)`/`RADIANS(x)` on MSSQL (which truncates integer inputs to integers in SQL Server). MoonPRQL lowers BigQuery `pi`/`degrees`/`radians` via `ACOS(-1)` (`x * (180.0 / ACOS(-1))`, `x * (ACOS(-1) / 180.0)`) and MSSQL `degrees`/`radians` via `CAST(x AS FLOAT)`. | Retain real-engine executable and precision-preserving SQL lowerings with dialect-matrix regression tests. |
 
 All acceptance checks compare diagnostics, result columns, rows, ordering, multiplicities, and `NULL` behavior. Compatibility improvements that alter existing defaults carry explicit migration notes above and in [`CHANGELOG.md`](https://github.com/YKDshaxing/moonprql/blob/main/CHANGELOG.md).
+
+## Release Gate 1 Oracle Contract Synchronization (unreleased `v0.3.1` source tree)
+
+This section records the Oracle contract migration performed on the **unreleased** `v0.3.1` source tree (base commit `b39d0e67ad23cc568d30127857870d1cbb6665f5`). It does **not** alter the historical `v0.3.0` release record: `v0.3.0` shipped with **696** Oracle main cases (see `docs/release-0.3.0.md`), whereas the current unreleased source tree has **698** main cases after the Release Gate 1 migration. Production compiler code (`.mbt` / `.mbti`) is unchanged by this migration.
+
+### Migrated stable IDs (all 14 original IDs preserved, none deleted)
+
+All 14 stable IDs that failed against the frozen Batch 1D Round 2 CLI are retained; 12 live in `05_negative_and_guardrails.json` and two (`core_083…`, `pipe_087…`) keep their IDs in `05` after their original positions in `01`/`03` were replaced by two new dual-execution cases:
+
+- 10 helper slot-position bijections (kind stays `moonprql_sqlite_assert`, original PRQL, `setup_sql`, and default strict numeric mode unchanged; only `expected_columns` and `expected_rows` permuted by `new[old_to_new[j]] = old[j]`, and formal runs compare the new fixed physical order strictly with `check_column_names` on):
+  - `guard_074_moonprql_b2_sqlite_window_shadow_unreferenced_col`: `[1,2,3,0,4,5]` (duplicate `x` slots remain separate; derived `x` stays distinct from table `x`)
+  - `guard_075_moonprql_b2_sqlite_scalar_shadow_unreferenced_col`: `[2,3,4,0,1,5]` (duplicate `x` slots preserved)
+  - `guard_076_moonprql_case_c3_sqlite_open_post_window_filter`: `[1,2,3,0,4]`
+  - `guard_077_moonprql_b2_sqlite_sales_amount_shadow_window`: `[1,2,3,0,4]` (duplicate `amount` slots preserved)
+  - `guard_087_moonprql_b2r1_sqlite_base_expr_cols_window_filter`: `[1,2,3,4,5,0,6]` (user `_expr_0`/`_expr_1` distinct from internal `_mp_expr_0`)
+  - `guard_088_moonprql_b2r1_sqlite_base_expr_cols_ptake`: `[1,2,3,4,5,0]` (user `_expr_0`/`_expr_1` distinct from internal `_mp_expr_0`)
+  - `guard_089_moonprql_case_c_sqlite_open_group_take1`: `[1,2,3,0]`
+  - `guard_090_moonprql_case_c_sqlite_open_group_take1_derive_filter`: `[1,2,3,0,4]`
+  - `guard_091_moonprql_case_c_sqlite_open_win_filter_excl`: `[1,2,3,0]`
+  - `guard_092_moonprql_case_c_sqlite_open_win_filter_rederive`: `[1,2,3,0,4]`
+  In every mapping, internal `_mp_expr_*` helper slots move as a contiguous prefix in their original relative order while all non-helper user slots keep their original relative order and slot names. No generic helper auto-alignment, set/sorted-row comparison, `check_column_names=false`, or same-name dictionary merge is used.
+- 3 open-overwrite safety diagnostics: `pipe_087_group_open_projection_keeps_inner_alias` (conflict field `a`) and `guard_078_moonprql_case_c_sqlite_g6_open_group_overwrite` / `guard_079_moonprql_case_c_sqlite_g7_open_group_overwrite_take1` (conflict field `dept`) use `kind = open_overwrite_diagnostic_guardrail` (`pipe_087` moved from `03` into `05`; `guard_078`/`guard_079` converted in place). Each main case passes only if all mandatory sub-obligations pass:
+  1. Without schema, CLI returns `rc=1`, empty stdout (no SQL emitted), and a parseable single-line JSON diagnostic with `code = schema_required_for_overwrite`, target `sql.sqlite` (verified inside `message`, matching the CLI JSON schema which has no top-level `target` field), exact conflict field, valid `span` slice referencing the conflicting expression, and a hint recommending `--schema-json` or an explicit projection. Syntax errors, `rc=2` usage errors, crashes (`rc=101`/signals), timeouts, or wrong target/field never pass.
+  2. With `--strict-open-outputs`, the same `schema_required_for_overwrite` priority is asserted (strict `unproven_open_output` comes later and cannot mask it).
+  3. With a complete `--schema-json` catalog, the query compiles and executes on real SQLite and matches frozen expected columns, rows, NULLs, and order. Note that on `guard_078`, `['dept','id','amount','r']` for group `A` has `amount=10` ties so the raw window output's tie member is not assumed to be universally id-fixed; a `sort {amount, id}` tie-break variant plus partition-membership / `r=1` / per-group cardinality / amount / NULL / source-table invariants are checked independently.
+  4. Closed projections appended without schema (`select {id,a} sort id` for `pipe_087` with `(1,"A"),(2,"B"),(3,"A")`; `select {id,dept,amount,r}` for `guard_078`; `select {id,dept,amount}` for `guard_079`) compile and execute and match independent expected results. For `guard_079`'s closed variant, upstream `prqlc 0.13.14` panics with `rc=101` (`gen_expr.rs:687`); this is recorded as an upstream limitation, checked via `prqlc_projection_policy = "independent_assertion"`, and **never** counted as a dual-compiler pass (MoonPRQL is not required to reproduce the panic).
+- 1 documented upstream semantic divergence: `core_083_derive_new_tuple_qualified_read_restores_input` (moved from `01` into `05` with `kind = documented_divergence`, keeping its original ID and PRQL `from t | derive {x=100} | derive {k=t.x,m=x} | select {x,k,m}`). Both `MoonPRQL` and `prqlc 0.13.14` really compile and execute on SQLite:
+  - MoonPRQL produces columns `["x","k","m"]` and rows `(100,2,100),(100,4,100),(100,6,100)`: `x` is constant `100`, `k` reads input `t.x`, and `m` reads the stage-entry derived `x` — matching the approved stage-entry contract (§17.10 and §16.1 of `docs/semantic-contracts.md` and the MoonBit white-box test `qualified wildcard reads restore the input binding within a derive tuple`).
+  - `prqlc 0.13.14` emits flat SQL `SELECT 100 AS x, x AS k, x AS m FROM t` and returns `(100,2,2),(100,4,4),(100,6,6)` (`m` reads the raw input column `x` instead of the stage-entry `x=100`).
+  - The contract pins `prqlc_version_pin = "prqlc 0.13.14"` and checks five independent obligations: pinned prqlc version, MoonPRQL compile+execute against the frozen project expectation, real `prqlc` compile+execute against its fixed reference observation, exact divergence shape (non-diverged columns `x` and `k` must have identical multisets/order; `m` values must genuinely differ in the specified shape), and logical source proof via `lineage` plus actual values. Upstream version changes, reference drift, crashes/timeouts/empty SQL, or any extra divergence cause explicit failure. `core_083` is **never** counted in `328` or `462` dual-equivalence passes; it is reported as `documented_divergence` (1).
+
+### Two new compensation dual-execution cases
+
+To keep ordinary dual-execution coverage at **328** rather than reducing it to 326, two genuinely distinct dual cases were added in the exact slots of `core_083` and `pipe_087` (verified non-duplicate against normalized PRQL of all existing main cases):
+
+- `core_rg1_derive_stage_entry_alias_order` (in `01_sqlite_core.json`): `from t` / `derive {x=100}` / `derive {m=x,k=t.x}` / `select {x,k,m}` — same stage-entry semantics with swapped tuple binding order (`m=x` before `k=t.x`), expected by both compilers on SQLite to give `["x","k","m"]` and `(100,2,100),(100,4,100),(100,6,100)`. It is checked three ways: MoonPRQL vs `prqlc` and each side against the independent frozen static expectation.
+- `pipe_rg1_group_overwrite_closed_projection` (in `03_sqlite_window_set_loop.json`): `from t` / `group a (derive {a="changed"})` / `select {id,a}` / `sort id` — explicit closed projection after open group overwrite, expected on both compilers to give `["id","a"]`, ordered rows `(1,"A"),(2,"B"),(3,"A")`, also checked three ways.
+
+### Statistics and Schema / strict-mode boundaries
+
+Current unreleased main-case accounting:
+
+| Category | Count | Notes |
+|---|---|---|
+| SQLite core equivalent dual execution | 328 | Includes the 2 new compensation dual cases; excludes `core_083` and `pipe_087` |
+| SQLite math extension dual execution | 22 | `07_sqlite_math.json`, requires SQLite math functions (`--require-sqlite-math`) |
+| Dialect compile matrix | 107 | Compile/diagnostic matrix (`85` dual-compiler agreements + `22` documented skips: 15 `moonprql_stricter_reject`, 7 `prqlc_bug_or_incompatible_sql`), not DB row-execution duals |
+| Shared compile-time negatives | 63 | Unchanged |
+| Defensive guardrails | 50 | 46 classic guardrails (`34 moonprql_guardrail` + `1 identifier_sqlite_safety` + `11 moonprql_sqlite_assert`, including the 10 helper bijections) + 3 open-overwrite diagnostic guardrails + 1 documented divergence; `required_guardrail_ids` grew from 48 to 50 without removing any original ID |
+| `oracle_diff.py` main-case total | 570 | `328 + 22 + 107 + 63 + 50`; WSL with `--require-sqlite-math` passes all 570 (`total_passed = 570`) |
+| DuckDB 2.0.1 / PostgreSQL 17.12 live main cases | 64 + 64 | Each is **56 dual + 8 independent assert** (never describe all 64 as dual comparison); CI uses PostgreSQL `16.16` via `postgres:16-alpine` |
+| Combined Oracle main cases | **698** | `570 + 64 + 64` (unreleased `v0.3.1` source tree; historical released `v0.3.0` remains `696`) |
+| Real dual-compiler equivalent DB executions | **462** | `328 (SQLite core) + 22 (SQLite math) + 56 (DuckDB) + 56 (PostgreSQL)` |
+| Independent engine assertion DB executions | **16** | `8 (DuckDB) + 8 (PostgreSQL)` |
+| Documented divergence (both executed, not dual) | **1** | `core_083`, reported separately |
+
+The 19 sub-obligations of the 4 special guardrails (`6` for `guard_078` with tie-break and partition invariants, `4` each for `pipe_087` and `guard_079`, `5` for `core_083`) are reported separately in `sub_obligation_summary` and are never added to main-case counts. On a Windows build of SQLite without math functions (e.g. SQLite `3.53.2`), running core regression without `--require-sqlite-math` executes 548 cases and explicitly records `sqlite_math_skipped = 22` (never accumulated on top of WSL counts). Thresholds were only strengthened (`min_sqlite_dual = 328`, `min_sqlite_math = 20`, `min_dialect_matrix = 107`, `min_shared_negatives = 63`, `min_guardrails` raised `48 → 50`, `min_duckdb_live = 60`, `min_duckdb_dual = 52`, `min_postgres_live = 60`, `min_postgres_dual = 52`), and `oracle_diff.py` refuses baseline or CLI overrides that weaken these floors, remove any of the original 48 required guardrail IDs, add unapproved skip reasons, or omit mandatory sub-obligations.
+
+**Schema vs `--strict-open-outputs` usage boundary**: without schema, an open-wildcard overwrite that cannot be proven safe fails deterministically with `schema_required_for_overwrite` (rc=1); this diagnostic has higher priority than the optional strict open-output check, so enabling `--strict-open-outputs` produces the same `schema_required_for_overwrite` on these cases rather than `unproven_open_output`. Supplying a complete `--schema-json` catalog lets the compiler expand wildcards safely so neither diagnostic fires and valid queries execute. Conversely, `--strict-open-outputs` is an optional risk-reduction mode and **cannot replace schema**: it only rejects provably unproven open outputs and cannot prove hidden field sets without schema. Default mode (`strict_open_outputs = false`) still retains the documented open unknown-field boundary (the 81 `OPEN_UNKNOWN_DOCUMENTED` historical boundary cases). All formal Release Gate 1 evidence (`_build/rg1-final-*.json`, `_build/rg1-contract-migration.json`, static manifest `testdata/rg1-contract-migration.json`) refers to unreleased source verification, not a published release or contest acceptance.

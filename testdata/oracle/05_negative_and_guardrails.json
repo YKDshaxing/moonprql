@@ -436,10 +436,10 @@
       "kind": "moonprql_sqlite_assert",
       "setup_sql": "CREATE TABLE t (id INTEGER, dept INTEGER, x INTEGER); INSERT INTO t VALUES (1, 1, 7), (2, 1, 9), (3, 2, 1);",
       "prql": "from t | sort id | derive { x = row_number this } | filter x <= 2 | derive { z = x + 1 }\n",
-      "expected_columns": ["id", "dept", "x", "_mp_expr_0", "x", "z"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "x", "x", "z"],
       "expected_rows": [
-        [1, 1, 7, 1, 1, 2],
-        [2, 1, 9, 2, 2, 3]
+        [1, 1, 1, 7, 1, 2],
+        [2, 2, 1, 9, 2, 3]
       ]
     },
     {
@@ -447,53 +447,143 @@
       "kind": "moonprql_sqlite_assert",
       "setup_sql": "CREATE TABLE t (id INTEGER, dept INTEGER, x INTEGER); INSERT INTO t VALUES (1, 1, 7), (2, 1, 9), (3, 2, 1);",
       "prql": "from t | derive { x = id + 3 } | group dept (sort id | take 1) | filter x > 5\n",
-      "expected_columns": ["id", "dept", "x", "_mp_expr_0", "_mp_expr_1", "x"],
+      "expected_columns": ["_mp_expr_0", "_mp_expr_1", "id", "dept", "x", "x"],
       "expected_rows": [
-        [3, 2, 1, 6, 1, 6]
+        [6, 1, 3, 2, 1, 6]
       ]
     },
     {
       "id": "guard_076_moonprql_case_c3_sqlite_open_post_window_filter",
       "kind": "moonprql_sqlite_assert",
       "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nsort id\n",
-      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "r"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "amount", "r"],
       "expected_rows": [
-        [1, "A", 10, 1, 1],
-        [3, "B", 20, 1, 1],
-        [4, "C", null, 1, 1]
+        [1, 1, "A", 10, 1],
+        [1, 3, "B", 20, 1],
+        [1, 4, "C", null, 1]
       ]
     },
     {
       "id": "guard_077_moonprql_b2_sqlite_sales_amount_shadow_window",
       "kind": "moonprql_sqlite_assert",
       "prql": "from sales\nsort id\nderive { amount = row_number this }\nfilter amount <= 2\nsort id\n",
-      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "amount"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "amount", "amount"],
       "expected_rows": [
-        [1, "A", 10, 1, 1],
-        [2, "A", 10, 2, 2]
+        [1, 1, "A", 10, 1],
+        [2, 2, "A", 10, 2]
       ]
     },
     {
       "id": "guard_078_moonprql_case_c_sqlite_g6_open_group_overwrite",
-      "kind": "moonprql_sqlite_assert",
+      "kind": "open_overwrite_diagnostic_guardrail",
       "prql": "from sales\ngroup dept (sort amount | derive { dept = amount, r = row_number amount })\nfilter r == 1\nsort id\n",
-      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "_mp_expr_1", "dept", "r"],
-      "expected_rows": [
-        [1, "A", 10, 10, 1, 10, 1],
-        [3, "B", 20, 20, 1, 20, 1],
-        [4, "C", null, null, 1, null, 1]
-      ]
+      "dialect": "sql.sqlite",
+      "expected_code": "schema_required_for_overwrite",
+      "expected_target": "sql.sqlite",
+      "expected_field": "dept",
+      "schema_json": {"tables": [{"path": ["sales"], "columns": ["id", "dept", "amount"]}]},
+      "schema_expected_columns": ["dept", "id", "amount", "r"],
+      "schema_expected_rows": [
+        ["A", 1, 10, 1],
+        ["B", 3, 20, 1],
+        ["C", 4, null, 1]
+      ],
+      "schema_ordered": true,
+      "partition_source_check": {"table": "sales", "key_column": "dept", "id_column": "id", "amount_column": "amount", "rank_column": "r"},
+      "projection_prql": "from sales\ngroup dept (\n  sort amount\n  derive { dept = amount, r = row_number amount }\n)\nfilter r == 1\nsort id\nselect {id, dept, amount, r}\n",
+      "projection_expected_columns": ["id", "dept", "amount", "r"],
+      "projection_expected_rows": [
+        [1, "A", 10, 1],
+        [3, "B", 20, 1],
+        [4, "C", null, 1]
+      ],
+      "projection_ordered": true,
+      "prqlc_projection_policy": "independent_assertion",
+      "tie_break_prql": "from sales\ngroup dept (\n  sort {amount, id}\n  derive { dept = amount, r = row_number amount }\n)\nfilter r == 1\nsort id\n",
+      "tie_break_expected_columns": ["dept", "id", "amount", "r"],
+      "tie_break_expected_rows": [
+        ["A", 1, 10, 1],
+        ["B", 3, 20, 1],
+        ["C", 4, null, 1]
+      ],
+      "tie_break_ordered": true
     },
     {
       "id": "guard_079_moonprql_case_c_sqlite_g7_open_group_overwrite_take1",
-      "kind": "moonprql_sqlite_assert",
+      "kind": "open_overwrite_diagnostic_guardrail",
       "prql": "from sales\ngroup dept (derive { dept = id } | sort {-amount, id} | take 1)\nsort id\n",
-      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "_mp_expr_1", "dept"],
-      "expected_rows": [
-        [1, "A", 10, 1, 1, 1],
-        [3, "B", 20, 3, 1, 3],
-        [4, "C", null, 4, 1, 4]
-      ]
+      "dialect": "sql.sqlite",
+      "expected_code": "schema_required_for_overwrite",
+      "expected_target": "sql.sqlite",
+      "expected_field": "dept",
+      "schema_json": {"tables": [{"path": ["sales"], "columns": ["id", "dept", "amount"]}]},
+      "schema_expected_columns": ["dept", "id", "amount"],
+      "schema_expected_rows": [
+        ["A", 1, 10],
+        ["B", 3, 20],
+        ["C", 4, null]
+      ],
+      "schema_ordered": true,
+      "projection_prql": "from sales\ngroup dept (\n  derive { dept = id }\n  sort {-amount, id}\n  take 1\n)\nsort id\nselect {id, dept, amount}\n",
+      "projection_expected_columns": ["id", "dept", "amount"],
+      "projection_expected_rows": [
+        [1, "A", 10],
+        [3, "B", 20],
+        [4, "C", null]
+      ],
+      "projection_ordered": true,
+      "prqlc_projection_policy": "independent_assertion"
+    },
+    {
+      "id": "pipe_087_group_open_projection_keeps_inner_alias",
+      "kind": "open_overwrite_diagnostic_guardrail",
+      "prql": "from t | group a (derive {a=\"changed\"})\n",
+      "dialect": "sql.sqlite",
+      "expected_code": "schema_required_for_overwrite",
+      "expected_target": "sql.sqlite",
+      "expected_field": "a",
+      "schema_json": {"tables": [{"path": ["t"], "columns": ["id", "x", "a"]}]},
+      "schema_expected_columns": ["a", "id", "x"],
+      "schema_expected_rows": [
+        ["A", 1, 2],
+        ["B", 2, 4],
+        ["A", 3, 6]
+      ],
+      "schema_ordered": false,
+      "projection_prql": "from t\n  group a (\n    derive {a = \"changed\"}\n  )\nselect {id, a}\nsort id\n",
+      "projection_expected_columns": ["id", "a"],
+      "projection_expected_rows": [
+        [1, "A"],
+        [2, "B"],
+        [3, "A"]
+      ],
+      "projection_ordered": true,
+      "prqlc_projection_policy": "independent_assertion"
+    },
+    {
+      "id": "core_083_derive_new_tuple_qualified_read_restores_input",
+      "kind": "documented_divergence",
+      "prql": "from t | derive {x=100} | derive {k=t.x,m=x} | select {x,k,m}\n",
+      "dialect": "sql.sqlite",
+      "ordered": false,
+      "prqlc_version_pin": "prqlc 0.13.14",
+      "moonprql_expected_columns": ["x", "k", "m"],
+      "moonprql_expected_rows": [
+        [100, 2, 100],
+        [100, 4, 100],
+        [100, 6, 100]
+      ],
+      "prqlc_expected_columns": ["x", "k", "m"],
+      "prqlc_reference_rows": [
+        [100, 2, 2],
+        [100, 4, 4],
+        [100, 6, 6]
+      ],
+      "diverged_columns": ["m"],
+      "expected_lineage_sources": {"x": [], "k": ["t.x"], "m": []},
+      "constant_column": "x",
+      "constant_value": 100,
+      "divergence_reason": "Approved stage-entry binding authority (docs/semantic-contracts.md 16.1 and 17.10; semantic/semantic_test.mbt test 'qualified wildcard reads restore the input binding within a derive tuple'): after derive {x=100}, x has a definite derived binding at the entry of the next stage. In derive {k=t.x,m=x}, k explicitly reads input column t.x while unqualified m reads stage-entry derived x=100. prqlc 0.13.14 instead lowers both derives into one flat SELECT reading input x for m (observed (100,2,2),(100,4,4),(100,6,6))."
     },
     {
       "id": "guard_080_moonprql_case_c_sqlite_g7_closed_no_panic",
@@ -547,10 +637,10 @@
       "kind": "moonprql_sqlite_assert",
       "setup_sql": "CREATE TABLE t (id INTEGER, dept INTEGER, x INTEGER, _expr_0 INTEGER, _expr_1 INTEGER); INSERT INTO t VALUES (1, 1, 7, 99, 99), (2, 1, 9, 99, 99), (3, 2, 1, 99, 99);",
       "prql": "from t | sort id | derive { r = row_number this } | filter r <= 2\n",
-      "expected_columns": ["id", "dept", "x", "_expr_0", "_expr_1", "_mp_expr_0", "r"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "x", "_expr_0", "_expr_1", "r"],
       "expected_rows": [
-        [1, 1, 7, 99, 99, 1, 1],
-        [2, 1, 9, 99, 99, 2, 2]
+        [1, 1, 1, 7, 99, 99, 1],
+        [2, 2, 1, 9, 99, 99, 2]
       ]
     },
     {
@@ -558,53 +648,53 @@
       "kind": "moonprql_sqlite_assert",
       "setup_sql": "CREATE TABLE t (id INTEGER, dept INTEGER, x INTEGER, _expr_0 INTEGER, _expr_1 INTEGER); INSERT INTO t VALUES (1, 1, 7, 99, 99), (2, 1, 9, 99, 99), (3, 2, 1, 99, 99);",
       "prql": "from t | group dept (sort id | take 1) | sort id\n",
-      "expected_columns": ["id", "dept", "x", "_expr_0", "_expr_1", "_mp_expr_0"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "x", "_expr_0", "_expr_1"],
       "expected_rows": [
-        [1, 1, 7, 99, 99, 1],
-        [3, 2, 1, 99, 99, 1]
+        [1, 1, 1, 7, 99, 99],
+        [1, 3, 2, 1, 99, 99]
       ]
     },
     {
       "id": "guard_089_moonprql_case_c_sqlite_open_group_take1",
       "kind": "moonprql_sqlite_assert",
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nsort id\n",
-      "expected_columns": ["id", "dept", "amount", "_mp_expr_0"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "amount"],
       "expected_rows": [
-        [1, "A", 10, 1],
-        [3, "B", 20, 1],
-        [4, "C", null, 1]
+        [1, 1, "A", 10],
+        [1, 3, "B", 20],
+        [1, 4, "C", null]
       ]
     },
     {
       "id": "guard_090_moonprql_case_c_sqlite_open_group_take1_derive_filter",
       "kind": "moonprql_sqlite_assert",
       "prql": "from sales\ngroup dept (sort {-amount, id} | take 1)\nderive { doubled = (amount ?? 0) * 2 }\nfilter doubled >= 20\nsort id\n",
-      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "doubled"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "amount", "doubled"],
       "expected_rows": [
-        [1, "A", 10, 1, 20],
-        [3, "B", 20, 1, 40]
+        [1, 1, "A", 10, 20],
+        [1, 3, "B", 20, 40]
       ]
     },
     {
       "id": "guard_091_moonprql_case_c_sqlite_open_win_filter_excl",
       "kind": "moonprql_sqlite_assert",
       "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nselect !{r}\nsort id\n",
-      "expected_columns": ["id", "dept", "amount", "_mp_expr_0"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "amount"],
       "expected_rows": [
-        [1, "A", 10, 1],
-        [3, "B", 20, 1],
-        [4, "C", null, 1]
+        [1, 1, "A", 10],
+        [1, 3, "B", 20],
+        [1, 4, "C", null]
       ]
     },
     {
       "id": "guard_092_moonprql_case_c_sqlite_open_win_filter_rederive",
       "kind": "moonprql_sqlite_assert",
       "prql": "from sales\ngroup dept (sort {-amount, id} | derive { r = row_number this })\nfilter r == 1\nderive { r = r + 10 }\nsort id\n",
-      "expected_columns": ["id", "dept", "amount", "_mp_expr_0", "r"],
+      "expected_columns": ["_mp_expr_0", "id", "dept", "amount", "r"],
       "expected_rows": [
-        [1, "A", 10, 1, 11],
-        [3, "B", 20, 1, 11],
-        [4, "C", null, 1, 11]
+        [1, 1, "A", 10, 11],
+        [1, 3, "B", 20, 11],
+        [1, 4, "C", null, 11]
       ]
     },
     {
