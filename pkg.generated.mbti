@@ -21,6 +21,12 @@ pub fn compile_with_options(String, @sql.CompileOptions) -> Result[String, Compi
 
 pub fn compile_with_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy) -> Result[String, CompileError]
 
+pub fn compile_with_schema(String, @semantic.SchemaCatalog) -> Result[String, CompileError]
+
+pub fn compile_with_schema_and_options(String, @sql.CompileOptions, @semantic.SchemaCatalog) -> Result[String, CompileError]
+
+pub fn compile_with_schema_and_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy, @semantic.SchemaCatalog) -> Result[String, CompileError]
+
 pub fn format(String) -> Result[String, @syntax.SyntaxError]
 
 pub fn format_with_limits(String, @syntax.ParseLimits) -> Result[String, @syntax.SyntaxError]
@@ -34,6 +40,10 @@ pub fn inspect_query_plan_with_policy(@rq.Query, @sql.CompileOptions, @sql.SqlPo
 pub fn inspect_sql_plan(String, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, CompileError]
 
 pub fn inspect_sql_plan_with_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy) -> Result[@sql.SqlPlanSummary, CompileError]
+
+pub fn inspect_sql_plan_with_schema(String, @semantic.SchemaCatalog, options? : @sql.CompileOptions) -> Result[@sql.SqlPlanSummary, CompileError]
+
+pub fn inspect_sql_plan_with_schema_and_policy(String, @sql.CompileOptions, @semantic.SemanticPolicy, @sql.SqlPolicy, @semantic.SchemaCatalog) -> Result[@sql.SqlPlanSummary, CompileError]
 
 pub fn lex(String) -> Result[@syntax.LexResult, @syntax.SyntaxError]
 
@@ -49,6 +59,8 @@ pub fn lineage_detailed_to_json(String) -> Result[String, @semantic.SemanticErro
 
 pub fn lineage_detailed_with_options(String, @semantic.ResolveOptions, redact_credentials? : Bool) -> Result[@lineage.DetailedLineage, @semantic.SemanticError]
 
+pub fn lineage_detailed_with_schema_and_options(String, @semantic.ResolveOptions, @semantic.SchemaCatalog, redact_credentials? : Bool) -> Result[@lineage.DetailedLineage, @semantic.SemanticError]
+
 pub fn lineage_query(@rq.Query) -> @lineage.QueryLineage
 
 pub fn lineage_to_json(String) -> Result[String, @semantic.SemanticError]
@@ -56,6 +68,10 @@ pub fn lineage_to_json(String) -> Result[String, @semantic.SemanticError]
 pub fn lineage_with_limits(String, @rq.CompileLimits) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
 
 pub fn lineage_with_options(String, @semantic.ResolveOptions) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
+
+pub fn lineage_with_schema(String, @semantic.SchemaCatalog) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
+
+pub fn lineage_with_schema_and_options(String, @semantic.ResolveOptions, @semantic.SchemaCatalog) -> Result[@lineage.QueryLineage, @semantic.SemanticError]
 
 pub fn parse(String) -> Result[@syntax.Program, @syntax.SyntaxError]
 
@@ -69,11 +85,21 @@ pub fn resolve_program(@syntax.Program, limits? : @rq.CompileLimits) -> Result[@
 
 pub fn resolve_program_with_options(@syntax.Program, @semantic.ResolveOptions) -> Result[@rq.Query, @semantic.SemanticError]
 
+pub fn resolve_program_with_schema(@syntax.Program, @semantic.SchemaCatalog) -> Result[@rq.Query, @semantic.SemanticError]
+
+pub fn resolve_program_with_schema_and_options(@syntax.Program, @semantic.ResolveOptions, @semantic.SchemaCatalog) -> Result[@rq.Query, @semantic.SemanticError]
+
 pub fn resolve_to_json(String) -> Result[String, @semantic.SemanticError]
 
 pub fn resolve_with_limits(String, @rq.CompileLimits) -> Result[@rq.Query, @semantic.SemanticError]
 
 pub fn resolve_with_options(String, @semantic.ResolveOptions) -> Result[@rq.Query, @semantic.SemanticError]
+
+pub fn resolve_with_schema(String, @semantic.SchemaCatalog) -> Result[@rq.Query, @semantic.SemanticError]
+
+pub fn resolve_with_schema_and_options(String, @semantic.ResolveOptions, @semantic.SchemaCatalog) -> Result[@rq.Query, @semantic.SemanticError]
+
+pub fn schema_catalog_from_json(String) -> Result[@semantic.SchemaCatalog, @semantic.SchemaError]
 
 pub fn semantic_targets() -> Array[String]
 
@@ -143,6 +169,12 @@ pub using @rq {type ReadFileSpec}
 
 pub using @semantic {type ResolveOptions}
 
+pub using @semantic {type SchemaCatalog}
+
+pub using @semantic {type SchemaError}
+
+pub using @semantic {type SchemaLimits}
+
 pub using @semantic {type SemanticError}
 
 pub using @semantic {type SemanticErrorCode}
@@ -170,6 +202,8 @@ pub using @sql {type SqliteProfile}
 pub using @syntax {type SyntaxError}
 
 pub using @syntax {type SyntaxErrorCode}
+
+pub using @semantic {type TableSchema}
 
 pub using @lineage {type TransformTag}
 

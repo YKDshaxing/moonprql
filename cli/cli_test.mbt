@@ -1192,3 +1192,77 @@ test "Batch 3 cli: policies, 8 --max-* limits, plan, lineage --detailed, and leg
     Json,
   )
 }
+
+///|
+test "Batch 1B: --schema-json parse, execution, and rejection rules" {
+  let schema = "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\",\"amount\",\"dept\"]}]}"
+
+  // Option is accepted by compile/plan/resolve/lineage, in both forms, through
+  // the schema-aware parse entry point that preserves the legacy enum shape.
+  assert_true(@cli.parse_extended_args_with_schema(["compile", "--schema-json", schema]) is Ok(_))
+  assert_true(@cli.parse_extended_args_with_schema(["compile", "--schema-json=" + schema]) is Ok(_))
+  assert_true(@cli.parse_extended_args_with_schema(["plan", "--schema-json", schema]) is Ok(_))
+  assert_true(@cli.parse_extended_args_with_schema(["resolve", "--schema-json", schema]) is Ok(_))
+  assert_true(@cli.parse_extended_args_with_schema(["lineage", "--schema-json", schema]) is Ok(_))
+  assert_true(
+    @cli.parse_extended_args_with_schema(["lineage", "--detailed", "--schema-json", schema]) is Ok(_),
+  )
+  // Legacy parse_extended_args keeps its signature/shape and rejects schema input
+  // explicitly instead of silently dropping the catalog.
+  assert_true(@cli.parse_extended_args(["compile"]) is Ok(_))
+  assert_true(@cli.parse_extended_args(["compile", "--schema-json", schema]) is Err(_))
+  assert_true(@cli.parse_args(["compile", "--schema-json", schema]) is Err(_))
+
+  // Duplicate, missing value, malformed schema, and unsupported commands fail with exit 2.
+  for argv in [
+    ["compile", "--schema-json", schema, "--schema-json", schema],
+    ["compile", "--schema-json"],
+    ["compile", "--schema-json", "{"],
+    ["parse", "--schema-json", schema],
+    ["fmt", "--schema-json", schema],
+    ["targets", "--schema-json", schema],
+    ["version", "--schema-json", schema],
+    ["help", "--schema-json", schema],
+  ] {
+    let h = MockHost::new()
+    assert_eq(@cli.run(argv, h.io()), @cli.EXIT_USAGE)
+    assert_eq(h.read_calls, 0)
+  }
+
+  // Enabled only when schema is supplied; legacy behavior is unchanged without it.
+  let plain_host = MockHost::new()
+  plain_host.stdin_result = Ok("from t\nderive {amount = amount * 2}\n")
+  assert_eq(@cli.run(["compile", "--target", "sql.sqlite", "--no-signature"], plain_host.io()), @cli.EXIT_OK)
+  assert_true(plain_host.stdout_buf.to_string().contains("SELECT\n  *,\n  amount * 2 AS amount"))
+  assert_eq(plain_host.files.length(), 0)
+
+  let schema_host = MockHost::new()
+  schema_host.stdin_result = Ok("from t\nderive {amount = amount * 2}\n")
+  assert_eq(
+    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature", "--schema-json", schema], schema_host.io()),
+    @cli.EXIT_OK,
+  )
+  let sql = schema_host.stdout_buf.to_string()
+  assert_true(sql.contains("id,\n  amount * 2 AS amount,\n  dept"))
+  assert_false(sql.contains("SELECT\n  *"))
+
+  // Closed schema rejects unknown columns at compile time (exit 1) without I/O noise.
+  let reject_host = MockHost::new()
+  reject_host.stdin_result = Ok("from t\nselect {ghost}\n")
+  assert_eq(
+    @cli.run(["compile", "--target", "sql.sqlite", "--schema-json", schema], reject_host.io()),
+    @cli.EXIT_ERROR,
+  )
+  assert_true(reject_host.stderr_buf.to_string().contains("undefined_ident"))
+
+  // Schema JSON text is never interpolated into generated SQL.
+  let injection_host = MockHost::new()
+  let injection_schema = "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\",\"amount\"]}]}"
+  injection_host.stdin_result = Ok("from t\nselect {id}\n")
+  assert_eq(
+    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature", "--schema-json", injection_schema], injection_host.io()),
+    @cli.EXIT_OK,
+  )
+  assert_eq(injection_host.stdout_buf.to_string(), "SELECT\n  id\nFROM\n  t\n")
+  assert_false(injection_host.stdout_buf.to_string().contains("tables"))
+}

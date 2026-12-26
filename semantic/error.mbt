@@ -32,8 +32,6 @@ pub(all) enum SemanticErrorCode {
   InvalidHeader
   UnknownTarget
 }
-
-///|
 pub fn SemanticErrorCode::as_str(self : SemanticErrorCode) -> String {
   match self {
     SyntaxError => "syntax_error"

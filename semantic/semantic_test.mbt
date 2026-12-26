@@ -307,7 +307,10 @@ test "qualified wildcard reads restore the input binding within a derive tuple" 
   let cases = [
     ("derive {x=100,k=t.x,m=x}", true),
     ("derive {x=100,k=t.x,m=this.x}", true),
-    ("derive {x=100} | derive {k=t.x,m=x}", true),
+    // Round 4 stage-entry authority: a name already bound at stage entry keeps
+    // that derived value identity across the whole tuple; OPEN wildcard
+    // discovery is confined to names still undetermined at stage entry.
+    ("derive {x=100} | derive {k=t.x,m=x}", false),
     ("derive {x=100,k=t.x} | derive {m=x}", false),
     ("derive {x=100,m=x,k=t.x}", false),
   ]

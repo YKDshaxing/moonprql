@@ -383,6 +383,113 @@ fn Resolver::alloc_table_ref_id(self : Resolver) -> Int32 {
 }
 
 ///|
+/// Unified unqualified column resolution driven by field-level binding
+/// provenance and certainty.
+///
+/// Candidates:
+/// - explicit `Single` columns with matching name in the visible frame;
+/// - distinct unknown-schema wildcard origins from `All` entries, keyed by
+///   per-instance origin identities (never by table_ref_id alone).
+///
+/// A unique explicit binding resolves visible wildcard origins only when its
+/// binding provenance records them as resolved (explicit user binding created
+/// while those origins were visible, or an exported slot whose internal
+/// contract resolved that wildcard group). Pass-through projections keep the
+/// original binding unchanged, so ambiguity survives `select {*}` and LET
+/// re-rel_export. Schema-free frames with no structured certainty evidence retain
+/// the historical explicit-first compatibility precedence.
+fn Resolver::lookup_unqualified_columns(
+  self : Resolver,
+  columns : Array[FrameColumn],
+  col_name : String,
+) -> FrameLookup {
+  let mut single_found : (Int32, String?, String?)? = None
+  let mut single_count : Int32 = 0
+  for col in columns {
+    match col {
+      Single(Some(name), cid, alias_name) if name == col_name => {
+        single_count += 1
+        single_found = Some((cid, Some(name), alias_name))
+      }
+      _ => ()
+    }
+  }
+  let wc_origins : Array[Int32] = []
+  let wc_sources : Array[(Int32, Int32, Int32, String?)] = []
+  for col in columns {
+    match col {
+      All(alias_name, tid, tref_id, wc_cid) => {
+        let origin = self.origin_for_wildcard(wc_cid)
+        if !wc_origins.contains(origin) {
+          wc_origins.push(origin)
+          wc_sources.push((tid, tref_id, wc_cid, alias_name))
+        }
+      }
+      Single(_, _, _) => ()
+    }
+  }
+  if single_count > 1 {
+    return Ambiguous(
+      "column `\{col_name}` is ambiguous; qualify it with a table alias",
+    )
+  }
+  if single_count == 1 {
+    match single_found {
+      Some((cid, name, alias_name)) => {
+        if wc_origins.is_empty() {
+          return FoundSingle(cid, name, alias_name)
+        }
+        let binding = self.binding_for_cid(cid)
+        if !self.frame_has_schema_evidence(columns) {
+          return FoundSingle(cid, name, alias_name)
+        }
+        for origin in wc_origins {
+          if !binding.resolved_origins.contains(origin) {
+            return Ambiguous(
+              "column `\{col_name}` is ambiguous; qualify it with a table alias",
+            )
+          }
+        }
+        FoundSingle(cid, name, alias_name)
+      }
+      None => NotFound
+    }
+  } else if wc_sources.is_empty() {
+    NotFound
+  } else if wc_sources.length() == 1 {
+    let wc = wc_sources[0]
+    FoundWildcard(wc.0, wc.1, wc.2, wc.3)
+  } else {
+    Ambiguous(
+      "column `\{col_name}` is ambiguous across multiple tables; qualify it with a table alias",
+    )
+  }
+}
+
+///|
+fn Resolver::lookup_unqualified_frame(
+  self : Resolver,
+  frame : Frame,
+  col_name : String,
+) -> FrameLookup {
+  self.lookup_unqualified_columns(frame.columns, col_name)
+}
+
+///|
+fn Resolver::lookup_unqualified_joined(
+  self : Resolver,
+  left : Frame,
+  right : Frame,
+  col_name : String,
+) -> FrameLookup {
+  let columns : Array[FrameColumn] = left.columns.copy()
+  for col in right.columns {
+    columns.push(col)
+  }
+  self.lookup_unqualified_columns(columns, col_name)
+}
+
+///|
 fn Resolver::alloc_column(
   self : Resolver,
   name : String?,
@@ -475,7 +582,7 @@ fn Resolver::get_or_create_extern_table(
   parts : Array[String],
   span : @syntax.Span,
 ) -> Result[Int32, SemanticError] {
-  let key = join_parts(parts)
+  let key = schema_path_key(parts)
   match self.extern_table_cache.get(key) {
     Some(tid) => Ok(tid)
     None => {
@@ -484,9 +591,20 @@ fn Resolver::get_or_create_extern_table(
       } else {
         Some(parts[parts.length() - 1])
       }
+      let rel_columns : Array[@rq.RelationColumn] = match
+        self.schema_columns.get(key) {
+        Some(cols) => {
+          let explicit : Array[@rq.RelationColumn] = []
+          for col in cols {
+            explicit.push(Single(Some(col)))
+          }
+          explicit
+        }
+        None => [Wildcard]
+      }
       let rel : @rq.Relation = {
         kind: ExternRef(parts),
-        columns: [Wildcard],
+        columns: rel_columns,
         span,
       }
       match self.register_table(short_name, rel, false, span) {
@@ -502,28 +620,55 @@ fn Resolver::get_or_create_extern_table(
 
 ///|
 /// Instantiate a fresh `TableRef` (with unique `id`) and corresponding `Frame`
-/// from an existing `TableDecl`.
+/// from an existing `TableDecl`, mapping the declaration's rel_export contract
+/// onto fresh column cids and fresh wildcard origin identities.
 fn Resolver::instantiate_table_ref(
   self : Resolver,
   tid : Int32,
   alias_name : String?,
   span : @syntax.Span,
-) -> Result[(@rq.TableRef, Frame), SemanticError] {
+) -> Result[(@rq.TableRef, Frame, RelationScope), SemanticError] {
   let decl = self.tables[tid]
   let tref_id = self.alloc_table_ref_id()
   let effective_alias = match alias_name {
     Some(a) => Some(a)
     None => decl.name
   }
+  let is_schema_closed_source = match decl.relation.kind {
+    ExternRef(_) => {
+      let mut has_wildcard = false
+      let mut has_column = false
+      for rc in decl.relation.columns {
+        match rc {
+          Wildcard => has_wildcard = true
+          Single(_) => has_column = true
+        }
+      }
+      has_column && !has_wildcard
+    }
+    _ => false
+  }
+  let rel_export = self.export_for_table(tid)
+  let group_origins : Array[Int32] = []
+  for _ in 0..<rel_export.wildcard_group_count {
+    group_origins.push(self.alloc_origin_id())
+  }
   let ref_cols : Array[(@rq.RelationColumn, Int32)] = []
   let frame_cols : Array[FrameColumn] = []
+  let tref_origins : Array[Int32] = []
   let col_cache : Map[String, Int32] = Map([])
   let shadowed_keys : Array[(String, Int32)] = []
+  let schema_source_cols : Array[(String, Int32)] = []
   let projected = match decl.relation.kind {
     Pipeline(trs) if trs.last() is Some(Select(cids)) => cids
     _ => []
   }
   for i, rel_col in decl.relation.columns {
+    let slot : ExportSlot? = if i < rel_export.slots.length() {
+      Some(rel_export.slots[i])
+    } else {
+      None
+    }
     match rel_col {
       Single(col_name) => {
         let cname = match col_name {
@@ -535,8 +680,46 @@ fn Resolver::instantiate_table_ref(
           Ok(c) => c
           Err(e) => return Err(e)
         }
+        let binding = match slot {
+          Some(
+            ExportSingle(resolved_groups, schema_backed, catalog_backed, slot_provenance)
+          ) => {
+            let mapped : Array[Int32] = []
+            for group in resolved_groups {
+              if group >= 0 &&
+                group < group_origins.length() &&
+                !mapped.contains(group_origins[group]) {
+                mapped.push(group_origins[group])
+              }
+            }
+            let provenance = match slot_provenance {
+              PhysicalSource | UserBinding | ExportedBinding | WildcardSource =>
+                ExportedBinding
+            }
+            field_binding_new(
+              provenance,
+              schema_backed || is_schema_closed_source,
+              catalog_backed || is_schema_closed_source,
+              mapped,
+            )
+          }
+          _ =>
+            field_binding_new(
+              PhysicalSource,
+              is_schema_closed_source,
+              is_schema_closed_source,
+              [],
+            )
+        }
+        self.set_field_binding(cid, binding)
         ref_cols.push((Single(col_name), cid))
         frame_cols.push(Single(col_name, cid, effective_alias))
+        if is_schema_closed_source {
+          match col_name {
+            Some(n) => schema_source_cols.push((n, cid))
+            None => ()
+          }
+        }
         match col_name {
           Some(n) =>
             if projected.get(i) is Some(source_cid) &&
@@ -554,6 +737,19 @@ fn Resolver::instantiate_table_ref(
           Ok(c) => c
           Err(e) => return Err(e)
         }
+        let origin = match slot {
+          Some(ExportWildcard(group)) if group >= 0 &&
+            group < group_origins.length() => group_origins[group]
+          _ => self.alloc_origin_id()
+        }
+        self.wildcard_binding_origins.set(wc_cid, origin)
+        self.set_field_binding(
+          wc_cid,
+          field_binding_new(WildcardSource, false, false, []),
+        )
+        if !tref_origins.contains(origin) {
+          tref_origins.push(origin)
+        }
         ref_cols.push((Wildcard, wc_cid))
         frame_cols.push(All(effective_alias, tid, tref_id, wc_cid))
         self.wildcard_origins.set(wc_cid, Table(tid, tref_id))
@@ -562,6 +758,12 @@ fn Resolver::instantiate_table_ref(
   }
   self.table_ref_columns.set(tref_id, ref_cols)
   self.tref_col_cache.set(tref_id, col_cache)
+  if !tref_origins.is_empty() {
+    self.tref_wildcard_origins.set(tref_id, tref_origins)
+  }
+  if is_schema_closed_source {
+    self.schema_tref_cols.set(tref_id, schema_source_cols)
+  }
   // Keep each derived slot in the positional schema. References by name use
   // the original key from the wildcard, just as they did in the declaration.
   for (name, projected_cid) in shadowed_keys {
@@ -585,7 +787,10 @@ fn Resolver::instantiate_table_ref(
     partition: [],
     window_frame: None,
   }
-  Ok((tref, frame))
+  let (scope, _qid) = self.create_physical_relation_scope(
+    effective_alias, tid, tref_id, frame_cols,
+  )
+  Ok((tref, frame, scope))
 }
 
 ///|
@@ -640,6 +845,10 @@ fn Resolver::materialize_wildcard_column(
             Ok(c) => c
             Err(e) => return Err(e)
           }
+          self.set_field_binding(
+            out_cid,
+            physical_binding(false),
+          )
           cache.set(col_name, out_cid)
           Ok(out_cid)
         }
@@ -676,6 +885,7 @@ fn Resolver::materialize_wildcard_column(
             Ok(c) => c
             Err(e) => return Err(e)
           }
+          self.set_field_binding(out_cid, physical_binding(false))
           cache.set(col_name, out_cid)
           match self.tref_col_cache.get(loop_tref_id) {
             Some(tcache) => tcache.set(col_name, out_cid)
@@ -725,6 +935,21 @@ fn Resolver::materialize_table_ref_column(
         Ok(c) => c
         Err(e) => return Err(e)
       }
+      let tref_origins : Array[Int32] = match
+        self.tref_wildcard_origins.get(tref_id) {
+        Some(origins) if origins.length() == 1 => [origins[0]]
+        _ => []
+      }
+      let backed = self.schema_tref_cols.contains(tref_id)
+      self.set_field_binding(
+        cid,
+        field_binding_new(
+          PhysicalSource,
+          backed,
+          backed,
+          tref_origins,
+        ),
+      )
       cache.set(col_name, cid)
       match self.table_ref_columns.get(tref_id) {
         Some(cols) => cols.push((Single(Some(col_name)), cid))
@@ -733,6 +958,116 @@ fn Resolver::materialize_table_ref_column(
       Ok(cid)
     }
   }
+}
+
+///|
+/// Qualified lookup (`alias.col`) over the unified effective qualified-source
+/// view of the current relation scope. Both named lookup and `alias.*`
+/// expansion consume the same view, so they cannot disagree.
+fn Resolver::lookup_qualified_with_schema(
+  self : Resolver,
+  frame : Frame,
+  scope : RelationScope,
+  alias_name : String,
+  col_name : String,
+) -> FrameLookup {
+  let view = self.effective_qualified_columns(frame, scope, alias_name)
+  let named_cids : Array[Int32] = []
+  let wildcard_origins : Array[Int32] = []
+  let mut wildcard_source : (Int32, Int32, Int32)? = None
+  for col in view {
+    match col {
+      Single(Some(n), cid, _) if n == col_name =>
+        if !named_cids.contains(cid) {
+          named_cids.push(cid)
+        }
+      All(_, tid, tref_id, wc_cid) => {
+        let origin = self.origin_for_wildcard(wc_cid)
+        if !wildcard_origins.contains(origin) {
+          wildcard_origins.push(origin)
+          wildcard_source = Some((tid, tref_id, wc_cid))
+        }
+      }
+      _ => ()
+    }
+  }
+  if named_cids.length() > 1 {
+    return Ambiguous(
+      "column `\{alias_name}.\{col_name}` is ambiguous",
+    )
+  }
+  if named_cids.length() == 1 {
+    let cid = named_cids[0]
+    if !wildcard_origins.is_empty() {
+      let binding = self.binding_for_cid(cid)
+      for origin in wildcard_origins {
+        if !binding.resolved_origins.contains(origin) {
+          return Ambiguous(
+            "column `\{alias_name}.\{col_name}` is ambiguous",
+          )
+        }
+      }
+    }
+    return FoundSingle(cid, Some(col_name), Some(alias_name))
+  }
+  if wildcard_origins.length() == 1 {
+    match wildcard_source {
+      Some((tid, tref_id, wc_cid)) =>
+        return FoundWildcard(tid, tref_id, wc_cid, Some(alias_name))
+      None => return NotFound
+    }
+  } else if wildcard_origins.length() > 1 {
+    return Ambiguous(
+      "table alias `\{alias_name}` is ambiguous; assign distinct aliases in `from`/`join`",
+    )
+  }
+  NotFound
+}
+
+///|
+fn Resolver::lookup_join_qualified_with_schema(
+  self : Resolver,
+  left : JoinSide,
+  right : JoinSide,
+  alias_name : String,
+  col_name : String,
+) -> FrameLookup {
+  if alias_name == "this" {
+    return self.lookup_unqualified_frame(left.frame, col_name)
+  }
+  if alias_name == "that" {
+    return self.lookup_unqualified_frame(right.frame, col_name)
+  }
+  match
+    (
+      self.lookup_qualified_with_schema(
+        left.frame, left.scope, alias_name, col_name,
+      ),
+      self.lookup_qualified_with_schema(
+        right.frame, right.scope, alias_name, col_name,
+      ),
+    ) {
+    (Ambiguous(msg), _) | (_, Ambiguous(msg)) => Ambiguous(msg)
+    (NotFound, NotFound) => NotFound
+    (NotFound, r) => r
+    (l, NotFound) => l
+    (_, _) =>
+      Ambiguous(
+        "table alias `\{alias_name}` is ambiguous across both sides of join; use `this`/`that` or distinct aliases",
+      )
+  }
+}
+
+///|
+/// Columns expanded by `alias.*` / `select alias.*` from the unified
+/// effective qualified-source view (ordered, respecting per-slot retirement).
+fn Resolver::columns_for_alias_with_schema(
+  self : Resolver,
+  frame : Frame,
+  scope : RelationScope,
+  alias_name : String,
+) -> Array[FrameColumn] {
+  self.effective_qualified_columns(frame, scope, alias_name)
 }
 
 ///|

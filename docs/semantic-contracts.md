@@ -1480,3 +1480,2131 @@ PostgreSQL, not real PostgreSQL execution evidence; the 218 production
 semantic failures remain, R01 remains `PENDING`, B04 remains pending
 architecture adjudication, Batch 1B has not started, and Batch 1A is not
 declared accepted or releasable here.
+
+## 13. Batch 1B — Schema-Aware Compilation, Column Identity Propagation, and Overwrite Semantics
+
+This section is additive; Sections 1–12 and their Batch 1A evidence are
+unchanged.  Batch 1B adds an optional closed schema catalog as a compile-time
+input and repairs the root causes behind the `B03` overwrite family (B03-A/B/C/D
+and same-group `derive` overwrites) **when a schema is supplied**.  The
+frozen Batch 1A 801 baseline (570 expected matches, 218 known failures,
+13 unresolved) is preserved without a schema, and the no-schema path still
+carries the 218 frozen Batch 1A semantic failures.  Section 13's statement
+that the no-schema path is behaviorally identical is calibrated by Section 15
+(Compatibility-01): Round 2/3 stage-entry `derive` binding also improves a
+narrow class of schema-free queries whose explicit projection formed a closed
+relation; it is not a claim that every schema-free output is unchanged from
+the pre-Batch-1B compiler.
+
+### 13.1 Production pipeline and closed/open table contract
+
+Schema is consumed inside the real compiler pipeline, not via Python
+pre-processing, string substitution, test-only SQL rewriting, or synthetic
+`select` injection into PRQL:
+
+```text
+PRQL Source + optional SchemaCatalog
+  -> syntax Parser
+  -> semantic Resolver (schema lookup, Frame/CID/Source binding)
+  -> rq Query (table_id / table_ref_id / column_id + origin)
+  -> lineage / sql Anchor-Split Planner & Explicit Projection
+  -> Dialect SQL
+```
+
+- A table listed in the catalog is **closed**: its columns are exactly the
+  declared list in declared order. `*` expands to those columns; overwriting a
+  business column produces an explicit projection; any undeclared column is
+  `undefined_ident`.
+- A table not listed keeps the existing **OPEN** wildcard semantics.  A partial
+  catalog (some tables listed, others not) is valid, and an empty catalog is
+  equivalent to no schema.
+- Catalog keys use structured path segments with a length-prefixed encoding:
+  `["shop","orders"]` (two segments) is never conflated with `["shop.orders"]`
+  (one segment).
+- Under a closed schema, resolution never infers helper/identity columns from
+  `_expr_*` or `_mp_expr_*` naming patterns.  User columns with such names
+  (including `_expr_0`, `_mp_expr_0`, `price:usd`, `amount:1`, `_mp_expr_0:1`)
+  remain selectable; synthesized anonymous columns avoid them.
+
+### 13.2 Schema validation and resource limits
+
+`SchemaCatalog::validate` / `validate_with_limits` / `SchemaCatalog::from_json`
+(shared by the resolver and CLI) reject:
+
+- malformed JSON, non-object roots, missing/unknown root keys (only `tables`
+  allowed), non-array `tables`, non-object entries, missing/unknown entry keys
+  (only `path` and `columns` allowed), non-string items, and wrong types;
+- empty `path`, empty path segments, empty `columns`, zero-length column names;
+- duplicate table paths (including different column lists) and duplicate column
+  names within a table;
+- control characters (`< 0x20` or `0x7F`) in paths or column names;
+- `SchemaLimits`: `max_tables=256`, `max_columns_per_table=1024`,
+  `max_total_columns=8192`, `max_identifier_bytes=256` (UTF-8 bytes),
+  `max_total_bytes=1_048_576`.
+
+Column names containing spaces are valid and are never trimmed (a catalog entry
+with the single-space column `" "` works end-to-end; `" "` is not silently
+matched to another name).  All schema failures use `invalid_schema`; the CLI
+maps them to exit `2` as invalid arguments.  Schema text is never interpolated
+into generated SQL.
+
+### 13.3 Overwrite semantics, qualified old sources, and self-joins
+
+- `derive {amount = amount * 2}` on a closed `t(id, amount, dept)` emits an
+  explicit projection `id, amount * 2 AS amount, dept` (no `*`) and computes the
+  sum from the new values.
+- `select {*, amount = id}` produces `id, amount AS _expr_0, dept, id AS amount`
+  (old business column preserved as an anonymous column; new `amount` owns the
+  business name; the schema-verified intermediate layout is
+  `id, _expr_0, dept, amount`).
+- Same-group `derive` reads original input columns and evaluates left-to-right:
+  `derive {amount = amount * 2, other = amount + 1}` computes `other` from the
+  old `amount`, while `derive {a = salary + 100, b = a * 2}` chains within the
+  group.  A second `derive` stage sees the overwritten `amount`.
+- The original qualified source (`t.amount`) stays addressable after an
+  overwrite until an explicit projection closes the source:
+  `derive {amount = amount * 2} | select {old = t.amount, new = amount}`
+  returns old and new values.  After an explicit `select` (for example
+  `select {id, amount, dept}`), a later `t.amount` reference is
+  `undefined_ident`.
+- Window/aggregate/sort/take splits preserve overwrite identity: for example
+  T07/T08 outputs and `sort {-amount} | take 3 | derive {amount = amount * 2}`
+  project the overwritten column and let downstream CTEs bind the new value.
+- Self-join aliases instantiate distinct `table_ref_id`s under the same
+  `table_id`, with distinct column ids and qualified source bindings
+  (`t AS a INNER JOIN t AS b`, same table id, different ref ids/CIDs).
+- LEFT JOIN unmatched rows yield `NULL` for overwritten right-side values;
+  INNER/LEFT duplicate right rows are preserved; partial-schema JOINs keep
+  `*` for OPEN sides and expand closed sides.
+
+### 13.4 CLI contract
+
+`--schema-json <JSON>` (and `--schema-json=<JSON>`) is accepted by `compile`,
+`plan`, `resolve`, and `lineage` (including `lineage --detailed`).  Without the
+flag the legacy schema-free resolution is used and the frozen 801 baseline is
+preserved (see Section 15.5 for the Compatibility-01 calibration: some
+explicit-projection `derive` queries without schema changed from the wrong
+101 to the correct 19/5/27/13 as a deliberate correctness fix).  Repetition, missing/empty values, and
+invalid catalogs exit `2`; schema-induced unknown columns exit `1` with
+`undefined_ident`; commands that do not support the flag (`parse`, `fmt`,
+`targets`, `version`, `help`) reject it with exit `2`.  `--error-format json`
+still emits NDJSON diagnostics for these failures.
+
+### 13.5 Schema-aware acceptance evidence (Channel C)
+
+New script `scripts/test_sqlite_schema_identity.py` imports the frozen Batch 1A
+script read-only, compiles every query through the real candidate CLI
+(`_build/cli-batch1b/moonprql.exe`, SHA256
+`f6fa0c5ad3589ffe93f697f1d1d2b5a7495442d977e665f698a58410fe99092e`), and uses
+two independent VIEW/CTAS compilations: stage A is compiled with schema,
+materialized, and its physical layout read from SQLite; stage B is recompiled
+against that verified intermediate schema; a schema-unaware recompilation of
+stage B also verifies that schema-aware products are readable by plain
+consumers.
+
+| Suite | Result |
+|---|---|
+| 640-case schema-aware differential matrix | 640/640 `MATCH`; 640/640 audits OK |
+| Schema-unaware downstream consumers over schema-aware VIEW/CTAS products | 320/320 OK |
+| 64 materialized intermediate relations | 64/64 `MATCH` |
+| B03 204-item clearing | 200 `FIXED_WITH_SCHEMA`; 4 `CONTRACT_REVIEW_REQUIRED`; 0 `STILL_FAILING`; 0 `NOT_EXECUTED` |
+| Extra root-cause + CLI diagnostic matrix | 131/131 passed |
+
+Clearing breakdown by category: matrix 152 (all fixed), mid 32 (all fixed),
+B03A 2 fixed, B03B 4 fixed, B03C 4 fixed, B03D 4 fixed + 4
+`CONTRACT_REVIEW_REQUIRED`, LINEAGE-AGREE 2 fixed.
+
+The 4 `CONTRACT_REVIEW_REQUIRED` items are `B03D-INNER-MID-VIEW`,
+`B03D-INNER-MID-CTAS`, `B03D-LEFT-MID-VIEW`, `B03D-LEFT-MID-CTAS`.  Independent
+verification confirms the business `amount` binds to `u.amount` while the old
+`t.amount` is preserved anonymously under `_expr_0` (observed intermediate
+layout `id, _expr_0, dept, amount`); the frozen Batch 1A B03-D mid shape rule
+rejects the extra anonymous column.  These items are therefore not counted as
+fixed and require contract adjudication.
+
+### 13.6 Three-channel results and protective regressions
+
+- **Channel A (frozen CLI `_build/cli-stage/moonprql.exe`, SHA256
+  `3189d7d6a7ef61f84301792688675d8c836e13445666936444b76d9dfe3474c6`, unchanged):**
+  baseline 570 `EXPECTED_MATCH` / 218 `KNOWN_FAILURE` / 13 `UNRESOLVED`,
+  `BASELINE MATCHED`, RC=0.
+- **Channel B (candidate CLI, no schema):** baseline identical (570/218/13,
+  RC=0, `unexpected_passes=0`); strict RC=1 (218 confirmed failures, 0 new
+  failures, 0 unexpected passes, 13 allowed unresolved); 67 FI groups RC=0;
+  51 RI groups RC=0; helper isolation RC=0.
+- **Channel C (candidate CLI + explicit schema):** 640/640 matrix, 64/64 mid,
+  204-item clearing as above, 131/131 extra checks, RC=0 (suite result only;
+  not a release declaration).
+- **MoonBit checks:** `moon check --target native` RC=0; `moon test` native
+  231/231, wasm-gc 231/231, js 236/236; `moon info` RC=0 with only additive
+  `.mbti` entries.
+
+The frozen Batch 1A files (`scripts/test_sqlite_column_identity.py`,
+`scripts/test_semantic_contract_harness.py`,
+`scripts/test_semantic_repair_acceptance.py`,
+`scripts/test_sqlite_helper_isolation.py`,
+`testdata/semantic-contracts/batch1a-known-failures.json`) are unmodified.
+
+### 13.7 Remaining limitations
+
+- Without a schema catalog, the historical 218 failures (B03=204, B04=14)
+  remain exactly as frozen; Batch 1B does not alter the no-schema path.
+- B04 (SQLite case-insensitive identifier collision) remains out of scope.
+- The 4 B03-D JOIN intermediate cases above await contract adjudication on
+  whether the preserved anonymous old column is an accepted intermediate shape.
+- Schema input is accepted only as a compile-time catalog; it is not persisted
+  in generated SQL, materialized views, or any external contract.
+
+## 14. Batch 1B Round 2 — Column Binding, Scope, and Schema Integrity
+
+This section is additive to Section 13. Sections 1–12 (Batch 1A) and the
+Round 1 evidence in Section 13 remain as historical records; where Round 1
+listed 4 `CONTRACT_REVIEW_REQUIRED` B03-D items, Section 14.5 records their
+formal contract adjudication.  The frozen 801 baseline and the 218 frozen
+Batch 1A failures are preserved, but the pre-Round-2 wording "the schema-free
+path is unchanged" is superseded by Section 15.5: field-level stage-entry
+binding also fixes schema-free explicit-projection `derive` queries whose
+frame had become closed.
+
+### 14.1 Stage-entry derive binding (Blocking-01)
+
+`apply_derive` (`semantic/resolver_pipeline.mbt`) snapshots the stage-entry
+Single column names for closed frames and applies the adjudicated rules
+(Round 2 implemented this with a frame-level closed test; Round 3 replaces
+that test with a per-field stage-entry snapshot that also covers open frames —
+see Section 15.4; the Round 2 evidence below remains historical):
+
+| Rule | Statement |
+|---|---|
+| A | A field that already exists at stage entry reads its **stage-entry** value for every RHS in the tuple, regardless of whether the value came from a table column or an earlier computed stage. |
+| B | A brand-new name introduced in the tuple can be referenced by later RHS in the same tuple (`derive {a = amount + 1, b = a * 2}`). |
+| C | The next stage reads the overwritten tuple's results. |
+| D | The qualified original source (`t.amount`) remains addressable after an overwrite. |
+| E | After an explicit `select`, the narrowed scope makes a stale qualified source `undefined_ident`. |
+
+Evidence (candidate CLI `_build/cli-batch1b-r2/moonprql.exe`, schema
+`t(id, amount, dept)`):
+
+- Source:
+  `from t | derive {amount = amount * 2} | derive {amount = 100, other = amount + 1} | select {id, amount, other}`.
+  - Round 1 CLI rows: `(1,100,101), (2,100,101), (3,100,101), (4,100,101)` (wrong).
+  - Round 2 CLI SQL: `WITH table_0 AS (SELECT id, 100 AS amount, amount * 2 AS _expr_0 FROM t) SELECT id, amount, _expr_0 + 1 AS other FROM table_0`
+    → rows `(1,100,19), (2,100,5), (3,100,27), (4,100,13)`.
+  - LET form (`let q = (from t | derive {amount = amount * 2}) ...`) produces the
+    same rows; VIEW/CTAS two-stage compilation matches as well.
+- RQ dependency: the first-stage computed column is `id=3`
+  (`amount * 2`, referencing table column `id=1`), the new constant is `id=4`
+  (`literal 100`), and `other` (`id=5`) references `column_ref id=3` — never the
+  new constant.
+- Lineage: new `amount` has `sources: []` and `transforms: ["derived"]`;
+  `other` reports `extern_table` `t.amount` (via the stage-entry computed
+  column's lineage), never the new constant.
+
+Permanent matrix (`scripts/test_sqlite_schema_identity.py`):
+
+- 6 stage transforms `T1..T6` (identity, `amount*2`, `amount+2`, constant `50`,
+  `sort id | derive {amount = row_number this}`, `sort id | derive {amount = lag 1 amount}`)
+  × 5 same-group overwrites `C1..C5`
+  (`{amount=100, other=amount+1}`, `{other=amount+1, amount=100}`,
+  `{amount=amount+1, other=amount+1}`, `{amount=0, other=amount}`,
+  `{amount=100, other=amount+1, third=other*2}`)
+  × 2 datasets `D0/D1` × 4 organizations `INLINE/LET/VIEW/CTAS` = **240**
+  executable combinations, each compared against an independent Python/SQL
+  oracle; all 240 are legal and attempted, with `NULL + 1 = NULL` preserved.
+- Stats: `attempted=240, passed=240, failed=0, unsupported=0, not_run=0, harness_errors=0`.
+- Metamorphic / regression relations: MR-D01 (INLINE == LET),
+  MR-D02 (INLINE == VIEW == CTAS two-stage), MR-D03 (independent RHS tuple order),
+  MR-D04 (local alias chain), MR-D05 (renamed fields gross/balance/qty/score),
+  MR-D06 (unrelated added field), MR-D07 (triple distinction old/stage/source
+  with a WINDOW stage), MR-D08 (empty/unrelated catalog == no schema).
+
+### 14.2 Unified unqualified candidate adjudication (Blocking-02)
+
+Round 3 (Section 15) replaces the frame-level scope inputs and
+`known_closed_table_ids` / `known_closed_trefs` described here with private
+field-level `FieldBinding` provenance plus wildcard-origin identities; the
+Round 2 cases and evidence remain as historical regression coverage.
+
+All unqualified lookups — `select`, `derive`, `filter`, `sort`, `aggregate`,
+`group`, windows, JOIN conditions, `this`/`that`, user-function arguments, and
+`let` re-instantiation — go through `Resolver::lookup_unqualified_columns`
+(`semantic/resolver_env.mbt`). Each column records the scope inputs active at
+its creation (`column_scope_inputs` by CID) and each table/ref carries whether
+its physical column set is known-closed (`known_closed_table_ids` /
+`known_closed_trefs`). Rules:
+
+1. A known unique physical source plus another OPEN relation that may share the
+   column name → `ambiguous_column`.
+2. Two known sources both containing the name → `ambiguous_column`.
+3. One CLOSED relation explicitly omitting the name plus one OPEN relation →
+   the unique wildcard may be materialized.
+4. Two unknown OPEN relations keep the historical multi-wildcard ambiguity;
+   `derive {result = amount + 1}` over such a relation is not silently bound.
+5. Explicit qualified access `t.amount` / `u.amount` is legal and binds to the
+   requested instance; a known table that lacks the column is `undefined_ident`.
+6. Explicit logic is never misreported: `derive {chosen = t.amount}` and
+   `derive {amount = 7}` compile even with partial schemas. A name created
+   *within* the same joined relation is distinct from a field that already
+   belonged to the left output before the JOIN (MR-J07); the latter stays
+   ambiguous when the right side is open.
+7. Candidate equivalence is per source instance (`table_ref_id` / wildcard CID /
+   materialized source CID), never by `table_id`, table path, or column name;
+   self-join aliases `a=t` and `b=t` are distinct instances.
+8. An unrelated catalog does not alter behavior.
+9. The schema-aware adjudication only engages when a visible source is
+   schema-known (including known-closed relations re-instantiated through
+   `let`); schema-free queries and empty catalogs keep historical precedence.
+
+Partial-schema JOIN matrix `S0..S7`:
+`S0` no catalog (ambiguous), `S1` only `t(id,amount,dept)` (ambiguous),
+`S2` only `u(k,amount)` (ambiguous), `S3` both (ambiguous),
+`S4` both listed with `u(k)` lacking `amount` (resolves `t.amount` = 30),
+`S5` both listed with `t(id,dept)` lacking `amount` (resolves `u.amount` = 300),
+`S6` only `t(id,dept)` closed without `amount`, `u` open (materializes
+`u.amount` = 300), `S7` only unrelated schema (ambiguous).
+Negative consumer forms (select/filter/sort/derive/group/window/JOIN ON/function
+argument/this-that) all report `ambiguous_column` for `S1/S2/S3`, while the
+corresponding `S5` forms resolve to `u.amount` with independently computed rows.
+MR-J01..J08 cover swapped left/right schemas, qualified bindings, catalog
+completion/reordering, alias changes, pre-JOIN vs post-JOIN alias scope,
+self-join qualified access, and the third-relation case.
+
+### 14.3 Strict schema JSON object protocol (Non-blocking-01)
+
+`SchemaCatalog::from_json` performs a bounded raw scan before `@json.parse`:
+
+- Decodes JSON strings (string boundaries, backslash escapes, `\uXXXX`),
+  decodes object keys, and rejects duplicate keys at any object depth, including
+  keys equal only after Unicode decoding (for example `"tables"` vs
+  `"\u0074ables"`), duplicates separated by other valid fields, and duplicates
+  whose later value would be structurally valid.
+- Bounds raw input (`max_total_bytes = 1_048_576`) and nesting depth
+  (`SCHEMA_JSON_MAX_DEPTH = 64`) before parsing; no regex/split scanning and no
+  "parse into map then check" approach.
+- Value parsing still uses `@json.parse` and structural validation; failures
+  keep the `invalid_schema` diagnostic classification and are never converted
+  into an empty catalog or a schema-free compile.
+- CLI `--schema-json` duplicate/invalid input exits `2` with
+  `invalid_argument` and message `invalid \`--schema-json\` (invalid_schema): ...`;
+  `--error-format json` emits the corresponding NDJSON diagnostic line.
+
+Negative matrix J01..J12 covers duplicate root `tables` (empty, identical, or
+later `[]`), duplicate `path`, duplicate `columns`, Unicode-escaped duplicate
+keys, duplicates with valid interleaved fields, escaped quotes in values,
+nesting depth overflow, rejection across `compile`/`resolve`/`lineage`/
+`lineage --detailed`/`plan`, and JSON diagnostics. Positive J-R01..R08 covers
+multiple tables with independent paths/columns, column names equal to
+`tables`/`columns`/`path`, reordered keys, escaped quotes/backslashes, valid
+Unicode escapes, empty catalogs, single-space column names, and same-named keys
+in different scopes.
+
+Public surface: schema parsing returns the additive `SchemaError`
+(`code_str() == "invalid_schema"`); `SemanticErrorCode::InvalidSchema` is not
+added, and schema-aware compile/resolve/lineage/plan surface invalid catalogs
+as `SemanticError` with code `invalid_argument` and message prefixed
+`invalid_schema:`.
+
+### 14.4 Public API source compatibility (Non-blocking-02)
+
+The Round 1 preview enum additions were removed:
+
+- `cli::ExtendedCommand` again has exactly `Legacy`, `Plan`, `LineageDetailed`;
+  `parse_args` and `parse_extended_args` keep their original signatures.
+  Schema-aware parsing is additive via
+  `parse_extended_args_with_schema(...) -> Result[ExtendedParsedArgsWithSchema, ArgError]`,
+  where `ExtendedParsedArgsWithSchema` carries `command`, `settings`,
+  `error_format`, and `schema : SchemaCatalog?`. `parse_extended_args` rejects
+  `--schema-json` with `invalid_argument` and a hint to use the new function.
+- `semantic::SemanticErrorCode` again has its original 25 members.
+- A real downstream probe (`_build/compat-probe`, local path dependency on
+  `YKDshaxing/moonprql@0.3.1`, not modifying project `moon.mod`/`moon.pkg`)
+  exhaustively matches the HEAD `ExtendedCommand` and `SemanticErrorCode`
+  members and constructs the old `ResolveOptions`/`SemanticPolicy` struct
+  literals and compile/resolve/lineage/parse calls. Under Round 1 it produced
+  2 `[0011] Partial match` errors; under Round 2 `moon check --target wasm-gc`
+  reports **0 errors** (only two unused-package warnings from the probe's own
+  `moon.pkg` imports).
+
+### 14.5 B03-D formal contract (`approved_b03d_alias_last`)
+
+The four items `B03D-INNER-MID-VIEW`, `B03D-INNER-MID-CTAS`,
+`B03D-LEFT-MID-VIEW`, `B03D-LEFT-MID-CTAS` are adjudicated with the formal
+contract basis `approved_b03d_alias_last`:
+
+- Legal layout: `id, _expr_N, dept, amount` — at most one anonymous slot
+  holding the old `t.amount`, the business `amount` bound to `u.amount`, no
+  `amount:1` shadow column, and no extra helper columns.
+- INNER expected rows: `(1,9,'A',90), (2,2,'A',20), (3,13,'A',130), (4,6,'B',60)`,
+  `SUM(amount) = 300`.
+- LEFT expected rows: the same four plus `(4,6,'B',NULL)` for the unmatched
+  row (`SUM(amount) = 240`; NULL preserved, not coerced to `0`).
+- Verification is a complete type-sensitive multiset comparison over the full
+  physical row tuples (not a `{row_id: old_amount}` dictionary), plus physical
+  column count/order, anonymous slot position/name, no duplicates, and SUM.
+- The frozen raw status remains `SHAPE_MISMATCH` in
+  `frozen_result_status`; classification becomes `FIXED_WITH_SCHEMA` only when
+  the independent contract verification succeeds, with
+  `schema_contract_status = "MATCH"` and `contract_basis = "approved_b03d_alias_last"`.
+  The global anonymous-column rule is not relaxed and no other
+  `SHAPE_MISMATCH` case is reclassified automatically.
+- Twelve negative mutations (M01 anonymous old value replaced by `u.amount`,
+  M02 business `amount` from `t.amount`, M03 swap anonymous/business values,
+  M04 missing anonymous slot, M05 extra anonymous column, M06 wrong anonymous
+  position, M07 `amount:1` shadow substitution, M08 LEFT NULL coerced to 0,
+  M09 dropped unmatched row, M10 duplicate row, M11 numeric type change, M12
+  extra helper columns) all pass the real contract classifier as rejections,
+  and two positive controls (`_expr_0` INNER, `_expr_3` LEFT) pass.
+
+### 14.6 Round 2 validation evidence
+
+Candidate CLI: `_build/cli-batch1b-r2/moonprql.exe`, SHA256
+`39e442ac1e0cf31da0eaccd47b3aa846b5b1eb883f48cfe4ba953c1de2e44a0a`,
+size 2,529,792 bytes.
+
+- **Channel A (frozen `_build/cli-stage/moonprql.exe`, SHA256
+  `3189d7d6a7ef61f84301792688675d8c836e13445666936444b76d9dfe3474c6`,
+  2,482,688 bytes):** baseline `570 EXPECTED_MATCH / 218 KNOWN_FAILURE /
+  13 UNRESOLVED`, `BASELINE MATCHED`, RC=0.
+- **Channel B (Round 1 `_build/cli-batch1b/moonprql.exe`, SHA256
+  `f6fa0c5ad3589ffe93f697f1d1d2b5a7495442d977e665f698a58410fe99092e`,
+  2,515,968 bytes):** immutable pre-fix reproduction (INLINE error rows and
+  partial-schema JOIN 30/300 bindings).
+- **Channel C (Round 2 candidate, no schema):** baseline `570/218/13`,
+  `unexpected_passes=0`, RC=0; strict RC=1 with 218 confirmed failures, 0 new
+  failures, 0 unexpected passes, 13 allowed unresolved; helper isolation RC=0;
+  67 FI groups RC=0; 51 RI groups RC=0.
+- **Channel D (Round 2 candidate + `--schema-json`,
+  `scripts/test_sqlite_schema_identity.py`):** 640/640 matrix `MATCH` with
+  640/640 audits and 320/320 plain downstream consumers; 64/64 mid `MATCH`;
+  B03 204-item clearing `204 FIXED_WITH_SCHEMA` (200 direct matches + 4 via
+  formal B03-D contract), 0 `STILL_FAILING`, 0 `CONTRACT_REVIEW_REQUIRED`,
+  0 `NOT_EXECUTED`; 131/131 extra root-cause/diagnostic checks; 376/376 Round 2
+  permanent regressions (240/240 derive matrix, 14 B03-D contract checks,
+  88 JOIN checks, 21 JSON checks, 2 lineage/RQ checks, 9 derive metamorphic +
+  matrix controls); RC=0.
+- **MoonBit checks:** `moon check --target native` RC=0; `moon test --target
+  native` 235/235, `--target wasm-gc` 235/235, `--target js` 240/240; `moon
+  info` regenerated `.mbti` with additive Round 2 entries and restored enum
+  member sets.
+- **Frozen five files unchanged** (SHA256): `scripts/test_sqlite_column_identity.py`
+  `43a5049c…`, `scripts/test_semantic_contract_harness.py` `569f8bc6…`,
+  `scripts/test_semantic_repair_acceptance.py` `421c9ea1…`,
+  `scripts/test_sqlite_helper_isolation.py` `fc7a1fc9…`,
+  `testdata/semantic-contracts/batch1a-known-failures.json` `8f7f0bb1…`.
+
+### 14.7 Remaining limitations (Round 2)
+
+- Without a schema catalog, the frozen 801 baseline and the 218 frozen Batch 1A
+  failures remain unchanged (B03=204, B04=14).  However, "schema-free" is not
+  a guarantee that every historical output is preserved: the stage-entry
+  `derive` binding fix also changes some schema-free explicit-projection
+  queries (Compatibility-01, Section 15.5).  The unknown-open-wildcard overwrite
+  limitation (`derive {own = ...}` over an OPEN wildcard without a catalog)
+  remains conservative.
+- B04 (SQLite case-insensitive identifier collisions) remains out of scope.
+- Schema-aware adjudication relies on explicit closed catalogs; an OPEN table
+  that actually omits a column in the physical database still requires the
+  caller to declare that table as closed (or explicitly qualify references).
+- `--schema-json` remains a compile-time input only; it is not persisted into
+  generated SQL or materialized relations.
+
+## 15. Batch 1B Round 3 — Field Binding Provenance and Deterministic Propagation
+
+This chapter is additive to Sections 13–14. It records the Round 3 root-cause
+fix for Blocking-01 (JOIN ambiguity lost through `select {*}` / LET), Blocking-02
+(computed fields created after a JOIN read a later constant instead of the
+stage-entry value when an unknown wildcard exists), and the Compatibility-01
+calibration. Sections 13–14 remain historical Round 1/2 evidence.
+
+### 15.1 Private field-level binding provenance
+
+`semantic/binding.mbt` introduces private metadata owned by each `Resolver`
+(not exported in `.mbti`, no global cache, no public frame/column type change):
+
+- `BindingProvenance = PhysicalSource | UserBinding | ExportedBinding | WildcardSource`.
+- `FieldBinding { provenance, schema_backed : Bool, resolved_origins : Array[Int32] }`,
+  stored per resolved column CID in `Resolver.field_bindings`.
+- `Resolver.wildcard_binding_origins : Map[Int32, Int32]` maps each wildcard CID
+  to an origin identity allocated lazily by `next_origin_id`; every new wildcard
+  instance gets a fresh identity. Identity is never inferred from
+  `table_id` or even a shared `table_ref_id`.
+- `Resolver.tref_wildcard_origins : Map[Int32, Array[Int32]]` records the
+  wildcard origins visible through a table ref instance; a materialized physical
+  column (`materialize_table_ref_column`) binds `PhysicalSource` with
+  `schema_backed = schema_tref_cols.contains(tref_id)` and resolves the unique
+  wildcard origin of that table ref when it exists (explicitly projected column
+  shadows the same table's wildcard).
+- `RelationExport { slots : Array[ExportSlot], wildcard_group_count : Int32 }`
+  with `ExportSlot = ExportSingle(Array[Int32], Bool, BindingProvenance) | ExportWildcard(Int32)`
+  is kept per table declaration in `Resolver.relation_exports`.
+  `resolve_relation_expr_with_export` returns the export at LET, pipeline
+  subquery, and function-call relation boundaries; `default_relation_export`
+  infers a schema-backed closed export only for closed schema tables.
+
+`instantiate_table_ref` consumes the export and allocates a fresh origin for
+every group on every instantiation: Single slots become `ExportedBinding`
+(with `schema_backed` OR-ed with a schema-closed source and `resolved_origins`
+remapped to the new origins), and Wildcard slots register a new origin as
+`WildcardSource`. Thus `let q = (...)` followed by `from a=q join b=q` creates
+two independent instances; a second `from q` does not share mutable candidate
+state with the first.
+
+### 15.2 SELECT / LET / exclusion propagation
+
+- `apply_select` no longer writes frame-wide scope records. `ColumnRef` and
+  wildcard pass-through keep the original CID and binding (including the source
+  table's wildcard origins), so an explicit `select {*}` never erases a visible
+  wildcard candidate. Aliases, non-ColumnRef expressions, and anonymous
+  duplicates receive `UserBinding` derived from the input frame; wildcard
+  columns (`All`) keep/register their origins.
+- `apply_select_exclude` retains the frame's exclusion semantics. An excluded
+  wildcard is removed from the frame's visible origins, so an eliminated source
+  no longer creates ambiguity; a later JOIN with a new wildcard registers a
+  fresh origin and ambiguity is re-evaluated from scratch.
+- `demote_conflicting_select_cols` preserves the normal demotion behavior for
+  unrelated same-name columns, but when the incoming column and the old column
+  are both `TableColumn` origins with the same `(table_id, table_ref_id)`
+  (a repeated-name export re-materialized through LET, `same_table_ref_source`),
+  both are kept instead of renaming one to an anonymous duplicate. This keeps
+  `let q = (from t join u ...)\nfrom q\nselect {*}` ambiguous instead of hiding
+  the conflict behind a generated duplicate.
+- `select` without a schema does not acquire a new wildcard candidate set
+  merely because a projection occurred; only real provenance and visible
+  wildcard origins participate.
+
+### 15.3 Partial-schema conservative adjudication
+
+`lookup_unqualified_columns` and `lookup_qualified_with_schema`
+(`semantic/resolver_env.mbt`) decide from `FieldBinding` plus the frame's
+visible wildcard origins:
+
+- More than one Single candidate → `ambiguous_column`.
+- A unique Single candidate plus at least one visible wildcard origin: if the
+  frame has schema evidence (`schema_backed == true` on any visible Single,
+  checked by `frame_has_schema_evidence`) and the candidate's
+  `resolved_origins` do not cover all visible wildcard origins, the lookup is
+  `ambiguous_column`; if the binding resolves all of them, it is `FoundSingle`.
+- With no schema evidence (`S0`, an unrelated catalog `S4`, or an explicit
+  empty catalog `S5`), legacy precedence is retained; an unrelated/empty
+  catalog never creates uncertainty for tables it does not describe.
+- No Single match: distinct wildcard origins determine `FoundWildcard`
+  (one origin) versus `Ambiguous` (several origins).
+- Qualified `alias.column` resolves the exact physical column when one Single
+  matches, but still checks visible wildcard origins for that alias under
+  schema evidence; otherwise it remains ambiguous. Explicitly choosing
+  `t.amount` or `u.amount` binds that exact source and removes the unqualified
+  candidate; a subsequent JOIN introducing a new wildcard origin re-evaluates
+  ambiguity rather than inheriting a stale "resolved" flag.
+- `apply_aggregate` and `apply_set_op` bind their new output columns with
+  `UserBinding` via the same helper; `materialize_wildcard_column` (SetOp /
+  Loop) uses `physical_binding(false)` and does not claim schema closure it
+  does not have.
+
+### 15.4 Field-level derive stage entry and mixed frames
+
+`apply_derive` no longer consults `state.frame.is_closed()`. It clones an
+`eval_frame` and records the stage-entry Single names (`entry_single_names`)
+per name. For every tuple field it writes a `UserBinding` against the eval
+frame; `stage_entry_existing = entry_single_names.contains(name)` controls
+whether the RHS reads the stage-entry Single (even when the current frame still
+contains unknown wildcard columns); newly introduced names remain resolvable
+within the same tuple through `open_group_keys`. `apply_window`/aggregate
+restore group-key CIDs through the same binding map.
+
+With a mixed frame containing an unknown wildcard (for example
+`from t join u (t.id == u.k)` with no schema, or with only `t` declared), the
+pattern
+`derive {own = t.amount * 2}` followed by
+`derive {own = 100, other = own + 1}` now yields:
+
+- Round 2 CLI SQL: `SELECT 100 AS own FROM t INNER JOIN u ...`, then
+  `SELECT own + 1 AS other` → `101` on every row (wrong).
+- Round 3 CLI SQL: `SELECT t.amount * 2 AS own FROM t INNER JOIN u ...`, then
+  `SELECT own + 1 AS other` → `19/5/27/13` for `DATA_D0` (independent Python
+  reference matches; `NULL` in `D1` propagates as `NULL + 1 = NULL`).
+- RQ: computed `own` CID 5 references table column `t.amount` CID 1; final
+  constant `own` CID 6 is `literal 100`; `other` CID 7 references
+  `column_ref` CID 5 (the stage-entry computed field), never CID 6.
+- Lineage: `other` reports `extern_table` `t.amount`, `steps ["derived","joined"]`;
+  final constant `own` has `sources: []`; JOIN predicate sources are `t.id`
+  and `u.k`.
+- Multi-entry (`compile`, `resolve --json`, `lineage --json`,
+  `lineage --detailed --json`, `plan --json`) agree on own/other references,
+  predicate sources, and SQL (`t.amount * 2`, not `100 + 1`).
+
+The same improvement applies to `select {*}` prefix, LET wrapping, and WINDOW
+stage variants (Round 2: `101`; Round 3: `19/5/27/13`); `select {own}` was
+already `100` in both and remains `100`, with Round 3 retaining the stage-entry
+`_expr_0` computation alongside it when needed.
+
+### 15.5 Compatibility-01: calibrated schema-free behavior
+
+The frozen Batch 1A 801 baseline remains exact: without schema,
+`test_sqlite_column_identity.py` reports 801 cases = 570 `EXPECTED_MATCH` +
+218 `KNOWN_FAILURE` (B03 204 + B04 14) + 13 `UNRESOLVED`, `BASELINE MATCHED`
+and `strict_violations=218, new_failures=0, unexpected_passes=0,
+signature_drifts=0` on the Round 3 CLI. The 218 frozen failures and the
+unknown-OPEN-wildcard overwrite limitation remain.
+
+However, "without a schema, all behavior is unchanged" is explicitly
+**withdrawn** for the narrow class of queries whose explicit projection formed
+a closed relation. Permanent regression case
+`R3-COMPAT01-NO-SCHEMA-STAGE-ENTRY` (and its LET variant) uses:
+
+```prql
+from t
+select {id, amount}
+derive {amount = amount * 2}
+derive {amount = 100, other = amount + 1}
+select {amount, other}
+```
+
+- Original frozen/Round 1 CLI SQL: `WITH table_0 AS (SELECT 100 AS amount FROM t)
+  SELECT amount, amount + 1 AS other FROM table_0` → `(100,101)` four times.
+- Round 2 and Round 3 SQL: `WITH table_0 AS (SELECT 100 AS amount,
+  amount * 2 AS _expr_0 FROM t) SELECT amount, _expr_0 + 1 AS other FROM
+  table_0` → `(100,19), (100,5), (100,27), (100,13)`.
+
+The permanent check also asserts the SQL contains both `amount * 2` and
+`100 AS amount`; it is run with `compile_no_schema` (no `--schema-json`) in both
+direct and LET organization forms. This accepted correctness change is the only
+schema-free behavioral change claimed; other schema-free outputs are covered
+by the frozen 801 baseline and the permanent R3 compatibility checks.
+
+### 15.6 Round 3 permanent regression evidence
+
+`python -B scripts/test_sqlite_schema_identity.py --bin
+_build/cli-batch1b-r3/moonprql.exe --report
+_build/batch1b-r3-schema-report.json` (RC=0): all historical Channel C checks
+pass (640/640 matrix, 64/64 mid, 204/204 `FIXED_WITH_SCHEMA`, 131/131 extra,
+376/376 Round 2), plus the Round 3 suite with stats
+`attempted=1023, passed=1023, failed=0, unsupported=0, not_run=0,
+harness_errors=0` and 429 explicit mandatory IDs plus all 12 `MR-P01..MR-P12`
+prefixes covered:
+
+| Section / group | attempted | passed | failed | unsupported | not_run | harness_errors |
+|---|---:|---:|---:|---:|---:|---:|
+| `r3-join-provenance` (JOIN S0..S5, 10 forms, consumers, positives, elimination/reintroduction, self-join, multi-LET) | 219 | 219 | 0 | 0 | 0 | 0 |
+| `r3-mixed-matrix` (D0/D1 × 6 stage transforms × 5 same-group overwrites × 6 organizations, S1) | 360 | 360 | 0 | 0 | 0 | 0 |
+| `r3-mixed-schema-cross` (same matrix with cross schema S2/S3) | 360 | 360 | 0 | 0 | 0 | 0 |
+| `r3-metamorphic` (MR-P01..MR-P12) | 12 | 12 | 0 | 0 | 0 | 0 |
+| `r3-multientry` (compile/resolve/lineage/lineage --detailed/plan × ambiguity and values) | 60 | 60 | 0 | 0 | 0 | 0 |
+| `r3-compat-no-schema` (Compatibility-01 direct + LET) | 2 | 2 | 0 | 0 | 0 | 0 |
+| `r3-stress` (12-layer nested LET, 24-column wide schema, qualified positive) | 4 | 4 | 0 | 0 | 0 | 0 |
+| `r3-selfproof` (validator rejects injected success/101/empty-lineage) | 3 | 3 | 0 | 0 | 0 | 0 |
+| `r3-integrity` (unique IDs, mandatory coverage, accounting/no-double-count) | 3 | 3 | 0 | 0 | 0 | 0 |
+
+Control on the preserved Round 2 CLI
+(`--bin _build/cli-batch1b-r2/moonprql.exe --round3-only`): RC=1,
+`628/1023` passed, **395 failed**, including `r3-join-provenance` lost-ambiguity
+cases and `r3-mixed-matrix` wrong-value cases. This confirms the new permanent
+regressions genuinely detect the old candidate. The self-proof checks
+(`_r3_compile_ambiguous_ok`, `r3-selfproof`) inject false success, wrong error
+code, rows `101`, and empty lineage and require rejection; harness/integrity
+checks reject duplicate IDs, missing mandatory IDs, and unsupported/not_run
+accounting.
+
+### 15.7 Remaining limitations (Round 3)
+
+- Schema-aware name disambiguation is conservative: with only partial schema
+  (one side known-closed, another side OPEN) an unqualified ambiguous name is
+  reported as `ambiguous_column` rather than guessed; explicit qualification or
+  a complete catalog is required to resolve it.
+- Without a schema, an overwrite over an unknown OPEN wildcard still cannot
+  prove which physical source survived and therefore retains the documented
+  conservative behavior; only the explicit-projection closed-relation
+  stage-entry case is fixed (Section 15.5).
+- SQLite remains the execution-evidence dialect for the new suites; other
+  dialects' SQL generation is covered by historical contracts, not by new
+  live execution in this round.
+- Batch 1C has not started. B04 (SQLite case-insensitive collisions) remains
+  pending/out of scope; R01 wildcard/alias visibility remains an upstream
+  adjudication item. No final release decision is made here.
+
+---
+
+## 16. Batch 1B Round 4 — Stage-entry authority and qualified source lifetime
+
+This chapter is additive to Sections 13–15. It records the two field-level
+contracts that jointly eliminate Blocking-01 and Blocking-02, the seven-concept
+model, the permanent regressions (`--round4-only`), the old-candidate negative
+control, and the calibrated schema-free compatibility boundary. It does not
+change public APIs, `.mbti` interfaces, the CLI surface, or Batch 1A frozen
+tests.
+
+### 16.1 Root causes fixed
+
+**Blocking-01 (stage-entry authority).** For
+
+```prql
+from t
+join u (t.id == u.k)
+derive {amount = t.amount * 2}
+derive {amount = 100, p = u.amount, b = amount + 1}
+select {amount, p, b}
+```
+
+with Schema S1/S3 and `t=(1,9),(2,2)`, `u=(1,90),(2,20)`, the correct result is
+`(amount, p, b) = (100, 90, 19), (100, 20, 5)`: `b = amount + 1` in the second
+`derive` tuple reads the stage-entry `amount` (`t.amount * 2` = 18/4), not the
+new constant written in the same tuple (`100`). Round 3 produced
+`(100, 90, 91), (100, 20, 21)` (and could change with RHS order) because the
+wildcard materialization re-bound the overwritten `amount` name inside the same
+`derive` tuple and its lineage/RQ also lost the dependency. Round 4 produces the
+correct rows for direct, (legal) `select {*}` prefix, explicit source-retaining
+projection, LET-wrapped forms, S0–S5 schema states, NULL/negative/zero datasets,
+duplicate JOIN matches, LEFT unmatched rows, empty input, and left/right mirror.
+
+**Blocking-02 (qualified source lifetime).** For LET examples L01–L03 on
+`t=(1,9),(2,2)`:
+
+- L01 `let q = (from t) | from q | derive {amount = 100} | select {q.*}` →
+  `(id, amount) = (1, 9), (2, 2)` (Round 3 lost `amount`, leaving `id`);
+- L02 LET computed `derive {amount = amount + 3}` then overwrite `amount = 100`
+  and `select {q.*}` → `(id, amount) = (1, 12), (2, 5)`;
+- L03 `select {old = q.amount, current = amount}` → `(12, 100), (5, 100)`.
+
+Round 3 could drop `q.*` columns or report `undefined_ident`. The same fix makes
+`select {*}` / `select {t.*}` / LET transparent projections preserve still-valid
+qualified source slots, while real narrowing (`select {id}`), renaming,
+exclusion (`select !{amount}`), overwriting (`select {*, amount=100}`), and
+delete-then-recreate remain irreversible and never revive old sources.
+
+### 16.2 Seven-concept model and final priority
+
+1. **Value Identity** — identity is the RQ `ColumnId` plus its origin; a new
+   constant/computed overwrite gets a new CID and must not mutate the origin of
+   an older value.
+2. **Visible Binding** — unqualified names resolve through the frame's visible
+   bindings; ambiguity stays `ambiguous_column`.
+3. **Stage Entry Binding** — captured once per `derive` stage (`DeriveStage`)
+   before evaluating its tuple; fixed priority:
+   - A. determined entry binding → use the entry CID directly (Computed/Windowed
+     origin does not demote it);
+   - B. entry ambiguity → preserve `ambiguous_column`;
+   - C. entry undetermined + new alias in the same tuple → chain to the earlier
+     item of the same tuple;
+   - D. entry still unknown OPEN → legacy wildcard/open-group physical discovery;
+   - E. `alias.column` → resolve through the relation instance's allowed
+     qualified sources;
+   - F. the next stage starts from the new output frame.
+4. **Tuple-local Binding** — a new name in the same `derive` tuple can be used by
+   a later item of that tuple; an overwritten name's RHS still reads the stage
+   entry.
+5. **Qualified Source Binding** — overwriting an ordinary name does not destroy
+   a qualified source that is still valid; `q.amount` / `t.amount` denotes the
+   source relation instance, while unqualified `amount` denotes the visible
+   binding.
+6. **Wildcard Provenance** — wildcard expansion has per-instance origin
+   identity; only undetermined fields are conservatively checked against
+   wildcard provenance; determined fields are not materialized or rewritten by
+   wildcard heuristics.
+7. **Projection Scope** — decided by the actual output slots/names/source
+   survival, not by a coarse `SELECT` boolean: transparent wildcard projection
+   preserves hidden source slots only when output slots are identical; narrowing,
+   renaming, exclusion and overwrite remove the affected source slots.
+
+### 16.3 Private architecture repair
+
+- `semantic/binding.mbt`: `SourceSlot { SourceField(name, cid) | SourceWildcard(origin) }`,
+  `Resolver::source_scope_for`, `source_slot_present_in_output`,
+  `projection_slots_identical`, `update_source_scopes`,
+  `update_source_scopes_after_select(..., wildcard_only)`, and
+  `update_source_scopes_after_exclude`.
+- `semantic/resolver.mbt`: `mut derive_stage : DeriveStage?` and
+  `source_scopes : Map[Int32, Array[SourceSlot]]`; removed
+  `derive_wildcard_refs` and `projected_schema_trefs`.
+- `semantic/resolver_pipeline.mbt`: `lookup_derive_input` stage-entry priority
+  and `discover_derive_wildcard_input` fallback; `apply_derive` captures
+  `entry_bindings` and temporarily installs `DeriveStage` with restoration;
+  `apply_select` tracks `wildcard_only` and updates source scopes;
+  `apply_select_exclude` updates source scopes via the exclude rule. An explicit
+  unqualified/aliased/anonymous projection clears stale relation-instance
+  qualifiers (preserving the Round 2/3 `EXTRA-EXPLICIT-SELECT-DIAG` /
+  `EXTRA-EXPLICIT-SELECT-DIAG-CLOSED` stale qualified-source contract), while a
+  qualified or wildcard source-preserving projection retains the still-present
+  source slots; `select {*, amount=100}` remains non-transparent.
+- `semantic/resolver_env.mbt`: `instantiate_table_ref` registers fresh
+  `source_slots` per relation instance (including each LET import re-instance);
+  `lookup_qualified_with_schema` and `columns_for_alias_with_schema` read
+  `source_scopes`; `mark_schema_sources_projected` and
+  `lookup_schema_source_column` were removed.
+- `semantic/resolver_window.mbt`, `semantic/resolver_setop.mbt`: aggregate/set-op
+  outputs update source scopes conservatively.
+- `semantic/frame.mbt` was not modified in this round; qualified lookup uses
+  relation-instance scopes rather than `FrameColumn` alias tags.
+
+### 16.4 Permanent regression matrix (`r4-stage-authority`, `r4-qualified-lifecycle`, `r4-metamorphic`)
+
+Run with `--round4-only --report _build/r4-permanent-report.json` on the Round 4
+CLI: `attempted=551, passed=551, failed=0, unsupported=0, not_run=0,
+harness_errors=0`, `real_db_sql_execution.attempted=484, passed=484`, core
+matrix 256/256:
+
+| Section | attempted | passed | failed | unsupported | not_run | harness_errors |
+|---|---:|---:|---:|---:|---:|---:|
+| `r4-stage-authority` (256 core matrix + T05..T08×C01..C08×S1/S3 64 + T09/T10/C09..C12 + B01 original/swap/no-overwrite/projection/S0..S5/D0/D1/DUP/LEFT/EMPTY/mirror + no-schema open mixed direct/LET) | 349 | 349 | 0 | 0 | 0 | 0 |
+| `r4-qualified-lifecycle` (L01..L18, P01..P12, Q01..Q08; field order, 3-col schema, NULL/zero/negative, D1/D3 variants) | 53 | 53 | 0 | 0 | 0 | 0 |
+| `r4-metamorphic` (MR-A01..MR-A16, including physical-source perturbation both directions and transparent/narrowing boundaries) | 48 | 48 | 0 | 0 | 0 | 0 |
+| `r4-multientry` (5 entries × 7 success B01/L02/L03 forms + 4 rejection cases) | 55 | 55 | 0 | 0 | 0 | 0 |
+| `r4-selfproof` (FI-R4-01..FI-R4-12 through the real comparators; simulated injections excluded from real-DB counts) | 12 | 12 | 0 | 0 | 0 | 0 |
+| `r4-extra-probes` (12 Stage 9 directions + fixed-seed bounded differential seed=20261126, 8/8 executed, 0 skipped) | 21 | 21 | 0 | 0 | 0 | 0 |
+| `r4-compat` (schema-free open mixed with empty catalog/S0 replica) | 2 | 2 | 0 | 0 | 0 | 0 |
+| `r4-integrity` (9 negative integrity mutations + positive control + final audit) | 11 | 11 | 0 | 0 | 0 | 0 |
+
+The 256-case core matrix is `D2/D3 × T01..T04 × C01..C08 × S1/S3 × DIRECT/STAR`,
+each compared against an independent Python value oracle (SQLite executes the
+generated SQL; expected rows are not derived from candidate SQL). Mandatory
+dimension/ID checks are explicit (not generated-list self-proof): unique IDs,
+exact 256 core IDs, 38 lifecycle tokens, 16 MR-A groups, 12 self-proof IDs, 55
+multi-entry IDs, Blocking-01 explicit IDs, dataset/schema/T/C/organization
+coverage, accounting consistency, and empty-dataset non-masking. Nine negative
+integrity mutations (delete Blocking sample, delete core dimension, delete MR
+group, duplicate ID, corrupt attempted count, unsupported marker, simulated
+harness error, missing positive self-proof, empty-dataset masked error) are all
+rejected, with the unmutated control accepted. The full Channel C run with
+Round 4 included is `PASS` (`RC=0`): 640/640 matrix, 64/64 mid, 320/320
+schema-unaware downstream consumers, 204/204 B03 clearing, 131/131 extra
+root-cause/diagnostic checks, 376/376 Round 2, 1023/1023 Round 3, 551/551
+Round 4, and `all_ok=true` in `_build/batch1b-r4-schema-report.json`.
+
+### 16.5 Old-candidate negative control
+
+`python -B scripts/test_sqlite_schema_identity.py --bin
+_build/cli-batch1b-r3/moonprql.exe --round4-only --report
+_build/r4-r3-cli-control.json` returns `RC=1` with
+`attempted=551, passed=291, failed=260, unsupported=0, not_run=0,
+harness_errors=0`, `real_db_sql_execution` 226/484 passed, core matrix 96/256
+passed. Failures are real semantic diffs, e.g. `R4-CORE-D2-T01-C01-S1-DIRECT`
+observed `(100,90,91),(100,20,21)` vs expected `(100,90,19),(100,20,5)`, and
+`R4-CORE-D2-T01-C01-S3-STAR` fails with `undefined_ident u.amount` after the
+transparent SELECT in the old candidate. No parameter/path/harness error is
+reported.
+
+### 16.6 Schema-free compatibility (calibrated)
+
+The frozen 801 baseline and 218 known failures are unchanged (verified by the
+preserved baseline script). Two narrow schema-free correctness changes are now
+explicitly documented rather than over-claimed:
+
+1. **Compatibility-01 (Round 3, retained):** explicit-projection closed relation
+   `from t | select {id, amount} | derive {amount = amount * 2} | derive
+   {amount = 100, other = amount + 1}` → `(100,19),(100,5),(100,27),(100,13)`
+   instead of Round 1/2 `(100,101)`.
+2. **Round 4 open mixed computed field:** pure schema-free
+   `from t | join u (t.id == u.k) | derive {own = t.amount * 2} | derive
+   {own = 100, other = own + 1} | select {own, other}` → `(100,19),(100,5)`;
+   the preserved Round 2 CLI actually returns `(100,101),(100,101)` on D2, while
+   the Round 3 CLI and Round 4 CLI both pass the new regression (the Round 4
+   suite has `R4-COMPAT-NO-SCHEMA-OPEN-MIXED`, its LET form, and an empty-catalog
+   replica). This is a correctness change, not a claim that all schema-free
+   behavior is identical.
+
+Not claimed: unknown OPEN wildcard physical overwrite and computed LET export
+over an unknown OPEN wildcard without a catalog (e.g. L02 `select {q.*}` with no
+catalog / only-u schema) still has the documented conservative/duplicate-shape
+boundary. Partial OPEN ambiguity remains conservative (`ambiguous_column` is
+preserved; `q.amount` ambiguity is not guessed). B04 (SQLite case-insensitive
+collisions) and R01 (wildcard/alias visibility) remain pending and were not
+changed. SQLite is the only live execution dialect for these new checks; other
+dialects' SQL generation is covered by historical contracts, not by new live
+execution here. Batch 1C has not started. These suite results are acceptance
+evidence only and are not a final release declaration.
+
+Validation evidence collected in this round: Round 4 CLI `--round4-only`
+`551/551` (`_build/r4-permanent-report.json`), `--round3-only` `1023/1023`
+(`_build/r4-r3-recheck.json`); old R3 CLI negative control `291/551` with 260
+real semantic failures (`_build/r4-r3-cli-control.json`); full Channel C report
+with Round 4 included is written to `_build/batch1b-r4-schema-report.json`.
+
+---
+
+## 17. Batch 1B Round 5A — Relation scope and per-slot source lifetime
+
+Round 5A replaces the Round 4 `source_scopes` diff/name-based tracking with a
+unified logical relation-scope model whose qualified-source access is decided
+by managed `QualifierBinding` identities and per-slot `allowed` arrays. It fixes
+the three review defects RI-01 (cross-instance same-name exclusion), RI-02
+(partial source retention collapsing a whole source), and RI-03 (hidden-source
+revival and stale-alias pollution), without changing public APIs, enums, `.mbti`
+interfaces, SQL/lineage/CLI behavior surfaces, or any frozen Batch 1A file.
+
+### 17.1 Invariants and defect roots
+
+- **I1 (deterministic value identity)** — `ColumnId` plus origin remains the
+  value identity; a new computed/constant overwrite gets a new CID. Exclusion
+  actions are resolved to identities (alias / CID), never plain names.
+- **I2 (qualified expansion consistency)** — qualified single-column lookup and
+  `alias.*` expansion consume one unified effective view.
+- **I3 (instance isolation)** — every physical or logical relation instance owns
+  a distinct `QualifierId`; excluding `u.amount`/`u.*` never removes `t.amount`
+  or another `u` instance's bindings.
+- **I4 (partial source retention)** — a positive or negative projection updates
+  only the affected slots; unrelated retained slots and unrelated `extra` aliases
+  do not collapse a source to empty.
+- **I5 (irreversible removal)** — once a slot is removed from `allowed` (or a
+  binding is `Retired`), later derive/transparent-select/alias reuse cannot
+  revive it.
+- **I6 (operation intent distinguishable)** — positive projection records which
+  slots each item carries; negative projection records resolved exclusion
+  actions; the two paths are never approximated by a before/after frame diff.
+
+### 17.2 Five separated identities
+
+`TableId` identifies a declared physical table; `TableRefId` identifies one
+physical FROM/JOIN/LET instantiation; `ColumnId` (CID) identifies value identity;
+`QualifierId` is a new private identity allocated by `Resolver.next_qualifier_id`
+for each logical qualified binding; `SlotId` is an index into that binding's
+ordered `original` export slots. A physical `TableRefId` is no longer the sole
+identity of a qualified view: 5B logical aliases can own a private `QualifierId`
+while reusing the same existing CIDs.
+
+### 17.3 Private relation-scope model (`semantic/source_scope.mbt`)
+
+> **Revised by Round 5A Round 2 (Chapter 18).** The initial Round 5A shape — a
+> resolver-side arena (`Resolver.qualifiers`), a shared `Resolver.tref_qualifier`
+> key map, `register_qualifier` / `register_logical_qualifier`,
+> `relation_scope_for_frame`, `retire_qualifiers_for_inputs`, and
+> `Resolver.source_scopes` — was removed. The authoritative model is Chapter 18.
+> In the final implementation:
+
+- `priv struct QualifierId { raw : Int32 }` is a private nominal logical
+  identity allocated by `Resolver.next_qualifier_id`; it is never written into
+  `FrameInput.table_ref_id`, `TableRef.id`, or `TableColumn.table_ref_id`, and
+  is never looked up in a map keyed by physical IDs.
+- `priv struct QualifierBinding { id : QualifierId, alias_name : String?,
+  original : Array[SourceSlot], allowed : Array[Int32], state : QualifierState
+  }` stores immutable exported slots (`SourceSlot` carries per-slot physical
+  origin plus CID), the persistent allowed slot indices, and `Active`/`Retired`
+  state. It stores no `table_id` or `table_ref_id`.
+- `priv struct RelationScope { qualifiers : Array[QualifierBinding], visible :
+  Array[VisibleOwner] }` is a value owned by `PipelineState.scope` (copy-on-write
+  via `RelationScope::clone`); lookups receive it as an explicit `scope`
+  parameter. `RelationScope::empty` is the only constructor; there is no
+  resolver-side arena or mutable global registry.
+- `create_physical_relation_scope(alias, table_id, table_ref_id, frame_cols)`
+  creates a fresh physical binding; `bind_current_relation_as_alias` and
+  `register_output_qualifier` create fresh logical bindings over current ordered
+  output CIDs; `reconcile_scope(frame, scope)` drops fully exited qualifiers and
+  rebuilds `visible`; `combine_join_scopes(left, right)` composes joined scopes;
+  `apply_exclude_actions(scope, actions)` applies resolved exclusion actions.
+
+### 17.4 Three separated information layers
+
+1. **Original export slots** (`QualifierBinding.original`) — immutable ordered
+   exported fields/wildcards registered at instantiation (or built from current
+   output CIDs for a logical alias).
+2. **Qualified source scope** (`allowed`) — persistent accessible slot indices;
+   only `Active` slots participate in persistent qualified expansion, while a
+   `Retired` binding exposes only immediate visible qualified columns.
+3. **Visible frame** (`Frame.columns`) — current unqualified/visible business
+   bindings after `derive`/`select`; overwriting an ordinary name changes the
+   visible frame without mutating `original`.
+
+### 17.5 Positive projection (`apply_select`)
+
+Each `select { ... }` item registers its effect locally:
+
+- A source-preserving item (`*`, `this.*`, `alias.*`, or an explicit qualified
+  column `alias.col`) adds only the slots it carries into a per-qualifier
+  `held` map; `alias.*` expands through the unified qualified view.
+- An unqualified column, alias assignment, or computed expression records its
+  output name in `blocked_names` per the preserved historical stale-qualified
+  source contract; an unrelated `extra = 1` only blocks `extra`.
+- At the end, each `Active` qualifier keeps exactly `allowed ∩ held` minus
+  blocked names; an empty result transitions to `Retired` with `allowed: []`.
+  Same-name SELECT replacement (`select {*, amount = 100}` / `select {t.*,
+  amount = 100}`) therefore closes stale slots of that name (R4-P12/P12B),
+  while an unrelated extra alias, deduplicated qualified item, or partially
+  retained source never clears other slots (RI-02).
+
+### 17.6 Negative projection (`apply_select_exclude`)
+
+Resolution records explicit actions rather than diffing frames:
+
+- `ExcludeAlias(alias_name)` — whole-instance `alias.*`: all qualifiers owned by
+  that alias become `allowed: []` and `Retired`.
+- `ExcludeQualified(alias_name, cid)` — `!{alias.col}`: only that alias's
+  qualifier slots whose original `SourceField` has that resolved CID are removed.
+- `ExcludeUnqualified(cid)` — `!{col}`: the resolved visible column's CID is
+  removed from `allowed` for all scope qualifiers, leaving other CIDs intact.
+
+Actions are applied by `apply_exclude_actions`; there is no global
+`removed_names` set and no cross-instance name deletion (RI-01). A hidden slot
+removed by `!{alias.*}` or `!{alias.k}` cannot be revived by a later derive,
+transparent select, or same-name replacement (RI-03); `!{alias.k}` leaves the
+hidden `alias.amount` accessible when it was not excluded. `!{alias.col}` after
+an overwrite targets the visible resolved CID, so an older qualified slot with a
+different CID is not silently treated as the deleted field.
+
+### 17.7 Unified qualified adjudication
+
+> **Revised by Round 5A Round 2:** both view functions take the owning scope
+> explicitly: `effective_qualifier_columns(frame, scope, q)` and
+> `effective_qualified_columns(frame, scope, alias_name)`.
+
+`effective_qualifier_columns(frame, scope, q)` expands one managed qualifier:
+- `Active` — `allowed` slots in `original` export order, followed by legitimate
+  immediate visible qualified columns only when that qualifier is the unique
+  owner of the alias text in the current frame;
+- `Retired` — only immediate visible qualified columns of that alias, never
+  persistent slots and never hidden sources.
+
+`effective_qualified_columns(frame, scope, alias)` aggregates managed qualifiers
+and skips a `Retired` binding when an `Active` same-alias binding exists; only a
+frame with no managed qualifier (unmanaged internal loop/set-op references)
+falls back to direct frame column matching. `lookup_qualified_with_schema` and
+`columns_for_alias_with_schema` both consume this single view, removing the
+former second-pass lookup and dual fallback. Partial-schema conservative
+ambiguity and `resolved_origins` schema-evidence checks are retained.
+
+### 17.8 Instance isolation, lifetime transitions, and alias reuse
+
+- `instantiate_table_ref` registers a fresh physical qualifier with fresh slots
+  for every FROM/JOIN/LET import; self-joins, multi-instance LET relations, and
+  three-instance joins keep independent CIDs/qualifier IDs.
+- When an alias is reused for a new join (`join u = v/w`), the new physical
+  qualifier is independent; old-alias bindings that fully exited the visible
+  frame are removed from `scope.qualifiers` by `reconcile_scope` and cannot
+  receive lookups intended for the new instance.
+- Aggregate, set-op, window and loop outputs reconcile the scope against the
+  new frame; fully exited input qualifiers are dropped and a new relation never
+  implicitly revives old qualified sources. (The initial
+  `retire_qualifiers_for_inputs` helper was removed in Round 5A Round 2.)
+
+### 17.9 5B architecture hand-off and white-box proof
+
+> **Revised by Round 5A Round 2:** the hooks below are the final ones; the
+> former `register_logical_qualifier`, `qualifier_ids_for_inputs`,
+> `qualifier_ids_for_alias` and the resolver-side `tref_qualifier` mapping no
+> longer exist.
+
+- Private relation-scope helpers in `semantic/source_scope.mbt` (all called by
+  the production resolver, no unused stubs): `create_physical_relation_scope`
+  (physical instantiation), `bind_current_relation_as_alias` and
+  `register_output_qualifier` (logical aliases over current output CIDs),
+  `reconcile_scope` (scope/frame reconciliation after derive and other frame
+  transitions), `apply_exclude_actions` (resolved exclusion actions),
+  `combine_join_scopes` (JOIN scope composition), `effective_qualified_columns`
+  / `effective_qualifier_columns` (single unified qualified view),
+  `choose_visible_owner` / `find_owner_in_scope` (visible ownership), and
+  `RelationScope::clone` (snapshot). The task-book capability names
+  `project_relation_scope`, `exclude_relation_slots`, `apply_derive_ownership`,
+  `resolve_qualified_slot`, `expand_qualified_slots` and
+  `snapshot_relation_scope` are not separate functions in the final code; they
+  correspond to `apply_select`'s copy-on-write scope update,
+  `apply_exclude_actions`, `apply_derive` + `reconcile_scope`,
+  `lookup_qualified_with_schema` over the unified view, `effective_*` expansion
+  and `RelationScope::clone` respectively.
+- Minimal necessary 5B adaptation: `Resolver::re_alias_piped_state` in
+  `semantic/resolver_callable.mbt` builds a fresh logical qualifier through
+  `register_output_qualifier(new_alias, cloned_frame.columns)` for the
+  re-aliased piped relation and rewrites cloned frame inputs to that logical
+  key, so `let wrap = rel -> (from x = rel | select {x.*})` sees the current
+  output CIDs rather than the input source's stale scope.
+- Five white-box tests in `semantic/semantic_wbtest.mbt` (see 18.8): binding the
+  current relation as alias `w` over `from t | derive {amount = amount * 2,
+  extra = amount + 5}` expands current output CIDs `[0,3,2,4]` with physical
+  slots `(cid 0, 0, 0)`, `(cid 3, -1, -1)`, `(cid 2, 0, 0)` without creating a
+  TableRef; a numeric coincidence between `QualifierId.raw` and
+  `TableRefId`/`TableId` (`1 == 1`) does not link the two; parent/child/sibling
+  scopes stay independent; a fully exited alias is removed and a new same-alias
+  instance receives a new `QualifierId`; multi-source re-alias keeps distinct
+  `(table_id, table_ref_id)` wildcard origins per slot.
+- 5B stays open for RI-04..07. Two observation entries exist:
+  `--round5b-characterization` in `scripts/test_sqlite_schema_identity.py`
+  (`_build/r5b-characterization-*.json`) and the `5B characterization` block of
+  `--round5a-r2-only` (14 queries plus summary, stored under
+  `characterization_5b`, excluded from main statistics). Neither is a Round 5A
+  pass obligation or a claim that 5B is complete.
+
+### 17.10 Non-blocking-01 — Round 4 test expectation change record
+
+`semantic/semantic_test.mbt` line 306 (test `qualified wildcard reads restore
+the input binding within a derive tuple`) was updated during Round 4 from
+`("derive {x=100} | derive {k=t.x,m=x}", true)` to `false`. Under Round 4
+stage-entry authority, the second `derive` tuple's `m = x` reads the
+stage-entry binding of `x` (the derived `x=100` CID, not the input `x`), so
+`m_input` must not equal the input `x`'s CID; this is the same semantic basis
+already asserted by the neighboring false cases. Round 4's starting snapshot
+omitted that file; no historical hash is fabricated and the preserved baseline
+files are unchanged. Round 5A keeps this expectation.
+
+### 17.11 Historical compatibility boundaries
+
+- Frozen Batch 1A 801-case baseline remains 570 `EXPECTED_MATCH` / 218
+  `KNOWN_FAILURE` / 13 `UNRESOLVED` with `new_failures=0`, `unexpected_passes=0`,
+  `signature_drifts=0`, `coverage_errors=0`, `harness_errors=0`; B03 204 and B04
+  14 failure categories are unchanged.
+- Round 4 `select {*, amount=100}` same-name SELECT replacement, R4-P12/P12B,
+  `EXTRA-EXPLICIT-SELECT-DIAG` / `-CLOSED` stale-qualified diagnostics,
+  strict duplicate aliases, B03-D legal anonymous old column, Round 3 ambiguity
+  propagation, OPEN wildcard origin identity, and LET multi-instance isolation
+  are preserved.
+- The new model intentionally changes the three Round 5A defects only; the
+  surviving historical stale-unqualified-projection behavior is retained.
+
+### 17.12 Test entry points and statistics separation
+
+- `scripts/test_sqlite_schema_identity.py` adds `--round5a-only` (report key
+  `round5a_permanent_regressions`, overall `{round5a_ok, all_ok}`),
+  `--round5b-characterization` (observation-only JSON report; never included in
+  5A totals), and runs Round 5A in the default full acceptance. Existing
+  `--round3-only` (1023), `--round4-only` (551), and all historical reports and
+  exit codes remain available.
+- Statistics report `attempted / passed / failed / unsupported / not_run /
+  harness_errors`, per-section counts, `real_db_sql_execution`, and
+  `simulated_injection_cases` separately. Simulated self-proof injections are
+  never counted as real database executions.
+
+### 17.13 Independent finite-state reference model
+
+`scripts/semantic_source_scope_model.py` is a pure Python business-state model
+(`SingleModel` with `allowed` file names, visible `(name, value-identity-token,
+value)` bindings, extra column names, and a version counter). It never reads
+candidate RQ/SQL to construct expectations; candidate SQL is only executed
+against SQLite (or SQLite `:memory:` DDL for the 24-column stress schema) and
+compared on column order/types/NULL/duplicate rows. Coverage: 70 fixed core
+audit combinations (54 single-table retention × overwrite × read + 16
+cross-instance), 256 deterministic seeded composed sequences (seed
+`20261224`, lengths 2–5, fixed-seed stratified), and 27 Stage 13 exploratory
+cases covering dedup, three instances, multi-instance LET, overwrite-then-delete
+(including overwritten multi-field exclusion), alias reuse, same visible frame
+with different lifetimes, OPEN/closed wildcard coexistence, NULL/zero/negative,
+duplicate matches, empty input, nested LET/relation functions, and a 24-column
+wide schema (including independent 24-column DDL execution).
+
+### 17.14 Permanent suite results (R5A CLI)
+
+Final candidate `_build/cli-batch1b-r5a/moonprql.exe` SHA256
+`3019e44ef7afaf15e4ddbab5eace4c2d1b672594174c85c0d91d2355a38afa8c`
+(2,552,832 bytes), SQLite 3.53.1:
+
+| Section | Count | Passed | Failed | Real-DB/simulated notes |
+|---|---:|---:|---:|---|
+| `r5a-instance-isolation` | 14 | 14 | 0 | real DB |
+| `r5a-partial-retention` | 28 | 28 | 0 | real DB |
+| `r5a-hidden-lifetime` | 17 | 17 | 0 | real DB |
+| `r5a-qualified-consistency` | 12 | 12 | 0 | real DB |
+| `r5a-model-core` | 70 | 70 | 0 | 70 fixed (54 + 16) |
+| `r5a-model-composed` | 256 | 256 | 0 | seeded 20261224 |
+| `r5a-metamorphic` | 28 | 28 | 0 | MR-5A-01..20 + paired controls |
+| `r5a-selfproof` | 17 | 17 | 0 | simulated injection only |
+| `r5a-multientry` | 30 | 30 | 0 | 6 queries × 5 CLI entries |
+| `r5a-extra-exploratory` | 27 | 27 | 0 | Stage 13 extra combinations |
+| `r5a-integrity` | 20 | 20 | 0 | positive + 19 rejected mutations |
+| **Total** | **519** | **519** | **0** | `real_db_sql_execution=373`, `simulated_injection_cases=17`, `integrity_ok=true` |
+
+### 17.15 Integrity self-proof
+
+`validate_round5a_suite` validates required IDs/sections/counts, core=70,
+composed≥256, duplicate IDs, zero unsupported/not_run/harness errors, accounting
+consistency, simulated-injection separation, real-DB evidence, and sufficient
+negative/irreversible checks; it rejects any 5B observation substitution. The
+actual suite passes the positive control. Nineteen mutations are rejected:
+delete A01/B01/C01/C05/C06, delete MR-5A-16 family, delete mirror dimension,
+delete partial-retention subset, delete required result category (hidden
+lifetime), duplicate ID, unsupported, not run, harness error, bad attempted
+count, bad passed count, insufficient model coverage, positive-only (removing
+negative/irreversible diagnostics), 5B observation substitute, and missing
+extra exploratory section.
+
+### 17.16 Multi-entry and injection separation
+
+`r5a-multientry` executes representative queries from the A01–A04 / B01–B06 /
+C01–C09 families (A01, B01, C01, C05, C07, and a self-join probe) through
+`compile`, `resolve --json`, `lineage --json`, `lineage --detailed --json`, and
+`plan --target sql.sqlite --json`, checking column names/order,
+values, NULL, duplicate rows, lineage sources, plan output, and error codes
+without hardcoding numeric CIDs or comparing SQL strings. `r5a-selfproof`
+(FI-5A-01..20) exercises the real comparators/summary path with mutations and
+records `simulated_injection=True, real_db=False`; these 17 are excluded from
+the real-DB execution count.
+
+### 17.17 Validation evidence and negative controls
+
+- MoonBit: `moon check --target native` RC=0; `moon test --target native`
+  236/236; `moon test --target wasm-gc` 236/236; `moon test --target js`
+  241/241; no public `.mbti` interface changed by Round 5A.
+- Historical checks on R5A CLI: preserved 801 baseline on original `cli-stage`
+  and R5A both `BASELINE MATCHED` (570/218/13; `new_failures=0`,
+  `unexpected_passes=0`, `signature_drifts=0`, `coverage_errors=0`,
+  `harness_errors=0`); strict RC=1 with 218 frozen strict violations and 0
+  obligation violations; FI 67/67; RI 51/51; SQLite helper isolation passed.
+- Suites on R5A CLI: `--round3-only` 1023/1023; `--round4-only` 551/551;
+  `--round5a-only` 519/519; full default report
+  `_build/batch1b-r5a-schema-report.json` `overall.all_ok=true` with matrix
+  640/640 (audit 0 failures), 320/320 schema-unaware downstream consumers, mid
+  64/64, B03 clearing 204, extra root-cause 131/131, Round 2 376/376, Round 3
+  1023/1023, Round 4 551/551, Round 5A 519/519.
+- Negative controls: Round 4 CLI against the 519-case Round 5A suite returns
+  RC=1 with 389/519 passed, 130 real semantic failures, 0 harness errors; Round
+  3 CLI returns RC=1 with 351/519 passed, 168 failures, 0 harness errors.
+- `--round5b-characterization` observations are stored separately in
+  `_build/r5b-characterization-r4.json` and `_build/r5b-characterization-r5a.json`
+  and are not counted in Round 5A pass statistics. Round 5A suite results are
+  local candidate/acceptance evidence only, not a final release declaration;
+  Batch 1C has not started and Round 5B remains deferred.
+
+## 18. Batch 1B Round 5A Round 2 — Scope ownership and multi-instance acceptance
+
+Round 5A Round 2 structurally reworks the Round 5A relation-scope model. It
+changes no public API, CLI flag, `.mbti` interface, SQL/lineage output surface,
+or frozen Batch 1A file; production changes are confined to `semantic/*.mbt`
+(plus test files and scripts). It closes the two Round 5A blocking defects and
+the false-pass acceptance defect, and records the two non-blocking items
+(independent multi-instance reference model; unified fault-injection numbering
+and real/simulated separation).
+
+### 18.1 Final identity and scope model
+
+Six concepts are separate and none is interchangeable with another:
+
+- **`TableId`** — declared physical table identity.
+- **`TableRefId`** — one physical FROM/JOIN/LET instantiation of a table.
+- **`QualifierId`** — `priv struct QualifierId { raw : Int32 }`
+  (`semantic/source_scope.mbt:8`), a private nominal logical qualifier identity
+  allocated only by `Resolver::alloc_qualifier_id` (`Resolver.next_qualifier_id`
+  is the only mutable resolver-level counter). It is never written into
+  `FrameInput.table_ref_id`, `TableRef.id`, or `TableColumn.table_ref_id`, and
+  physical references and qualifiers are never registered in one untyped
+  integer-keyed map. Lookup never depends on a numeric relationship between the
+  two counters; the only physical → logical initialization is
+  `create_physical_relation_scope`, which builds a separate `RelationScope`
+  value.
+- **`ColumnId` (CID)** — value identity of an output/computed column.
+- **`SlotId`** — index into a binding's ordered `original : Array[SourceSlot]`.
+- **`SourceSlot`** — `SourceField(name?, cid, table_id, table_ref_id)` or
+  `SourceWildcard(wildcard_cid, table_id, table_ref_id)`
+  (`semantic/binding.mbt`), carrying per-slot physical origin metadata.
+  Computed, constant and multi-source values record `(-1, -1)` rather than
+  inventing a physical origin; `source_slots_for_columns` and
+  `column_physical_origin` both derive slots from each column's real
+  `ColumnOrigin` only.
+
+`priv struct QualifierBinding { id : QualifierId, alias_name : String?,
+original : Array[SourceSlot], allowed : Array[Int32], state : QualifierState }`
+stores immutable exported slots, the persistent accessible slot subset and
+`Active`/`Retired` state. It stores no `table_id`/`table_ref_id`.
+`priv struct RelationScope { qualifiers : Array[QualifierBinding], visible :
+Array[VisibleOwner] }` is a real value owned by `PipelineState.scope`
+(`semantic/resolver.mbt:103`) and passed explicitly to lookups; join operands
+carry their own `JoinSide { frame : Frame, scope : RelationScope }`
+(`semantic/resolver.mbt:125`). Every update is copy-on-write
+(`RelationScope::clone` at `source_scope.mbt:63`, local arrays, rebuilt
+records); child, sibling and caller scopes are never mutated.
+`Resolver` retains only the global qualifier-ID allocator and immutable
+metadata; the earlier resolver-side arena (`Resolver.qualifiers`,
+`Resolver.tref_qualifier`, `Resolver.source_scopes`, `register_qualifier`,
+`register_logical_qualifier`, `relation_scope_for_frame`,
+`retire_qualifiers_for_inputs`) is removed.
+
+### 18.2 Visible ownership vs persistent qualified capability
+
+`visible : Array[VisibleOwner]` records which qualifier currently owns each
+visible output CID (`VisibleOwner { cid, owner }`), recomputed by
+`reconcile_scope` through `choose_visible_owner` (explicit ownership first,
+then a unique same-alias qualifier, a slot matching both CID and physical
+origin, or a slot containing the CID). `allowed` records which exported slots
+remain persistently addressable through qualification. The two are separate:
+`effective_qualifier_columns` emits `allowed` slots in original order plus
+immediately visible columns explicitly owned by that qualifier; a `Retired`
+binding has no persistent slots left but may still own immediately visible
+output columns.
+
+- **Full exit** — `reconcile_scope` drops a qualifier only when
+  `allowed.is_empty()` and it has no visible owned column. A fully exited
+  instance is removed from `scope.qualifiers`, so it takes no part in lookup,
+  uniqueness/ambiguity, wildcard expansion, or OPEN materialization, does not
+  block a new same-alias instance, and cannot be revived by `derive` or a
+  transparent select. `apply_exclude_actions` removes a whole-alias exclusion
+  (`!{alias.*}`) from the current bindings immediately.
+- **Partial invalidation** — a slot removed by `!{alias.col}` or `!{col}` (or
+  closed by a narrowing projection) leaves remaining slots in `allowed` and
+  changes `Active` to `Retired` only when `allowed` becomes empty; remaining
+  slots stay addressable.
+- **Duplicate names and ordering** — the ordered `original`/`allowed` arrays
+  preserve duplicate names, anonymous slots and OPEN wildcards; the view is an
+  `Array[FrameColumn]`, never a `Map[String, Column]`, and no over-rejection is
+  introduced for names that are still uniquely resolvable.
+- **Unified view** — `effective_qualified_columns(frame, scope, alias)` at
+  `source_scope.mbt:501` (delegating to `effective_qualifier_columns` at
+  `source_scope.mbt:436`) is the single authoritative qualified view.
+  `lookup_qualified_with_schema` (`semantic/resolver_env.mbt:968`) and
+  `columns_for_alias_with_schema` (`resolver_env.mbt:1064`, a direct
+  delegation) both consume it; a frame with no current binding for the alias
+  (unmanaged outputs such as post-aggregate group keys) falls back to direct
+  frame alias columns. Qualified single-column lookup and `alias.*` expansion
+  therefore cannot disagree.
+
+### 18.3 State propagation audit
+
+Scope transitions were audited across all state-mutating paths:
+
+| Path | Scope behavior | Site |
+|---|---|---|
+| `from` / physical instantiation | fresh `create_physical_relation_scope(alias, table_id, table_ref_id, frame_cols)`; separate logical scope, no physical ID overwrite | `semantic/resolver_env.mbt:786`; callers in `resolver_pipeline.mbt` |
+| LET import / re-instantiation | fresh physical scope per import | `resolver_env.mbt:786` |
+| `join` | both sides lowered with their own `JoinSide`; condition lookup uses `lookup_join_qualified_with_schema(left, right, ...)`; output scope is `combine_join_scopes(merged_frame, left_scope, right_scope)` on copies | `resolver_setop.mbt:131`, `resolver_env.mbt:1022` |
+| `derive` | all items evaluated, frame fields updated, then `reconcile_scope(state.frame, state.scope)` | `resolver_pipeline.mbt:1950` |
+| `select` | per-item `held` slots and `blocked_names` applied to an owned copy of bindings, then reconciled | `resolver_pipeline.mbt:2542-2592` |
+| `select !{...}` | resolved `ExcludeAction`s applied by `apply_exclude_actions` to a cloned scope, then reconciled | `resolver_pipeline.mbt:2726-2727` |
+| `group` / `aggregate` | `group` reconciles on exit; `aggregate` forms a new relation with `RelationScope::empty()` | `resolver_window.mbt:167`, `444` |
+| `window` | inner pipeline runs with the carried scope; scope unchanged except inner frame transitions | `resolver_pipeline.mbt` stage dispatch; `resolver_window.mbt:456` |
+| `filter` / `sort` / `take` | do not change visible columns or qualified sources; scope carried unchanged by `PipelineState` | `resolver_pipeline.mbt:1643/2816/2872` |
+| `loop` | loop self-reference and loop output each get a fresh physical scope | `resolver_setop.mbt:488/646` |
+| `append` / `remove` / `intersect` | output forms a new relation with `RelationScope::empty()` | `resolver_setop.mbt:327` |
+| relation function call / re-alias | `re_alias_piped_state` builds a fresh logical scope through `register_output_qualifier(new_alias, cloned_frame.columns)` and rewrites cloned frame inputs' alias text only | `resolver_callable.mbt:783` |
+
+### 18.4 Schema-aware versus schema-free boundary
+
+The qualified view is independent of schema availability: slots carry their
+real physical origin in both modes and `SourceWildcard` keeps the wildcard CID
+of its own physical instance (including an OPEN table in a non-first input).
+Schema-aware ambiguity evidence (`resolved_origins` / `schema_backed`) is
+unchanged from Round 3/4; schema-free OPEN wildcard overwrite and unqualified
+mixed-name resolution keep their documented conservative limits. Same-table
+distinct instances (`a = t`, `b = t` or self-join `p`) are kept distinct by
+physical `table_ref_id` and separate `QualifierId`s; equal data values never
+merge their sources.
+
+### 18.5 Round 5B hooks and boundaries
+
+Private helpers in `semantic/source_scope.mbt`, all used by production code (no
+unused stubs): `create_physical_relation_scope` (189),
+`bind_current_relation_as_alias` (245), `register_output_qualifier` (257,
+documented alias of the former), `reconcile_scope` (384),
+`effective_qualifier_columns` (436), `effective_qualified_columns` (501),
+`combine_join_scopes` (522), `apply_exclude_actions` (560),
+`choose_visible_owner` (349), `find_owner_in_scope` (310),
+`column_physical_origin` (294), `source_slots_for_columns` (213), and
+`RelationScope::clone` (63). The task-book capability names
+`project_relation_scope`, `exclude_relation_slots`, `apply_derive_ownership`,
+`resolve_qualified_slot`, `expand_qualified_slots` and
+`snapshot_relation_scope` were not added as separate dead functions; the
+corresponding behavior lives in `apply_select`'s copy-on-write update,
+`apply_exclude_actions`, `apply_derive` + `reconcile_scope`,
+`lookup_qualified_with_schema` over the unified view, the `effective_*`
+expansion, and `RelationScope::clone`. `register_output_qualifier` is used by
+`re_alias_piped_state` (`semantic/resolver_callable.mbt:783`);
+`combine_join_scopes` by `apply_join` (`resolver_setop.mbt:131`);
+`create_physical_relation_scope` by `resolver_env.mbt:786` and
+`resolver_setop.mbt:488/646`; `apply_exclude_actions` and `reconcile_scope` by
+`resolver_pipeline.mbt:2726/1950/2590` and `resolver_window.mbt:167`.
+
+Supported function re-alias range: relation-function calls and piped relation
+re-aliasing go through `Resolver::re_alias_piped_state`
+(`semantic/resolver_callable.mbt`), which accepts a relation whose current
+frame has at most one open wildcard (a piped relation with multiple open
+wildcards is rejected with `invalid_transform` and hint
+`narrow columns with select { ... } before re-aliasing the joined relation`).
+It builds a fresh logical qualifier over the current ordered output CIDs
+(`register_output_qualifier`), rewrites only the alias text of cloned frame
+inputs, never restores fields already lost from the visible frame, never
+inherits old qualifiers, and never overwrites physical `FrameInput` identity
+fields. Nested re-alias chains are covered by R5A2-08; re-aliasing a
+multi-source joined relation is covered by R5A2-09 (three physical joins under
+one logical alias with per-field origins), and the old `qid`/`tref` collision
+regression is covered by R5A2-01/02/03 and MT01/MT03.
+
+RI-04 (complex relation function / re-alias), RI-05 (GROUP/WINDOW), RI-06
+(LOOP and open relations), RI-07 (schema correlation) remain Round 5B
+characterization items unless listed as improved/covered in 18.14. No 5B
+completeness is claimed.
+
+### 18.6 White-box invariants and tests (WB01–WB15)
+
+`semantic/semantic_wbtest.mbt` gains five tests (lines 265, 359, 416, 477,
+531) using private-access helpers `wb_make_resolver`, `wb_resolve_state`,
+`wb_slot_cids`, `wb_frame_cids`, `wb_alias_frame`:
+
+| Test (line) | What it proves | WB mapping |
+|---|---|---|
+| `wb: Round 5B bind_current_relation_as_alias expands [0,3,2,4] with structural identity isolation` (265) | `from t \| derive {amount = amount * 2, extra = amount + 5}` yields frame CIDs `[0,3,2,4]` while the `t` binding keeps `original=[0,1,2]`, `allowed=[0,1,2]`; binding alias `w` adds no TableRef/table, gets `w_qid != t_qid`, slots `(cid0, 0, 0)`, `(cid3, -1, -1)`, `(cid2, 0, 0)` and `allowed=[0,1,2,3]`; original scope untouched (`visible` length 2); `effective_qualified_columns(..., "w")` returns CIDs `[0,3,2,4]` / names `[id, amount, dept, extra]`; `lookup_qualified_with_schema` `w.amount -> cid 3`, `w.id -> cid 0` | WB02, WB03, WB06, WB14, WB15 |
+| `wb: private QualifierId never enters physical identity fields or overwrites a TableRef binding` (359) | `t_qid.raw=0` and `frame.inputs[0].table_ref_id=0`; `w_qid.raw=1`; a following `from u` has `table_ref_id=1` — numerically equal to `w_qid.raw` — yet is independent: `u` binding gets a new `QualifierId` (raw 2), `w` view remains `[0,1,2]`, `t` state unchanged | WB01, WB03 |
+| `wb: parent, child and sibling scopes own independent copy-on-write state` (416) | child `apply_exclude_actions(parent.scope, [ExcludeQualified("t", 1)])` + reconcile gives `allowed=[0,2]`, view `[id(0), dept(2)]`, `t.amount NotFound`, `t.id FoundSingle(0)`; sibling `ExcludeAlias("t")` leaves zero qualifiers/visible; parent and `parent_snapshot` remain `allowed=[0,1,2]`, `visible` 3 | WB05, WB07, WB08, WB12, WB14, WB15 |
+| `wb: fully exited qualifier is removed and same-alias new instance does not see it` (477) | after `join u` and `ExcludeAlias("u")`, `after.qualifiers` contains only `t` and `qualifiers_for_alias("u")` is empty; a fresh `from t join u = v (...)` gets a new `u` qualifier with `id != old_u_qid`, its own original slots and matching `effective_qualified_columns` view | WB04, WB06 |
+| `wb: multi-source re-alias keeps per-slot wildcard physical origins` (531) | schema-free `from e = t join d = u (e.id == d.k)` re-aliased to `w` keeps ≥2 `SourceWildcard` slots whose first two `(table_id, table_ref_id)` differ; unified expansion emits ≥2 `All(Some("w"), ...)` columns with distinct origins | WB09, WB10, WB11 |
+
+WB13 (JOIN condition left/right real scopes) has no dedicated white-box test;
+it is covered by black-box R5A2-01/03/04/07/08/10/14 and the existing
+`semantic_test.mbt` join tests through the actual `ExprMode::Join(JoinSide,
+JoinSide)` code path. No old white-box assertion was modified in this round:
+the five pre-existing tests in that file are unchanged and there was no
+qualifier-map white-box mapping test in the Round 5A file to replace (the old
+map tests had already been removed together with the old implementation in an
+earlier round). `semantic/semantic_test.mbt` is unchanged in this round.
+
+### 18.7 Test entry points, counting separation, and old-test record
+
+- `scripts/test_sqlite_schema_identity.py` gains `--round5a-r2-only`
+  (report key `round5a_r2`, report sections `round5a_r2_permanent_regressions`
+  and `overall.round5a_r2_ok`), and runs the Round 5A Round 2 suite in the
+  default full acceptance as well; no previous section, count, flag or exit
+  code semantic was changed.
+- `scripts/semantic_r5a_r2_suite.py` defines the permanent cases, the model
+  runner glue, negative/positive injections, the false-pass reproduction,
+  suite-level injections, coverage integrity, the 5B characterization block,
+  `run_round5a_r2_all` and `summarize_round5a_r2`.
+  `scripts/semantic_multi_scope_model.py` is the independent model and
+  `verify_observation` implementation.
+- Statistics separate: main attempted/passed/failed vs `characterization_5b`
+  (excluded from main totals); `real_db` SQL executions vs
+  `simulated_injection=True, real_db=False` checks; `passed_through_real_acceptance`
+  marks checks whose real observation came from the CLI; a 5B characterization
+  result is never counted as a closed main requirement.
+- Old test/expectation change record: the Round 5A `semantic_wbtest.mbt` held
+  five tests and no qualifier mapping assertion; this round adds five tests
+  without modifying the old five. `semantic_test.mbt` was not edited in this
+  round (its Round 4 expectation change is recorded in 17.10). The only
+  pre-existing test code modified in the Round 5A Round 2 working period was
+  the Round 5A model/suite scripts themselves (new files) and
+  `scripts/test_sqlite_schema_identity.py` (new entry point only).
+
+### 18.8 Independent multi-instance reference model
+
+`scripts/semantic_multi_scope_model.py` provides an independent Python
+reference model for multi-instance relation scope behavior. It:
+
+- generates **855 executable instances** (`generate_model_case_specs()`, IDs
+  `R5A2-MODEL-001-M01` .. `R5A2-MODEL-855-M16`) across families **M01–M16**
+  (family counts 48/96/192/40/31/24/32/52/25/48/28/73/30/40/64/32 and
+  19 subclasses), 17 operation patterns and two schema modes (`closed` 782,
+  `partial_open` 73);
+- never reads candidate RQ/SQL or the SQLite result to construct expectations
+  and never copies the candidate's qualifier/table-ref allocation; identity is
+  symbolic (`T_first` / `U_first` instance tokens) and the generated PRQL is
+  executed independently against SQLite with DDL;
+- never pads counts with whitespace, comments, case or irrelevant constants:
+  sources are de-duplicated by normalized text, 855 distinct rendered sources
+  are executed, and 698 distinct semantic signatures are recorded (42 duplicate
+  signature groups covering 199 cases are reported with labels and
+  intersections; they are genuine different PRQL literals/family derivations
+  with coinciding reduced signatures, not padding);
+- covers the required subclasses at or above the required minima:
+  re-alias interleaving with physical allocation (`re_alias_interleave` ≥128),
+  exit/alias reuse/partial invalidation (`exit_alias_reuse_partial` ≥128),
+  same-table distinct instances (≥64), partial-open (≥64), and single-column
+  vs wildcard pairing (≥64);
+- records positive relations and negative diagnostics as pairs where
+  applicable (67 negative diagnostic instances; 68 paired checks), and every
+  instance is verified through the same `verify_observation` over real CLI
+  outputs (`compile` + real SQLite execution, `resolve --json`,
+  `lineage --json`, `lineage --detailed --json`).
+
+`validate_model_coverage(specs, results)` independently re-scans the case
+operation sequences and checks 34 constraints (spec count ≥512, ID format,
+sequence and uniqueness, all 16 families, each subclass minimum,
+partial-open label vs schema mode, required operations present, operation
+sequence matches operations, no single-table disguise, truthful same-table and
+exit/reuse labels, positive/negative consistency, signature uniqueness,
+rendered source uniqueness, result/spec metadata equality, and execution
+status: expected diagnostic vs expected executed relation with real DB rows).
+The status counts (855 executed specs, 788 positive relations, 67 negative
+diagnostics, 16,855 checks) are reported separately from injected mutations.
+
+### 18.9 Permanent regression cases R5A2-01..16
+
+Each case in `build_permanent_cases()` records its PRQL/schema, independent
+expected value/sources, reference SQL execution, expected diagnostic when
+applicable and entry points:
+
+| Case | Classification | Scenario |
+|---|---|---|
+| R5A2-01 | Blocking-01, logical re-alias join, physical source identity | wrapped relation function joins `u` with `this/that` and selects `l = x.amount, r = u.amount` |
+| R5A2-02 | Blocking-01, logical re-alias, qualified wildcard | `let wrap = rel -> (from x = rel \| select {x.*})` over `t` |
+| R5A2-03 | Blocking-01, JOIN context, equivalence pair | explicit `x.id == u.k` equals `this.id == that.k` |
+| R5A2-04 | Blocking-02, alias exit/reuse, field preservation | `select !{u.*}` then `join u = v` then wildcard chain keeps `id, amount` |
+| R5A2-05 | Blocking-02, alias exit/reuse, qualified single | same chain ending in `u.amount` resolves `v.amount` |
+| R5A2-06 | Blocking-02, equivalence pair with R5A2-04 | fresh alias `z` over `v` equals reused `u` |
+| R5A2-07 | same-table distinct instances | self-join `c = p join p` gives `p#ref1`/`p#ref2` |
+| R5A2-08 | re-alias chain, JOIN context | `re1` then `re2` re-alias chain before join |
+| R5A2-09 | multi-source logical output, per-field origin | one logical `r` over `t,u,v` keeps `a=t.amount, b=u.amount, c=v.amount` |
+| R5A2-10 | project then rename join | removed `t.dept` stays removed; rename binds `tid/tamt` |
+| R5A2-11 | partial slot invalidation | excluding `u.k` keeps `u.amount`; later `u.k` fails |
+| R5A2-12 | visible owner vs capability | `derive {amount=100}` + `select !{u.*}` makes `u.amount` undefined |
+| R5A2-13 | partial open, second input OPEN | t-only schema: `u.amount` keeps `u` wildcard identity |
+| R5A2-14 | equal-value sources, same table distinct | `a = t`, `b = t` equal values stay distinguishable |
+| R5A2-15 | scope isolation, white-box supplement | child exclusion + sibling derive leave parent intact; whitebox snapshot checks |
+| R5A2-16 | alias reuse multiple times | three successive `u` aliases; only current `u = w` supplies `id, price` |
+
+The 16 cases produce 436 checks in the run; every variant is verified by the
+single `verify_observation` (compile + SQLite rows, RQ origin chain, ordinary
+lineage sources, detailed lineage graph nodes/edges).
+
+### 18.10 Metamorphic family MT01–MT12
+
+`build_metamorphic_cases()` defines 12 independent metamorphic families, each
+with its own preconditions and relation kind, checking the original case,
+the transformed case, and that the stated relation holds (623 checks total):
+
+| ID | Family | Relation requirement |
+|---|---|---|
+| MT01 | qualified alpha-renaming | renaming legal qualified instances preserves values and physical sources without capture |
+| MT02 | physical allocation order perturbation | an extra unique-key self-join shifts physical ref allocation without changing rows/sources |
+| MT03 | logical allocation order perturbation | adding two logical re-alias layers preserves values and per-field physical origins |
+| MT04 | equivalent JOIN condition spelling | `this/that` equals explicit left/right qualifiers when both are legal |
+| MT05 | qualified wildcard vs explicit closed expansion | closed `x.*` equals explicit contract-order expansion |
+| MT06 | historical alias reuse vs fresh alias | reused `u` after full exclusion equals fresh `z` |
+| MT07 | input value perturbation | changing only left/right amounts changes only `l`/`r`; keys fixed |
+| MT08 | equal value sources | equal data values still leave `t.amount` and `u.amount` distinct in RQ/lineage |
+| MT09 | projection and irrelevant column perturbation | adding/removing unrelated fields does not change retained sources |
+| MT10 | child scope independent handling | child exclusion affects only child projection; parent/sibling stay intact |
+| MT11 | same-table instance swap | swapping two `p` instances swaps physical refs even with equal paths/values |
+| MT12 | append identity projection | keeping identical qualified slots/names/order is an identity transformation |
+
+Alpha-renaming is counted once as MT01, not mixed into model case counts.
+
+### 18.11 RQ and lineage real-origin verification
+
+`verify_observation(case, observed)` checks real CLI observations from the
+final output projection recursively:
+
+- **RQ (`resolve --json`)**: every terminal output column must have a
+  `columns` registry entry whose `origin` chain reaches expected
+  `table_column(table_id, table_ref_id, column)` / `table_wildcard` /
+  `computed` with expected `column_ref` dependencies; output ordinal, name, CID,
+  physical table path, physical ref instance, source column and expression
+  dependencies are compared structurally; constants may have no source but a
+  missing origin is never accepted as a constant; an unexplained structure
+  fails. Self-join `table_ref_id`s are compared for inequality without
+  hardcoding numbers; root `columns` registry is never used as the output list
+  by itself.
+- **Ordinary lineage (`lineage --json`)**: checks output columns,
+  `sources` entries (`table_path`, `table_id`, `table_ref_id`, `table_alias`,
+  `column`, `is_wildcard`, `role`, `qualified_name`), direct vs predicate
+  roles, and rejects missing/extra sources; `direct` and `predicate`/
+  `execution` dependencies are not conflated.
+- **Detailed lineage (`lineage --detailed --json`)**: separately validates
+  `detailed_lineage.nodes`/`edges` from `output_column` through `column` to
+  `source_column`, checking real dependency edges, `via_table_ref_id` /
+  `via_table_alias`, column node identity and output ordinals; a correct
+  ordinary lineage alone never marks detailed lineage as passed.
+- Coverage: 816 model results carry RQ checks (3,414 checks), ordinary lineage
+  checks (5,082) and detailed checks (7,662); permanent cases add their own
+  variants and 16 detailed checks per case as applicable.
+
+Validation extent and public observability limits (documented, not failures):
+the checks verify real final-output RQ origin chains, ordinary lineage direct
+and predicate sources, and detailed lineage node/edge graphs for the covered
+cases, including structural table path, physical ref instance, alias, column,
+role, opacity/incompleteness flags and output ordinals. They do not and cannot
+verify from public CLI output alone: the private `QualifierId.raw` values,
+`RelationScope` qualifier bindings, `allowed` slot indices, `visible`
+ownership, or `SourceSlot` metadata (these are internal and not emitted by
+`resolve --json`, `lineage --json` or `--detailed --json`); the RQ terminal
+`relation.columns` list carries output names/kinds only, so output CIDs are
+derived from the terminal `select`/`compute` transforms; shared `column` nodes
+can be reused by several outputs and wildcard expansion nodes can be shared;
+`detailed_lineage.execution_dependencies` is currently empty for these queries
+(so execution-dependency correctness beyond the detailed value-dependency graph
+is not observable); alias text and `qualified_name` change under
+alpha-renaming; and numeric CIDs/table/ref IDs are per-query allocations whose
+absolute values are never asserted. The negative controls
+`R5A2-LIN-NEG-11..14` exercise the detailed graph separately from ordinary
+lineage so a correct ordinary lineage alone cannot mark detailed validation as
+passed.
+
+### 18.12 Positive controls, fault injection, and the old 30/30 false pass
+
+Every injection calls the same `verify_observation` with
+`observed = real CLI output` and `mutated = mutate_one_property(observed)`:
+
+- **Positive controls (9, `R5A2-POS-01..09`)**: the unmutated real response
+  passes; correct sources (`l=t.amount, r=u.amount`), correct projection order,
+  same-table distinct refs, correct predicate/direct distinction, complete
+  detailed graph, internal ID renumbering kept consistent, key-order-preserved
+  JSON, and a correct error diagnostic all pass. Simulated controls are not
+  counted as real DB executions.
+- **RQ negative controls (11, `R5A2-RQ-NEG-01..11`)** on R5A2-01/07/09 and the
+  overwrite support case: delete origins, delete transforms, rewrite `l` to
+  `u.amount`, point both outputs to one source, swap self-join physical refs,
+  dangling CID 9999, delete output field, swap output slots, construct a
+  `cid5<->cid6` dependency cycle, turn computed `a` into a sourceless constant,
+  and strip an overwritten column's source. All 11 are rejected by the real
+  verifier.
+- **Lineage negative controls (14, `R5A2-LIN-NEG-01..14`)**: ordinary lineage
+  source swap/delete/role/alias/ref/column/count/order mutations (10) and
+  detailed-graph edge/node deletion, output-node removal, wrong via-ref and
+  wrong node kind mutations (4, `11..14`). Each runs only on a real interface
+  case that exposes the mutated information; all 14 are rejected.
+- **SQLite result injections (12, `R5A2-SQL-INJ-01..12`)**: missing column,
+  extra column, column order, column name, row loss, duplicate row, row
+  multiplicity, NULL vs ordinary value, left/right value swap, duplicate-field
+  merge, success↔diagnostic swap (both directions in one item), and wrong
+  diagnostic code. All 12 are rejected by `verify_observation`. Old FI-5A gap
+  mapping: gap 06 (column name), 07 (row loss), 08 (multiplicity), 09 (duplicate
+  merge) are now explicit items 04/05/07/10; legacy 01/03, 02, 12, 13, 14,
+  04/05 remain mapped; 10/11 had no historical definition and are covered by
+  the new swap/wrong-code checks without backdating counts.
+- **Old 30/30 false pass reproduction (`R5A2-FALSE-PASS-30`)**: the old
+  multi-entry checker's 30 checks (15 SQL entries + 15 JSON-document entries)
+  are reproduced; using the old corruption
+  `d["columns"] = [{"name": c["name"]} for c in d["columns"]]; d.pop("transforms", None)`,
+  the old verifier reports 30/30 passed both before and after corruption
+  (applicable successful document entries 15, actually mutated 15). The new
+  `verify_observation` rejects all 15 mutated entries and misses 0; the 15
+  inapplicable entries (10 SQL entries without a JSON document, 5 diagnostic
+  entries) are reported with their reasons.
+
+### 18.13 Suite-level single-fault injection and coverage integrity
+
+`run_suite_level_injections` checks the "real suite passes normally; a single
+fault makes it fail; failure localizes to the target case; removing the fault
+passes again; CLI file unchanged; no pollution of later tests" sequence for
+five targets without modifying candidate CLI files (in-memory observation
+mutation, SHA256 compared before/after, observation cache fingerprint compared):
+
+| Injection | Suite | Target | Observed |
+|---|---|---|---|
+| `R5A2-SUITE-INJ-01-RQ` | permanent R5A2-01..16 | R5A2-01 | normal 16/16; single fault fails only R5A2-01; restore passes; cache clean; fresh run passes |
+| `R5A2-SUITE-INJ-02-LINEAGE` | permanent | R5A2-01 | same pattern |
+| `R5A2-SUITE-INJ-03-DETAILED` | permanent | R5A2-01 | same pattern |
+| `R5A2-SUITE-INJ-04-SQLITE` | permanent | R5A2-01 | same pattern |
+| `R5A2-SUITE-INJ-05-COVERAGE-INTEGRITY` | coverage validator | R5A2-MODEL-855-M16 | normal coverage ok; single deletion fails coverage and names the target; restore ok; CLI unchanged; cache clean |
+
+`run_coverage_integrity` adds a positive control
+(`R5A2-COV-POS`), five mutation checks (`R5A2-COV-INJ-01-DELETE`,
+`02-DUPLICATE`, `03-WRONG-LABEL`, `04-REPLACE-SCENARIO`,
+`05-SINGLE-TABLE-DISGUISE`) and a summary
+(`R5A2-COV-SUMMARY`). Each mutation is rejected, localizes the target case and
+restores to passing coverage:
+- DELETE → `results_all_expected_ids_present` /
+  `results_count_matches_specs` (missing `R5A2-MODEL-855-M16`);
+- DUPLICATE → `results_no_duplicate_ids` / count mismatch (856 vs 855);
+- WRONG-LABEL → `result_metadata_matches_specs` (`family`, `subclasses`);
+- REPLACE-SCENARIO → metadata mismatch (`family`, `subclasses`, `source`,
+  `operation_sequence`, `operations`, `semantic_signature`);
+- SINGLE-TABLE-DISGUISE → `no_single_table_disguise`.
+
+### 18.14 5B characterization (separate)
+
+`run_r5b_characterization(bin_path)` runs 14 queries (plus a summary row,
+`R5A2-5B-CHAR-SUMMARY`) through the real CLI and SQLite, comparing against an
+independent expectation and the R4/R5A historical records. These results are
+printed and stored separately under `characterization_5b`, are excluded from
+main attempted/passed totals, and are labeled `characterization_only=True`,
+`not_counted_in_main_stats=True`:
+
+| Status | Count | Queries |
+|---|---:|---|
+| 已改善 (improved) | 3 | `RI-04-function-star`, `RI-04-function-qualified`, `RI-05-group-select` |
+| 已覆盖 (covered) | 5 | `RI-04-function-baseline`, `RI-05-group-aggregate`, `RI-07-setop-output`, `RI-06-loop-full-schema-amount-control`, `RI-06-loop-t-only-no-loop-amount-control` |
+| 仍错 (still_wrong) | 1 | `RI-06-loop` (task-book open loop case with t-only schema accepts `amount` as `table_0.amount`) |
+| 未验证 (unverified) | 5 | `RI-05-group-old-source`, `RI-06-loop-qualified`, `RI-07-setop-qualified`, `RI-06-loop-t-only-qualified-t-amount`, `RI-06-loop-t-only-qualified-u-amount` |
+
+The two Round 5A-improved examples are `RI-04-function-star` (relation
+function re-alias + star returns `(id, amount, dept, extra)` with
+`(1,18,7,14)/(2,4,8,7)`) and `RI-05-group-select` (`group` + `select` keeps
+`dept`: `(1,9,7)/(2,2,8)`). The open loop case `from t / loop (filter false) /
+join u (this.id == that.k) / select {amount}` with only `t` in the schema is
+still accepted (returns `table_0.amount`), a pre-existing Round 5B open
+relation limitation, not a new regression of the scope architecture; with a
+closed schema it is rejected as `ambiguous_column`, and without the loop the
+same open query is also `ambiguous_column`. The additional t-only loop probes
+(`select {t.amount}` after loop → `undefined_ident`; `select {u.amount}` → rc 0)
+are recorded as unverified boundaries, not as closed requirements.
+
+### 18.15 Historical reverse validation
+
+With the preserved Round 5A CLI (SHA256
+`3019e44ef7afaf15e4ddbab5eace4c2d1b672594174c85c0d91d2355a38afa8c`),
+`--round5a-r2-only` returns exit 1: 856/942 passed, **86 failed**, 0 harness
+errors, `integrity_ok=false`. The failures are real semantic failures including
+Blocking-01 SQL data errors (`R5A2-01` observed `[(90,90),(20,20)]` vs expected
+`[(9,90),(2,20)]` plus wrong RQ/lineage/detailed sources), Blocking-02 field
+loss (`R5A2-04` observed columns `["id"]` vs expected `["id","amount"]`), 60
+model failures (`R5A2-MODEL-464..515-M08` 52 and `750..757-M14` 8), MT04,
+`R5A2-RQ-NEG-03`, `R5A2-SQL-INJ-09`, 6 positive controls, 5 suite injections
+(normal suite not green), and 7 coverage-integrity results (model/spec
+mismatch on the old CLI). With the preserved Round 4 CLI (SHA256
+`990208da493d78729a9a1a55963e47936b419753b6f8bd7ff03f2371c07f198f`), exit 1:
+881/942 passed, **61 failed**, 0 harness errors (`R5A2-12` still missing, 47
+model failures, false-pass-30 not all passing on R4, 5 suite injections, 7
+coverage-integrity, plus the 5B characterization block reports these R4 states
+as baseline).
+
+### 18.16 Validation evidence
+
+- Toolchain: `moon 0.1.20261126 (ccd306a 2026-11-26)`, Python 3.13.14, SQLite
+  3.53.1. `moon check` passes (10 tasks). `moon test --target wasm-gc`
+  240/240, `--target js` 245/245, `--target native` 240/240.
+- Candidate CLI `_build/cli-batch1b-r5a-r2/moonprql.exe` (2,561,024 bytes,
+  SHA256 `8e5efefa98450982f4a10baff5cd9b7d0542e8497e83b4e2bda5687c2838aa8d`).
+- `--round5a-r2-only` on the candidate: 942/942 main checks passed, 0 failed,
+  0 unsupported, 0 not_run, 0 harness errors, `integrity_ok=true`,
+  `counts_ok=true`; sections 16 permanent, 855 model, 12 metamorphic, 11 RQ
+  negative, 14 lineage negative (4 detailed), 12 SQLite injections, 9 positive
+  controls, 1 false-pass reproduction, 5 suite injections, 7 coverage
+  integrity; real SQLite executions 853 (permanent variant SQL 19 + model SQL
+  788 + metamorphic 27 + false-pass SQL entries 10 + characterization-derived
+  9); coverage checks 34/34; 5B characterization 14 queries reported separately
+  (see 18.14).
+- Frozen Batch 1A checks on the candidate CLI: contract harness
+  `test_semantic_contract_harness.py` exits 0 with all 67 FI groups passing and
+  baseline integrity SHA256
+  `8f7f0bb1977566166900e454cecfa26f9ce4f84858901c41ed14727e21970584`;
+  `test_semantic_repair_acceptance.py` exits 0 (51 groups, 160+32 simulated
+  repaired cases accepted, boundary notes unchanged); helper isolation passes
+  all checks (exit 0); column identity baseline reports
+  `EXPECTED_MATCH 570 / KNOWN_FAILURE 218 / UNRESOLVED 13`, `BASELINE MATCHED`
+  (exit 0); strict mode reports 218 confirmed failures, 0 obligation
+  violations, `new_failures=0`, `unexpected_passes=0`, `signature_drifts=0`,
+  `harness_errors=0`, B03 204 (VALUE 162, COLUMN 42), B04 14, exit 1 (the
+  expected strict nonzero outcome, not counted as a passing test).
+- Full default schema-aware acceptance
+  (`python -B scripts/test_sqlite_schema_identity.py --bin
+  _build/cli-batch1b-r5a-r2/moonprql.exe --report
+  _build/batch1b-r5a-r2-schema-report.json`): exit 0,
+  `overall.all_ok=true`; matrix 640/640 (audit 640/640), schema-unaware
+  downstream consumers 320/320, mid 64/64, B03 clearing 204 (all
+  FIXED_WITH_SCHEMA; B03A 2, B03B 4, B03C 4, B03D 8, LINEAGE-AGREE 2, matrix
+  152, mid 32), extra root-cause 131/131, Round 2 376/376, Round 3
+  1023/1023, Round 4 551/551, Round 5A 519/519, Round 5A Round 2 942/942 main
+  (5B characterization 14 queries + summary excluded, status counts as in
+  18.14).
+- Round 5A Round 2 suite results are local candidate/acceptance evidence only,
+  not a final release declaration; Round 5B remains open and Batch 1C has not
+  started.
+
+---
+
+## 19. Round 5A Round 3 独立语义验收强化（生产冻结）
+
+本章描述 Batch 1B Round 5A Round 3 对**验收器、参考模型测试入口、白盒测试与文档**的强化。生产代码保持冻结：
+候选 CLI `_build/cli-batch1b-r5a-r2/moonprql.exe`（SHA256
+`8e5efefa98450982f4a10baff5cd9b7d0542e8497e83b4e2bda5687c2838aa8d`）未重新编译或替换；9 个
+`semantic/resolver*.mbt` / `from_text.mbt` 文件仅做 CRLF→LF 纯换行规范化（规范化源代码 SHA256 完全相同），
+`resolver_types.mbt` 原本即为 LF，未处理。所有注入统一经共享判定入口
+`scripts/semantic_acceptance_oracle.py` 的 `verify_observation(case, obs)` 或明确标注的独立公开入口完成。
+
+### 19.1 独立物理实例的建立与冻结映射（B01）
+
+- 参考侧从独立期望（`instance_declarations` / `expected_items` / `predicate_expectations`）构造
+  `ExpectedRelationInstance` 列表，不读取被测最终输出来生成期望实例。
+- 实际侧从 RQ `relation.transforms` 的 `from`/`join` 引入事件构造 `ActualRelationInstance`，记录真实
+  `TableRef`（`id`、完整 `source` 路径数组、逻辑 `name` 别名标签）以及该引入的列 CID 集合。
+- `build_instance_mapping(expected_relations, rq_doc)`（`scripts/semantic_acceptance_oracle.py:834`）按结构、
+  全路径（区分 `s1.t` 与 `s2.t`，不只看末段 `t`）、列 schema 和 `trace_cid` 解析的物理身份建立一一对应，
+  返回不可变（frozen dataclass，字段为 tuple/mappingproxy）的 `FrozenInstanceMapping`（同文件 `:758`）。
+  映射键是物理实例身份 `(path_tuple, table_id, table_ref_id)`，**不是** alias 字符串；`alias` 仅作查找标签，
+  且跨文档 `table_alias` 与 RQ `TableRef.name` 的一致性由 `ref_alias` 单独强制检查。
+- **禁止从最终输出反推映射**：映射在 `build_context`（`:944`）中一次性冻结，后续 `verify_rq`、
+  `verify_lineage`、`verify_detailed` 共享同一个 `VerificationContext`（`:782`），任何输出替换都不能改写映射。
+- 每个实例交叉核对 `TableRef.columns` 的 CID 与 registry origin；三份公开文档
+  （`resolve --json`、`lineage --json`、`lineage --detailed --json`）共用同一冻结映射，不允许各入口各自建立
+  内部自洽但互不相同的实例置换。
+
+### 19.2 为什么禁止从最终输出反推实例映射
+
+若用最终投影列的来源去“认领”期望实例，错误查询只要把 `select {b.id, a.amount}` 的两个列来源互换，
+反推映射就会跟着把 `a↔b` 的期望身份一起对调，从而“内部自洽地”通过验收（Round 5A Round 2 旧验证器假通过
+正是 B01 根因）。冻结映射只依赖独立引入声明与 RQ 引入事件；映射完成后，最终输出 CID 的来源必须与该映射
+匹配（符号叶子经 bijection 核对），自连接中数值相等的列（例如 `a.amount` 与 `b.amount` 取值相同）也无法借
+数值相等掩盖实例偷换。`INST-01..16` 与 `B01-REAL-G1/G2-*`（真实可编译执行、甚至 SQLite 行值与列名完全相同的
+错误 PRQL 查询）专门验证这一点；`obs["source"]` 恢复为正确文本也仍然拒绝。
+
+### 19.3 合法 ID 重编号 / 一致 alias 重命名 vs 错误实例交换
+
+- **合法统一重编号**（`INST-11`）：RQ `TableRef.id`、`cid` 与 lineage/详细图节点 `id`/`cid`/边端点按一致的双射
+  同步重编号时通过。原因是实例绑定与图路径均通过冻结映射和 `trace_cid` 追踪到物理 `extern_table` 身份与列名，
+  不依赖 CID 字面常数值（如 0/1）。
+- **合法一致 alias 重命名**（`INST-12`）：同步修改 RQ `TableRef.name`、lineage/详细图来源 `table_alias`、源节点
+  `table_alias` 与边 `via_table_alias` 时通过；若只改一处造成跨文档 `table_alias` 不一致，则以
+  `INSTANCE_BINDING_MISMATCH` 拒绝。alias 是查找标签而非实例身份，因此不再对 `decl["alias"] == intro.name`
+  做死相等要求。
+- **错误实例交换**（`INST-02..09`、SUITE-R3-01）：只要物理 `(table_path, table_id, table_ref_id)` 组合与期望
+  实例身份错位——即使输出名称、SQLite 行值完全相同——也会被 `verify_rq`/`verify_lineage`/`verify_detailed`
+  独立拒绝，稳定类别为 `OUTPUT_PROVENANCE_MISMATCH` 或 `INSTANCE_BINDING_MISMATCH`。
+
+### 19.4 谓词来源集合检查 vs 谓词表达式语义检查（B02）
+
+二者是不同层次，不能互相替代：
+
+1. **谓词来源集合检查**（`lineage.predicate_sources` 与图 `source_column` 来源）：回答“谓词用到了哪些物理列”。
+   旧验证器只看来源集合，`this.id == that.k` 改成 `this.amount == that.k` 若未触发来源变化检查，或来源集合恰好
+   相同（例如左 `t.id` 换成右 `b.id`）就可能漏检。
+2. **谓词表达式语义检查**（`predicate_expectations` 对真实 RQ filter 表达式树）：`expected_predicate_origins`
+   （`:1188`）与 `verify_rq`（`:1506`）递归比较 RQ 表达式节点（`column_ref`、`literal`、`binary`、`unary`、
+   `computed`/`builtin_call` 等按当前 RQ schema 可观察形式核对）。支持的模型谓词 AST 为
+   `ColumnRef / Literal / Binary / Unary`；等价归一化只包含可靠等价变换（如 `==` 左右交换及对称项整理），
+   绝不允许 `==`→`!=` 或 `>`→`>=` 之类改变语义的“等价”。`column_ref` 的 `id` 同时受冻结映射和 CID 阶段可用性约束：
+   - 引用的 CID 必须在已注册 CID 表中（否则 `UNKNOWN_CID`）；
+   - JOIN 条件只能引用该 JOIN 完成时已引入/已计算且在可见阶段可用的列；引用后续 `derive` 计算列返回
+     `INVALID_STAGE_REFERENCE`；
+   - JOIN 必须存在 `filter`（缺失给 `MISSING_JOIN_FILTER`），数量与 `join` transform 对应；谓词不匹配给
+     `JOIN_PREDICATE_MISMATCH` / `FILTER_PREDICATE_MISMATCH`；
+   - 递归比较带 `visiting` 节点访问集合，循环引用给 `REFERENCE_CYCLE`（或图循环 `GRAPH_DEPENDENCY_CYCLE`），
+     绝不依赖 Python `RecursionError` 崩溃充当拒绝。
+   `FILTER` 的 `filter` 表达式同样走这套比较；谓词来源集合检查与表达式检查并列独立计数。
+
+### 19.5 详细输出图、详细谓词图与执行依赖验证入口（B03）
+
+详细血缘图不能只用摘要或“有节点”证明正确，三类义务分开验证：
+
+- **详细输出图验证**（`verify_detailed`（`:2641`）中的输出分支与 `_validate_graph`（`:1803`））：对每个期望输出项，
+  要求图中对应 `output_column` 节点（按 `output_index` 或关联 CID/`node_id` 定位）存在一条到正确物理
+  `source_column`（正确 `table_ref_id`/完整路径实例与列名）的必要路径；不能由候选声明反推来源。
+- **详细谓词图验证**（`verify_detailed` 中的谓词分支 `check_predicate_leaf`）：由独立谓词预期产生
+  `ExpectedPredicateDependency`，用 RQ filter 表达式的叶子 CID 在详细图找到对应 `column` 节点，验证其存在
+  通往预期物理 `source_column` 的必要路径，并且从该谓词起点可达的所有 `source_column` 都属于**该谓词条件**的
+  预期物理叶子集合（拒绝同表错误列/额外来源边）。这只允许“同一谓词内多叶子共享中间节点”的合法共享，
+  不因候选 `predicate_sources` 摘要被删而漏检（`GRAPH-07` 同时删摘要与边仍拒绝），也不强制整图是一棵树或
+  节点数组顺序固定（`GRAPH` 系列覆盖合法共享节点、非树结构、节点重编号与数组换序正控）。
+- **图完整性**：节点 `id` 唯一、无悬空边（`DANGLING_GRAPH_EDGE`）、`via_table_ref_id`/`via_table_alias` 与目标
+  源节点一致、边方向为数据流方向（来源 → 使用方）、`table_alias` 与 RQ `ref_alias` 一致、图可达性无
+  `GRAPH_DEPENDENCY_CYCLE`；普通 `lineage` 摘要、详细 payload 内嵌摘要与详细图三方交叉核对（不一致给
+  `SUMMARY_DETAILED_MISMATCH`），同时摘要本身也按冻结映射独立核对（`OUTPUT_PROVENANCE_MISMATCH` /
+  `PREDICATE_SOURCE_MISMATCH`）。
+- **执行依赖（`verify_execution_dependencies`（`:3142`）公开 focused 入口）**：验证
+  `execution_dependencies`、`file_sources`、`has_opaque_execution_dependency`。普通 JOIN 必须保持空依赖、
+  `file_sources=[]`、`opaque=False`（`EXEC-DEP-01`），不得虚构执行依赖；真实嵌套窗口
+  `std.rank(lag 1 amount)` / `std.rank_dense(lag 1 amount)` 产生 `rank_nested_window` 执行依赖且
+  `dependency_cids`/`operator`/来源经 RQ 追踪核对（`EXEC-DEP-02`）。
+  **已知观察边界**：窗口/rank 查询的普通 lineage 摘要与图使用 `relation_level`/`relation_input`/`window_context`
+  抽象表示窗口上下文，而非纯 `direct` 源，RQ `trace_cid` 只沿表达式参数追踪，二者抽象层级不同。因此对 rank 类
+  查询使用公开的 focused `verify_execution_dependencies` 严格核对执行依赖维度，不伪造“rank 全 lineage 图也按普通
+  direct 规则通过”的结论；非窗口普通模型与固定案例仍全量走 `verify_observation` 三入口。
+
+### 19.6 普通 lineage 摘要与详细图的一致性要求
+
+`detailed` payload 中的 `lineage` 摘要与独立 `lineage --json` 输出按固定键集合
+`("kind", "source_tables", "columns", "predicate_sources", "predicate_params", "has_opaque_predicate", "is_incomplete")`
+逐字段交叉比较；任何一边篡改而另一边未同步都会被拒绝。反过来，仅修改 `detailed.lineage.nodes/edges`（保持摘要
+不变）不会触发摘要交叉错误，从而能够干净地单独检验详细图检查是否真实有效（`GRAPH-02..05` 即利用这一点单独
+考验图必要路径检查）。普通 lineage 的 `sources` 与详细图中 `output_column` 可达的 `source_column` 集合也相互核对。
+
+### 19.7 真实执行、正向控制、负向注入的统计边界
+
+- 所有注入测试返回统一字段：`case_id`、`injection_id`、`entry_point`、`original_ok`、`mutation_applied`、
+  `expected_failure_category`、`actual_failure_category`、`negative_rejected`、`restored_ok`，并附
+  `independent_entries_ok`、`compile_untouched_valid`、`used_real_cli`、`used_real_sqlite`、`cache_hit`、
+  `verifier_used_cache_for_verdict`、`simulated_modified_fields`。
+- **负向注入通过（`passed`）**要求同时满足：原始观测通过、故障真实施加、注入后返回 `ok=False` 且
+  `failure_category` 属于稳定语义类别集合（`ALL_CATEGORIES`）并落在该测试预期类别内、`errors` 非空、要求的
+  独立公开入口（`verify_rq`/`verify_lineage`/`verify_detailed`）在无异常退出的情况下也独立拒绝、候选
+  `compile` 结果未被改动且 `rc=0`、移除注入后恢复通过。**字典字段数变化、source 字符串差异、测试编号存在、
+  候选编译失败/异常退出、JSON 解析失败或未捕获 Python 异常都不算语义拒绝**（`harness_error` 或入口异常会
+  让 `integrity_ok=False`，绝不计为注入通过）。负向拒绝数与负向测试 `passed` 数分开统计（本套件 50/50 局部
+  负注入 `negative_rejected=True` 且 `passed=True`）。
+- **真实 CLI 与 SQLite**：正控/负控的基础观测均来自真实 CLI（`compile`/`resolve`/`lineage`/`--detailed`）与
+  真实内存 SQLite 执行。观测缓存（`RawObsProvider` 与模型 `obs_cache`）**只存原始观测 JSON**，每次判定都深拷贝
+  后重新调用 `verify_observation`；缓存命中如实记为 `cache_hit=True`/`fresh_cli_execution_for_base=False`，
+  绝不把缓存命中写成新的真实 CLI 执行次数。套件级注入 `SUITE-R3-01..06` 同时用缓存原始观测路径和完全无缓存的
+  全新真实 CLI 路径各跑一遍，确认失败 case 定位、类别和未受影响 case 完全一致。
+- **套件级注入分层**：`run_suite_probe_core`（正常验证核心）→ `run_r3_coverage_obligations` 与
+  `summarize_round5a_r3`（覆盖聚合）→ `run_r3_suite_injections`（注入驱动）→
+  `test_sqlite_schema_identity.py` 中共享的 `_compute_round5a_r3_overall` 与 `main()`（顶层报告与退出码）。
+  `--round5a-r3-suite-probe` 是非递归内部探针入口（报告明确标注 `mode="round5a-r3-suite-probe"`，不冒充完整
+  默认矩阵重跑），用于在真实子进程中验证 `overall.all_ok`、`overall.round5a_r3_ok` 和进程退出码。
+- **适用/不适用义务**：`verify_observation` 返回 8 个维度义务（`instance_mapping`、`rq_output`、`rq_predicate`、
+  `lineage_direct`、`lineage_predicate`、`detailed_output_graph`、`detailed_predicate_graph`、
+  `execution_dependency`）及 `not_applicable_reasons`。适用义务必须 `applicable=True 且 checked>0`（禁止空义务
+  假通过）；不适用必须给出具体原因。855 个模型案例中 788 个关系成功案例 8 维全部适用且非空（合计 6304 个适用
+  义务单元），67 个预期诊断案例 8 维均不适用并附原因（536 个不适用义务单元，诊断案例自身另行严格校验编译
+  `rc != 0` 与 stderr 诊断码与独立期望一致）。
+
+### 19.8 NB01 CID owner 已证明范围、构造不变量与剩余风险
+
+本轮未修改任何生产作用域代码。审计与白盒测试（`semantic/semantic_wbtest.mbt` 中 `WB-R3-01..12`，连同原有
+白盒测试在 native 下共 22/22 通过，三目标 MoonBit 测试均全过）确认以下**构造层不变量**：
+
+- `QualifierId`（`source_scope.mbt:131` `alloc_qualifier_id`）是单调分配的私有 nominal 类型，绝不写入
+  `TableRef.id`/`TableRefId`/物理 `table_ref_id`；`RelationScope` 为 copy-on-write（`clone()`），父子/兄弟
+  scope 互不污染。
+- `QualifierBinding.allowed`/`original`（及 `state: Active/Retired`）是**持久限定槽位权限**，而
+  `scope.visible` 与 `owner_for`（`source_scope.mbt:106`）是**当前 frame 立即可见列 owner**，两者生命周期不同：
+  `apply_select`（`resolver_pipeline.mbt:2036`）只让 `alias.*` 等 source-preserving 投影保留 `allowed`；普通
+  非限定投影或同名替换项将 `allowed` 清空并置 `Retired`，同时 `visible` 按当前 frame 列记录 owner（`Assign`
+  重命名列 alias 为 `None`）。因此“`allowed=[]`/Retired”不表示立即可见 owner 丢失，“旧持久槽位 Retired”也
+  不会让旧列重新成为立即可见 owner（`WB-R3-08`）。
+- `effective_qualifier_columns`（`source_scope.mbt:436`）与 `effective_qualified_columns`（`:501`）是
+  `lookup_qualified_with_schema` 和 `alias.*` 的唯一视图入口：先列 `allowed` 持久槽位，再补 `visible` 中
+  `alias` 匹配且 `owner_is` 成立的列（按 name+cid 去重）。
+- `Frame::upsert_derived`（`frame.mbt:290`）契约是替换首个同名 `Single` 并丢弃后续同名 `Single`：在 JOIN 后
+  `derive { amount = ... }` 会把 `t.amount` 和 `u.amount` 都移出立即可见 frame（新列 owner 为 `None`），
+  但持久 `q.allowed` 仍保留原 `t.amount`/`u.amount` CID，`t.amount`/`u.amount` 限定查找仍精确返回原物理 CID
+  （`WB-R3-06` 专门验证这一易误判处）。
+- 合并路径：`combine_join_scopes`（`source_scope.mbt:522`）仅在 `apply_join`（`resolver_setop.mbt:131`）调用；
+  `resolve_relation_arg_with_alias` 对 `Param(bound)` 递归实例化 `bound.expr` 产生新物理 TableRef 与新 CID
+  （左右输入 CID 不相交）；`re_alias_piped_state`（`resolver_callable.mbt:756`）为 `from x = rel` 创建单一新
+  scope 替换旧 scope，不继承旧 qualifier、不改物理 `FrameInput` 字段。
+
+**NB01 裁决（三选一中的选项 1，限定范围）**：在上述已审计构造不变量、当前支持的关系 scope 路径以及白盒测试
+`WB-R3-01..12` + 855 个独立多实例模型案例范围内，当前字段所有权与限定槽位机制**充分且无新发现生产错误**。
+这**不是**对全部可能 PRQL 输入空间的数学证明。仍保留风险的未穷举路径包括：深层嵌套高阶关系函数叠加多层
+逻辑 re-alias 与多 open wildcard 的交叉组合、部分 open schema 下多步 `exclude`/`derive` 同名覆盖与循环/集合运算
+边界交叉、以及并发/异常恢复等非当前模型生成路径。白盒测试是有限案例集合，抽样通过不写成全面证明。
+
+### 19.9 NB02 wildcard 契约与尚未处理的 Round 5B 问题
+
+- 新增固定永久回归 `R5A3-WILDCARD-01`（逻辑 re-alias 包装函数内 `join u (this.id == that.k)` 后 `select {x.*}`）：
+  在 R5A-R2 上 SQLite 真实返回 `t` 的 `id, amount, dept` 三列 `[(1,9,7),(2,2,8)]`，RQ/普通 lineage/详细图 direct
+  来源全部归属 `t` 实例，谓词来源同时包含 `t.id` 与 `u.k`；历史 R5A CLI（SHA256 `3019e44e…`）真实编译为 `u`
+  的 `k, amount` 并被新验证器以 `OUTPUT_PROVENANCE_MISMATCH` 拒绝。变体覆盖显式 `x.id == u.k`（历史 R5A 直接
+  编译诊断失败）、仅左 schema、仅右 schema、完全无 `--schema-json`、同表不同实例自连接。
+  对 OPEN 关系（如仅右 schema 或无 schema 下 t 开放）：不强求静态具体列，静态可观察能力为 1 个来自 `t` 实例的
+  `is_wildcard` 通配项，而 SQLite 真实执行仍为 `t` 的三列三行（此处为 2 行数据）；静态与 SQLite 结果在报告中分开
+  报告，不把 OPEN wildcard 静态项当成已知完整列清单。
+- **Round 5B 未处理问题（不计入 5A 已解决范围）**：RI-04（复杂关系函数/re-alias）的
+  `function-baseline` covered、`function-star`/`function-qualified` improved 仅代表对应 3 个样本，不代表
+  RI-04 全部组合关闭；RI-05 仍有 `RI-05-group-old-source` unverified（`group-select` improved、
+  `group-aggregate` covered）；RI-06 仍有 `RI-06-loop` still_wrong（t-only 开放 schema 下 loop 后非限定
+  `amount` 被静默接受为 `table_0.amount`）以及 `loop-qualified`、`loop-t-only-qualified-t-amount`、
+  `loop-t-only-qualified-u-amount` 共 3 项 unverified；RI-07 仍有 `RI-07-setop-qualified` unverified
+  （`setop-output` covered）。以上 14 个 5B 特征查询（加 1 个汇总行共 15 行）全部单独存放于
+  `characterization_5b`，不纳入主验收通过/失败总数。
+
+### 19.10 Round 5A Round 3 命令与报告入口
+
+- 专项全量：`python -B scripts/test_sqlite_schema_identity.py --bin _build/cli-batch1b-r5a-r2/moonprql.exe --round5a-r3-only`
+  → 默认写 `_build/batch1b-r5a-r3-only-report.json`（以及 `-injection-report.json` 与 `-historical-cli-report.json`），
+  预期 93 项 R3 检查全过（9 个 section 数量固定为 16/20/22/8/6/4/5/5/7，由 `EXPECTED_R3_SECTION_COUNTS` 校验）。
+- 完整默认：`python -B scripts/test_sqlite_schema_identity.py --bin _build/cli-batch1b-r5a-r2/moonprql.exe`
+  → 包含旧 matrix 640 / mid 64 / consumers 320 / FIXED_WITH_SCHEMA 204 / extras 131 / Round 2 376 / Round 3 1023 /
+  Round 4 551 / Round 5A 519 / Round 5A R2 942 主检查，并新增执行 Round 5A R3 的 93 项；未传 `--report` 时默认写
+  `_build/batch1b-r5a-r3-schema-report.json`，`all_ok` 纳入 `round5a_r3_ok`。
+- 旧参数兼容：`--round5a-r2-only` 保持不变（未传 `--report` 时不写文件；任何模式下脚本都拒绝把报告写到两个冻结
+  R2 报告路径 `_build/batch1b-r5a-r2-schema-report.json` 和 `_build/batch1b-r5a-r2-r2-only-report.json`，防止误覆盖）。
+- 确定性单例重放：
+  `python -B scripts/test_sqlite_schema_identity.py --bin _build/cli-batch1b-r5a-r2/moonprql.exe --round5a-r3-only --round5a-r3-case INST-02`
+  （默认写 `_build/batch1b-r5a-r3-case-replay-report.json`，报告中显式标注 `full_r3_suite_executed=false` 和单例范围说明）。
+
+## 20. Batch 1B Round 5B：复杂关系边界、字段绑定确定性与递归/集合关系语义
+
+> 阶段说明：本节记录 Batch 1B Round 5B 的正式裁决与在本轮验收器覆盖范围内的验证结论。§19.9 中
+> `RI-06-loop still_wrong` 是 Round 5A Round 3 阶段的历史表征记录，保留原文不改写；该缺陷在本轮
+> 已实施生产修复并通过独立回归，历史状态与当前正式状态在报告中分列。本节结论同样不是对全部 PRQL
+> 输入空间的数学证明，也不表示 Batch 1B 整体已放行。
+
+### 20.1 本轮修复范围与 RI-04～RI-07 状态
+
+| 分组 | 初始风险评分 | 本轮结论 | 实际变更性质 |
+|---|---|---|---|
+| RI-06 递归 `loop` 字段绑定与来源 | 7/10（Blocking） | 已修复并验证（在回归覆盖范围内） | 生产代码修复（`semantic/binding.mbt`、`semantic/resolver_setop.mbt`）+ 永久回归 |
+| RI-04 关系函数与 re-alias 来源保持 | 中（非阻塞复验） | 在覆盖契约范围内符合裁决 | 仅补正式永久回归与边界验证，未改函数路径生产代码 |
+| RI-05 `group` 分组键恢复与聚合限定 | 中（非阻塞复验） | 在覆盖契约范围内符合裁决 | 仅补正式永久回归与边界验证，未改聚合路径生产代码 |
+| RI-07 集合操作后的限定退出与位置映射 | 中（非阻塞复验） | 在覆盖契约范围内符合裁决 | 仅补正式永久回归与边界验证，未改 `apply_set_op` 生产代码 |
+
+### 20.2 LOOP 是新逻辑关系边界
+
+- `loop` 完成后产生新的物理输出关系（独立 `TableRefId`、全新输出 CID 与 LoopWildcard origin），
+  不是把 initial 的表实例原样延长。
+- 因此 `from t loop (...) ... select {t.*}`、`select {t.amount}`、`select {t.dept}` 均为 `undefined_ident`；
+  普通非限定输出名（如 `amount`、`n`）可以正常访问。
+- `self_ref` 物理实例拥有全新重映射的 CID 与 wildcard origin（不复用 initial 的数字或旧 TableRefId）；
+  RQ 中 `loop.self_ref` 引用自身 `initial` 列是合法递归自引用，验收器只检查 CID 闭合与列数一致，不把合法
+  self-reference 当作引用环拒绝。
+
+### 20.3 值来源（A）、名称绑定确定性（B）、当前访问权限（C）分离传播
+
+- `FieldBinding` 同时承载 provenance（来源）、`schema_backed`（schema/目录证据确定性）与
+  `resolved_origins`（已解析来源 origin 集合），但 **A（列值物理来源）≠ C（当前用户能否按某限定名访问）**：
+  - LOOP 输出列的 provenance 保守合并 initial 与 step 两分支来源（`u.amount` 的来源只属于 `u`）；
+  - 同时 LOOP 输出以非限定 `Single` 列进入新 scope，旧 `t` 限定符退出，故 `t.amount` 不可访问；
+  - 在 LOOP 输出之后再 `join u` 时，LOOP 输出列若因 schema 证据不完整而落入名称兼容分支，会被
+    `join u` 的 OPEN 潜在同名列影响确定性判定。
+- 修复核心：`binding.mbt` 不再让未显式登记的 `LoopCol` 回退到 `physical_binding(false)`（无 schema
+  证据而落入名称兼容分支导致假确定），而是：
+  - `slot_catalog_schema_backed`（`semantic/binding.mbt:188`）区分**真实 catalog `schema_tref_cols`
+    证据**与内联字面量默认导出的伪 `schema_backed=true`，不把整 catalog 非空或无关字段当作证据；
+  - `bind_recursive_input_columns`（`semantic/binding.mbt:213`）把 initial 的 `RelationExport`
+    映射到 self_ref 新 CID，wildcard 组分配全新 origin 并登记 `tref_wildcard_origins`；
+  - `bind_loop_output_columns`（`semantic/binding.mbt:286`）为每个 `LoopCol` 显式登记
+    `ExportedBinding`：`schema_backed` 要求 initial 与 step 对应分支**及**真实 catalog 证据同时成立，
+    `resolved_origins` 仅当 init/step 两分支都证明包含对应旧 wildcard origin 时才映射到新 LoopWildcard origin；
+    LoopWildcard 使用独立 origin。
+- 非裸 `from` 进入 LOOP（LOOP 前有 `select`/`derive`）时，`apply_loop` 在
+  `semantic/resolver_setop.mbt:383-386`、`:439` 补设 pre-loop `relation_exports` 事实，避免 pre-loop
+  导出事实丢失；`:493` 调用输入重映射、`:574-666` 收集 `loop_pairs` 并调用输出绑定登记。
+
+### 20.4 identity LOOP 后新 OPEN 表非限定 `amount` 歧义的原因
+
+在 t-only schema 下，`u` 为 OPEN（无目录 schema 约束）。identity LOOP（如 `loop (filter false)`）输出
+只证明列名与部分来源边界，不足以证明输出对 `u` 未来可能包含的任意列具有排他性；因此 LOOP 后再 `join u`
+并访问非限定 `amount` 时，`t` 侧经 LOOP 边界后不再能作为“已闭 schema 的排除证据”，与 `u.amount` 形成
+潜在同名冲突，必须给出 `ambiguous_column`（与无 LOOP 的 `t JOIN OPEN u` 行为一致）。完整 t、u schema
+下同样为 `ambiguous_column`（物理两表都含 `amount`）。若仅访问 `u.amount` 则确定成功，返回 `u` 的值且
+普通/详细 lineage 的 direct 来源均归属 `u`。
+
+### 20.5 `group` 非聚合恢复与聚合后限定边界
+
+- **非聚合 `group` 子阶段**：`group dept (select !{dept})` 只影响子阶段投影；父级恢复分组键 `dept`
+  并保留分组键来源，不复活子阶段已排除的其他行级字段语义（按契约恢复分组键本身合法），随后
+  `select {t.*}` 返回 `t` 的列（`R5B-ORIG-04`）。
+- **聚合后（`group dept (aggregate {total = sum amount})`）**：
+  - 直接分组键 `dept` 保留 `t` 的限定来源，因此 `select {t.*}` 只返回 `dept`（值为 7、8，不混入聚合
+    表达式 `total` 或其他被聚合消去的行级字段）；`select {t.dept}` 成功且来源为 `t.dept`。
+  - `t.amount`、`t.id` 等被聚合消去的行级字段，以及聚合输出别名 `total`，通过 `t.` 访问均为
+    `undefined_ident`；聚合结果通过非限定名 `total` 访问成功。
+  - 计算分组键（如 `group dept + 1` 产生的非直接原列键）不自动获得 `t.amount` 或原列名的限定权限。
+- 无 schema 的聚合后 `select {t.*}` / `select {t.dept}` 当前给 `undefined_ident`（见 §20.9 兼容边界）。
+
+### 20.6 集合操作（`append`/`remove`/`intersect`）后的限定与位置映射
+
+- SETOP 输出进入新关系边界，输出列 `alias` 置为 `None`：旧限定名 `t.id`/`t.amount` 在 SETOP 后均为
+  `undefined_ident`；普通非限定输出列名可正常访问。
+- 位置映射保持各输入分支的位置对应关系与 multiplicity：`append` 为 `UNION ALL` 语义（含重复行保留），
+  行值与顺序以独立参考 SQL 和 multiset 双重核对。`setop_schema_backed` 的证据不被盲删。
+
+### 20.7 函数与逻辑 re-alias（`from x = rel`）来源保持
+
+- 关系函数体内 `from x = rel` 会把传入关系重绑定到新逻辑别名 `x`，保持底层物理来源不变：
+  `select {x.id, x.amount}`、`derive` 后 `select {x.*}`、以及多表达式后 `select {x.id, x.amount, x.extra}`
+  在覆盖范围内均保持正确来源与列值。
+- LET 重绑定（如 `from x = u` 或 LOOP 后重新 `from x = ...`）产生新的限定入口，旧实例别名按当前
+  scope 规则退出；多个 OPEN wildcard 同时重绑定到 `x.*` 时保持明确诊断（`invalid_transform`），
+  不静默挑选其中一个来源。
+
+### 20.8 无关 schema 不干扰（S0 系列）
+
+在基准查询 S0（`from t select {id, amount}` 等）中向 schema 添加无关表 `v`、追加无关字段、改变数组列
+顺序，或引入 `sales.t` / `archive.t` 命名空间表而不在查询中引用它们，查询的编译结果、SQLite 值、列名
+顺序与 lineage 来源保持不变（`MT-01`～`MT-14` 与 `S01`～`S12` 覆盖）。若显式 `ATTACH` 并引用
+`sales.t` 与 `archive.t`，则 lineage `table_path` 分别精确归属 `sales.t` 与 `archive.t`，不被同名
+裸表名 `t` 混淆（`MT-14` 用全等值数据排除“靠值猜来源”）。
+
+### 20.9 有/无 schema 兼容边界
+
+- t-only schema 下 JOIN OPEN `u` 的非限定 `amount`（无论是否经过 LOOP）都是 `ambiguous_column`；
+  显式 `u.amount` 合法。
+- OPEN 关系含计算列 `y` 时，非限定 `y` 仍可能因 OPEN 潜在同名列而报 `ambiguous_column`（保守语义）；
+  给 `u` 提供闭 schema 后 `y, u.amount` 等合法访问成功（`L11` 同时断言这两种情况）。
+- 无 schema 聚合后的 `select {t.*}` / `select {t.dept}` 当前保持 `undefined_ident`（分组键 schema
+  未闭合时的兼容约束），不强行把它改成跨后端承诺。
+- **混合 OPEN/CLOSED 集合操作的后端边界（`S09`）**：如 `from u append (from t)`（一侧无 schema）
+  在语义层 `resolve --json` 合法成功，但 SQL 后端显式返回 `unsupported_feature` 诊断（fail-closed），
+  不属于静默算错或身份误判。验收器对 `mixed_open_setop` 单独判定“语义成功 + SQL 明确拒绝（或可执行值正确）”，
+  不要求 SQL 后端支持所有 OPEN 集合形态。
+
+### 20.10 原 14 个 5B 表征案例的正式裁决表
+
+原 14 个案例（`R5B-ORIG-01`～`R5B-ORIG-14`）已全部升级为正式契约（不再使用 `expected=None` 或拿 observed
+当 expected），在 5B 专项与默认完整验收中作为必过的 `original_14` section 统计：
+
+| 正式 ID | 原表征 ID / 查询名 | 5A-R3 历史状态 | 正式契约裁决 | 候选正式结果 |
+|---|---|---|---|---|
+| R5B-ORIG-01 | CHAR-01 `RI-04-function-baseline` | covered | `wrap` 重绑定后 `select {x.id, x.amount}` 返回 `id, amount` = `[[1,9],[2,2]]` | pass |
+| R5B-ORIG-02 | CHAR-02 `RI-04-function-star` | improved | `derive` 后 `wrap` 内 `x.*` 返回 `id,amount,dept,extra` 含 `18,14` / `4,7` | pass |
+| R5B-ORIG-03 | CHAR-03 `RI-04-function-qualified` | improved | 显式 `x.id, x.amount, x.extra` 返回 `[[1,18,14],[2,4,7]]` | pass |
+| R5B-ORIG-04 | CHAR-04 `RI-05-group-select` | improved | 非聚合 `group dept (select !{dept})` 后 `select {t.*}` 返回原三列三行 | pass |
+| R5B-ORIG-05 | CHAR-05 `RI-05-group-aggregate` | covered | 聚合输出 `dept, total` = `[[7,9],[8,2]]` | pass |
+| R5B-ORIG-06 | CHAR-06 `RI-05-group-old-source` | unverified | 聚合后 `select {t.*}` 仅返回 `dept` = `[[7],[8]]` | pass |
+| R5B-ORIG-07 | CHAR-07 `RI-06-loop` | still_wrong | t-only schema 下 LOOP 后 JOIN OPEN `u` 非限定 `amount` 报 `ambiguous_column`（4 入口同码） | pass（生产已修复） |
+| R5B-ORIG-08 | CHAR-08 `RI-06-loop-qualified` | unverified | LOOP 后 `select {t.*}` 报 `undefined_ident` | pass |
+| R5B-ORIG-09 | CHAR-09 `RI-07-setop-qualified` | unverified | SETOP 后 `select {t.id, t.amount}` 报 `undefined_ident` | pass |
+| R5B-ORIG-10 | CHAR-10 `RI-07-setop-output` | covered | SETOP `append` 保留位置映射与 multiplicity（4 行） | pass |
+| R5B-ORIG-11 | CHAR-11 `...full-schema-amount-control` | covered | 完整 t、u schema 下 LOOP 后非限定 `amount` 报 `ambiguous_column` | pass |
+| R5B-ORIG-12 | CHAR-12 `...no-loop-amount-control` | covered | 无 LOOP 对照：t JOIN OPEN `u` 非限定 `amount` 报 `ambiguous_column` | pass |
+| R5B-ORIG-13 | CHAR-13 `...qualified-t-amount` | unverified | LOOP 后 `t.amount` 报 `undefined_ident` | pass |
+| R5B-ORIG-14 | CHAR-14 `...qualified-u-amount` | unverified | LOOP 后 `u.amount` 成功返回 `[90],[20]`，lineage 来源属 `u` | pass |
+
+注：默认完整验收中旧 `round5a_r2_permanent_regressions.characterization_5b` 仍保留为**历史表征子对象**
+（附 `scope_note_5b` 与 `formal_5b_report_ref` 字段，不计入 5A-R2 主 942 项统计）；当前正式裁决以报告顶层
+`round5b.original_14_table`（或 `--round5b-only` 报告的 `original_14_table`）为准，不再把已修复的
+`RI-06` 当作当前 `still_wrong`。
+
+### 20.11 当前未覆盖或刻意保留的复杂组合
+
+- 深层嵌套高阶关系函数叠加多层逻辑 re-alias、多 OPEN wildcard 与递归 `loop` 的三方以上交叉组合未穷举。
+- 非终止 `loop` step（如 `from u loop (select {k, amount})`）在 SQLite 中对应无终止条件的递归 CTE；
+  验收器对所有递归 SQL 执行强制配置 `sqlite3` `set_progress_handler` 与 subprocess 超时，不把“超时被中断”
+  当作语义通过或失败证据。`L16` 非空递归测试使用有显式终止条件的真实递归与独立递归 SQL 交叉验证。
+- 部分 OPEN schema 下多步 `exclude`/`derive` 同名覆盖与循环/集合边界交叉仍有保守诊断空间；混合
+  OPEN/CLOSED SETOP 的 SQL 后端支持边界（`unsupported_feature`）按显式诊断保留，不在 5B 扩后端。
+
+### 20.12 Round 5B 验收命令与报告入口
+
+- 5B 专项独立入口（99 个互斥主案例：14 原始 + 56 固定永久回归 L01–L18/F01–F12/G01–G14/S01–S12 +
+  14 组变形 MT-01～14 + 3 正向控制 + 12 组故障注入 FI-5B-01～12）：
+  `python -B scripts/test_sqlite_schema_identity.py --round5b-only --bin _build/cli-batch1b-r5b/moonprql.exe`
+  默认写 `_build/batch1b-r5b-only-report.json` 与 `_build/batch1b-r5b-injection-report.json`。
+  传入 `--report <path>` 时注入报告写到 `<stem>-injection-report.json`；任何模式拒绝覆盖受保护的
+  R2/R3 报告（退出码 2）。
+- 完整默认验收：
+  `python -B scripts/test_sqlite_schema_identity.py --bin _build/cli-batch1b-r5b/moonprql.exe --report _build/batch1b-r5b-schema-report.json`
+  默认链路在保留全部 R1～R5A-R3 维度之外纳入 `round5b_ok` 进入 `overall.all_ok`，并把 R3 side reports
+  重定向到 `<stem>-r3-injection-report.json` / `<stem>-r3-historical-cli-report.json`、5B 注入报告写到
+  `<stem>-r5b-injection-report.json`，避免覆盖 `_build/batch1b-r5a-r2-*` 与 `_build/batch1b-r5a-r3-*`。
+- 候选/验收器哈希防漂移：报告内 `cli_sha256` 与 `verifier_files_sha256` 均为运行时动态计算；零案例、
+  缺失必需案例 ID 或额外未知案例 ID 均判失败并返回非零退出码。故障注入与正常验收共用同一个纯内存
+  `judge_semantic` 判定器，执行“基线过 → 单一变异拒 → 恢复过 → 原观测未被改”四步。
+
+### 20.13 Round 5B Round 2：派生关系 `catalog_backed` 证据无损传递收口
+
+本节只补充 Round 5B Round 2 的正式增量契约；§19 与 §20.1–20.12 保留其历史快照意义，不改写为
+“当时已全部证明”。Round 5B 第一轮在基础 `t → LOOP` 上通过，但在 LET 导出、连续双 LOOP、APPEND 之后
+再进 LOOP 再 JOIN OPEN `u` 时丢失证据，导致非限定 `amount` 静默成功。根因是旧
+`slot_catalog_schema_backed` 按当前 `ColumnOrigin` 节点类型反推历史证据（`TableColumn` 要求
+`tref_id ∈ schema_tref_cols`，`Computed` 恒真，`LoopCol`/`SetOp` 恒假），而 LET 重实例化产生新
+`TableRefId`、LOOP 产生 `LoopCol`、APPEND 产生 `SetOp` 列，均不在 `schema_tref_cols` 中。
+
+- **两类事实分离**：私有 `FieldBinding` 同时记录 `schema_backed`（结构化 schema 形态事实）与
+  `catalog_backed`（外部 catalog 证据事实），并强制不变量 `catalog_backed => schema_backed`。
+  `ExportSingle` 扩展为四元组 `(resolved_groups, schema_backed, catalog_backed, provenance)`，
+  均为私有内部结构，不改变公开 API、`.mbti` 或 RQ 公共类型。
+- **证据只在源头建立**：`export_for_table`（`semantic/binding.mbt:475`）仅对闭 `ExternRef` 且非空列的表
+  建立 `(true, true)`；内联 `Literal` 建立 `(true, false)`；未知/混合来源 `(false, false)`。
+  `materialize_table_ref_column`（`semantic/resolver_env.mbt:911`）与 `binding_for_cid` fallback
+  对真实 `TableColumn` 仅在 `tref_id ∈ schema_tref_cols` 时给 `(true, true)`。`physical_binding`
+  对按需展开的通配列保守给 `(schema_backed, false)`。绝不因无关外部 schema 存在或为 `Computed` 节点
+  而虚构 catalog 证据。
+- **LET 导出与重实例化无损传递**：`export_from_frame`（`binding.mbt:393`）写入 `binding.catalog_backed`；
+  `instantiate_table_ref`（`resolver_env.mbt:625`）从 `ExportSingle` 取出 `catalog_backed` 直接写入
+  新 `tref_id` 的列绑定（`catalog_backed || is_schema_closed_source`），不再依赖新 `TableRefId` 落入
+  `schema_tref_cols`。双层 LET、`from x = q` 逻辑重绑定同理保留。
+- **LOOP 链式传递与逐槽证据**：`apply_loop`（`resolver_setop.mbt`）在 `initial_frame` 生成后按位置提取
+  `init_catalog_flags[i] = slot_catalog_backed(fc)`（与 `initial_frame.columns` 和 `source_export` 严格
+  1:1 对齐）。`bind_recursive_input_columns`（`binding.mbt:235`）为 self_ref 写
+  `sb = schema_backed && catalog_flag`、`cb = catalog_backed && sb`；`bind_loop_output_columns`
+  （`binding.mbt:310`）写 `schema_backed = ib.schema_backed && sb.schema_backed && catalog_flag`、
+  `catalog_backed = ib.catalog_backed && sb.catalog_backed && catalog_flag`。`slot_catalog_backed`
+  （`binding.mbt:220`）只读 `FieldBinding.catalog_backed`，不做任何 `ColumnOrigin` 白名单匹配，
+  因此 `LoopCol` 再次进 LOOP 仍能拿到上一轮的真实证据。
+- **SETOP 槽位保守合并**：`apply_set_op`（`resolver_setop.mbt:312`）保持原 `schema_backed` OR 语义不变，
+  另按 `mapping` 逐输出槽计算 `catalog_backed(l) && catalog_backed(r)`。`t append t` 为 `true`，
+  `t append OPEN u` 为 `false`，绝不把 OPEN 分支标记为已 resolved。
+- **通配 origin 重映射与旧限定退出**：`resolved_origins` 仅在初始与 step 均解析了对应旧 wildcard
+  origin 时映射到新的 loop wildcard origin，绝不包含后接 OPEN `u` 的新 origin；`t` 旧限定符在 LOOP
+  后照旧退出（`t.amount`/`t.*`/`t.dept` 报 `undefined_ident`），退出限定符不会清除左列自身的
+  `catalog_backed` 证据。`u.amount` 限定访问正常解析且 lineage 来源稳定指向 `u`。
+- **判定分支（不变）**：`lookup_unqualified_columns`（`resolver_env.mbt:401`）在 `single_count == 1`
+  且 frame 含 `All` 通配时，若 `frame_has_schema_evidence` 为 false 走历史兼容分支返回 `FoundSingle`；
+  为 true 则要求该列 `resolved_origins` 覆盖所有可见 wildcard origin，否则报 `ambiguous_column`。
+  本轮修复的是进入该分支前 `schema_backed`/`catalog_backed` 在派生链路上的真实性，而非放宽判定本身。
+- **Literal 兼容边界与一处显式表征变更**：纯 `Literal` 经 LOOP（含经 LET 再 LOOP）后 JOIN OPEN `u`
+  非限定 `amount` 仍返回左列值（`schema_backed`/`catalog_backed` 在 LOOP 输出被保守降为 false，走兼容分支），
+  且加无关 `S_V`/`S_T3_V` schema 不改变结果。纯 `Literal` 无 LOOP 直接 JOIN OPEN `u` 本就因 Frame 中
+  已有 Single + Wildcard 且 `schema_backed=true`（用户投影绑定）而报 `ambiguous_column`，保持不变。
+  **显式表征变化**：Literal 计算列（如 `select {id, amount=amount+1}`）LOOP 后 JOIN OPEN `u`，旧候选因
+  `Computed => true` 启发式误给证据而报 `ambiguous_column`，本轮按统一证据规则返回左列正确值（与独立
+  SQLite 参考 SQL 一致）；该组合在本轮前未独立裁决，报告中以
+  `characterization_status="unadjudicated_literal_computed_loop"` 明确标注（`R5B-R2-18`）。
+- **正式裁决的三个反例**：LET→LOOP、LOOP→LOOP、APPEND→LOOP 在 t-only schema（`S_T`、`S_TV`）下
+  `join u (this.id == that.k)` 后 `select {amount}` 均与无 LOOP 基线一致报 `ambiguous_column`
+  （compile/resolve/lineage/detailed 四入口同码）；右表确证无 `amount`（`u(k)`，DDL/schema 同步）时
+  普通/LET/LOOP/APPEND 各自返回左表 `amount`（APPEND 保持 4 行多重集合）；`u.amount` 均返回右表值。
+- **验收覆盖与边界**：原 5B 第一轮 99 项稳定 ID 与数量全部保留，新增 `R5B-R2-01..20`（20 项永久回归）、
+  `R5B-MT-R2-01..08`（8 组 `MT-04-R2` 变形组，覆盖 A–G 七族输入关系，独立预期而非字符串相等比较）、
+  `R5B-FI-R2-01..08`（8 组故障注入，其中 3 组用冻结 R5B 第一轮 CLI 的真实错误成功观测做替换），
+  以及 `WB-5B-R2-01..12` 真实白盒测试。`L15`（`R5B-L15`）描述按真实 RQ 与白盒 `Frame.is_closed()`
+  证据修正：main 在 `S0` 下为真 OPEN initial / OPEN step；var0 的 `u` 在 `S_U` 下是 CLOSED initial
+  （只有后接 `v` 是 OPEN）；`select {this.*}` 在闭 self_ref 上展开成 Single 列，step frame 为 CLOSED。
+  补充的 OPEN/CLOSED 组合（`MT-04-R2-07`）如实记录 SQL 后端阶段边界（`unsupported_feature`、
+  `invalid_ir`），不伪装成 `ambiguous_column` 或互换错误码。未穷举的深层高阶组合边界同 §20.11。
+
+
+---
+
+# 二十一、Batch 1B 最终收口：被动 wildcard 身份保留与历史验收可靠性
+
+本节记录 Batch 1B 综合收口轮次的增量契约，不改写前序章节的历史快照语义。
+
+1. **被动 wildcard 展开与显式覆盖的区别**：`select {x.*}` / `select {*}` / `select {this.*}` 等通配符投影是被动展开，展开项继承输入槽位的逻辑名、CID 与物理来源；投影项分类记录为 `WildcardExpansion`。用户显式 `amount = u.amount` 属于主动创建/覆盖，投影项分类为 `ExplicitAssignment`，继续按既有 alias-last 契约把被覆盖的旧同名字槽位匿名化为 `_expr_*` 并保留其源依赖。`demote_conflicting_select_cols` 仅在两个冲突项均为被动 wildcard 展开时跳过匿名化；其他组合保持旧规则（同 `(table_id, table_ref_id)` 的 `same_table_ref_source` 保留双槽，其余匿名化）。普通 `select {id, amount, id}`、`select {*, *}` 的相同 CID 去重不变，`--strict-duplicate-aliases` 仍对同视图重复输出名报 `duplicate_column`。
+2. **同一逻辑视图内允许多个独立同名槽位**：relation function 的 `from x = rel` 重绑定不要求新旧槽位共享物理 `TableRefId`。进入同一逻辑视图的不同物理来源仍然可以各自拥有同名 `amount` 槽位（独立 CID、来源、顺序与歧义），不得因为物理 TableRef 不同就把先出现的槽位静默匿名化；`x.amount` 限定访问与普通 `amount` 在对应同一逻辑视图时给出一致的 `ambiguous_column` 裁决。`select {x.*}` 自身允许合法输出（RQ 逻辑列可保留两个 `amount`，SQL 后端以各自物理列名投影），唯一字段仍可正常访问。
+3. **LET 与 relation function 的重复名称裁决**：LET 导出与 relation function 导出在“未显式覆盖时保留同名槽位候选数量、最终普通名称歧义”上一致；区别仅在于物理 TableRef 共享与否（LET 可复用同一 TableRef，function 重绑定可产生新 TableRef），二者不再因此产生不同的选择结果。既有 `select {amount}` 的歧义、`select {u.amount}` 的合法限定访问、以及 B03-D 的显式 alias-last 覆盖均保持。
+4. **B03-D 显式 alias-last 保护**：`INNER/LEFT` × `VIEW/CTAS` 四个已裁决案例及旧匿名槽位规则不变；`select {t.*, amount = u.amount}` 仍产生一个匿名旧 `t.amount` 槽位与一个显式 `u.amount` 的 `amount` 槽位，`aggregate { total = sum amount }` 仍按显式 `amount` 求和；strict 模式下重复别名仍报 `duplicate_column`。R01 历史兼容边界（`select {id = amount, *}` / `select {amount = id, *}`）保持既有匿名化形状。
+5. **历史候选缺失时的验收状态**：5B 故障注入结果区分 `pass` / `fail` / `unavailable` / `harness_error`。真实历史候选（`FI-5B-01/02`、`FI-R2-01..04`）只有在文件存在、SHA256 与声明一致、进程正常启动、未超时、compile rc=0、SQL 非空、SQLite 执行成功、原始观测确实违反当前独立预期、注入后共享判定器拒绝且恢复通过时，才计为 `real_historical_passed`；明确缺失记 `unavailable`，身份不符/启动失败/超时/空 SQL/SQLite 异常记 `harness_error`，二者绝不折算为历史通过。统计字段包含 `real_historical_passed/failed`、`historical_unavailable`、`historical_harness_errors`、`historical_real_executions`、`portable_injections_passed`；历史候选全部缺失时 `historical_real_executions = 0`，135 个既有稳定 case ID 保持不变并提供 `legacy_id_to_current_id` 映射与结果 `status/outcome`。可移植故障注入仍独立检验当前候选判定器。
+6. **普通回归与历史对照的复现边界**：当前候选的固定语义回归、变形测试、真实 SQLite/RQ/lineage 验证与可移植受控注入不依赖本地历史 Windows 二进制；历史候选对照（冻结 R5B-R1 / R5A-R2 本地 CLI）是额外证据，仅在对应二进制存在且身份哈希匹配时真实执行。干净克隆缺少 `_build` 下历史候选时可以复现普通回归，但历史对照会明确标记 `unavailable`（无历史候选时套件不虚报 135/135 全通过），不能宣称整个历史审计体系已支持无历史二进制的完全复现。
+7. **`--round5b-only` 无 `--report` 时的行为**：不提供 `--report` 时正常执行 5B 专项并打印摘要，不生成主 JSON 报告、也不生成 injection side report，不写入或覆盖任何受保护历史报告；退出码遵循该专项实际验收结果。提供 `--report <path>` 时先校验主报告与其派生 `<stem>-injection-report.json` side report 是否命中冻结保护列表（5A、历史 R5B/R5B-R2、frozen R2），命中则在任何写入前以退出码 2 拒绝并准确标明保护对象（R5B 历史报告不再被称作 5A 报告），否则写入主报告与独立命名空间 side report。`--batch1b-closure-only` 与默认完整 Schema 验收均接入新收口专项（`batch1b_closure_ok` / `batch1b_closure`）。
+8. **本轮实际验证范围**：已验证固定语义案例 `C01..C20`（含 SQLite 真实数据、RQ 逻辑列、lineage/detailed 来源、strict 策略）、变形关系 `MT-C01..C10`、目标故障注入 `FI-C01..C08`、NB01 历史依赖状态矩阵与真实 5B 135 项（本地历史候选存在时真实执行，缺失时显式 `unavailable` 且不计通过）、NB02 报告路径保护与零写入行为、MoonBit 三目标测试与 Batch 1A 冻结验收基线。未声称覆盖所有未列出的高阶组合；SQL 后端实现、公共 API 与 `.mbti` 均未改动。

@@ -245,6 +245,11 @@ pub(all) struct DetailedLineageCommand {
 ///|
 /// Additive CLI subcommand AST preserving legacy `pub(all) enum Command` unchanged
 /// for source compatibility with existing consumers.
+///
+/// The public variant set stays identical to the pre-schema interface
+/// (`Legacy`, `Plan`, `LineageDetailed`). Schema-aware invocations are carried
+/// by `ExtendedParsedArgsWithSchema` instead of new enum members so exhaustive
+/// downstream matches remain source-compatible.
 #derive(Eq, Debug)
 pub(all) enum ExtendedCommand {
   Legacy(Command)
@@ -259,4 +264,15 @@ pub(all) struct ExtendedParsedArgs {
   command : ExtendedCommand
   settings : CompilerSettings
   error_format : ErrorFormat
+}
+
+///|
+/// Schema-aware parse result: the legacy extended command record plus an
+/// optional validated `--schema-json` catalog.
+#derive(Eq, Debug)
+pub(all) struct ExtendedParsedArgsWithSchema {
+  command : ExtendedCommand
+  settings : CompilerSettings
+  error_format : ErrorFormat
+  schema : @semantic.SchemaCatalog?
 }

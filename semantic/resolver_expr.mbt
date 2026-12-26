@@ -17,6 +17,7 @@ fn Resolver::lower_expr(
   self : Resolver,
   expr : @syntax.Expr,
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   ctx : EvalCtx,
@@ -33,7 +34,7 @@ fn Resolver::lower_expr(
       Err(e) => return Err(e)
     }
   }
-  let res = self.lower_expr_inner(unwrapped, frame, transforms, mode, ctx, span)
+  let res = self.lower_expr_inner(unwrapped, frame, scope, transforms, mode, ctx, span)
   if counts_depth {
     self.leave_eval_depth()
   }
@@ -45,6 +46,7 @@ fn Resolver::lower_expr_inner(
   self : Resolver,
   unwrapped : @syntax.Expr,
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   ctx : EvalCtx,
@@ -54,7 +56,8 @@ fn Resolver::lower_expr_inner(
     Literal(lit) =>
       Ok({ expr: { kind: Literal(lit), span, }, atomic_window: None, })
     Param(p) => Ok({ expr: { kind: Param(p), span, }, atomic_window: None, })
-    Ident(parts) => self.lower_ident(parts, frame, transforms, mode, ctx, span)
+    Ident(parts) =>
+      self.lower_ident(parts, frame, scope, transforms, mode, ctx, span)
     Unary(op, inner) =>
       match op {
         EqSelf =>
@@ -72,7 +75,7 @@ fn Resolver::lower_expr_inner(
           }
         Neg => {
           let sub = match
-            self.lower_expr(inner, frame, transforms, child_mode(mode), ctx) {
+            self.lower_expr(inner, frame, scope, transforms, child_mode(mode), ctx) {
             Ok(l) => l
             Err(e) => return Err(e)
           }
@@ -83,7 +86,7 @@ fn Resolver::lower_expr_inner(
         }
         Pos => {
           let sub = match
-            self.lower_expr(inner, frame, transforms, child_mode(mode), ctx) {
+            self.lower_expr(inner, frame, scope, transforms, child_mode(mode), ctx) {
             Ok(l) => l
             Err(e) => return Err(e)
           }
@@ -94,7 +97,7 @@ fn Resolver::lower_expr_inner(
         }
         Not => {
           let sub = match
-            self.lower_expr(inner, frame, transforms, child_mode(mode), ctx) {
+            self.lower_expr(inner, frame, scope, transforms, child_mode(mode), ctx) {
             Ok(l) => l
             Err(e) => return Err(e)
           }
@@ -108,11 +111,11 @@ fn Resolver::lower_expr_inner(
       let c_mode = child_mode(mode)
       match op {
         RegexSearch => {
-          let l = match self.lower_expr(lhs, frame, transforms, c_mode, ctx) {
+          let l = match self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
-          let r = match self.lower_expr(rhs, frame, transforms, c_mode, ctx) {
+          let r = match self.lower_expr(rhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
@@ -124,12 +127,12 @@ fn Resolver::lower_expr_inner(
         In => {
           // Canonical RQ argument order for `std.in` is `[value, container]` so that
           // `x in 1..10` and `x | in 1..10` produce identical `BuiltinCall("std.in", [x, Range(1, 10)])`.
-          let val = match self.lower_expr(lhs, frame, transforms, c_mode, ctx) {
+          let val = match self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
           let container = match
-            self.lower_in_container(rhs, frame, transforms, c_mode, ctx) {
+            self.lower_in_container(rhs, frame, scope, transforms, c_mode, ctx) {
             Ok(c) => c
             Err(e) => return Err(e)
           }
@@ -139,11 +142,11 @@ fn Resolver::lower_expr_inner(
           })
         }
         _ => {
-          let l = match self.lower_expr(lhs, frame, transforms, c_mode, ctx) {
+          let l = match self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
-          let r = match self.lower_expr(rhs, frame, transforms, c_mode, ctx) {
+          let r = match self.lower_expr(rhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
@@ -155,7 +158,7 @@ fn Resolver::lower_expr_inner(
       let c_mode = child_mode(mode)
       let s = match start_opt {
         Some(se) =>
-          match self.lower_expr(se, frame, transforms, c_mode, ctx) {
+          match self.lower_expr(se, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => Some(v.expr)
             Err(e) => return Err(e)
           }
@@ -163,7 +166,7 @@ fn Resolver::lower_expr_inner(
       }
       let e = match end_opt {
         Some(ee) =>
-          match self.lower_expr(ee, frame, transforms, c_mode, ctx) {
+          match self.lower_expr(ee, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => Some(v.expr)
             Err(e) => return Err(e)
           }
@@ -176,7 +179,7 @@ fn Resolver::lower_expr_inner(
       let out : Array[@rq.Expr] = []
       for item in items {
         let lowered = match
-          self.lower_expr(item, frame, transforms, c_mode, ctx) {
+          self.lower_expr(item, frame, scope, transforms, c_mode, ctx) {
           Ok(v) => v.expr
           Err(e) => return Err(e)
         }
@@ -189,6 +192,7 @@ fn Resolver::lower_expr_inner(
         self.lower_interp_items(
           items,
           frame,
+          scope,
           transforms,
           child_mode(mode),
           ctx,
@@ -204,6 +208,7 @@ fn Resolver::lower_expr_inner(
         self.lower_interp_items(
           items,
           frame,
+          scope,
           transforms,
           child_mode(mode),
           ctx,
@@ -230,12 +235,12 @@ fn Resolver::lower_expr_inner(
       for i in 0..<limit {
         let b = branches[i]
         let cond = match
-          self.lower_expr(b.condition, frame, transforms, c_mode, ctx) {
+          self.lower_expr(b.condition, frame, scope, transforms, c_mode, ctx) {
           Ok(v) => v.expr
           Err(e) => return Err(e)
         }
         let val = match
-          self.lower_expr(b.value, frame, transforms, c_mode, ctx) {
+          self.lower_expr(b.value, frame, scope, transforms, c_mode, ctx) {
           Ok(v) => v.expr
           Err(e) => return Err(e)
         }
@@ -243,7 +248,7 @@ fn Resolver::lower_expr_inner(
       }
       let otherwise : @rq.Expr? = if has_else {
         match
-          self.lower_expr(branches[n - 1].value, frame, transforms, c_mode, ctx) {
+          self.lower_expr(branches[n - 1].value, frame, scope, transforms, c_mode, ctx) {
           Ok(v) => Some(v.expr)
           Err(e) => return Err(e)
         }
@@ -266,11 +271,13 @@ fn Resolver::lower_expr_inner(
         })
       }
       self.lower_call(
-        callee, bound_args, named_args, frame, transforms, mode, ctx, span,
+        callee, bound_args, named_args, frame, scope, transforms, mode, ctx, span,
       )
     }
     Pipeline(stages) =>
-      self.lower_scalar_pipeline(stages, frame, transforms, mode, ctx, span)
+      self.lower_scalar_pipeline(
+        stages, frame, scope, transforms, mode, ctx, span,
+      )
     Tuple(_) =>
       Err(
         SemanticError::new(
@@ -312,6 +319,7 @@ fn Resolver::lower_interp_items(
   self : Resolver,
   items : Array[@syntax.InterpolateItem],
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   ctx : EvalCtx,
@@ -328,7 +336,7 @@ fn Resolver::lower_interp_items(
       Literal(s) => out.push(Literal(s))
       Expr(e, fmt) => {
         let lowered = match
-          self.lower_expr(e, frame, transforms, item_mode, ctx) {
+          self.lower_expr(e, frame, scope, transforms, item_mode, ctx) {
           Ok(v) => v.expr
           Err(err) => return Err(err)
         }
@@ -344,8 +352,8 @@ fn Resolver::lower_interp_items(
 fn Resolver::lower_join_self_eq(
   self : Resolver,
   inner : @syntax.Expr,
-  left : Frame,
-  right : Frame,
+  left : JoinSide,
+  right : JoinSide,
   ctx : EvalCtx,
   span : @syntax.Span,
 ) -> Result[LoweredExpr, SemanticError] {
@@ -378,13 +386,17 @@ fn Resolver::lower_join_self_eq(
       )
   }
   let left_cid = match
-    self.resolve_frame_lookup(left.lookup_unqualified(col_name), col_name, span) {
+    self.resolve_frame_lookup(
+      self.lookup_unqualified_frame(left.frame, col_name),
+      col_name,
+      span,
+    ) {
     Ok(c) => c
     Err(e) => return Err(e)
   }
   let right_cid = match
     self.resolve_frame_lookup(
-      right.lookup_unqualified(col_name),
+      self.lookup_unqualified_frame(right.frame, col_name),
       col_name,
       span,
     ) {
@@ -418,8 +430,8 @@ fn Resolver::resolve_frame_lookup(
       match
         self.materialize_wildcard_column(tid, tref_id, wc_cid, col_only, span) {
         Ok(cid) => {
-          if self.derive_wildcard_refs is Some(refs) {
-            refs.set(cid, true)
+          if self.derive_stage is Some(stage) {
+            stage.wildcard_refs.set(cid, true)
           }
           Ok(cid)
         }
@@ -491,6 +503,7 @@ fn Resolver::eval_bound_arg(
   self : Resolver,
   bound : BoundExpr,
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   span : @syntax.Span,
@@ -508,7 +521,7 @@ fn Resolver::eval_bound_arg(
     active_calls: bound.active_calls,
     active_vars: bound.active_vars,
   }
-  let res = self.lower_expr(bound.expr, frame, transforms, mode, bound_ctx)
+  let res = self.lower_expr(bound.expr, frame, scope, transforms, mode, bound_ctx)
   self.leave_eval_depth()
   res
 }
@@ -599,6 +612,7 @@ fn Resolver::eval_scalar_var(
   vkind : @syntax.VarKind,
   venv : Env,
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   ctx : EvalCtx,
@@ -652,7 +666,8 @@ fn Resolver::eval_scalar_var(
             let is_param = cur_venv.lookup(parts) is Some(Param(_))
             let single_lookup : FrameLookup = match mode {
               PureScalar => NotFound
-              Join(left, right) => lookup_join_single(left, right, single)
+              Join(left, right) =>
+                lookup_join_single(left.frame, right.frame, single)
               _ =>
                 self.lookup_derive_input(
                   frame,
@@ -696,7 +711,38 @@ fn Resolver::eval_scalar_var(
     active_calls: ctx.active_calls,
     active_vars: cur_vars,
   }
-  self.lower_expr(cur_vexpr, frame, transforms, mode, var_ctx)
+  self.lower_expr(cur_vexpr, frame, scope, transforms, mode, var_ctx)
+}
+
+///|
+/// Whether any explicit `Single` column candidate exists for `name` in the
+/// active frame mode. Wildcard-only ambiguity (no explicit candidate) is
+/// deferred until after lexical scalar/function bindings are consulted so
+/// `let` scalars keep precedence over open-table wildcards.
+fn has_explicit_single_candidate(
+  frame : Frame,
+  mode : ExprMode,
+  name : String,
+) -> Bool {
+  match mode {
+    PureScalar => false
+    Join(left, right) => {
+      let l : Bool = match left.frame.find_single(name) {
+        NotFound => false
+        _ => true
+      }
+      let r : Bool = match right.frame.find_single(name) {
+        NotFound => false
+        _ => true
+      }
+      l || r
+    }
+    _ =>
+      match frame.find_single(name) {
+        NotFound => false
+        _ => true
+      }
+  }
 }
 
 ///|
@@ -710,6 +756,7 @@ fn Resolver::lower_ident(
   self : Resolver,
   parts : Array[String],
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   ctx : EvalCtx,
@@ -743,16 +790,22 @@ fn Resolver::lower_ident(
     // 1. Local function parameter takes top precedence.
     match ctx.env.lookup([name]) {
       Some(Param(arg)) =>
-        return self.eval_bound_arg(arg, frame, transforms, mode, span)
+        return self.eval_bound_arg(arg, frame, scope, transforms, mode, span)
       _ => ()
     }
-    // 2. Explicit `Single` column in current frame (or join frames).
-    let single_lookup : FrameLookup = match mode {
+    // 2. Unified explicit `Single` + unknown-wildcard candidate resolution.
+    let unqualified : FrameLookup = match mode {
       PureScalar => NotFound
-      Join(left, right) => lookup_join_single(left, right, name)
-      _ => self.lookup_derive_input(frame, name, frame.find_single(name))
+      Join(left, right) =>
+        self.lookup_unqualified_joined(left.frame, right.frame, name)
+      _ =>
+        self.lookup_derive_input(
+          frame,
+          name,
+          self.lookup_unqualified_frame(frame, name),
+        )
     }
-    match single_lookup {
+    match unqualified {
       FoundSingle(cid, _, _) => {
         let cid = self.open_group_keys.get(cid).unwrap_or(cid)
         match self.check_aggregate_column(cid, mode, display, span) {
@@ -765,7 +818,9 @@ fn Resolver::lower_ident(
         })
       }
       Ambiguous(msg) =>
-        return Err(SemanticError::new(AmbiguousColumn, msg, span))
+        if has_explicit_single_candidate(frame, mode, name) {
+          return Err(SemanticError::new(AmbiguousColumn, msg, span))
+        }
       _ => ()
     }
     // 3. Lexical scalar `let`, `import`, or `type` binding (checked before `All` wildcard
@@ -773,7 +828,7 @@ fn Resolver::lower_ident(
     match self.resolve_env_lookup(ctx.env, [name], span) {
       Ok(Some(User(Var(bid, vname, vexpr, vkind, venv, _)))) =>
         return self.eval_scalar_var(
-          bid, vname, vexpr, vkind, venv, frame, transforms, mode, ctx, span,
+          bid, vname, vexpr, vkind, venv, frame, scope, transforms, mode, ctx, span,
         )
       Ok(Some(User(Func(_, fname, _, _, _, _, _)))) =>
         return Err(
@@ -845,11 +900,12 @@ fn Resolver::lower_ident(
       Err(e) => return Err(e)
       _ => ()
     }
-    // 4. `All` wildcard materialization.
-    let wc_lookup : FrameLookup = match mode {
-      PureScalar => NotFound
-      Join(left, right) => lookup_join_wildcard(left, right, name)
-      _ => frame.find_unqualified_wildcard(name)
+    // 4. `All` wildcard materialization from the deferred candidate result.
+    let wc_lookup : FrameLookup = match unqualified {
+      FoundWildcard(tid, tref_id, wc_cid, alias_name) =>
+        FoundWildcard(tid, tref_id, wc_cid, alias_name)
+      Ambiguous(msg) => Ambiguous(msg)
+      _ => NotFound
     }
     let cid = match self.resolve_frame_lookup(wc_lookup, name, span) {
       Ok(c) => c
@@ -867,7 +923,7 @@ fn Resolver::lower_ident(
     match self.resolve_env_lookup(ctx.env, parts, span) {
       Ok(Some(User(Var(bid, vname, vexpr, vkind, venv, _)))) =>
         return self.eval_scalar_var(
-          bid, vname, vexpr, vkind, venv, frame, transforms, mode, ctx, span,
+          bid, vname, vexpr, vkind, venv, frame, scope, transforms, mode, ctx, span,
         )
       Ok(Some(User(Func(_, fname, _, _, _, _, _)))) =>
         return Err(
@@ -963,16 +1019,20 @@ fn Resolver::lower_ident(
   let lookup : FrameLookup = match mode {
     PureScalar => NotFound
     Join(left, right) =>
-      lookup_join_qualified(left, right, alias_name, col_name)
+      self.lookup_join_qualified_with_schema(
+        left, right, alias_name, col_name,
+      )
     _ =>
       if alias_name == "this" {
         self.lookup_derive_input(
           frame,
           col_name,
-          frame.lookup_unqualified(col_name),
+          self.lookup_unqualified_frame(frame, col_name),
         )
       } else {
-        frame.lookup_qualified(alias_name, col_name)
+        self.lookup_qualified_with_schema(
+          frame, scope, alias_name, col_name,
+        )
       }
   }
   let cid = match self.resolve_frame_lookup(lookup, display, span) {
@@ -995,6 +1055,7 @@ fn Resolver::lower_scalar_pipeline(
   self : Resolver,
   stages : Array[@syntax.Expr],
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   ctx : EvalCtx,
@@ -1006,7 +1067,7 @@ fn Resolver::lower_scalar_pipeline(
     )
   }
   if stages.length() == 1 {
-    return self.lower_expr(stages[0], frame, transforms, mode, ctx)
+    return self.lower_expr(stages[0], frame, scope, transforms, mode, ctx)
   }
   match self.step(span) {
     Ok(_) => ()
@@ -1062,6 +1123,7 @@ fn Resolver::lower_scalar_pipeline(
     call_args,
     named_args,
     frame,
+    scope,
     transforms,
     mode,
     ctx,
@@ -1078,6 +1140,7 @@ fn Resolver::lower_call(
   args : Array[BoundExpr],
   named_args : Array[@syntax.NamedArg],
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   ctx : EvalCtx,
@@ -1089,7 +1152,7 @@ fn Resolver::lower_call(
   }
   let shadow : StaticFrameShadow = match mode {
     PureScalar => NoShadow
-    Join(left, right) => JoinFrames(left, right)
+    Join(left, right) => JoinFrames(left.frame, right.frame)
     _ => SingleFrame(frame)
   }
   match callee_u.kind {
@@ -1106,6 +1169,7 @@ fn Resolver::lower_call(
         args,
         named_args,
         frame,
+        scope,
         transforms,
         mode,
         ctx,
@@ -1129,7 +1193,7 @@ fn Resolver::lower_call(
         ) =>
           self.call_user_func_scalar(
             bid, fname, pos_p, named_p, ret_ty, body, decl_env, bound_env, args,
-            named_args, frame, transforms, mode, ctx, span,
+            named_args, frame, scope, transforms, mode, ctx, span,
           )
         Ok(Some(StdBuiltinPartial(spec, prev_bound))) => {
           let merged = prev_bound.copy()
@@ -1137,7 +1201,7 @@ fn Resolver::lower_call(
             merged.push(a)
           }
           self.lower_builtin_call(
-            spec, merged, named_args, frame, transforms, mode, ctx, span,
+            spec, merged, named_args, frame, scope, transforms, mode, ctx, span,
           )
         }
         Ok(Some(StdCastPartial(prev_bound))) => {
@@ -1146,7 +1210,7 @@ fn Resolver::lower_call(
             merged.push(a)
           }
           self.lower_cast_call(
-            merged, named_args, frame, transforms, mode, ctx, span,
+            merged, named_args, frame, scope, transforms, mode, ctx, span,
           )
         }
         Ok(Some(StdTransformPartial(tname, _, _))) =>
@@ -1173,7 +1237,7 @@ fn Resolver::lower_call(
         Ok(Some(User(Func(bid, fname, pos_p, named_p, ret_ty, body, fenv)))) =>
           return self.call_user_func_scalar(
             bid, fname, pos_p, named_p, ret_ty, body, fenv, fenv, args, named_args,
-            frame, transforms, mode, ctx, span,
+            frame, scope, transforms, mode, ctx, span,
           )
         Ok(Some(User(Var(_, _, _, Let, _, _)))) =>
           match self.resolve_callable(callee_u, callee_ctx, shadow) {
@@ -1193,7 +1257,7 @@ fn Resolver::lower_call(
             ) =>
               return self.call_user_func_scalar(
                 bid, fname, pos_p, named_p, ret_ty, body, decl_env, bound_env, args,
-                named_args, frame, transforms, mode, ctx, span,
+                named_args, frame, scope, transforms, mode, ctx, span,
               )
             Ok(Some(StdBuiltinPartial(spec, prev_bound))) => {
               let merged = prev_bound.copy()
@@ -1201,7 +1265,7 @@ fn Resolver::lower_call(
                 merged.push(a)
               }
               return self.lower_builtin_call(
-                spec, merged, named_args, frame, transforms, mode, ctx, span,
+                spec, merged, named_args, frame, scope, transforms, mode, ctx, span,
               )
             }
             Ok(Some(StdCastPartial(prev_bound))) => {
@@ -1210,7 +1274,7 @@ fn Resolver::lower_call(
                 merged.push(a)
               }
               return self.lower_cast_call(
-                merged, named_args, frame, transforms, mode, ctx, span,
+                merged, named_args, frame, scope, transforms, mode, ctx, span,
               )
             }
             Ok(Some(StdTransformPartial(tname, _, _))) =>
@@ -1233,11 +1297,11 @@ fn Resolver::lower_call(
           }
         Ok(Some(StdCast)) =>
           return self.lower_cast_call(
-            args, named_args, frame, transforms, mode, ctx, span,
+            args, named_args, frame, scope, transforms, mode, ctx, span,
           )
         Ok(Some(StdBuiltin(spec))) =>
           return self.lower_builtin_call(
-            spec, args, named_args, frame, transforms, mode, ctx, span,
+            spec, args, named_args, frame, scope, transforms, mode, ctx, span,
           )
         Ok(Some(User(TypeDef(_, tname, _, _, _)))) =>
           return Err(
@@ -1277,14 +1341,14 @@ fn Resolver::lower_call(
       // 2. Type cast `as` / `std.as`.
       if is_cast_ident(parts) {
         return self.lower_cast_call(
-          args, named_args, frame, transforms, mode, ctx, span,
+          args, named_args, frame, scope, transforms, mode, ctx, span,
         )
       }
       // 3. Built-in `std.*` function.
       match lookup_builtin(parts) {
         Some(spec) =>
           self.lower_builtin_call(
-            spec, args, named_args, frame, transforms, mode, ctx, span,
+            spec, args, named_args, frame, scope, transforms, mode, ctx, span,
           )
         None =>
           Err(
@@ -1322,6 +1386,7 @@ fn Resolver::call_user_func_scalar(
   args : Array[BoundExpr],
   named_args : Array[@syntax.NamedArg],
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   caller_ctx : EvalCtx,
@@ -1346,7 +1411,7 @@ fn Resolver::call_user_func_scalar(
   }
   let res = self.call_user_func_scalar_body(
     bid, fname, pos_params, named_params, return_ty, body, decl_env, bound_env, args,
-    named_args, frame, transforms, mode, caller_ctx, span,
+    named_args, frame, scope, transforms, mode, caller_ctx, span,
   )
   self.leave_call()
   res
@@ -1366,6 +1431,7 @@ fn Resolver::call_user_func_scalar_body(
   args : Array[BoundExpr],
   named_args : Array[@syntax.NamedArg],
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   mode : ExprMode,
   caller_ctx : EvalCtx,
@@ -1452,7 +1518,7 @@ fn Resolver::call_user_func_scalar_body(
   }
   let shadow : StaticFrameShadow = match mode {
     PureScalar => NoShadow
-    Join(left, right) => JoinFrames(left, right)
+    Join(left, right) => JoinFrames(left.frame, right.frame)
     _ => SingleFrame(frame)
   }
   match
@@ -1486,5 +1552,5 @@ fn Resolver::call_user_func_scalar_body(
       None => ()
     }
   }
-  self.lower_expr(body, frame, transforms, mode, body_ctx)
+  self.lower_expr(body, frame, scope, transforms, mode, body_ctx)
 }

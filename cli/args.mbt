@@ -115,6 +115,11 @@ fn takes_separated_value_for_subcommand(
   match arg {
     "-t" | "--target" => subcommand == "compile" || subcommand == "plan"
     "-o" | "--output" => subcommand == "compile"
+    "--schema-json" =>
+      subcommand == "compile" ||
+      subcommand == "plan" ||
+      subcommand == "resolve" ||
+      subcommand == "lineage"
     "--sqlite-profile"
     | "--intersect-mode"
     | "--max-cte-count"
@@ -245,18 +250,28 @@ pub fn detect_error_format(args : Array[String?]) -> ErrorFormat {
 }
 
 ///|
+/// Internal parse result carrying the schema catalog alongside the legacy
+/// extended command record.
+priv struct ParsedRun {
+  command : ExtendedCommand
+  settings : CompilerSettings
+  error_format : ErrorFormat
+  schema : @semantic.SchemaCatalog?
+}
+
+///|
 fn make_ext_arg_err(
   message : String,
   hint : String?,
   error_format : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   Err({ message, hint, error_format, })
 }
 
 ///|
 fn empty_input_path_err(
   fallback_ef : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   make_ext_arg_err(
     "input file path cannot be empty",
     Some("provide a non-empty file path or `-` for stdin"),
@@ -747,12 +762,73 @@ fn try_consume_compiler_setting(
 }
 
 ///|
+/// Result of attempting to consume `--schema-json <JSON>` / `--schema-json=<JSON>`.
+priv enum SchemaOptionParse {
+  SchemaOptionNotMatched
+  SchemaOptionMatched(@semantic.SchemaCatalog, Int32)
+  SchemaOptionFailed(ArgError)
+}
+
+///|
+/// Consume `--schema-json` for commands that support compile-time schema input.
+/// Duplicate occurrences and malformed/invalid schema documents are explicit
+/// argument errors; commands that do not support schema reject the option.
+fn try_consume_schema_json(
+  args : Array[String],
+  index : Int32,
+  already_seen : Bool,
+  fallback_ef : ErrorFormat,
+) -> SchemaOptionParse {
+  let arg = args[index]
+  let (raw_opt, next_i) : (String?, Int32) = if arg == "--schema-json" {
+    match next_separated_value(args, index) {
+      Some(v) => (Some(v), index + 2)
+      None =>
+        return SchemaOptionFailed({
+          message: "missing value for `--schema-json`",
+          hint: Some(
+            "expected a JSON schema document like {\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"]}]}",
+          ),
+          error_format: fallback_ef,
+        })
+    }
+  } else {
+    match strip_ascii_prefix(arg, "--schema-json=") {
+      Some(v) => (Some(v), index + 1)
+      None => return SchemaOptionNotMatched
+    }
+  }
+  if already_seen {
+    return SchemaOptionFailed({
+      message: "duplicate option `--schema-json`",
+      hint: Some("pass `--schema-json` at most once"),
+      error_format: fallback_ef,
+    })
+  }
+  let raw = match raw_opt {
+    Some(r) => r
+    None => return SchemaOptionNotMatched
+  }
+  match @semantic.SchemaCatalog::from_json(raw) {
+    Ok(catalog) => SchemaOptionMatched(catalog, next_i)
+    Err(e) =>
+      SchemaOptionFailed({
+        message: "invalid `--schema-json` (\{e.code_str()}): \{e.message}",
+        hint: Some(
+          "expected a JSON schema document like {\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\",\"amount\"]}]}",
+        ),
+        error_format: fallback_ef,
+      })
+  }
+}
+
+///|
 fn parse_compile_args(
   args : Array[String],
   start : Int32,
   initial_ef : ErrorFormat,
   fallback_ef : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   let mut target : @sql.Dialect? = None
   let mut compact = false
   let mut no_signature = false
@@ -760,6 +836,7 @@ fn parse_compile_args(
   let mut ef = initial_ef
   let mut settings = CompilerSettings::default()
   let mut saw_help = false
+  let mut schema_catalog : @semantic.SchemaCatalog? = None
   let inputs : Array[InputSource] = []
   let mut after_double_dash = false
   let mut i = start
@@ -927,6 +1004,16 @@ fn parse_compile_args(
       None => ()
     }
     match
+      try_consume_schema_json(args, i, schema_catalog is Some(_), fallback_ef) {
+      SchemaOptionMatched(catalog, next_i) => {
+        schema_catalog = Some(catalog)
+        i = next_i
+        continue
+      }
+      SchemaOptionFailed(e) => return Err(e)
+      SchemaOptionNotMatched => ()
+    }
+    match
       try_consume_compiler_setting(
         "compile", true, true, true, args, i, settings, fallback_ef,
       ) {
@@ -961,6 +1048,7 @@ fn parse_compile_args(
       command: Legacy(Help(Some("compile"))),
       settings: CompilerSettings::default(),
       error_format: ef,
+      schema: None,
     })
   }
   if inputs.length() > 1 {
@@ -971,10 +1059,12 @@ fn parse_compile_args(
     )
   }
   let input = if inputs.is_empty() { Stdin } else { inputs[0] }
+  let compile_cmd : CompileCommand = { target, compact, no_signature, output, input, }
   Ok({
-    command: Legacy(Compile({ target, compact, no_signature, output, input, })),
+    command: Legacy(Compile(compile_cmd)),
     settings,
     error_format: ef,
+    schema: schema_catalog,
   })
 }
 
@@ -984,7 +1074,7 @@ fn parse_plan_args(
   start : Int32,
   initial_ef : ErrorFormat,
   fallback_ef : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   let mut target : @sql.Dialect? = None
   let mut compact = false
   let mut no_signature = false
@@ -992,6 +1082,7 @@ fn parse_plan_args(
   let mut ef = initial_ef
   let mut settings = CompilerSettings::default()
   let mut saw_help = false
+  let mut schema_catalog : @semantic.SchemaCatalog? = None
   let inputs : Array[InputSource] = []
   let mut after_double_dash = false
   let mut i = start
@@ -1111,6 +1202,16 @@ fn parse_plan_args(
       None => ()
     }
     match
+      try_consume_schema_json(args, i, schema_catalog is Some(_), fallback_ef) {
+      SchemaOptionMatched(catalog, next_i) => {
+        schema_catalog = Some(catalog)
+        i = next_i
+        continue
+      }
+      SchemaOptionFailed(e) => return Err(e)
+      SchemaOptionNotMatched => ()
+    }
+    match
       try_consume_compiler_setting(
         "plan", true, true, true, args, i, settings, fallback_ef,
       ) {
@@ -1145,6 +1246,7 @@ fn parse_plan_args(
       command: Legacy(Help(Some("plan"))),
       settings: CompilerSettings::default(),
       error_format: ef,
+      schema: None,
     })
   }
   if inputs.length() > 1 {
@@ -1155,10 +1257,12 @@ fn parse_plan_args(
     )
   }
   let input = if inputs.is_empty() { Stdin } else { inputs[0] }
+  let plan_cmd : PlanCommand = { target, compact, no_signature, json, input, }
   Ok({
-    command: Plan({ target, compact, no_signature, json, input, }),
+    command: Plan(plan_cmd),
     settings,
     error_format: ef,
+    schema: schema_catalog,
   })
 }
 
@@ -1169,13 +1273,14 @@ fn parse_inspect_args(
   start : Int32,
   initial_ef : ErrorFormat,
   fallback_ef : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   let allow_semantic = subcommand == "resolve" || subcommand == "lineage"
   let mut json = false
   let mut detailed = false
   let mut ef = initial_ef
   let mut settings = CompilerSettings::default()
   let mut saw_help = false
+  let mut schema_catalog : @semantic.SchemaCatalog? = None
   let inputs : Array[InputSource] = []
   let mut after_double_dash = false
   let mut i = start
@@ -1255,6 +1360,24 @@ fn parse_inspect_args(
       }
       None => ()
     }
+    if subcommand == "parse" &&
+      (arg == "--schema-json" || arg.has_prefix("--schema-json=")) {
+      return make_ext_arg_err(
+        "option `--schema-json` is not applicable to `parse`",
+        Some("`--schema-json` is only supported by: compile, plan, resolve, lineage"),
+        fallback_ef,
+      )
+    }
+    match
+      try_consume_schema_json(args, i, schema_catalog is Some(_), fallback_ef) {
+      SchemaOptionMatched(catalog, next_i) => {
+        schema_catalog = Some(catalog)
+        i = next_i
+        continue
+      }
+      SchemaOptionFailed(e) => return Err(e)
+      SchemaOptionNotMatched => ()
+    }
     match
       try_consume_compiler_setting(
         subcommand, true, allow_semantic, false, args, i, settings, fallback_ef,
@@ -1290,6 +1413,7 @@ fn parse_inspect_args(
       command: Legacy(Help(Some(subcommand))),
       settings: CompilerSettings::default(),
       error_format: ef,
+      schema: None,
     })
   }
   if inputs.length() > 1 {
@@ -1310,7 +1434,12 @@ fn parse_inspect_args(
       _ => Legacy(Command::Lineage(inspect_cmd))
     }
   }
-  Ok({ command: cmd, settings, error_format: ef, })
+  Ok({
+    command: cmd,
+    settings,
+    error_format: ef,
+    schema: schema_catalog,
+  })
 }
 
 ///|
@@ -1319,7 +1448,7 @@ fn parse_fmt_args(
   start : Int32,
   initial_ef : ErrorFormat,
   fallback_ef : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   let mut check = false
   let mut write = false
   let mut ef = initial_ef
@@ -1432,6 +1561,7 @@ fn parse_fmt_args(
       command: Legacy(Help(Some("fmt"))),
       settings: CompilerSettings::default(),
       error_format: ef,
+      schema: None,
     })
   }
   if check && write {
@@ -1497,7 +1627,12 @@ fn parse_fmt_args(
     }
     Check => if inputs.is_empty() { inputs.push(Stdin) }
   }
-  Ok({ command: Legacy(Fmt({ mode, inputs, })), settings, error_format: ef, })
+  Ok({
+    command: Legacy(Fmt({ mode, inputs, })),
+    settings,
+    error_format: ef,
+    schema: None,
+  })
 }
 
 ///|
@@ -1506,7 +1641,7 @@ fn parse_targets_args(
   start : Int32,
   initial_ef : ErrorFormat,
   fallback_ef : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   let mut json = false
   let mut ef = initial_ef
   let mut saw_help = false
@@ -1607,12 +1742,14 @@ fn parse_targets_args(
       command: Legacy(Help(Some("targets"))),
       settings: CompilerSettings::default(),
       error_format: ef,
+      schema: None,
     })
   }
   Ok({
     command: Legacy(Targets(json)),
     settings: CompilerSettings::default(),
     error_format: ef,
+    schema: None,
   })
 }
 
@@ -1622,7 +1759,7 @@ fn parse_version_args(
   start : Int32,
   initial_ef : ErrorFormat,
   fallback_ef : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   let mut ef = initial_ef
   let mut saw_help = false
   let mut after_double_dash = false
@@ -1717,12 +1854,14 @@ fn parse_version_args(
       command: Legacy(Help(Some("version"))),
       settings: CompilerSettings::default(),
       error_format: ef,
+      schema: None,
     })
   }
   Ok({
     command: Legacy(Version),
     settings: CompilerSettings::default(),
     error_format: ef,
+    schema: None,
   })
 }
 
@@ -1732,7 +1871,7 @@ fn parse_help_args(
   start : Int32,
   initial_ef : ErrorFormat,
   fallback_ef : ErrorFormat,
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   let mut ef = initial_ef
   let mut topic : String? = None
   let mut saw_help = false
@@ -1839,21 +1978,22 @@ fn parse_help_args(
       command: Legacy(Help(None)),
       settings: CompilerSettings::default(),
       error_format: ef,
+      schema: None,
     })
   }
   Ok({
     command: Legacy(Help(topic)),
     settings: CompilerSettings::default(),
     error_format: ef,
+    schema: None,
   })
 }
 
 ///|
-/// Parse and validate extended CLI arguments (excluding `argv[0]`), including
-/// `plan`, `lineage --detailed`, semantic/SQL policy flags, and `--max-*` limits.
-pub fn parse_extended_args(
+/// Internal schema-aware parser shared by the legacy and schema-aware public entry points.
+fn parse_args_internal(
   args : Array[String],
-) -> Result[ExtendedParsedArgs, ArgError] {
+) -> Result[ParsedRun, ArgError] {
   let opt_args : Array[String?] = [ for a in args => Some(a) ]
   let fallback_ef = detect_error_format(opt_args)
   let mut ef : ErrorFormat = Text
@@ -1949,6 +2089,54 @@ pub fn parse_extended_args(
     Some("run `moonprql help` for usage"),
     fallback_ef,
   )
+}
+
+///|
+/// Parse and validate extended CLI arguments (excluding `argv[0]`), including
+/// `plan`, `lineage --detailed`, semantic/SQL policy flags, and `--max-*` limits.
+/// `--schema-json` is rejected here because `ExtendedParsedArgs` has no schema
+/// field; call `parse_extended_args_with_schema` for schema-aware invocations.
+pub fn parse_extended_args(
+  args : Array[String],
+) -> Result[ExtendedParsedArgs, ArgError] {
+  match parse_args_internal(args) {
+    Err(e) => Err(e)
+    Ok(run) =>
+      match run.schema {
+        None =>
+          Ok({
+            command: run.command,
+            settings: run.settings,
+            error_format: run.error_format,
+          })
+        Some(_) =>
+          Err({
+            message: "option `--schema-json` requires schema-aware parsing",
+            hint: Some(
+              "call `@cli.parse_extended_args_with_schema` to parse `--schema-json` invocations",
+            ),
+            error_format: run.error_format,
+          })
+      }
+  }
+}
+
+///|
+/// Parse and validate extended CLI arguments including an optional validated
+/// `--schema-json` catalog, preserving the legacy `ExtendedCommand` variant set.
+pub fn parse_extended_args_with_schema(
+  args : Array[String],
+) -> Result[ExtendedParsedArgsWithSchema, ArgError] {
+  match parse_args_internal(args) {
+    Err(e) => Err(e)
+    Ok(run) =>
+      Ok({
+        command: run.command,
+        settings: run.settings,
+        error_format: run.error_format,
+        schema: run.schema,
+      })
+  }
 }
 
 ///|

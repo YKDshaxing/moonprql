@@ -38,6 +38,22 @@ pub type SemanticPolicy = @semantic.SemanticPolicy
 pub type ResolveOptions = @semantic.ResolveOptions
 
 ///|
+/// One closed table schema entry (`path` + ordered business `columns`).
+pub type TableSchema = @semantic.TableSchema
+
+///|
+/// Optional closed schema catalog supplied as compile-time input.
+pub type SchemaCatalog = @semantic.SchemaCatalog
+
+///|
+/// Resource limits validating a schema catalog.
+pub type SchemaLimits = @semantic.SchemaLimits
+
+///|
+/// Dedicated schema-catalog validation error (`code_str() == "invalid_schema"`).
+pub type SchemaError = @semantic.SchemaError
+
+///|
 pub type Dialect = @sql.Dialect
 
 ///|
@@ -294,6 +310,53 @@ pub fn resolve_program_with_options(
 }
 
 ///|
+/// Parse and semantically resolve PRQL source text with an optional closed schema catalog.
+pub fn resolve_with_schema(
+  source : String,
+  schema : SchemaCatalog,
+) -> Result[Query, SemanticError] {
+  @semantic.resolve_with_schema(source, schema)
+}
+
+///|
+/// Parse and semantically resolve PRQL source text with explicit options and an
+/// optional closed schema catalog. An empty catalog is equivalent to no schema.
+pub fn resolve_with_schema_and_options(
+  source : String,
+  options : ResolveOptions,
+  schema : SchemaCatalog,
+) -> Result[Query, SemanticError] {
+  @semantic.resolve_with_schema_and_options(source, options, schema)
+}
+
+///|
+/// Semantically resolve a pre-parsed PL AST with an optional closed schema catalog.
+pub fn resolve_program_with_schema(
+  program : Program,
+  schema : SchemaCatalog,
+) -> Result[Query, SemanticError] {
+  @semantic.resolve_program_with_schema(program, schema)
+}
+
+///|
+/// Semantically resolve a pre-parsed PL AST with explicit options and schema catalog.
+pub fn resolve_program_with_schema_and_options(
+  program : Program,
+  options : ResolveOptions,
+  schema : SchemaCatalog,
+) -> Result[Query, SemanticError] {
+  @semantic.resolve_program_with_schema_and_options(program, options, schema)
+}
+
+///|
+/// Parse a `--schema-json` document into a validated schema catalog.
+pub fn schema_catalog_from_json(
+  raw : String,
+) -> Result[SchemaCatalog, SchemaError] {
+  @semantic.SchemaCatalog::from_json(raw)
+}
+
+///|
 /// Parse and resolve PRQL 0.13 source text, serializing the RQ IR into deterministic JSON.
 pub fn resolve_to_json(source : String) -> Result[String, SemanticError] {
   match @semantic.resolve(source) {
@@ -419,6 +482,150 @@ pub fn compile_with_policy(
   match @sql.compile_query_with_policy(query, options, sql_policy) {
     Ok(sql) => Ok(sql)
     Err(e) => Err(Sql(e))
+  }
+}
+
+///|
+/// Compile PRQL source text end-to-end with an optional closed schema catalog.
+pub fn compile_with_schema(
+  source : String,
+  schema : SchemaCatalog,
+) -> Result[String, CompileError] {
+  compile_with_schema_and_policy(
+    source,
+    @sql.CompileOptions::default(),
+    @semantic.SemanticPolicy::default(),
+    @sql.SqlPolicy::default(),
+    schema,
+  )
+}
+
+///|
+/// Compile PRQL source text end-to-end with explicit options and schema catalog.
+pub fn compile_with_schema_and_options(
+  source : String,
+  options : CompileOptions,
+  schema : SchemaCatalog,
+) -> Result[String, CompileError] {
+  compile_with_schema_and_policy(
+    source,
+    options,
+    @semantic.SemanticPolicy::default(),
+    @sql.SqlPolicy::default(),
+    schema,
+  )
+}
+
+///|
+/// Compile PRQL source text end-to-end with explicit options, policies, and
+/// schema catalog. Schema is only a compile-time input and is never concatenated
+/// into SQL text.
+pub fn compile_with_schema_and_policy(
+  source : String,
+  options : CompileOptions,
+  semantic_policy : SemanticPolicy,
+  sql_policy : SqlPolicy,
+  schema : SchemaCatalog,
+) -> Result[String, CompileError] {
+  let query = match
+    @semantic.resolve_with_schema_and_options(source, {
+      limits: options.limits,
+      policy: semantic_policy,
+    }, schema) {
+    Ok(q) => q
+    Err(e) => return Err(Semantic(e))
+  }
+  match @sql.compile_query_with_policy(query, options, sql_policy) {
+    Ok(sql) => Ok(sql)
+    Err(e) => Err(Sql(e))
+  }
+}
+
+///|
+/// Parse, resolve with an optional closed schema catalog, and analyze output
+/// column lineage.
+pub fn lineage_with_schema(
+  source : String,
+  schema : SchemaCatalog,
+) -> Result[QueryLineage, SemanticError] {
+  lineage_with_schema_and_options(source, @semantic.ResolveOptions::default(), schema)
+}
+
+///|
+/// Parse, resolve with explicit options and schema catalog, and analyze output
+/// column lineage.
+pub fn lineage_with_schema_and_options(
+  source : String,
+  options : ResolveOptions,
+  schema : SchemaCatalog,
+) -> Result[QueryLineage, SemanticError] {
+  match @semantic.resolve_with_schema_and_options(source, options, schema) {
+    Ok(query) => Ok(@lineage.analyze(query))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Compile PRQL source text end-to-end with a schema catalog and inspect its
+/// Anchor-split CTE plan summary.
+pub fn inspect_sql_plan_with_schema(
+  source : String,
+  schema : SchemaCatalog,
+  options~ : CompileOptions = @sql.CompileOptions::default(),
+) -> Result[SqlPlanSummary, CompileError] {
+  let query = match
+    @semantic.resolve_with_schema_and_options(source, {
+      limits: options.limits,
+      policy: @semantic.SemanticPolicy::default(),
+    }, schema) {
+    Ok(q) => q
+    Err(e) => return Err(Semantic(e))
+  }
+  match @sql.inspect_query_plan_with_policy(
+    query, options, @sql.SqlPolicy::default(),
+  ) {
+    Ok(summary) => Ok(summary)
+    Err(e) => Err(Sql(e))
+  }
+}
+
+///|
+/// Compile PRQL source text end-to-end with explicit options and policies plus
+/// a schema catalog, and inspect its Anchor-split CTE plan summary.
+pub fn inspect_sql_plan_with_schema_and_policy(
+  source : String,
+  options : CompileOptions,
+  semantic_policy : SemanticPolicy,
+  sql_policy : SqlPolicy,
+  schema : SchemaCatalog,
+) -> Result[SqlPlanSummary, CompileError] {
+  let query = match
+    @semantic.resolve_with_schema_and_options(source, {
+      limits: options.limits,
+      policy: semantic_policy,
+    }, schema) {
+    Ok(q) => q
+    Err(e) => return Err(Semantic(e))
+  }
+  match @sql.inspect_query_plan_with_policy(query, options, sql_policy) {
+    Ok(summary) => Ok(summary)
+    Err(e) => Err(Sql(e))
+  }
+}
+
+///|
+/// Parse, resolve with explicit options and schema catalog, and analyze detailed
+/// lineage, optionally redacting URI credentials (enabled by default).
+pub fn lineage_detailed_with_schema_and_options(
+  source : String,
+  options : ResolveOptions,
+  schema : SchemaCatalog,
+  redact_credentials~ : Bool = true,
+) -> Result[DetailedLineage, SemanticError] {
+  match @semantic.resolve_with_schema_and_options(source, options, schema) {
+    Ok(query) =>
+      Ok(@lineage.analyze_detailed_with_options(query, redact_credentials~))
+    Err(e) => Err(e)
   }
 }
 

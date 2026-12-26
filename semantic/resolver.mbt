@@ -99,6 +99,8 @@ priv enum WildcardOrigin {
 priv struct PipelineState {
   transforms : Array[@rq.Transform]
   mut frame : Frame
+  /// Current relation scope owned by this pipeline state (copy-on-write value).
+  mut scope : RelationScope
   mut in_window : Bool
   mut sort_mutated_in_window : Bool
   mut sql_sort : Array[@rq.ColumnSort]
@@ -114,7 +116,15 @@ priv enum ExprMode {
   Row(Bool, Bool)
   Aggregate(Array[Int32])
   InsideAggregate
-  Join(Frame, Frame)
+  Join(JoinSide, JoinSide)
+}
+
+///|
+/// One side of a JOIN condition resolution context: its visible frame and the
+/// owned logical relation scope that decides alias / qualified visibility.
+priv struct JoinSide {
+  frame : Frame
+  scope : RelationScope
 }
 
 ///|
@@ -184,9 +194,25 @@ priv struct Resolver {
   tref_col_cache : Map[Int32, Map[String, Int32]]
   wildcard_origins : Map[Int32, WildcardOrigin]
   wildcard_col_cache : Map[Int32, Map[String, Int32]]
-  mut derive_wildcard_refs : Map[Int32, Bool]?
+  mut derive_stage : DeriveStage?
   // Inner projection cid -> original partition key cid for open group outputs.
   open_group_keys : Map[Int32, Int32]
+  // Optional closed schema catalog index: structural path key -> ordered columns.
+  schema_columns : Map[String, Array[String]]
+  // Closed schema-backed table refs: ordered (column name, original cid).
+  schema_tref_cols : Map[Int32, Array[(String, Int32)]]
+  // Global monotonic private QualifierId allocator only. Qualifier bindings
+  // and their lifecycle live in the RelationScope owned by each PipelineState.
+  mut next_qualifier_id : Int32
+  // Field-level binding provenance/certainty keyed by new binding cid.
+  field_bindings : Map[Int32, FieldBinding]
+  // Unknown-wildcard cid -> unique origin identity (allocated per instance).
+  wildcard_binding_origins : Map[Int32, Int32]
+  // Table-ref instance -> wildcard origins visible in that instance.
+  tref_wildcard_origins : Map[Int32, Array[Int32]]
+  // Immutable relation export contracts keyed by table declaration id.
+  relation_exports : Map[Int32, RelationExport]
+  mut next_origin_id : Int32
   registered_type_defs : Array[
     (Int32, String, @syntax.TypeExpr, Env, @syntax.Span),
   ]
@@ -194,9 +220,10 @@ priv struct Resolver {
 }
 
 ///|
-fn Resolver::new(
+fn Resolver::new_with_schema_map(
   limits : @rq.CompileLimits,
   policy : SemanticPolicy,
+  schema_columns : Map[String, Array[String]],
 ) -> Resolver {
   {
     limits,
@@ -215,8 +242,16 @@ fn Resolver::new(
     tref_col_cache: Map([]),
     wildcard_origins: Map([]),
     wildcard_col_cache: Map([]),
-    derive_wildcard_refs: None,
+    derive_stage: None,
     open_group_keys: Map([]),
+    schema_columns,
+    schema_tref_cols: Map([]),
+    next_qualifier_id: 0,
+    field_bindings: Map([]),
+    wildcard_binding_origins: Map([]),
+    tref_wildcard_origins: Map([]),
+    relation_exports: Map([]),
+    next_origin_id: 0,
     registered_type_defs: [],
     resolved_types: Map([]),
   }
@@ -248,6 +283,42 @@ pub fn resolve_with_options(
 ) -> Result[@rq.Query, SemanticError] {
   match @syntax.parse_with_limits(source, options.limits.parse) {
     Ok(program) => resolve_program_with_options(program, options)
+    Err(err) => Err(SemanticError::from_syntax_error(err))
+  }
+}
+
+///|
+/// Parse and resolve PRQL source text with an optional closed schema catalog.
+pub fn resolve_with_schema(
+  source : String,
+  schema : SchemaCatalog,
+) -> Result[@rq.Query, SemanticError] {
+  resolve_with_schema_and_options(source, ResolveOptions::default(), schema)
+}
+
+///|
+/// Parse and resolve PRQL source text with explicit options and an optional
+/// closed schema catalog. An empty catalog behaves identically to omitting it.
+pub fn resolve_with_schema_and_options(
+  source : String,
+  options : ResolveOptions,
+  schema : SchemaCatalog,
+) -> Result[@rq.Query, SemanticError] {
+  let schema_columns = match validated_schema_index(schema) {
+    Ok(m) => m
+    Err(e) =>
+      return Err(
+        SemanticError::new(
+          InvalidArgument,
+          "invalid_schema: \{e.message}",
+          @syntax.Span::empty(0),
+          hint="schema catalog validation failed",
+        ),
+      )
+  }
+  match @syntax.parse_with_limits(source, options.limits.parse) {
+    Ok(program) =>
+      resolve_program_with_options_and_schema_map(program, options, schema_columns)
     Err(err) => Err(SemanticError::from_syntax_error(err))
   }
 }
@@ -876,12 +947,23 @@ pub fn resolve_program_with_options(
   program : @syntax.Program,
   options : ResolveOptions,
 ) -> Result[@rq.Query, SemanticError] {
+  resolve_program_with_options_and_schema_map(program, options, Map([]))
+}
+
+///|
+fn resolve_program_with_options_and_schema_map(
+  program : @syntax.Program,
+  options : ResolveOptions,
+  schema_columns : Map[String, Array[String]],
+) -> Result[@rq.Query, SemanticError] {
   match
     validate_program_ast_depth(program, options.limits.parse.max_parse_depth) {
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  let resolver = Resolver::new(options.limits, options.policy)
+  let resolver = Resolver::new_with_schema_map(
+    options.limits, options.policy, schema_columns,
+  )
   let query = match resolver.resolve_program_inner(program) {
     Ok(q) => q
     Err(e) => return Err(e)
@@ -891,6 +973,40 @@ pub fn resolve_program_with_options(
     Ok(_) => Ok(query)
     Err(e) => Err(e)
   }
+}
+
+///|
+/// Resolve a parsed `@syntax.Program` AST with an optional closed schema catalog.
+pub fn resolve_program_with_schema(
+  program : @syntax.Program,
+  schema : SchemaCatalog,
+) -> Result[@rq.Query, SemanticError] {
+  resolve_program_with_schema_and_options(
+    program, ResolveOptions::default(), schema,
+  )
+}
+
+///|
+/// Resolve a parsed `@syntax.Program` AST with explicit options and optional
+/// closed schema catalog.
+pub fn resolve_program_with_schema_and_options(
+  program : @syntax.Program,
+  options : ResolveOptions,
+  schema : SchemaCatalog,
+) -> Result[@rq.Query, SemanticError] {
+  let schema_columns = match validated_schema_index(schema) {
+    Ok(m) => m
+    Err(e) =>
+      return Err(
+        SemanticError::new(
+          InvalidArgument,
+          "invalid_schema: \{e.message}",
+          @syntax.Span::empty(0),
+          hint="schema catalog validation failed",
+        ),
+      )
+  }
+  resolve_program_with_options_and_schema_map(program, options, schema_columns)
 }
 
 ///|

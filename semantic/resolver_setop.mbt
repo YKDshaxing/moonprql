@@ -72,19 +72,24 @@ fn Resolver::apply_join(
       ),
     )
   }
-  let (right_tref, right_frame) = match
+  let (right_tref, right_frame, right_scope) = match
     self.resolve_relation_arg(args[0], ctx, true) {
     Ok(pair) => pair
     Err(e) => return Err(e)
   }
   let left_frame = state.frame
+  let left_scope = state.scope
   let dummy : Array[@rq.Transform] = []
   let cond_lowered = match
     self.lower_expr(
       args[1],
       left_frame,
+      left_scope,
       dummy,
-      Join(left_frame, right_frame),
+      Join(
+        { frame: left_frame, scope: left_scope },
+        { frame: right_frame, scope: right_scope },
+      ),
       ctx,
     ) {
     Ok(l) => l
@@ -115,13 +120,17 @@ fn Resolver::apply_join(
   for inp in right_frame.inputs {
     merged_inputs.push(inp)
   }
-  state.frame = {
+  let merged_frame : Frame = {
     columns: merged_cols,
     inputs: merged_inputs,
     sort: left_frame.sort,
     partition: left_frame.partition,
     window_frame: left_frame.window_frame,
   }
+  state.frame = merged_frame
+  state.scope = self.combine_join_scopes(
+    merged_frame, left_scope, right_scope,
+  )
   Ok(state)
 }
 
@@ -154,7 +163,7 @@ fn Resolver::apply_set_op(
       ),
     )
   }
-  let (bottom_tref, bottom_frame) = match
+  let (bottom_tref, bottom_frame, _bottom_scope) = match
     self.resolve_relation_arg(args[0], ctx, true) {
     Ok(pair) => pair
     Err(e) => return Err(e)
@@ -294,6 +303,34 @@ fn Resolver::apply_set_op(
     state.transforms.push(Select(top_cids))
   }
   state.transforms.push(SetOp(kind, bottom_tref, mapping, span))
+  let setop_schema_backed = self.frame_has_schema_evidence(top_frame.columns) ||
+    self.frame_has_schema_evidence(bottom_frame.columns)
+  let setop_origins = self.origins_in_columns(new_cols)
+  // Per-slot external catalog evidence is position-mapped and conservative: a
+  // set-operation output slot carries catalog evidence only when both branches
+  // feeding that slot carry it (wildcard fallback cids carry false).
+  let slot_catalog_backed : Map[Int32, Bool] = Map([])
+  for m in mapping {
+    let (out_cid, l_cid, r_cid) = m
+    let cb = self.binding_for_cid(l_cid).catalog_backed &&
+      self.binding_for_cid(r_cid).catalog_backed
+    slot_catalog_backed.set(out_cid, cb)
+  }
+  for col in new_cols {
+    match col {
+      Single(_, cid, _) => {
+        let cb = match slot_catalog_backed.get(cid) {
+          Some(v) => v
+          None => false
+        }
+        self.set_field_binding(
+          cid,
+          field_binding_new(UserBinding, setop_schema_backed, cb, setop_origins),
+        )
+      }
+      All(_, _, _, _) => ()
+    }
+  }
   state.frame = {
     columns: new_cols,
     inputs: top_frame.inputs,
@@ -301,6 +338,8 @@ fn Resolver::apply_set_op(
     partition: [],
     window_frame: None,
   }
+  // Set-operation output forms a new relation: old logical instances fully exit.
+  state.scope = RelationScope::empty()
   state.sql_sort = []
   state.window_entry_sql_sort = []
   state.reset_window_sort_anchor = true
@@ -355,6 +394,9 @@ fn Resolver::apply_loop(
     )
   }
   // 1. Obtain `initial` TableRef and its column frame.
+  // Per-slot catalog evidence flags are read from the materialized initial_frame
+  // bindings (after any pre-loop initial CTE re-instantiation) so they align 1-to-1
+  // with `initial_frame` and `export_from_frame(initial_frame)` slots.
   // Reuse `existing_tref` ONLY when the pre-loop pipeline is a bare `From(existing_tref)`
   // whose original column list matches `state.frame.to_select_cids()` 1-to-1; otherwise
   // emit `Select(init_cids)` into a dedicated initial `TableDecl` so preceding `select`/`select !{...}`
@@ -391,6 +433,10 @@ fn Resolver::apply_loop(
     can_reuse_from {
     Some(existing_tref) => (existing_tref, state.frame)
     None => {
+      // Capture the pre-loop relation export contract before appending `Select`
+      // so the synthesized initial CTE preserves field certainty and wildcard
+      // resolution facts instead of falling back to `default_relation_export`.
+      let init_export = self.export_from_frame(state.frame)
       let init_cols = state.frame.to_relation_columns()
       state.transforms.push(Select(pre_select_cids))
       let init_rel : @rq.Relation = {
@@ -402,8 +448,9 @@ fn Resolver::apply_loop(
         Ok(t) => t
         Err(e) => return Err(e)
       }
+      self.relation_exports.set(init_tid, init_export)
       match self.instantiate_table_ref(init_tid, None, span) {
-        Ok(pair) => pair
+        Ok((tref, frame, _scope)) => (tref, frame)
         Err(e) => return Err(e)
       }
     }
@@ -455,12 +502,25 @@ fn Resolver::apply_loop(
   }
   self.table_ref_columns.set(self_ref_id, self_ref_cols)
   self.tref_col_cache.set(self_ref_id, self_col_cache)
+  let init_catalog_flags : Array[Bool] = []
+  for fc in initial_frame.columns {
+    init_catalog_flags.push(self.slot_catalog_backed(fc))
+  }
+  self.bind_recursive_input_columns(
+    self.export_from_frame(initial_frame),
+    step_frame_cols,
+    self_ref_id,
+    init_catalog_flags,
+  )
   let self_ref : @rq.TableRef = {
     id: self_ref_id,
     source: loop_tid,
     columns: self_ref_cols,
     name: None,
   }
+  let (step_scope, _step_qid) = self.create_physical_relation_scope(
+    None, loop_tid, self_ref_id, step_frame_cols,
+  )
   let init_step_state : PipelineState = {
     transforms: [From(self_ref)],
     frame: {
@@ -472,6 +532,7 @@ fn Resolver::apply_loop(
       partition: [],
       window_frame: None,
     },
+    scope: step_scope,
     in_window: false,
     sort_mutated_in_window: false,
     sql_sort: [],
@@ -526,6 +587,7 @@ fn Resolver::apply_loop(
   let loop_col_cache : Map[String, Int32] = Map([])
   let init_wc_fallback = find_first_wildcard_cid(initial_frame)
   let step_wc_fallback = find_first_wildcard_cid(step_state.frame)
+  let loop_pairs : Array[(Int32, Int32, Int32, Bool)] = []
   if init_closed {
     for i in 0..<initial_frame.columns.length() {
       let (i_name, i_cid) = match initial_frame.columns[i] {
@@ -542,6 +604,7 @@ fn Resolver::apply_loop(
         Ok(c) => c
         Err(e) => return Err(e)
       }
+      loop_pairs.push((out_cid, i_cid, s_cid, init_catalog_flags[i]))
       loop_ref_cols.push((Single(i_name), out_cid))
       out_frame_cols.push(Single(i_name, out_cid, None))
       match i_name {
@@ -568,6 +631,12 @@ fn Resolver::apply_loop(
         Ok(c) => c
         Err(e) => return Err(e)
       }
+      let cflag = if i < init_catalog_flags.length() {
+        init_catalog_flags[i]
+      } else {
+        false
+      }
+      loop_pairs.push((out_cid, i_cid, s_cid, cflag))
       loop_ref_cols.push((Single(s_name), out_cid))
       out_frame_cols.push(Single(s_name, out_cid, None))
       match s_name {
@@ -584,6 +653,7 @@ fn Resolver::apply_loop(
             Ok(c) => c
             Err(e) => return Err(e)
           }
+          loop_pairs.push((out_cid, i_cid, step_wc_fallback, false))
           loop_ref_cols.push((Single(name), out_cid))
           out_frame_cols.push(Single(name, out_cid, None))
           match name {
@@ -609,12 +679,18 @@ fn Resolver::apply_loop(
   }
   self.table_ref_columns.set(loop_tref_id, loop_ref_cols)
   self.tref_col_cache.set(loop_tref_id, loop_col_cache)
+  self.bind_loop_output_columns(
+    loop_tref_id, loop_pairs, initial_frame, step_state.frame, out_frame_cols,
+  )
   let loop_tref : @rq.TableRef = {
     id: loop_tref_id,
     source: loop_tid,
     columns: loop_ref_cols,
     name: None,
   }
+  let (loop_scope, _loop_qid) = self.create_physical_relation_scope(
+    None, loop_tid, loop_tref_id, out_frame_cols,
+  )
   Ok({
     transforms: [From(loop_tref)],
     frame: {
@@ -626,6 +702,7 @@ fn Resolver::apply_loop(
       partition: [],
       window_frame: None,
     },
+    scope: loop_scope,
     in_window: false,
     sort_mutated_in_window: false,
     sql_sort: [],

@@ -692,6 +692,7 @@ fn render_help(topic : String?) -> String {
     "      --intersect-mode <MODE>    Intersect lowering mode: upstream, bag-all\n" +
     "      --max-cte-count <N>        Limit Anchor-split CTE stages (1..256, default 128)\n" +
     "      --max-output-bytes <N>     Limit generated SQL UTF-8 bytes (1..16777216, default 4194304)\n"
+  let schema_help = "      --schema-json <JSON>       Optional closed schema catalog JSON: {\"tables\":[{\"path\":[...],\"columns\":[...]}]}\n"
   match topic {
     Some("compile") =>
       "Usage: moonprql compile [OPTIONS] [FILE|-]\n\n" +
@@ -701,6 +702,7 @@ fn render_help(topic : String?) -> String {
       "      --compact                  Emit compact SQL\n" +
       "      --no-signature             Omit the trailing MoonPRQL signature comment\n" +
       "  -o, --output <FILE>            Write SQL to FILE (or `-` for stdout; use `-o=--` for `--`)\n" +
+      schema_help +
       semantic_help +
       sql_help +
       parse_limit_help +
@@ -714,6 +716,7 @@ fn render_help(topic : String?) -> String {
       "      --compact                  Emit compact SQL fragments\n" +
       "      --no-signature             Omit the trailing MoonPRQL signature comment\n" +
       "      --json                     Output deterministic SQL plan summary JSON\n" +
+      schema_help +
       semantic_help +
       sql_help +
       parse_limit_help +
@@ -732,6 +735,7 @@ fn render_help(topic : String?) -> String {
       "Resolve a PRQL query into database-independent RQ IR.\n\n" +
       "Options:\n" +
       "      --json                     Output deterministic RQ IR JSON\n" +
+      schema_help +
       semantic_help +
       parse_limit_help +
       "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
@@ -742,6 +746,7 @@ fn render_help(topic : String?) -> String {
       "Options:\n" +
       "      --detailed                 Include validated file sources (redacted URIs) and live execution dependencies\n" +
       "      --json                     Output deterministic column lineage JSON\n" +
+      schema_help +
       semantic_help +
       parse_limit_help +
       "      --error-format <text|json> Diagnostic output format on stderr (default: text)\n" +
@@ -797,6 +802,7 @@ fn render_help(topic : String?) -> String {
 ///|
 fn run_compile(
   cmd : CompileCommand,
+  schema : @semantic.SchemaCatalog?,
   settings : CompilerSettings,
   ef : ErrorFormat,
   io : CliIo,
@@ -817,13 +823,24 @@ fn run_compile(
     signature_comment: !cmd.no_signature,
     limits: settings.limits,
   }
-  match
-    @moonprql.compile_with_policy(
-      loaded.source,
-      options,
-      settings.semantic_policy,
-      settings.sql_policy,
-    ) {
+  let result = match schema {
+    Some(cat) =>
+      @moonprql.compile_with_schema_and_policy(
+        loaded.source,
+        options,
+        settings.semantic_policy,
+        settings.sql_policy,
+        cat,
+      )
+    None =>
+      @moonprql.compile_with_policy(
+        loaded.source,
+        options,
+        settings.semantic_policy,
+        settings.sql_policy,
+      )
+  }
+  match result {
     Ok(sql) => {
       let out = ensure_trailing_lf(sql)
       match cmd.output {
@@ -861,6 +878,7 @@ fn run_compile(
 ///|
 fn run_plan(
   cmd : PlanCommand,
+  schema : @semantic.SchemaCatalog?,
   settings : CompilerSettings,
   ef : ErrorFormat,
   io : CliIo,
@@ -881,13 +899,24 @@ fn run_plan(
     signature_comment: !cmd.no_signature,
     limits: settings.limits,
   }
-  match
-    @moonprql.inspect_sql_plan_with_policy(
-      loaded.source,
-      options,
-      settings.semantic_policy,
-      settings.sql_policy,
-    ) {
+  let result = match schema {
+    Some(cat) =>
+      @moonprql.inspect_sql_plan_with_schema_and_policy(
+        loaded.source,
+        options,
+        settings.semantic_policy,
+        settings.sql_policy,
+        cat,
+      )
+    None =>
+      @moonprql.inspect_sql_plan_with_policy(
+        loaded.source,
+        options,
+        settings.semantic_policy,
+        settings.sql_policy,
+      )
+  }
+  match result {
     Ok(plan) => {
       let out = if cmd.json {
         ensure_trailing_lf(plan.to_json())
@@ -963,6 +992,7 @@ fn run_parse(
 ///|
 fn run_resolve(
   cmd : InspectCommand,
+  schema : @semantic.SchemaCatalog?,
   settings : CompilerSettings,
   ef : ErrorFormat,
   io : CliIo,
@@ -981,7 +1011,12 @@ fn run_resolve(
     limits: settings.limits,
     policy: settings.semantic_policy,
   }
-  match @moonprql.resolve_with_options(loaded.source, resolve_opts) {
+  let result = match schema {
+    Some(cat) =>
+      @moonprql.resolve_with_schema_and_options(loaded.source, resolve_opts, cat)
+    None => @moonprql.resolve_with_options(loaded.source, resolve_opts)
+  }
+  match result {
     Ok(query) => {
       let out = if cmd.json {
         ensure_trailing_lf(query.to_json())
@@ -1012,6 +1047,7 @@ fn run_resolve(
 ///|
 fn run_lineage(
   cmd : InspectCommand,
+  schema : @semantic.SchemaCatalog?,
   settings : CompilerSettings,
   ef : ErrorFormat,
   io : CliIo,
@@ -1030,7 +1066,12 @@ fn run_lineage(
     limits: settings.limits,
     policy: settings.semantic_policy,
   }
-  match @moonprql.lineage_with_options(loaded.source, resolve_opts) {
+  let result = match schema {
+    Some(cat) =>
+      @moonprql.lineage_with_schema_and_options(loaded.source, resolve_opts, cat)
+    None => @moonprql.lineage_with_options(loaded.source, resolve_opts)
+  }
+  match result {
     Ok(lin) => {
       let out = if cmd.json {
         ensure_trailing_lf(lin.to_json())
@@ -1061,6 +1102,7 @@ fn run_lineage(
 ///|
 fn run_lineage_detailed(
   cmd : DetailedLineageCommand,
+  schema : @semantic.SchemaCatalog?,
   settings : CompilerSettings,
   ef : ErrorFormat,
   io : CliIo,
@@ -1079,7 +1121,14 @@ fn run_lineage_detailed(
     limits: settings.limits,
     policy: settings.semantic_policy,
   }
-  match @moonprql.lineage_detailed_with_options(loaded.source, resolve_opts) {
+  let result = match schema {
+    Some(cat) =>
+      @moonprql.lineage_detailed_with_schema_and_options(
+        loaded.source, resolve_opts, cat,
+      )
+    None => @moonprql.lineage_detailed_with_options(loaded.source, resolve_opts)
+  }
+  match result {
     Ok(det) => {
       let out = if cmd.json {
         ensure_trailing_lf(det.to_json())
@@ -1277,7 +1326,7 @@ fn run_targets(json : Bool, ef : ErrorFormat, io : CliIo) -> Int32 {
 /// Execute the MoonPRQL CLI against an argument vector (without `argv[0]`)
 /// and host-supplied `CliIo` callbacks, returning the process exit code (`0`/`1`/`2`).
 pub fn run(args : Array[String], io : CliIo) -> Int32 {
-  let parsed = match parse_extended_args(args) {
+  let parsed = match parse_extended_args_with_schema(args) {
     Ok(p) => p
     Err(err) =>
       if emit_stderr(io, format_arg_error(err)) {
@@ -1288,13 +1337,15 @@ pub fn run(args : Array[String], io : CliIo) -> Int32 {
   }
   let ef = parsed.error_format
   let settings = parsed.settings
+  let schema = parsed.schema
   match parsed.command {
-    Legacy(Compile(cmd)) => run_compile(cmd, settings, ef, io)
-    Plan(cmd) => run_plan(cmd, settings, ef, io)
+    Legacy(Compile(cmd)) => run_compile(cmd, schema, settings, ef, io)
+    Plan(cmd) => run_plan(cmd, schema, settings, ef, io)
     Legacy(Parse(cmd)) => run_parse(cmd, settings, ef, io)
-    Legacy(Resolve(cmd)) => run_resolve(cmd, settings, ef, io)
-    Legacy(Lineage(cmd)) => run_lineage(cmd, settings, ef, io)
-    LineageDetailed(cmd) => run_lineage_detailed(cmd, settings, ef, io)
+    Legacy(Resolve(cmd)) => run_resolve(cmd, schema, settings, ef, io)
+    Legacy(Lineage(cmd)) => run_lineage(cmd, schema, settings, ef, io)
+    LineageDetailed(cmd) =>
+      run_lineage_detailed(cmd, schema, settings, ef, io)
     Legacy(Fmt(cmd)) => run_fmt(cmd, settings, ef, io)
     Legacy(Targets(json)) => run_targets(json, ef, io)
     Legacy(Version) =>

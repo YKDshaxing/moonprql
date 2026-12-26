@@ -16,9 +16,17 @@ pub fn resolve_program(@syntax.Program, limits? : @rq.CompileLimits) -> Result[@
 
 pub fn resolve_program_with_options(@syntax.Program, ResolveOptions) -> Result[@rq.Query, SemanticError]
 
+pub fn resolve_program_with_schema(@syntax.Program, SchemaCatalog) -> Result[@rq.Query, SemanticError]
+
+pub fn resolve_program_with_schema_and_options(@syntax.Program, ResolveOptions, SchemaCatalog) -> Result[@rq.Query, SemanticError]
+
 pub fn resolve_with_limits(String, @rq.CompileLimits) -> Result[@rq.Query, SemanticError]
 
 pub fn resolve_with_options(String, ResolveOptions) -> Result[@rq.Query, SemanticError]
+
+pub fn resolve_with_schema(String, SchemaCatalog) -> Result[@rq.Query, SemanticError]
+
+pub fn resolve_with_schema_and_options(String, ResolveOptions, SchemaCatalog) -> Result[@rq.Query, SemanticError]
 
 pub fn supported_targets() -> Array[String]
 
@@ -72,6 +80,32 @@ pub(all) struct ResolveOptions {
 pub fn ResolveOptions::default() -> Self
 
 #derive(Eq, @debug.Debug)
+pub(all) struct SchemaCatalog {
+  tables : Array[TableSchema]
+}
+pub fn SchemaCatalog::empty() -> Self
+pub fn SchemaCatalog::from_json(String) -> Result[Self, SchemaError]
+pub fn SchemaCatalog::new(Array[TableSchema]) -> Self
+pub fn SchemaCatalog::validate(Self) -> Result[Unit, SchemaError]
+pub fn SchemaCatalog::validate_with_limits(Self, SchemaLimits) -> Result[Unit, SchemaError]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SchemaError {
+  message : String
+}
+pub fn SchemaError::code_str(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SchemaLimits {
+  max_tables : Int32
+  max_columns_per_table : Int32
+  max_total_columns : Int32
+  max_identifier_bytes : Int32
+  max_total_bytes : Int32
+}
+pub fn SchemaLimits::default() -> Self
+
+#derive(Eq, @debug.Debug)
 pub(all) struct SemanticError {
   code : SemanticErrorCode
   message : String
@@ -120,6 +154,13 @@ pub(all) struct SemanticPolicy {
   first_last_explicit_frames : Bool
 }
 pub fn SemanticPolicy::default() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TableSchema {
+  path : Array[String]
+  columns : Array[String]
+}
+pub fn TableSchema::new(Array[String], Array[String]) -> Self
 
 // Type aliases
 pub using @rq {type CompileLimits}

@@ -7,14 +7,29 @@ fn Resolver::resolve_relation_expr(
   expr : @syntax.Expr,
   ctx : EvalCtx,
 ) -> Result[@rq.Relation, SemanticError] {
+  match self.resolve_relation_expr_with_export(expr, ctx) {
+    Ok((relation, _)) => Ok(relation)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Resolve a relation expression and capture its immutable rel_export binding
+/// contract aligned 1-to-1 with `Relation.columns`.
+fn Resolver::resolve_relation_expr_with_export(
+  self : Resolver,
+  expr : @syntax.Expr,
+  ctx : EvalCtx,
+) -> Result[(@rq.Relation, RelationExport), SemanticError] {
   let state = match self.resolve_pipeline_state(expr, ctx, None) {
     Ok(s) => s
     Err(e) => return Err(e)
   }
   let select_cids = state.frame.to_select_cids()
   let rel_cols = state.frame.to_relation_columns()
+  let rel_export = self.export_from_frame(state.frame)
   state.transforms.push(Select(select_cids))
-  Ok({ kind: Pipeline(state.transforms), columns: rel_cols, span: expr.span, })
+  Ok(({ kind: Pipeline(state.transforms), columns: rel_cols, span: expr.span, }, rel_export))
 }
 
 ///|
@@ -212,7 +227,7 @@ fn Resolver::resolve_pipeline_start(
                   ),
                 )
               }
-              let (tref, frame) = match
+              let (tref, frame, scope) = match
                 self.resolve_relation_arg(args[0], ctx, false) {
                 Ok(pair) => pair
                 Err(e) => return Err(e)
@@ -220,6 +235,7 @@ fn Resolver::resolve_pipeline_start(
               return Ok({
                 transforms: [From(tref)],
                 frame,
+                scope,
                 in_window: false,
                 sort_mutated_in_window: false,
                 sql_sort: [],
@@ -358,7 +374,7 @@ fn Resolver::resolve_pipeline_start(
             ),
           )
         Ok(Some(User(Var(_, _, _, _, _, _)))) => {
-          let (tref, frame) = match
+          let (tref, frame, scope) = match
             self.resolve_relation_arg(unwrapped, ctx, false) {
             Ok(pair) => pair
             Err(e) => return Err(e)
@@ -366,6 +382,7 @@ fn Resolver::resolve_pipeline_start(
           Ok({
             transforms: [From(tref)],
             frame,
+            scope,
             in_window: false,
             sort_mutated_in_window: false,
             sql_sort: [],
@@ -423,7 +440,7 @@ fn Resolver::resolve_pipeline_start(
           )
       }
     Array(rows) if !rows.is_empty() && strip_parens(rows[0]).kind is Tuple(_) => {
-      let (tref, frame) = match
+      let (tref, frame, scope) = match
         self.resolve_relation_arg(unwrapped, ctx, false) {
         Ok(pair) => pair
         Err(e) => return Err(e)
@@ -431,6 +448,7 @@ fn Resolver::resolve_pipeline_start(
       Ok({
         transforms: [From(tref)],
         frame,
+        scope,
         in_window: false,
         sort_mutated_in_window: false,
         sql_sort: [],
@@ -963,7 +981,7 @@ fn Resolver::start_std_transform_partial(
           ),
         )
       }
-      let (tref, frame) = match
+      let (tref, frame, scope) = match
         self.resolve_relation_arg(all_args[0], merged_ctx, false) {
         Ok(pair) => pair
         Err(e) => return Err(e)
@@ -971,6 +989,7 @@ fn Resolver::start_std_transform_partial(
       Ok({
         transforms: [From(tref)],
         frame,
+        scope,
         in_window: false,
         sort_mutated_in_window: false,
         sql_sort: [],
@@ -1006,7 +1025,7 @@ fn Resolver::resolve_relation_arg(
   arg : @syntax.Expr,
   ctx : EvalCtx,
   prefer_cte_subquery : Bool,
-) -> Result[(@rq.TableRef, Frame), SemanticError] {
+) -> Result[(@rq.TableRef, Frame, RelationScope), SemanticError] {
   self.resolve_relation_arg_with_alias(arg, ctx, prefer_cte_subquery, None)
 }
 
@@ -1017,7 +1036,7 @@ fn Resolver::resolve_relation_arg_with_alias(
   ctx : EvalCtx,
   prefer_cte_subquery : Bool,
   alias_override : String?,
-) -> Result[(@rq.TableRef, Frame), SemanticError] {
+) -> Result[(@rq.TableRef, Frame, RelationScope), SemanticError] {
   let unwrapped = strip_parens(arg)
   let (inner_alias, target_expr) : (String?, @syntax.Expr) = match
     unwrapped.kind {
@@ -1071,8 +1090,9 @@ fn Resolver::resolve_relation_arg_with_alias(
                 active_calls: ctx.active_calls,
                 active_vars: next_vars,
               }
-              let rel = match self.resolve_relation_expr(vexpr, var_ctx) {
-                Ok(r) => r
+              let (rel, rel_export) = match
+                self.resolve_relation_expr_with_export(vexpr, var_ctx) {
+                Ok(pair) => pair
                 Err(e) => return Err(e)
               }
               let new_tid = match
@@ -1080,6 +1100,7 @@ fn Resolver::resolve_relation_arg_with_alias(
                 Ok(t) => t
                 Err(e) => return Err(e)
               }
+              self.relation_exports.set(new_tid, rel_export)
               self.cached_tables.set(bid, new_tid)
               new_tid
             }
@@ -1187,6 +1208,7 @@ fn Resolver::resolve_relation_arg_with_alias(
         self.lower_interp_items(
           items,
           Frame::empty(),
+          RelationScope::empty(),
           [],
           PureScalar,
           ctx,
@@ -1264,8 +1286,9 @@ fn Resolver::resolve_relation_arg_with_alias(
           Err(e) => return Err(e)
         }
       }
-      let rel = match self.resolve_relation_expr(target_expr, ctx) {
-        Ok(r) => r
+      let (rel, rel_export) = match
+        self.resolve_relation_expr_with_export(target_expr, ctx) {
+        Ok(pair) => pair
         Err(e) => return Err(e)
       }
       let tid = match
@@ -1273,6 +1296,7 @@ fn Resolver::resolve_relation_arg_with_alias(
         Ok(t) => t
         Err(e) => return Err(e)
       }
+      self.relation_exports.set(tid, rel_export)
       self.instantiate_table_ref(tid, alias_name, target_expr.span)
     }
     FuncCall(callee, args, named_args) => {
@@ -1345,8 +1369,9 @@ fn Resolver::resolve_relation_arg_with_alias(
         }
         None => ()
       }
-      let rel = match self.resolve_relation_expr(target_expr, ctx) {
-        Ok(r) => r
+      let (rel, rel_export) = match
+        self.resolve_relation_expr_with_export(target_expr, ctx) {
+        Ok(pair) => pair
         Err(e) => return Err(e)
       }
       let tid = match
@@ -1354,6 +1379,7 @@ fn Resolver::resolve_relation_arg_with_alias(
         Ok(t) => t
         Err(e) => return Err(e)
       }
+      self.relation_exports.set(tid, rel_export)
       self.instantiate_table_ref(tid, alias_name, target_expr.span)
     }
     _ =>
@@ -1433,6 +1459,7 @@ fn Resolver::resolve_inline_table(
               self.lower_expr(
                 val_expr,
                 empty_frame,
+                RelationScope::empty(),
                 dummy_transforms,
                 PureScalar,
                 ctx,
@@ -1489,6 +1516,7 @@ fn Resolver::resolve_inline_table(
               self.lower_expr(
                 val_expr,
                 empty_frame,
+                RelationScope::empty(),
                 dummy_transforms,
                 PureScalar,
                 ctx,
@@ -1637,6 +1665,7 @@ fn Resolver::apply_filter(
     self.lower_expr(
       args[0],
       state.frame,
+      state.scope,
       state.transforms,
       Row(true, false),
       ctx,
@@ -1669,18 +1698,55 @@ fn Resolver::lookup_materialized_wildcard_column(
 }
 
 ///|
+/// Resolve a derive-RHS lookup against the authoritative stage-entry snapshot.
+/// A name with a schema-backed or user-authored stage-entry binding keeps that
+/// final decision for the whole tuple. Names absent at stage entry (tuple-local
+/// aliases or OPEN-wildcard inputs without schema certainty) retain the legacy
+/// in-tuple wildcard materialization discovery rules.
 fn Resolver::lookup_derive_input(
   self : Resolver,
   frame : Frame,
   name : String,
   lookup : FrameLookup,
 ) -> FrameLookup {
-  // Compare the explicit input with wildcard columns discovered in this tuple.
-  // A tuple alias can be replaced by the discovered input for scalar lookup.
-  guard self.derive_wildcard_refs is Some(refs) &&
-    lookup is FoundSingle(cid, _, _) else {
-    return lookup
+  match self.derive_stage {
+    Some(stage) =>
+      match stage.entry_bindings.get(name) {
+        Some(entry) =>
+          match entry {
+            FoundSingle(cid, _, _) => {
+              let binding = self.binding_for_cid(cid)
+              if binding.schema_backed || binding.provenance is UserBinding {
+                entry
+              } else {
+                self.discover_derive_wildcard_input(frame, name, entry)
+              }
+            }
+            _ => entry
+          }
+        None => self.discover_derive_wildcard_input(frame, name, lookup)
+      }
+    None => lookup
   }
+}
+
+///|
+/// Legacy schema-free / OPEN-wildcard discovery inside one derive tuple.
+/// Once a wildcard physical column has been materialized earlier in the tuple,
+/// a later unqualified or `this.col` read may resolve to that discovered input
+/// and conflicting concrete cids are reported as ambiguous. Determined
+/// schema-backed stage-entry bindings never enter this path.
+fn Resolver::discover_derive_wildcard_input(
+  self : Resolver,
+  frame : Frame,
+  name : String,
+  lookup : FrameLookup,
+) -> FrameLookup {
+  let refs : Map[Int32, Bool] = match self.derive_stage {
+    Some(stage) => stage.wildcard_refs
+    None => return lookup
+  }
+  guard lookup is FoundSingle(cid, _, _) else { return lookup }
   let input_cid = self.open_group_keys.get(cid).unwrap_or(cid)
   let mut found : FrameLookup = if self.columns[input_cid].origin
     is Computed(_, _) {
@@ -1713,12 +1779,12 @@ fn Resolver::lookup_derive_input(
 /// Updates `Frame` from left to right, replacing matching `Single` columns
 /// in-place and adding `Single` entries to shadow `All` wildcards.
 ///
-/// Later items see columns introduced earlier in the same `derive` (and
-/// redefinitions of previously computed columns), but a redefinition of a
-/// relation-sourced input column does not hide that input from the rest of the
-/// tuple. For open inputs, resolving a wildcard column (including `t.x`)
-/// also makes that input visible to later items in the tuple. A fresh
-/// `derive` starts with the output frame of the preceding stage.
+/// Every RHS in the tuple evaluates under one immutable stage-entry binding
+/// snapshot (`DeriveStage.entry_bindings`): a name already decided at stage
+/// entry always keeps that value identity, regardless of origin kind or other
+/// RHS side effects. Names absent at stage entry may be introduced by earlier
+/// items in the same tuple (left-to-right chaining) or discovered from OPEN
+/// wildcards under the existing compatibility rules.
 fn Resolver::apply_derive(
   self : Resolver,
   state : PipelineState,
@@ -1753,10 +1819,35 @@ fn Resolver::apply_derive(
       ),
     )
   }
-  // Frame used to evaluate the tuple items: it keeps relation-sourced input
-  // columns visible even after an item redefines their name.
   let eval_frame = state.frame.clone()
-  let wildcard_refs : Map[Int32, Bool] = Map([])
+  let entry_bindings : Map[String, FrameLookup] = Map([])
+  for col in state.frame.columns {
+    match col {
+      Single(Some(name), _, _) =>
+        if !entry_bindings.contains(name) {
+          entry_bindings.set(
+            name,
+            self.lookup_unqualified_frame(state.frame, name),
+          )
+        }
+      _ => ()
+    }
+  }
+  let stage : DeriveStage = { entry_bindings, wildcard_refs: Map([]), }
+  let saved_stage = self.derive_stage
+  self.derive_stage = Some(stage)
+  let result = self.apply_derive_items(state, items, eval_frame)
+  self.derive_stage = saved_stage
+  result
+}
+
+///|
+fn Resolver::apply_derive_items(
+  self : Resolver,
+  state : PipelineState,
+  items : Array[(@syntax.Expr, EvalCtx)],
+  eval_frame : Frame,
+) -> Result[PipelineState, SemanticError] {
   let seen_derive_aliases : Map[String, Bool] = Map([])
   for pair in items {
     let (item_u, item_ctx) = pair
@@ -1781,17 +1872,15 @@ fn Resolver::apply_derive(
         None => ()
       }
     }
-    let saved_refs = self.derive_wildcard_refs
-    self.derive_wildcard_refs = Some(wildcard_refs)
-    let result = self.lower_expr(
-      rhs,
-      eval_frame,
-      state.transforms,
-      Row(true, true),
-      item_ctx,
-    )
-    self.derive_wildcard_refs = saved_refs
-    let lowered = match result {
+    let lowered = match
+      self.lower_expr(
+        rhs,
+        eval_frame,
+        state.scope,
+        state.transforms,
+        Row(true, true),
+        item_ctx,
+      ) {
       Ok(l) => l
       Err(e) => return Err(e)
     }
@@ -1818,27 +1907,60 @@ fn Resolver::apply_derive(
         span: item_u.span,
       }),
     )
-    let keep_input_visible = match col_name {
+    let stage_entry_existing = match col_name {
       Some(name) =>
-        match eval_frame.lookup_unqualified(name) {
-          FoundSingle(old_cid, _, _) =>
-            self.open_group_keys.contains(old_cid) ||
-            !(self.columns[old_cid].origin is Computed(_, _))
-          FoundWildcard(_, tref, wc_cid, _) =>
-            match self.lookup_materialized_wildcard_column(tref, wc_cid, name) {
-              Some(old_cid) => wildcard_refs.contains(old_cid)
-              None => false
-            }
-          NotFound | Ambiguous(_) => false
+        match self.derive_stage {
+          Some(stage) => stage.entry_bindings.contains(name)
+          None => false
         }
       None => false
+    }
+    let keep_input_visible = if stage_entry_existing {
+      true
+    } else {
+      match col_name {
+        Some(name) =>
+          match self.lookup_unqualified_frame(eval_frame, name) {
+            FoundSingle(old_cid, _, _) =>
+              self.open_group_keys.contains(old_cid) ||
+              !(self.columns[old_cid].origin is Computed(_, _))
+            FoundWildcard(_, tref, wc_cid, _) =>
+              match self.lookup_materialized_wildcard_column(tref, wc_cid, name) {
+                Some(old_cid) =>
+                  match self.derive_stage {
+                    Some(stage) => stage.wildcard_refs.contains(old_cid)
+                    None => false
+                  }
+                None => false
+              }
+            NotFound | Ambiguous(_) => false
+          }
+        None => false
+      }
     }
     if !keep_input_visible {
       eval_frame.upsert_derived(col_name, cid)
     }
+    self.set_field_binding(
+      cid,
+      self.user_binding_for_frame(state.frame.columns),
+    )
     state.frame.upsert_derived(col_name, cid)
   }
+  state.scope = self.reconcile_scope(state.frame, state.scope)
   Ok(state)
+}
+
+///|
+/// How a projection slot entered the current `select` output:
+/// passive wildcard expansion (which must faithfully carry existing relation
+/// slots), direct reference, explicit assignment (user-authored override), or
+/// another computed projection expression.
+priv enum ProjectionOrigin {
+  WildcardExpansion
+  DirectReference
+  ExplicitAssignment
+  ComputedProjection
 }
 
 ///|
@@ -1847,14 +1969,20 @@ fn Resolver::apply_derive(
 /// Conflicts occur when `old_name == new_name` and either table alias is `None` or
 /// both table aliases match (preserving distinct multi-table qualified selections
 /// such as `select { e.name, d.name }`).
+///
+/// Passive wildcard-to-wildcard collisions keep both named slots: both entries
+/// are packed from the same logical relation view and neither is a user-authored
+/// override. Strict duplicate policy still rejects them before this decision.
 fn Resolver::demote_conflicting_select_cols(
   self : Resolver,
   new_cols : Array[FrameColumn],
+  origins : Array[ProjectionOrigin],
   local_computes : Map[Int32, Int32],
   transforms : Array[@rq.Transform],
   new_name : String,
   new_tbl_alias : String?,
   skip_cid : Int32?,
+  incoming_origin : ProjectionOrigin,
   span : @syntax.Span,
 ) -> Result[Unit, SemanticError] {
   for i in 0..<new_cols.length() {
@@ -1875,36 +2003,56 @@ fn Resolver::demote_conflicting_select_cols(
             ),
           )
         }
-        match local_computes.get(old_cid) {
-          Some(tr_idx) => {
-            match transforms[tr_idx] {
-              Compute(c) => transforms[tr_idx] = Compute({ ..c, name: None, })
-              _ => ()
-            }
-            let prev_meta = self.columns[old_cid]
-            self.columns[old_cid] = { ..prev_meta, name: None, }
-            new_cols[i] = Single(None, old_cid, None)
+        let passive_wildcard_pair = if i >= 0 && i < origins.length() {
+          match (origins[i], incoming_origin) {
+            (WildcardExpansion, WildcardExpansion) => true
+            (WildcardExpansion, _)
+            | (DirectReference, _)
+            | (ExplicitAssignment, _)
+            | (ComputedProjection, _) => false
           }
-          None => {
-            let anon_expr : @rq.Expr = { kind: ColumnRef(old_cid), span, }
-            let anon_cid = match
-              self.alloc_column(None, Computed(anon_expr, Derived), span) {
-              Ok(c) => c
-              Err(e) => return Err(e)
+        } else {
+          false
+        }
+        if !passive_wildcard_pair {
+          let keep_both = match skip_cid {
+            Some(incoming) => self.same_table_ref_source(old_cid, incoming)
+            None => false
+          }
+          if !keep_both {
+            match local_computes.get(old_cid) {
+              Some(tr_idx) => {
+                match transforms[tr_idx] {
+                  Compute(c) => transforms[tr_idx] = Compute({ ..c, name: None, })
+                  _ => ()
+                }
+                let prev_meta = self.columns[old_cid]
+                self.columns[old_cid] = { ..prev_meta, name: None, }
+                new_cols[i] = Single(None, old_cid, None)
+              }
+              None => {
+                let anon_expr : @rq.Expr = { kind: ColumnRef(old_cid), span, }
+                let anon_cid = match
+                  self.alloc_column(None, Computed(anon_expr, Derived), span) {
+                  Ok(c) => c
+                  Err(e) => return Err(e)
+                }
+                self.set_field_binding(anon_cid, self.binding_for_cid(old_cid))
+                let tr_idx = transforms.length()
+                transforms.push(
+                  Compute({
+                    id: anon_cid,
+                    expr: anon_expr,
+                    window: None,
+                    is_aggregation: false,
+                    name: None,
+                    span,
+                  }),
+                )
+                local_computes.set(anon_cid, tr_idx)
+                new_cols[i] = Single(None, anon_cid, None)
+              }
             }
-            let tr_idx = transforms.length()
-            transforms.push(
-              Compute({
-                id: anon_cid,
-                expr: anon_expr,
-                window: None,
-                is_aggregation: false,
-                name: None,
-                span,
-              }),
-            )
-            local_computes.set(anon_cid, tr_idx)
-            new_cols[i] = Single(None, anon_cid, None)
           }
         }
       }
@@ -1961,8 +2109,53 @@ fn Resolver::apply_select(
     )
   }
   let input_frame = state.frame
+  let input_scope = state.scope
   let new_cols : Array[FrameColumn] = []
+  let projection_origins : Array[ProjectionOrigin] = []
   let local_computes : Map[Int32, Int32] = Map([])
+  let held : Map[Int32, Array[Int32]] = Map([])
+  let blocked_names : Array[String] = []
+  let add_allowed_for_qid = fn(q : QualifierBinding) -> Unit {
+    if q.state is Active {
+      for idx in q.allowed {
+        let mut skip = false
+        if idx >= 0 && idx < q.original.length() {
+          match q.original[idx] {
+            SourceField(Some(n), _, _, _) =>
+              if blocked_names.contains(n) {
+                skip = true
+              }
+            _ => ()
+          }
+        }
+        if !skip {
+          match held.get(q.id.raw) {
+            Some(existing) =>
+              if !existing.contains(idx) {
+                let next = existing.copy()
+                next.push(idx)
+                held.set(q.id.raw, next)
+              }
+            None => held.set(q.id.raw, [idx])
+          }
+        }
+      }
+    }
+  }
+  let add_one_slot = fn(qid : Int32, idx : Int32) -> Unit {
+    match held.get(qid) {
+      Some(existing) =>
+        if !existing.contains(idx) {
+          let next = existing.copy()
+          next.push(idx)
+          held.set(qid, next)
+        }
+      None => held.set(qid, [idx])
+    }
+  }
+  let match_bindings_for_alias = fn(alias_name : String) -> Array[QualifierBinding] {
+    input_scope.qualifiers_for_alias(alias_name)
+  }
   let append_wildcard_col = fn(
     fc : FrameColumn,
     wspan : @syntax.Span,
@@ -2010,11 +2203,13 @@ fn Resolver::apply_select(
             match
               self.demote_conflicting_select_cols(
                 new_cols,
+                projection_origins,
                 local_computes,
                 state.transforms,
                 col_name,
                 tbl_alias,
                 Some(cid),
+                WildcardExpansion,
                 wspan,
               ) {
               Ok(_) => ()
@@ -2023,6 +2218,7 @@ fn Resolver::apply_select(
           None => ()
         }
         new_cols.push(fc)
+        projection_origins.push(WildcardExpansion)
         Ok(())
       }
       All(all_alias, _, tref_id, wc_cid) => {
@@ -2051,6 +2247,7 @@ fn Resolver::apply_select(
         // In default mode, preserve open-table wildcard projection order and count
         // (upstream `prqlc` allows `SELECT *, *`); same-source ambiguity is resolved in `Frame`.
         new_cols.push(fc)
+        projection_origins.push(WildcardExpansion)
         Ok(())
       }
     }
@@ -2058,15 +2255,21 @@ fn Resolver::apply_select(
   for pair in items {
     let (item_u, item_ctx) = pair
     match item_u.kind {
-      Ident(["*"]) | Ident(["this", "*"]) =>
+      Ident(["*"]) | Ident(["this", "*"]) => {
         for fc in input_frame.columns {
           match append_wildcard_col(fc, item_u.span) {
             Ok(_) => ()
             Err(e) => return Err(e)
           }
         }
+        for q in input_scope.qualifiers {
+          add_allowed_for_qid(q)
+        }
+      }
       Ident([alias_name, "*"]) => {
-        let matched = input_frame.columns_for_alias(alias_name)
+        let matched = self.columns_for_alias_with_schema(
+          input_frame, input_scope, alias_name,
+        )
         if matched.is_empty() {
           return Err(
             SemanticError::new(
@@ -2082,12 +2285,17 @@ fn Resolver::apply_select(
             Err(e) => return Err(e)
           }
         }
+        for q in match_bindings_for_alias(alias_name) {
+          add_allowed_for_qid(q)
+        }
       }
       Assign(alias_name, rhs) => {
+        blocked_names.push(alias_name)
         let lowered = match
           self.lower_expr(
             rhs,
             input_frame,
+            input_scope,
             state.transforms,
             Row(true, true),
             item_ctx,
@@ -2098,11 +2306,13 @@ fn Resolver::apply_select(
         match
           self.demote_conflicting_select_cols(
             new_cols,
+            projection_origins,
             local_computes,
             state.transforms,
             alias_name,
             None,
             None,
+            ExplicitAssignment,
             item_u.span,
           ) {
           Ok(_) => ()
@@ -2121,6 +2331,10 @@ fn Resolver::apply_select(
           Ok(c) => c
           Err(e) => return Err(e)
         }
+        self.set_field_binding(
+          cid,
+          self.user_binding_for_frame(input_frame.columns),
+        )
         let tr_idx = state.transforms.length()
         state.transforms.push(
           Compute({
@@ -2134,6 +2348,7 @@ fn Resolver::apply_select(
         )
         local_computes.set(cid, tr_idx)
         new_cols.push(Single(Some(alias_name), cid, None))
+        projection_origins.push(ExplicitAssignment)
       }
       Ident(parts) => {
         // Direct column selection preserves its existing `cid`, name, and table alias
@@ -2142,6 +2357,7 @@ fn Resolver::apply_select(
           self.lower_expr(
             item_u,
             input_frame,
+            input_scope,
             state.transforms,
             Row(true, true),
             item_ctx,
@@ -2209,11 +2425,13 @@ fn Resolver::apply_select(
                 match
                   self.demote_conflicting_select_cols(
                     new_cols,
+                    projection_origins,
                     local_computes,
                     state.transforms,
                     n,
                     tbl_alias,
                     None,
+                    DirectReference,
                     item_u.span,
                   ) {
                   Ok(_) => ()
@@ -2221,7 +2439,28 @@ fn Resolver::apply_select(
                 }
               None => ()
             }
+            if is_explicit_qual {
+              for q in match_bindings_for_alias(parts[0]) {
+                if q.state is Active {
+                  for i, slot in q.original {
+                    match slot {
+                      SourceField(_, scid, _, _) if scid == cid =>
+                        if q.allowed.contains(i) {
+                          add_one_slot(q.id.raw, i)
+                        }
+                      _ => ()
+                    }
+                  }
+                }
+              }
+            } else {
+              match col_name {
+                Some(n) => blocked_names.push(n)
+                None => ()
+              }
+            }
             new_cols.push(Single(col_name, cid, tbl_alias))
+            projection_origins.push(DirectReference)
           }
           _ => {
             let inferred_name = if parts.length() == 1 {
@@ -2234,11 +2473,13 @@ fn Resolver::apply_select(
                 match
                   self.demote_conflicting_select_cols(
                     new_cols,
+                    projection_origins,
                     local_computes,
                     state.transforms,
                     n,
                     None,
                     None,
+                    ComputedProjection,
                     item_u.span,
                   ) {
                   Ok(_) => ()
@@ -2259,6 +2500,10 @@ fn Resolver::apply_select(
               Ok(c) => c
               Err(e) => return Err(e)
             }
+            self.set_field_binding(
+              cid,
+              self.user_binding_for_frame(input_frame.columns),
+            )
             let tr_idx = state.transforms.length()
             state.transforms.push(
               Compute({
@@ -2271,7 +2516,12 @@ fn Resolver::apply_select(
               }),
             )
             local_computes.set(cid, tr_idx)
+            match inferred_name {
+              Some(n) => blocked_names.push(n)
+              None => ()
+            }
             new_cols.push(Single(inferred_name, cid, None))
+            projection_origins.push(ComputedProjection)
           }
         }
       }
@@ -2280,6 +2530,7 @@ fn Resolver::apply_select(
           self.lower_expr(
             item_u,
             input_frame,
+            input_scope,
             state.transforms,
             Row(true, true),
             item_ctx,
@@ -2300,6 +2551,10 @@ fn Resolver::apply_select(
           Ok(c) => c
           Err(e) => return Err(e)
         }
+        self.set_field_binding(
+          cid,
+          self.user_binding_for_frame(input_frame.columns),
+        )
         let tr_idx = state.transforms.length()
         state.transforms.push(
           Compute({
@@ -2313,6 +2568,7 @@ fn Resolver::apply_select(
         )
         local_computes.set(cid, tr_idx)
         new_cols.push(Single(None, cid, None))
+        projection_origins.push(ComputedProjection)
       }
     }
   }
@@ -2325,13 +2581,62 @@ fn Resolver::apply_select(
       ),
     )
   }
-  state.frame = {
+  // Apply resolved per-slot source retention to an owned copy of the scope.
+  // Only slots explicitly carried by a source-preserving projection item
+  // (transparent `*`, qualified wildcard, or explicit qualified column) remain
+  // persistent; ordinary/unqualified projections and SELECT same-name
+  // replacements remove those slots. Copies never mutate the input snapshot.
+  let updated_qualifiers : Array[QualifierBinding] = []
+  for q in input_scope.qualifiers {
+    if q.state is Active {
+      let chosen : Array[Int32] = match held.get(q.id.raw) {
+        Some(a) => a
+        None => []
+      }
+      let new_allowed : Array[Int32] = []
+      for idx in q.allowed {
+        if chosen.contains(idx) {
+          let mut blocked = false
+          if idx >= 0 && idx < q.original.length() {
+            match q.original[idx] {
+              SourceField(Some(n), _, _, _) =>
+                if blocked_names.contains(n) {
+                  blocked = true
+                }
+              _ => ()
+            }
+          }
+          if !blocked {
+            new_allowed.push(idx)
+          }
+        }
+      }
+      let new_state : QualifierState = if new_allowed.is_empty() {
+        Retired
+      } else {
+        Active
+      }
+      updated_qualifiers.push({
+        ..q,
+        allowed: new_allowed,
+        state: new_state,
+      })
+    } else {
+      updated_qualifiers.push(q)
+    }
+  }
+  let next_frame : Frame = {
     columns: new_cols,
     inputs: input_frame.inputs,
     sort: input_frame.sort,
     partition: input_frame.partition,
     window_frame: input_frame.window_frame,
   }
+  state.frame = next_frame
+  state.scope = self.reconcile_scope(next_frame, {
+    qualifiers: updated_qualifiers,
+    visible: input_scope.visible.copy(),
+  })
   Ok(state)
 }
 
@@ -2361,6 +2666,7 @@ fn Resolver::apply_select_exclude(
     )
   }
   let next_frame = state.frame.clone()
+  let actions : Array[ExcludeAction] = []
   for pair in items {
     let (item_u, _) = pair
     let res : ExcludeResult = match item_u.kind {
@@ -2372,11 +2678,56 @@ fn Resolver::apply_select_exclude(
             item_u.span,
           ),
         )
-      Ident([alias_name, "*"]) => next_frame.exclude_alias_wildcard(alias_name)
-      Ident(["this", col_name]) => next_frame.exclude_unqualified(col_name)
-      Ident([alias_name, col_name]) =>
-        next_frame.exclude_qualified(alias_name, col_name)
-      Ident([col_name]) => next_frame.exclude_unqualified(col_name)
+      Ident([alias_name, "*"]) => {
+        let r = next_frame.exclude_alias_wildcard(alias_name)
+        match r {
+          Removed => actions.push(ExcludeAlias(alias_name))
+          _ => ()
+        }
+        r
+      }
+      Ident(["this", col_name]) | Ident([col_name]) => {
+        let targets : Array[Int32] = []
+        for col in next_frame.columns {
+          match col {
+            Single(Some(n), cid, _) if n == col_name =>
+              if !targets.contains(cid) {
+                targets.push(cid)
+              }
+            _ => ()
+          }
+        }
+        let r = next_frame.exclude_unqualified(col_name)
+        match r {
+          Removed =>
+            for cid in targets {
+              actions.push(ExcludeUnqualified(cid))
+            }
+          _ => ()
+        }
+        r
+      }
+      Ident([alias_name, col_name]) => {
+        let targets : Array[Int32] = []
+        for col in next_frame.columns {
+          match col {
+            Single(Some(n), cid, Some(a)) if n == col_name && a == alias_name =>
+              if !targets.contains(cid) {
+                targets.push(cid)
+              }
+            _ => ()
+          }
+        }
+        let r = next_frame.exclude_qualified(alias_name, col_name)
+        match r {
+          Removed =>
+            for cid in targets {
+              actions.push(ExcludeQualified(alias_name, cid))
+            }
+          _ => ()
+        }
+        r
+      }
       _ =>
         return Err(
           SemanticError::new(
@@ -2418,6 +2769,8 @@ fn Resolver::apply_select_exclude(
       ),
     )
   }
+  let excluded_scope = self.apply_exclude_actions(state.scope, actions)
+  state.scope = self.reconcile_scope(next_frame, excluded_scope)
   state.frame = next_frame
   Ok(state)
 }
@@ -2429,6 +2782,7 @@ fn Resolver::resolve_sort_keys(
   self : Resolver,
   arg : @syntax.Expr,
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   ctx : EvalCtx,
 ) -> Result[Array[@rq.ColumnSort], SemanticError] {
@@ -2463,7 +2817,9 @@ fn Resolver::resolve_sort_keys(
       _ => (Asc, item_u)
     }
     let lowered = match
-      self.lower_expr(key_expr, frame, transforms, Row(true, true), item_ctx) {
+      self.lower_expr(
+      key_expr, frame, scope, transforms, Row(true, true), item_ctx,
+    ) {
       Ok(l) => l
       Err(e) => return Err(e)
     }
@@ -2525,7 +2881,9 @@ fn Resolver::apply_sort(
     )
   }
   let sorts = match
-    self.resolve_sort_keys(args[0], state.frame, state.transforms, ctx) {
+    self.resolve_sort_keys(
+      args[0], state.frame, state.scope, state.transforms, ctx,
+    ) {
     Ok(s) => s
     Err(e) => return Err(e)
   }
@@ -2580,7 +2938,9 @@ fn Resolver::apply_take(
   }
   let dummy : Array[@rq.Transform] = []
   let lowered = match
-    self.lower_expr(args[0], Frame::empty(), dummy, PureScalar, ctx) {
+    self.lower_expr(
+      args[0], Frame::empty(), RelationScope::empty(), dummy, PureScalar, ctx,
+    ) {
     Ok(l) => l
     Err(e) => return Err(e)
   }

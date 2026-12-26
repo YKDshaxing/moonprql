@@ -177,6 +177,9 @@ fn Frame::find_unqualified_wildcard(
 
 ///|
 /// Single-segment column lookup: explicit `Single` takes priority over `All` wildcard.
+/// Retained for legacy frame-local tests; resolver name binding goes through
+/// `Resolver::lookup_unqualified_columns` for unified scope-aware adjudication.
+#warnings("-unused_value")
 fn Frame::lookup_unqualified(self : Frame, col_name : String) -> FrameLookup {
   match self.find_single(col_name) {
     NotFound => self.find_unqualified_wildcard(col_name)
@@ -187,6 +190,7 @@ fn Frame::lookup_unqualified(self : Frame, col_name : String) -> FrameLookup {
 ///|
 /// Qualified column lookup (`alias.col`): explicit `Single` for `alias` first,
 /// otherwise `All` wildcard for `alias`.
+#warnings("-unused_value")
 fn Frame::lookup_qualified(
   self : Frame,
   alias_name : String,
@@ -431,60 +435,5 @@ fn lookup_join_single(
     (NotFound, FoundSingle(cid, name, alias_name)) =>
       FoundSingle(cid, name, alias_name)
     _ => NotFound
-  }
-}
-
-///|
-/// Look up an unqualified column across `All` wildcards on both sides of a `join`.
-fn lookup_join_wildcard(
-  left : Frame,
-  right : Frame,
-  col_name : String,
-) -> FrameLookup {
-  match
-    (
-      left.find_unqualified_wildcard(col_name),
-      right.find_unqualified_wildcard(col_name),
-    ) {
-    (Ambiguous(msg), _) | (_, Ambiguous(msg)) => Ambiguous(msg)
-    (FoundWildcard(_, _, _, _), FoundWildcard(_, _, _, _)) =>
-      Ambiguous(
-        "column `\{col_name}` is ambiguous across both sides of join; use `this.\{col_name}`, `that.\{col_name}`, or table aliases",
-      )
-    (FoundWildcard(tid, tref_id, wc_cid, alias_name), NotFound) =>
-      FoundWildcard(tid, tref_id, wc_cid, alias_name)
-    (NotFound, FoundWildcard(tid, tref_id, wc_cid, alias_name)) =>
-      FoundWildcard(tid, tref_id, wc_cid, alias_name)
-    _ => NotFound
-  }
-}
-
-///|
-/// Qualified lookup inside a `join` condition (`this.col`, `that.col`, or `alias.col`).
-fn lookup_join_qualified(
-  left : Frame,
-  right : Frame,
-  alias_name : String,
-  col_name : String,
-) -> FrameLookup {
-  if alias_name == "this" {
-    return left.lookup_unqualified(col_name)
-  }
-  if alias_name == "that" {
-    return right.lookup_unqualified(col_name)
-  }
-  match
-    (
-      left.lookup_qualified(alias_name, col_name),
-      right.lookup_qualified(alias_name, col_name),
-    ) {
-    (Ambiguous(msg), _) | (_, Ambiguous(msg)) => Ambiguous(msg)
-    (NotFound, NotFound) => NotFound
-    (NotFound, r) => r
-    (l, NotFound) => l
-    (_, _) =>
-      Ambiguous(
-        "table alias `\{alias_name}` is ambiguous across both sides of join; use `this`/`that` or distinct aliases",
-      )
   }
 }

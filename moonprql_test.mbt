@@ -951,3 +951,78 @@ test "Batch 3 root facade: lineage_with_options, lineage_detailed*, and inspect_
     }
   }
 }
+
+///|
+test "Batch 1B: schema-aware facade compile, lineage, plan, and validation" {
+  guard @moonprql.schema_catalog_from_json(
+    "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\",\"amount\",\"dept\"]}]}",
+  ) is Ok(catalog) else {
+    fail("expected schema catalog JSON to parse")
+  }
+  let overwrite = "from t\nderive {amount = amount * 2}\n"
+  guard @moonprql.compile_with_schema(overwrite, catalog) is Ok(sql) else {
+    fail("expected schema-aware compile to succeed")
+  }
+  assert_true(sql.contains("amount * 2 AS amount"))
+  assert_false(sql.contains("SELECT\n  *"))
+
+  guard @moonprql.resolve_with_schema(overwrite, catalog) is Ok(query) else {
+    fail("expected schema-aware resolution to succeed")
+  }
+  guard @moonprql.compile_query(query) is Ok(query_sql) else {
+    fail("expected compile_query to succeed")
+  }
+  assert_eq(query_sql, sql)
+
+  // Closed schema rejects unknown columns instead of wildcard fallback.
+  guard @moonprql.compile_with_schema("from t\nselect {ghost}\n", catalog) is Err(
+      err,
+    ) else {
+    fail("expected undefined_ident for unknown column on closed table")
+  }
+  assert_eq(err.code_str(), "undefined_ident")
+
+  // Empty catalog is equivalent to schema-free compilation.
+  let open_src = "from t\nselect {anything}\n"
+  guard @moonprql.compile(open_src) is Ok(plain_sql) else {
+    fail("plain compile failed")
+  }
+  guard @moonprql.compile_with_schema(open_src, @moonprql.SchemaCatalog::empty())
+    is Ok(empty_catalog_sql) else {
+    fail("empty catalog compile failed")
+  }
+  assert_eq(empty_catalog_sql, plain_sql)
+
+  // Malformed schema is rejected with invalid_schema.
+  guard @moonprql.schema_catalog_from_json(
+    "{\"tables\":[{\"path\":[\"t\"],\"columns\":[]}]}",
+  ) is Err(schema_err) else {
+    fail("expected invalid_schema for empty column list")
+  }
+  assert_eq(schema_err.code_str(), "invalid_schema")
+  guard @moonprql.compile_with_schema(overwrite, @moonprql.SchemaCatalog::new([
+      @moonprql.TableSchema::new(["t"], ["id", "id"]),
+    ])) is Err(dup_err) else {
+    fail("expected invalid schema classification for duplicate column")
+  }
+  // CompileError keeps its legacy public shape; schema catalog failures remain
+  // observably tagged while using the generic semantic argument category.
+  assert_eq(dup_err.code_str(), "invalid_argument")
+  assert_true(dup_err.message().contains("invalid_schema"))
+
+  // Lineage and plan share the exact same schema-aware resolution result.
+  guard @moonprql.lineage_with_schema(overwrite, catalog) is Ok(lin) else {
+    fail("expected schema-aware lineage")
+  }
+  guard lin.column_by_name("amount") is Some(amount_col) else {
+    fail("expected amount lineage column")
+  }
+  assert_true(!amount_col.sources.is_empty())
+  guard @moonprql.inspect_sql_plan_with_schema(
+    "from t\nselect {id, amount}\n", catalog,
+  ) is Ok(plan) else {
+    fail("expected schema-aware plan")
+  }
+  assert_eq(plan.dialect.as_str(), "sql.generic")
+  assert_false(plan.full_sql.contains("*"))
+}

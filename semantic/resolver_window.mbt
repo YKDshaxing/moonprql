@@ -5,6 +5,7 @@ fn Resolver::resolve_partition_keys(
   self : Resolver,
   arg : @syntax.Expr,
   frame : Frame,
+  scope : RelationScope,
   transforms : Array[@rq.Transform],
   ctx : EvalCtx,
 ) -> Result[Array[Int32], SemanticError] {
@@ -46,7 +47,9 @@ fn Resolver::resolve_partition_keys(
       None => ()
     }
     let lowered = match
-      self.lower_expr(rhs, frame, transforms, Row(false, false), item_ctx) {
+      self.lower_expr(
+        rhs, frame, scope, transforms, Row(false, false), item_ctx,
+      ) {
       Ok(l) => l
       Err(e) => return Err(e)
     }
@@ -114,7 +117,9 @@ fn Resolver::apply_group(
     )
   }
   let group_cids = match
-    self.resolve_partition_keys(args[0], state.frame, state.transforms, ctx) {
+    self.resolve_partition_keys(
+      args[0], state.frame, state.scope, state.transforms, ctx,
+    ) {
     Ok(c) => c
     Err(e) => return Err(e)
   }
@@ -159,6 +164,7 @@ fn Resolver::apply_group(
   if next_state.in_window {
     next_state.sort_mutated_in_window = true
   }
+  next_state.scope = self.reconcile_scope(next_state.frame, next_state.scope)
   Ok(next_state)
 }
 
@@ -390,6 +396,7 @@ fn Resolver::apply_aggregate(
       self.lower_expr(
         rhs,
         state.frame,
+        state.scope,
         state.transforms,
         Aggregate(partition_cids),
         item_ctx,
@@ -417,6 +424,10 @@ fn Resolver::apply_aggregate(
         span: item_u.span,
       }),
     )
+    self.set_field_binding(
+      cid,
+      self.user_binding_for_frame(state.frame.columns),
+    )
     local_agg_computes.set(cid, tr_idx)
     agg_cids.push(cid)
     out_cols.push(Single(col_name, cid, None))
@@ -429,6 +440,8 @@ fn Resolver::apply_aggregate(
     partition: [],
     window_frame: None,
   }
+  // Aggregation forms a new relation: all old logical instances fully exit.
+  state.scope = RelationScope::empty()
   state.sql_sort = []
   state.window_entry_sql_sort = []
   state.reset_window_sort_anchor = true
@@ -536,6 +549,7 @@ fn Resolver::apply_window(
                 self.lower_expr(
                   exp_expr,
                   Frame::empty(),
+                  RelationScope::empty(),
                   dummy,
                   PureScalar,
                   ctx,
@@ -568,6 +582,7 @@ fn Resolver::apply_window(
                     self.lower_expr(
                       roll_expr,
                       Frame::empty(),
+                      RelationScope::empty(),
                       dummy,
                       PureScalar,
                       ctx,
@@ -609,7 +624,9 @@ fn Resolver::apply_window(
   match partition_arg {
     Some(p_expr) => {
       let part_cids = match
-        self.resolve_partition_keys(p_expr, state.frame, state.transforms, ctx) {
+        self.resolve_partition_keys(
+          p_expr, state.frame, state.scope, state.transforms, ctx,
+        ) {
         Ok(c) => c
         Err(e) => return Err(e)
       }
@@ -620,7 +637,9 @@ fn Resolver::apply_window(
   match sort_arg {
     Some(s_expr) => {
       let sort_keys = match
-        self.resolve_sort_keys(s_expr, state.frame, state.transforms, ctx) {
+        self.resolve_sort_keys(
+        s_expr, state.frame, state.scope, state.transforms, ctx,
+      ) {
         Ok(s) => s
         Err(e) => return Err(e)
       }
@@ -665,7 +684,9 @@ fn Resolver::parse_window_range_spec(
 ) -> Result[@rq.WindowFrame, SemanticError] {
   let dummy : Array[@rq.Transform] = []
   let lowered = match
-    self.lower_expr(expr, Frame::empty(), dummy, PureScalar, ctx) {
+    self.lower_expr(
+      expr, Frame::empty(), RelationScope::empty(), dummy, PureScalar, ctx,
+    ) {
     Ok(l) => l
     Err(e) => return Err(e)
   }

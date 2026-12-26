@@ -753,7 +753,8 @@ fn Resolver::match_from_current_relation(
 /// Build a cloned, re-aliased view of an active `PipelineState` for `from x = rel`
 /// inside a piped user function, preserving all CIDs, lineage, sort, partition, and
 /// window context without mutating the caller's frame.
-fn re_alias_piped_state(
+fn Resolver::re_alias_piped_state(
+  self : Resolver,
   state : PipelineState,
   new_alias : String,
   span : @syntax.Span,
@@ -775,6 +776,13 @@ fn re_alias_piped_state(
       ),
     )
   }
+  // Build a fresh logical qualifier view over the current ordered output only.
+  // Fields already lost from the visible frame are not restored, old qualifiers
+  // are not inherited, and the caller's physical FrameInput identity fields are
+  // never overwritten with a logical QualifierId.
+  let (new_scope, _qid) = self.register_output_qualifier(
+    new_alias, cloned_frame.columns,
+  )
   for i in 0..<cloned_frame.columns.length() {
     match cloned_frame.columns[i] {
       Single(name, cid, _) =>
@@ -783,13 +791,10 @@ fn re_alias_piped_state(
         cloned_frame.columns[i] = All(Some(new_alias), tid, tref_id, wc_cid)
     }
   }
-  for i in 0..<cloned_frame.inputs.length() {
-    let inp = cloned_frame.inputs[i]
-    cloned_frame.inputs[i] = { ..inp, alias_name: Some(new_alias), }
-  }
   Ok({
     transforms: state.transforms,
     frame: cloned_frame,
+    scope: new_scope,
     in_window: state.in_window,
     sort_mutated_in_window: state.sort_mutated_in_window,
     sql_sort: state.sql_sort,
@@ -978,7 +983,7 @@ fn Resolver::call_user_func_relation_body(
             FuncCall(_, _, _) =>
               match self.match_from_current_relation(first_u, child_env) {
                 Ok((true, Some(new_alias))) =>
-                  match re_alias_piped_state(state, new_alias, first_u.span) {
+                  match self.re_alias_piped_state(state, new_alias, first_u.span) {
                     Ok(realiased) => (realiased, 1)
                     Err(e) => return Err(e)
                   }
@@ -1005,7 +1010,7 @@ fn Resolver::call_user_func_relation_body(
         FuncCall(_, _, _) =>
           match self.match_from_current_relation(body_u, child_env) {
             Ok((true, Some(new_alias))) =>
-              re_alias_piped_state(state, new_alias, body_u.span)
+              self.re_alias_piped_state(state, new_alias, body_u.span)
             Ok((true, None)) => Ok(state)
             Ok((false, _)) => self.apply_pipeline_stage(state, body_u, body_ctx)
             Err(e) => Err(e)

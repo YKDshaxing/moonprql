@@ -28,6 +28,8 @@ pub fn parse_args(Array[String]) -> Result[ParsedArgs, ArgError]
 
 pub fn parse_extended_args(Array[String]) -> Result[ExtendedParsedArgs, ArgError]
 
+pub fn parse_extended_args_with_schema(Array[String]) -> Result[ExtendedParsedArgsWithSchema, ArgError]
+
 pub fn run(Array[String], CliIo) -> Int32
 
 // Errors
@@ -103,6 +105,14 @@ pub(all) struct ExtendedParsedArgs {
   command : ExtendedCommand
   settings : CompilerSettings
   error_format : ErrorFormat
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ExtendedParsedArgsWithSchema {
+  command : ExtendedCommand
+  settings : CompilerSettings
+  error_format : ErrorFormat
+  schema : @semantic.SchemaCatalog?
 }
 
 #derive(Eq, @debug.Debug)

@@ -210,13 +210,14 @@ fn Resolver::resolve_from_text_pipeline(
     Ok(t) => t
     Err(e) => return Err(e)
   }
-  let (tref, frame) = match self.instantiate_table_ref(tid, None, span) {
+  let (tref, frame, scope) = match self.instantiate_table_ref(tid, None, span) {
     Ok(pair) => pair
     Err(e) => return Err(e)
   }
   Ok({
     transforms: [From(tref)],
     frame,
+    scope,
     in_window: false,
     sort_mutated_in_window: false,
     sql_sort: [],
@@ -541,13 +542,14 @@ fn Resolver::resolve_read_file_pipeline(
     Ok(t) => t
     Err(e) => return Err(e)
   }
-  let (tref, frame) = match self.instantiate_table_ref(tid, None, span) {
+  let (tref, frame, scope) = match self.instantiate_table_ref(tid, None, span) {
     Ok(pair) => pair
     Err(e) => return Err(e)
   }
   Ok({
     transforms: [From(tref)],
     frame,
+    scope,
     in_window: false,
     sort_mutated_in_window: false,
     sql_sort: [],
