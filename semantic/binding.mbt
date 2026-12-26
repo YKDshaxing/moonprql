@@ -201,14 +201,16 @@ fn Resolver::user_binding_for_frame(
 ///|
 /// Binding for a freshly materialized physical column (known schema column or
 /// an on-demand column from an unknown-schema wildcard).
-fn physical_binding(
-  schema_backed : Bool,
-) -> FieldBinding {
+fn physical_binding(schema_backed : Bool) -> FieldBinding {
   field_binding_new(PhysicalSource, schema_backed, false, [])
 }
 
 ///|
-fn Resolver::set_field_binding(self : Resolver, cid : Int32, binding : FieldBinding) -> Unit {
+fn Resolver::set_field_binding(
+  self : Resolver,
+  cid : Int32,
+  binding : FieldBinding,
+) -> Unit {
   self.field_bindings.set(cid, binding)
 }
 
@@ -217,10 +219,7 @@ fn Resolver::set_field_binding(self : Resolver, cid : Int32, binding : FieldBind
 /// Consumes the explicit `FieldBinding.catalog_backed` fact established at the
 /// source and preserved by export/instantiation rather than re-guessing from
 /// the current RQ `ColumnOrigin` node kind.
-fn Resolver::slot_catalog_backed(
-  self : Resolver,
-  col : FrameColumn,
-) -> Bool {
+fn Resolver::slot_catalog_backed(self : Resolver, col : FrameColumn) -> Bool {
   match col {
     Single(_, cid, _) => self.binding_for_cid(cid).catalog_backed
     All(_, _, _, _) => false
@@ -267,12 +266,7 @@ fn Resolver::bind_recursive_input_columns(
             } else {
               false
             }
-            field_binding_new(
-              ExportedBinding,
-              sb,
-              catalog_backed && sb,
-              mapped,
-            )
+            field_binding_new(ExportedBinding, sb, catalog_backed && sb, mapped)
           }
           _ => physical_binding(false)
         }
@@ -380,7 +374,12 @@ fn Resolver::bind_loop_output_columns(
     }
     self.set_field_binding(
       out_cid,
-      field_binding_new(ExportedBinding, schema_backed, catalog_backed, resolved),
+      field_binding_new(
+        ExportedBinding,
+        schema_backed,
+        catalog_backed,
+        resolved,
+      ),
     )
   }
 }
@@ -390,7 +389,10 @@ fn Resolver::bind_loop_output_columns(
 /// Wildcard origin identities are mapped to relation-local wildcard groups;
 /// only resolved origins that are still visible in the exported frame are
 /// retained.
-fn Resolver::export_from_frame(self : Resolver, frame : Frame) -> RelationExport {
+fn Resolver::export_from_frame(
+  self : Resolver,
+  frame : Frame,
+) -> RelationExport {
   let group_of : Map[Int32, Int32] = Map([])
   let mut next_group : Int32 = 0
   // Pass 1: assign a group index to each distinct visible wildcard origin.
@@ -457,11 +459,15 @@ fn default_relation_export(
   let mut next_group : Int32 = 0
   for col in columns {
     match col {
-      Single(_) => {
+      Single(_) =>
         slots.push(
-          ExportSingle([], schema_backed, catalog_backed && schema_backed, PhysicalSource),
+          ExportSingle(
+            [],
+            schema_backed,
+            catalog_backed && schema_backed,
+            PhysicalSource,
+          ),
         )
-      }
       Wildcard => {
         slots.push(ExportWildcard(next_group))
         next_group += 1
@@ -498,7 +504,9 @@ fn Resolver::export_for_table(self : Resolver, tid : Int32) -> RelationExport {
         _ => (false, false)
       }
       let rel_export = default_relation_export(
-        decl.relation.columns, schema_backed, catalog_backed,
+        decl.relation.columns,
+        schema_backed,
+        catalog_backed,
       )
       self.relation_exports.set(tid, rel_export)
       rel_export
@@ -517,8 +525,7 @@ fn Resolver::same_table_ref_source(
   b : Int32,
 ) -> Bool {
   match (self.columns[a].origin, self.columns[b].origin) {
-    (TableColumn(t1, r1, _), TableColumn(t2, r2, _)) =>
-      t1 == t2 && r1 == r2
+    (TableColumn(t1, r1, _), TableColumn(t2, r2, _)) => t1 == t2 && r1 == r2
     _ => false
   }
 }

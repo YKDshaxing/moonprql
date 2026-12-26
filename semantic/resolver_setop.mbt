@@ -86,10 +86,10 @@ fn Resolver::apply_join(
       left_frame,
       left_scope,
       dummy,
-      Join(
-        { frame: left_frame, scope: left_scope },
-        { frame: right_frame, scope: right_scope },
-      ),
+      Join({ frame: left_frame, scope: left_scope, }, {
+        frame: right_frame,
+        scope: right_scope,
+      }),
       ctx,
     ) {
     Ok(l) => l
@@ -128,9 +128,7 @@ fn Resolver::apply_join(
     window_frame: left_frame.window_frame,
   }
   state.frame = merged_frame
-  state.scope = self.combine_join_scopes(
-    merged_frame, left_scope, right_scope,
-  )
+  state.scope = self.combine_join_scopes(merged_frame, left_scope, right_scope)
   Ok(state)
 }
 
@@ -519,7 +517,10 @@ fn Resolver::apply_loop(
     name: None,
   }
   let (step_scope, _step_qid) = self.create_physical_relation_scope(
-    None, loop_tid, self_ref_id, step_frame_cols,
+    None,
+    loop_tid,
+    self_ref_id,
+    step_frame_cols,
   )
   let init_step_state : PipelineState = {
     transforms: [From(self_ref)],
@@ -680,7 +681,11 @@ fn Resolver::apply_loop(
   self.table_ref_columns.set(loop_tref_id, loop_ref_cols)
   self.tref_col_cache.set(loop_tref_id, loop_col_cache)
   self.bind_loop_output_columns(
-    loop_tref_id, loop_pairs, initial_frame, step_state.frame, out_frame_cols,
+    loop_tref_id,
+    loop_pairs,
+    initial_frame,
+    step_state.frame,
+    out_frame_cols,
   )
   let loop_tref : @rq.TableRef = {
     id: loop_tref_id,
@@ -689,7 +694,10 @@ fn Resolver::apply_loop(
     name: None,
   }
   let (loop_scope, _loop_qid) = self.create_physical_relation_scope(
-    None, loop_tid, loop_tref_id, out_frame_cols,
+    None,
+    loop_tid,
+    loop_tref_id,
+    out_frame_cols,
   )
   Ok({
     transforms: [From(loop_tref)],

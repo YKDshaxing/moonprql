@@ -682,7 +682,12 @@ fn Resolver::instantiate_table_ref(
         }
         let binding = match slot {
           Some(
-            ExportSingle(resolved_groups, schema_backed, catalog_backed, slot_provenance)
+            ExportSingle(
+              resolved_groups,
+              schema_backed,
+              catalog_backed,
+              slot_provenance,
+            ),
           ) => {
             let mapped : Array[Int32] = []
             for group in resolved_groups {
@@ -845,10 +850,7 @@ fn Resolver::materialize_wildcard_column(
             Ok(c) => c
             Err(e) => return Err(e)
           }
-          self.set_field_binding(
-            out_cid,
-            physical_binding(false),
-          )
+          self.set_field_binding(out_cid, physical_binding(false))
           cache.set(col_name, out_cid)
           Ok(out_cid)
         }
@@ -943,12 +945,7 @@ fn Resolver::materialize_table_ref_column(
       let backed = self.schema_tref_cols.contains(tref_id)
       self.set_field_binding(
         cid,
-        field_binding_new(
-          PhysicalSource,
-          backed,
-          backed,
-          tref_origins,
-        ),
+        field_binding_new(PhysicalSource, backed, backed, tref_origins),
       )
       cache.set(col_name, cid)
       match self.table_ref_columns.get(tref_id) {
@@ -992,9 +989,7 @@ fn Resolver::lookup_qualified_with_schema(
     }
   }
   if named_cids.length() > 1 {
-    return Ambiguous(
-      "column `\{alias_name}.\{col_name}` is ambiguous",
-    )
+    return Ambiguous("column `\{alias_name}.\{col_name}` is ambiguous")
   }
   if named_cids.length() == 1 {
     let cid = named_cids[0]
@@ -1002,9 +997,7 @@ fn Resolver::lookup_qualified_with_schema(
       let binding = self.binding_for_cid(cid)
       for origin in wildcard_origins {
         if !binding.resolved_origins.contains(origin) {
-          return Ambiguous(
-            "column `\{alias_name}.\{col_name}` is ambiguous",
-          )
+          return Ambiguous("column `\{alias_name}.\{col_name}` is ambiguous")
         }
       }
     }
@@ -1041,10 +1034,16 @@ fn Resolver::lookup_join_qualified_with_schema(
   match
     (
       self.lookup_qualified_with_schema(
-        left.frame, left.scope, alias_name, col_name,
+        left.frame,
+        left.scope,
+        alias_name,
+        col_name,
       ),
       self.lookup_qualified_with_schema(
-        right.frame, right.scope, alias_name, col_name,
+        right.frame,
+        right.scope,
+        alias_name,
+        col_name,
       ),
     ) {
     (Ambiguous(msg), _) | (_, Ambiguous(msg)) => Ambiguous(msg)

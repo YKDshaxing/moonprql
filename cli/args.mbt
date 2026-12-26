@@ -440,7 +440,7 @@ fn try_consume_compiler_setting(
     }
     return Consumed(i + 1, {
       ..settings,
-      open_output_policy: { strict_open_outputs: true },
+      open_output_policy: { strict_open_outputs: true, },
     })
   }
 
@@ -1072,7 +1072,13 @@ fn parse_compile_args(
     )
   }
   let input = if inputs.is_empty() { Stdin } else { inputs[0] }
-  let compile_cmd : CompileCommand = { target, compact, no_signature, output, input, }
+  let compile_cmd : CompileCommand = {
+    target,
+    compact,
+    no_signature,
+    output,
+    input,
+  }
   Ok({
     command: Legacy(Compile(compile_cmd)),
     settings,
@@ -1377,7 +1383,9 @@ fn parse_inspect_args(
       (arg == "--schema-json" || arg.has_prefix("--schema-json=")) {
       return make_ext_arg_err(
         "option `--schema-json` is not applicable to `parse`",
-        Some("`--schema-json` is only supported by: compile, plan, resolve, lineage"),
+        Some(
+          "`--schema-json` is only supported by: compile, plan, resolve, lineage",
+        ),
         fallback_ef,
       )
     }
@@ -1447,12 +1455,7 @@ fn parse_inspect_args(
       _ => Legacy(Command::Lineage(inspect_cmd))
     }
   }
-  Ok({
-    command: cmd,
-    settings,
-    error_format: ef,
-    schema: schema_catalog,
-  })
+  Ok({ command: cmd, settings, error_format: ef, schema: schema_catalog, })
 }
 
 ///|
@@ -2004,9 +2007,7 @@ fn parse_help_args(
 
 ///|
 /// Internal schema-aware parser shared by the legacy and schema-aware public entry points.
-fn parse_args_internal(
-  args : Array[String],
-) -> Result[ParsedRun, ArgError] {
+fn parse_args_internal(args : Array[String]) -> Result[ParsedRun, ArgError] {
   let opt_args : Array[String?] = [ for a in args => Some(a) ]
   let fallback_ef = detect_error_format(opt_args)
   let mut ef : ErrorFormat = Text

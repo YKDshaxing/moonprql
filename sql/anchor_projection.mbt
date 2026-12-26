@@ -921,12 +921,10 @@ fn Planner::render_stage_select(
             helper_flags.push(false)
           }
       }
-      for field_name in self.known_wildcard_cid_field_names(
-        cid,
-        emitted_wc_inst_cache,
-        emitted_wc_cid_cache,
-        emitted_wc_visiting,
-      ) {
+      for
+        field_name in self.known_wildcard_cid_field_names(
+          cid, emitted_wc_inst_cache, emitted_wc_cid_cache, emitted_wc_visiting,
+        ) {
         if !field_name.is_empty() {
           emitted_wc_known_fields.set(field_name, true)
         }
@@ -1137,16 +1135,15 @@ fn Planner::render_stage_select(
         let same_direct_field = match src_info.owner_tref_id {
           Some(tid) =>
             selected_wc_trefs.contains(
-                resolve_inlined_tref_id(tid, stage.inlined_tref_map),
-              ) &&
-              out_name == src_info.phys_name
+              resolve_inlined_tref_id(tid, stage.inlined_tref_map),
+            ) &&
+            out_name == src_info.phys_name
           None => false
         }
-        if !out_is_helper && !same_direct_field &&
+        if !out_is_helper &&
+          !same_direct_field &&
           emitted_wc_known_fields.contains(out_name) {
-          return Err(
-            self.schema_required_overwrite_error(out_name, meta.span),
-          )
+          return Err(self.schema_required_overwrite_error(out_name, meta.span))
         }
         let q_out = match self.quote_ident(out_name, meta.span) {
           Ok(q) => q

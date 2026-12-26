@@ -154,20 +154,26 @@ fn SchemaJsonScan::decode_string(
       't' => sb.write_char('\t')
       'u' => {
         if self.pos + 4 > self.chars.length() {
-          return Err(schema_error("invalid schema JSON: incomplete unicode escape"))
+          return Err(
+            schema_error("invalid schema JSON: incomplete unicode escape"),
+          )
         }
         let mut code = 0
         for k in 0..<4 {
           let h = schema_json_hex_value(self.chars[self.pos + k])
           if h < 0 {
-            return Err(schema_error("invalid schema JSON: invalid unicode escape"))
+            return Err(
+              schema_error("invalid schema JSON: invalid unicode escape"),
+            )
           }
           code = (code << 4) | h
         }
         self.pos += 4
-        if code >= 0xD800 && code <= 0xDBFF &&
+        if code >= 0xD800 &&
+          code <= 0xDBFF &&
           self.pos + 6 <= self.chars.length() &&
-          self.chars[self.pos] == '\\' && self.chars[self.pos + 1] == 'u' {
+          self.chars[self.pos] == '\\' &&
+          self.chars[self.pos + 1] == 'u' {
           let mut low = 0
           let mut ok = true
           for k in 0..<4 {
@@ -197,7 +203,9 @@ fn SchemaJsonScan::decode_string(
 }
 
 ///|
-fn SchemaJsonScan::check_value(self : SchemaJsonScan) -> Result[Unit, SchemaError] {
+fn SchemaJsonScan::check_value(
+  self : SchemaJsonScan,
+) -> Result[Unit, SchemaError] {
   self.skip_ws()
   if self.pos >= self.chars.length() {
     return Err(schema_error("invalid schema JSON: unexpected end of input"))
@@ -218,8 +226,13 @@ fn SchemaJsonScan::check_value(self : SchemaJsonScan) -> Result[Unit, SchemaErro
   let start = self.pos
   while self.pos < self.chars.length() {
     let c = self.chars[self.pos]
-    if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' ||
-      c == ']' || c == '}' {
+    if c == ' ' ||
+      c == '\t' ||
+      c == '\r' ||
+      c == '\n' ||
+      c == ',' ||
+      c == ']' ||
+      c == '}' {
       break
     }
     self.pos += 1
@@ -261,9 +274,7 @@ fn SchemaJsonScan::check_object(
       Err(e) => return Err(e)
     }
     if seen.contains(key) {
-      return Err(
-        schema_error("duplicate key `\{key}` in schema JSON object"),
-      )
+      return Err(schema_error("duplicate key `\{key}` in schema JSON object"))
     }
     seen.set(key, true)
     self.skip_ws()
@@ -352,12 +363,10 @@ fn validate_schema_json_members(raw : String) -> Result[Unit, SchemaError] {
   for ch in raw {
     chars.push(ch)
   }
-  let scan : SchemaJsonScan = { chars, pos: 0, depth: 0 }
+  let scan : SchemaJsonScan = { chars, pos: 0, depth: 0, }
   scan.skip_ws()
   if scan.pos >= scan.chars.length() || scan.chars[scan.pos] != '{' {
-    return Err(
-      schema_error("schema JSON root must be an object"),
-    )
+    return Err(schema_error("schema JSON root must be an object"))
   }
   match scan.check_value() {
     Ok(_) => ()
@@ -497,9 +506,7 @@ pub fn SchemaCatalog::validate_with_limits(
     let path_key = schema_path_key(path)
     if seen_paths.contains(path_key) {
       return Err(
-        schema_error(
-          "duplicate schema table path \{format_schema_path(path)}",
-        ),
+        schema_error("duplicate schema table path \{format_schema_path(path)}"),
       )
     }
     seen_paths.set(path_key, true)
@@ -592,7 +599,9 @@ fn schema_columns_map(
 ///
 /// Accepted shape:
 /// `{"tables":[{"path":["shop","orders"],"columns":["id","amount"]}]}`
-fn parse_schema_catalog_json(raw : String) -> Result[SchemaCatalog, SchemaError] {
+fn parse_schema_catalog_json(
+  raw : String,
+) -> Result[SchemaCatalog, SchemaError] {
   match validate_schema_json_members(raw) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -625,10 +634,7 @@ fn parse_schema_catalog_json(raw : String) -> Result[SchemaCatalog, SchemaError]
   for i, item in items {
     let obj = match item {
       Json::Object(o) => o
-      _ =>
-        return Err(
-          schema_error("schema table entry \{i} must be an object"),
-        )
+      _ => return Err(schema_error("schema table entry \{i} must be an object"))
     }
     for k, _ in obj {
       if k != "path" && k != "columns" {
@@ -642,22 +648,20 @@ fn parse_schema_catalog_json(raw : String) -> Result[SchemaCatalog, SchemaError]
     let path_val = match obj.get("path") {
       Some(v) => v
       None =>
-        return Err(
-          schema_error("schema table entry \{i} is missing `path`"),
-        )
+        return Err(schema_error("schema table entry \{i} is missing `path`"))
     }
     let columns_val = match obj.get("columns") {
       Some(v) => v
       None =>
-        return Err(
-          schema_error("schema table entry \{i} is missing `columns`"),
-        )
+        return Err(schema_error("schema table entry \{i} is missing `columns`"))
     }
     let path_segs = match path_val {
       Json::Array(arr) => arr
       _ =>
         return Err(
-          schema_error("`path` of schema table entry \{i} must be an array of strings"),
+          schema_error(
+            "`path` of schema table entry \{i} must be an array of strings",
+          ),
         )
     }
     let path : Array[String] = []
@@ -676,7 +680,9 @@ fn parse_schema_catalog_json(raw : String) -> Result[SchemaCatalog, SchemaError]
       Json::Array(arr) => arr
       _ =>
         return Err(
-          schema_error("`columns` of schema table entry \{i} must be an array of strings"),
+          schema_error(
+            "`columns` of schema table entry \{i} must be an array of strings",
+          ),
         )
     }
     let columns : Array[String] = []
@@ -691,7 +697,7 @@ fn parse_schema_catalog_json(raw : String) -> Result[SchemaCatalog, SchemaError]
           )
       }
     }
-    tables.push({ path, columns })
+    tables.push({ path, columns, })
   }
   let catalog : SchemaCatalog = { tables, }
   match catalog.validate() {

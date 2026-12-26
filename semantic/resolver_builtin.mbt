@@ -31,7 +31,14 @@ fn Resolver::lower_cast_call(
     Err(e) => return Err(e)
   }
   let val = match
-    self.eval_bound_arg(args[1], frame, scope, transforms, child_mode(mode), span) {
+    self.eval_bound_arg(
+      args[1],
+      frame,
+      scope,
+      transforms,
+      child_mode(mode),
+      span,
+    ) {
     Ok(v) => v.expr
     Err(e) => return Err(e)
   }
@@ -217,7 +224,14 @@ fn Resolver::lower_builtin_call(
   if spec.canonical == "std.in" {
     let c_mode = child_mode(mode)
     let container = match
-      self.lower_in_container_bound(args[0], frame, scope, transforms, c_mode, span) {
+      self.lower_in_container_bound(
+        args[0],
+        frame,
+        scope,
+        transforms,
+        c_mode,
+        span,
+      ) {
       Ok(c) => c
       Err(e) => return Err(e)
     }
@@ -236,7 +250,8 @@ fn Resolver::lower_builtin_call(
       let c_mode = child_mode(mode)
       let lowered_args : Array[@rq.Expr] = []
       for a in args {
-        let v = match self.eval_bound_arg(a, frame, scope, transforms, c_mode, span) {
+        let v = match
+          self.eval_bound_arg(a, frame, scope, transforms, c_mode, span) {
           Ok(l) => l.expr
           Err(e) => return Err(e)
         }
@@ -370,7 +385,8 @@ fn Resolver::lower_builtin_args_with_placeholder(
   }
   let lowered : Array[@rq.Expr] = []
   for a in args {
-    let v = match self.eval_bound_arg(a, frame, scope, transforms, arg_mode, span) {
+    let v = match
+      self.eval_bound_arg(a, frame, scope, transforms, arg_mode, span) {
       Ok(l) => l.expr
       Err(e) => return Err(e)
     }

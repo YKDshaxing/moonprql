@@ -760,17 +760,14 @@ fn Planner::require_table_decl(
 /// existing duplicate-alias conventions.
 fn find_sqlite_final_output_collision(
   columns : Array[@rq.RelationColumn],
-) -> Option[(String, String, Int32)] {
+) -> (String, String, Int32)? {
   let seen : Map[String, String] = Map([])
   for i in 0..<columns.length() {
     match columns[i] {
       Single(Some(name)) if !name.is_empty() => {
         let key = ascii_to_lower(name)
         match seen.get(key) {
-          Some(prev) =>
-            if prev != name {
-              return Some((prev, name, i))
-            }
+          Some(prev) => if prev != name { return Some((prev, name, i)) }
           None => seen.set(key, name)
         }
       }
@@ -784,16 +781,13 @@ fn find_sqlite_final_output_collision(
 /// Find the earliest case-folded name collision in a visible-output name list.
 fn find_visible_name_collision(
   names : Array[(String, Int32)],
-) -> Option[(String, String, Int32)] {
+) -> (String, String, Int32)? {
   let seen : Map[String, String] = Map([])
   for pair in names {
     let (name, slot_idx) = pair
     let key = ascii_to_lower(name)
     match seen.get(key) {
-      Some(prev) =>
-        if prev != name {
-          return Some((prev, name, slot_idx))
-        }
+      Some(prev) => if prev != name { return Some((prev, name, slot_idx)) }
       None => seen.set(key, name)
     }
   }
@@ -874,19 +868,21 @@ fn Planner::known_wildcard_instance_field_names(
         Pipeline(transforms) =>
           if transforms.length() > 0 {
             match transforms[transforms.length() - 1] {
-              Select(cids) if cids.length() == decl.relation.columns.length() => {
+              Select(cids) if cids.length() == decl.relation.columns.length() =>
                 for i in 0..<decl.relation.columns.length() {
                   match decl.relation.columns[i] {
                     Wildcard => {
                       let inner = self.known_wildcard_cid_field_names(
-                        cids[i], inst_cache, cid_cache, visiting,
+                        cids[i],
+                        inst_cache,
+                        cid_cache,
+                        visiting,
                       )
                       add_known_field_names(result, inner)
                     }
                     _ => ()
                   }
                 }
-              }
               _ => ()
             }
           }
@@ -907,11 +903,10 @@ fn Planner::known_wildcard_instance_field_names(
           let step_last_cids : Array[Int32] = []
           if step.length() > 0 {
             match step[step.length() - 1] {
-              Select(cids) => {
+              Select(cids) =>
                 for cid in cids {
                   step_last_cids.push(cid)
                 }
-              }
               _ => ()
             }
           }
@@ -923,7 +918,10 @@ fn Planner::known_wildcard_instance_field_names(
                   add_known_field_names(
                     result,
                     self.known_wildcard_cid_field_names(
-                      init_wc_cids[wc_ord], inst_cache, cid_cache, visiting,
+                      init_wc_cids[wc_ord],
+                      inst_cache,
+                      cid_cache,
+                      visiting,
                     ),
                   )
                 }
@@ -931,7 +929,10 @@ fn Planner::known_wildcard_instance_field_names(
                   add_known_field_names(
                     result,
                     self.known_wildcard_cid_field_names(
-                      step_last_cids[i], inst_cache, cid_cache, visiting,
+                      step_last_cids[i],
+                      inst_cache,
+                      cid_cache,
+                      visiting,
                     ),
                   )
                 }
@@ -1050,7 +1051,10 @@ fn Planner::collect_final_visible_names_with_wildcards(
         match last_cids_opt {
           Some(cids) => {
             let names = self.known_wildcard_cid_field_names(
-              cids[i], inst_cache, cid_cache, visiting,
+              cids[i],
+              inst_cache,
+              cid_cache,
+              visiting,
             )
             for name in names {
               out.push((name, i))

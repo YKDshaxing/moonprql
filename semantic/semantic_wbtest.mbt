@@ -255,7 +255,8 @@ fn wb_alias_frame(frame : Frame, alias_name : String) -> Frame {
   for col in frame.columns {
     match col {
       Single(n, cid, _) => out.columns.push(Single(n, cid, Some(alias_name)))
-      All(_, tid, tref, wc) => out.columns.push(All(Some(alias_name), tid, tref, wc))
+      All(_, tid, tref, wc) =>
+        out.columns.push(All(Some(alias_name), tid, tref, wc))
     }
   }
   out
@@ -263,12 +264,12 @@ fn wb_alias_frame(frame : Frame, alias_name : String) -> Frame {
 
 ///|
 test "wb: Round 5B bind_current_relation_as_alias expands [0,3,2,4] with structural identity isolation" {
-  let resolver = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
   let state = wb_resolve_state(
-    resolver,
-    "from t\nderive {amount = amount * 2, extra = amount + 5}\n",
+    resolver, "from t\nderive {amount = amount * 2, extra = amount + 5}\n",
   )
   assert_eq(wb_frame_cids(state.frame), [0, 3, 2, 4])
   assert_eq(state.scope.qualifiers.length(), 1)
@@ -280,7 +281,8 @@ test "wb: Round 5B bind_current_relation_as_alias expands [0,3,2,4] with structu
   let trefs_before = resolver.next_table_ref_id
   let tables_before = resolver.tables.length()
   let (w_scope, w_qid) = resolver.bind_current_relation_as_alias(
-    "w", state.frame.columns,
+    "w",
+    state.frame.columns,
   )
   assert_eq(resolver.next_table_ref_id, trefs_before)
   assert_eq(resolver.tables.length(), tables_before)
@@ -339,17 +341,20 @@ test "wb: Round 5B bind_current_relation_as_alias expands [0,3,2,4] with structu
   }
   assert_eq(expanded_cids, [0, 3, 2, 4])
   assert_eq(expanded_names, [
-    Some("id"), Some("amount"), Some("dept"), Some("extra"),
+    Some("id"),
+    Some("amount"),
+    Some("dept"),
+    Some("extra"),
   ])
   guard resolver.lookup_qualified_with_schema(
-    alias_frame, w_scope, "w", "amount",
-  ) is FoundSingle(cid_a, _, _) else {
+      alias_frame, w_scope, "w", "amount",
+    )
+    is FoundSingle(cid_a, _, _) else {
     fail("expected qualified single lookup to succeed")
   }
   assert_eq(cid_a, 3)
-  guard resolver.lookup_qualified_with_schema(
-    alias_frame, w_scope, "w", "id",
-  ) is FoundSingle(cid_i, _, _) else {
+  guard resolver.lookup_qualified_with_schema(alias_frame, w_scope, "w", "id")
+    is FoundSingle(cid_i, _, _) else {
     fail("expected qualified id lookup to succeed")
   }
   assert_eq(cid_i, 0)
@@ -357,16 +362,18 @@ test "wb: Round 5B bind_current_relation_as_alias expands [0,3,2,4] with structu
 
 ///|
 test "wb: private QualifierId never enters physical identity fields or overwrites a TableRef binding" {
-  let resolver = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
   let st_t = wb_resolve_state(resolver, "from t\n")
   assert_eq(st_t.scope.qualifiers.length(), 1)
   let t_qid = st_t.scope.qualifiers[0].id
   assert_eq(t_qid.raw, 0)
   assert_eq(st_t.frame.inputs[0].table_ref_id, 0)
   let (w_scope, w_qid) = resolver.bind_current_relation_as_alias(
-    "w", st_t.frame.columns,
+    "w",
+    st_t.frame.columns,
   )
   assert_eq(w_qid.raw, 1)
   let st_u = wb_resolve_state(resolver, "from u\n")
@@ -420,9 +427,9 @@ test "wb: parent, child and sibling scopes own independent copy-on-write state" 
   assert_eq(parent.scope.qualifiers.length(), 1)
   assert_eq(parent.scope.visible.length(), 3)
   // Child: exclude qualified t.amount only.
-  let child_raw = resolver.apply_exclude_actions(
-    parent.scope, [ExcludeQualified("t", 1)],
-  )
+  let child_raw = resolver.apply_exclude_actions(parent.scope, [
+    ExcludeQualified("t", 1),
+  ])
   let child_frame = Frame::empty()
   for col in parent.frame.columns {
     match col {
@@ -435,9 +442,9 @@ test "wb: parent, child and sibling scopes own independent copy-on-write state" 
   assert_eq(child_scope.qualifiers[0].allowed, [0, 2])
   assert_eq(child_scope.visible.length(), 2)
   // Sibling: exclude the whole t alias.
-  let sibling_raw = resolver.apply_exclude_actions(
-    parent.scope, [ExcludeAlias("t")],
-  )
+  let sibling_raw = resolver.apply_exclude_actions(parent.scope, [
+    ExcludeAlias("t"),
+  ])
   let sibling_scope = resolver.reconcile_scope(Frame::empty(), sibling_raw)
   assert_eq(sibling_scope.qualifiers.length(), 0)
   assert_eq(sibling_scope.visible.length(), 0)
@@ -462,34 +469,30 @@ test "wb: parent, child and sibling scopes own independent copy-on-write state" 
     _ => fail("expected child view to retain dept")
   }
   guard resolver.lookup_qualified_with_schema(
-    child_frame, child_scope, "t", "amount",
-  ) is NotFound else {
+      child_frame, child_scope, "t", "amount",
+    )
+    is NotFound else {
     fail("excluded t.amount must not resolve")
   }
   guard resolver.lookup_qualified_with_schema(
-    child_frame, child_scope, "t", "id",
-  ) is FoundSingle(0, _, _) else {
+      child_frame, child_scope, "t", "id",
+    )
+    is FoundSingle(0, _, _) else {
     fail("retained t.id must resolve")
   }
 }
 
 ///|
 test "wb: fully exited qualifier is removed and same-alias new instance does not see it" {
-  let resolver = wb_make_resolver(
-    [
-      (["t"], ["id", "amount", "dept"]),
-      (["u"], ["k", "amount"]),
-      (["v"], ["id", "amount"]),
-    ],
-  )
-  let joined = wb_resolve_state(
-    resolver, "from t\njoin u (t.id == u.k)\n",
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+    (["v"], ["id", "amount"]),
+  ])
+  let joined = wb_resolve_state(resolver, "from t\njoin u (t.id == u.k)\n")
   assert_eq(joined.scope.qualifiers.length(), 2)
   let old_u_qid = joined.scope.qualifiers[1].id
-  let excl = resolver.apply_exclude_actions(
-    joined.scope, [ExcludeAlias("u")],
-  )
+  let excl = resolver.apply_exclude_actions(joined.scope, [ExcludeAlias("u")])
   let t_only = Frame::empty()
   for col in joined.frame.columns {
     match col {
@@ -504,8 +507,7 @@ test "wb: fully exited qualifier is removed and same-alias new instance does not
   assert_eq(after.qualifiers_for_alias("u").length(), 0)
   // A fresh same-alias instance gets a new identity and its own slots.
   let fresh = wb_resolve_state(
-    resolver,
-    "from t\njoin u = v (t.id + 2 == u.id)\n",
+    resolver, "from t\njoin u = v (t.id + 2 == u.id)\n",
   )
   let fresh_u = fresh.scope.qualifiers_for_alias("u")
   assert_eq(fresh_u.length(), 1)
@@ -515,7 +517,9 @@ test "wb: fully exited qualifier is removed and same-alias new instance does not
   // Expansion resolves only fresh u columns, never the old u instance.
   let fresh_frame = wb_alias_frame(fresh.frame, "u")
   let fresh_view = resolver.effective_qualified_columns(
-    fresh_frame, fresh.scope, "u",
+    fresh_frame,
+    fresh.scope,
+    "u",
   )
   let fresh_view_cids : Array[Int32] = []
   for col in fresh_view {
@@ -534,7 +538,8 @@ test "wb: multi-source re-alias keeps per-slot wildcard physical origins" {
     resolver, "from e = t\njoin d = u (e.id == d.k)\n",
   )
   let (w_scope, _w_qid) = resolver.bind_current_relation_as_alias(
-    "w", joined.frame.columns,
+    "w",
+    joined.frame.columns,
   )
   let w_b = w_scope.qualifiers[0]
   let wildcards : Array[(Int32, Int32, Int32)] = []
@@ -551,7 +556,9 @@ test "wb: multi-source re-alias keeps per-slot wildcard physical origins" {
   let second = wildcards[1]
   assert_true(first.1 != second.1 || first.2 != second.2)
   let expanded = resolver.effective_qualified_columns(
-    wb_alias_frame(joined.frame, "w"), w_scope, "w",
+    wb_alias_frame(joined.frame, "w"),
+    w_scope,
+    "w",
   )
   let expanded_origins : Array[(Int32, Int32)] = []
   for col in expanded {
@@ -566,12 +573,11 @@ test "wb: multi-source re-alias keeps per-slot wildcard physical origins" {
 
 ///|
 test "wb: WB-R3-01 distinct logical instances own distinct CID sets" {
-  let resolver = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
-  let st = wb_resolve_state(
-    resolver, "from a = t\njoin b = t (a.id == b.id)\n",
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
+  let st = wb_resolve_state(resolver, "from a = t\njoin b = t (a.id == b.id)\n")
   assert_eq(st.scope.qualifiers.length(), 2)
   let qa = st.scope.qualifiers[0]
   let qb = st.scope.qualifiers[1]
@@ -607,7 +613,8 @@ test "wb: WB-R3-02 same physical source in two scopes with different aliases sta
   let t_qid = t_binding.id
   assert_eq(t_binding.alias_name, Some("t"))
   let (w_scope, w_qid) = resolver.bind_current_relation_as_alias(
-    "w", st.frame.columns,
+    "w",
+    st.frame.columns,
   )
   assert_true(w_qid != t_qid)
   assert_eq(w_scope.qualifiers.length(), 1)
@@ -658,7 +665,8 @@ test "wb: WB-R3-03 same CID may have different owners in independent scopes" {
   let parent_scope = st.scope
   let parent_qid = parent_scope.qualifiers[0].id
   let (child_scope, child_qid) = resolver.bind_current_relation_as_alias(
-    "child", st.frame.columns,
+    "child",
+    st.frame.columns,
   )
   assert_true(parent_qid != child_qid)
   assert_eq(wb_slot_cids(parent_scope.qualifiers[0].original), [0, 1, 2])
@@ -680,14 +688,16 @@ test "wb: WB-R3-03 same CID may have different owners in independent scopes" {
 
 ///|
 test "wb: WB-R3-04 parent snapshot survives child rebinding same CID" {
-  let resolver = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
   let parent = wb_resolve_state(resolver, "from t\n")
   let parent_snapshot = parent.scope.clone()
   let parent_qid = parent.scope.qualifiers[0].id
   let (child_scope, child_qid) = resolver.bind_current_relation_as_alias(
-    "child", parent.frame.columns,
+    "child",
+    parent.frame.columns,
   )
   assert_true(child_qid != parent_qid)
   guard child_scope.owner_for(0) is Some(child_owner) else {
@@ -696,10 +706,13 @@ test "wb: WB-R3-04 parent snapshot survives child rebinding same CID" {
   assert_true(child_owner == child_qid)
   // Also mutate the child scope copy via an exclusion; neither the saved
   // snapshot nor the live parent scope may change.
-  let excluded_child = resolver.apply_exclude_actions(
-    child_scope, [ExcludeAlias("child")],
+  let excluded_child = resolver.apply_exclude_actions(child_scope, [
+    ExcludeAlias("child"),
+  ])
+  let child_reconciled = resolver.reconcile_scope(
+    Frame::empty(),
+    excluded_child,
   )
-  let child_reconciled = resolver.reconcile_scope(Frame::empty(), excluded_child)
   assert_eq(child_reconciled.qualifiers.length(), 0)
   assert_eq(parent.scope.qualifiers.length(), 1)
   assert_true(parent.scope.qualifiers[0].id == parent_qid)
@@ -720,12 +733,11 @@ test "wb: WB-R3-04 parent snapshot survives child rebinding same CID" {
 
 ///|
 test "wb: WB-R3-05 sibling scopes project, exclude and rename independently" {
-  let resolver = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
-  let joined = wb_resolve_state(
-    resolver, "from t\njoin u (t.id == u.k)\n",
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
+  let joined = wb_resolve_state(resolver, "from t\njoin u (t.id == u.k)\n")
   let parent = joined.scope
   assert_eq(parent.qualifiers.length(), 2)
   assert_eq(parent.visible.length(), 5)
@@ -736,9 +748,7 @@ test "wb: WB-R3-05 sibling scopes project, exclude and rename independently" {
   assert_eq(t_cids, [0, 1, 2])
   assert_eq(u_cids, [3, 4])
   // Sibling A: exclude qualified t.amount only.
-  let a_raw = resolver.apply_exclude_actions(
-    parent, [ExcludeQualified("t", 1)],
-  )
+  let a_raw = resolver.apply_exclude_actions(parent, [ExcludeQualified("t", 1)])
   let a_frame = Frame::empty()
   for col in joined.frame.columns {
     match col {
@@ -777,7 +787,8 @@ test "wb: WB-R3-05 sibling scopes project, exclude and rename independently" {
   assert_true(b_scope.owner_for(4) is None)
   // Sibling C: logical rename to z over all columns.
   let (c_scope, c_qid) = resolver.bind_current_relation_as_alias(
-    "z", joined.frame.columns,
+    "z",
+    joined.frame.columns,
   )
   assert_eq(c_scope.qualifiers.length(), 1)
   assert_eq(c_scope.qualifiers[0].alias_name, Some("z"))
@@ -801,12 +812,12 @@ test "wb: WB-R3-05 sibling scopes project, exclude and rename independently" {
 
 ///|
 test "wb: WB-R3-06 same display name computed field does not steal original owners" {
-  let resolver = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
   let st = wb_resolve_state(
-    resolver,
-    "from t\njoin u (t.id == u.k)\nderive { amount = t.amount + u.amount }\n",
+    resolver, "from t\njoin u (t.id == u.k)\nderive { amount = t.amount + u.amount }\n",
   )
   let t_b = st.scope.qualifiers_for_alias("t")[0]
   let u_b = st.scope.qualifiers_for_alias("u")[0]
@@ -851,34 +862,39 @@ test "wb: WB-R3-06 same display name computed field does not steal original owne
     }
   }
   assert_true(u_amount_ok)
-  match resolver.lookup_qualified_with_schema(st.frame, st.scope, "t", "amount") {
+  match
+    resolver.lookup_qualified_with_schema(st.frame, st.scope, "t", "amount") {
     FoundSingle(1, _, _) => ()
     _ => fail("WB-R3-06: t.amount qualified lookup did not return cid 1")
   }
-  match resolver.lookup_qualified_with_schema(st.frame, st.scope, "u", "amount") {
+  match
+    resolver.lookup_qualified_with_schema(st.frame, st.scope, "u", "amount") {
     FoundSingle(4, _, _) => ()
     _ => fail("WB-R3-06: u.amount qualified lookup did not return cid 4")
   }
   // End-to-end legal PRQL path: downstream qualified references after derive
   // must still resolve to the original physical columns, not the computed one.
-  let r_down = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
+  let r_down = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
   let downstream = wb_resolve_state(
-    r_down,
-    "from t\njoin u (t.id == u.k)\nderive { amount = t.amount + u.amount }\nselect { t.amount, u.amount }\n",
+    r_down, "from t\njoin u (t.id == u.k)\nderive { amount = t.amount + u.amount }\nselect { t.amount, u.amount }\n",
   )
   let sel_cids = wb_frame_cids(downstream.frame)
   assert_eq(sel_cids, [1, 4])
 }
 
+///|
 test "wb: WB-R3-07 logical re-alias followed by physical JOIN keeps original owner" {
-  let resolver = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
   let st_t = wb_resolve_state(resolver, "from t\n")
   let (w_scope, w_qid) = resolver.bind_current_relation_as_alias(
-    "w", st_t.frame.columns,
+    "w",
+    st_t.frame.columns,
   )
   assert_eq(w_scope.qualifiers.length(), 1)
   assert_eq(w_scope.qualifiers[0].alias_name, Some("w"))
@@ -928,10 +944,11 @@ test "wb: WB-R3-08 retired persistent slots and visible ownership expire separat
   let old_qid = scope0.qualifiers[0].id
   // Clear all persistent allowed slots; the binding becomes Retired while its
   // immediately visible owners still exist until the frame drops the columns.
-  let retired_raw = resolver.apply_exclude_actions(
-    scope0,
-    [ExcludeQualified("t", 0), ExcludeQualified("t", 1), ExcludeQualified("t", 2)],
-  )
+  let retired_raw = resolver.apply_exclude_actions(scope0, [
+    ExcludeQualified("t", 0),
+    ExcludeQualified("t", 1),
+    ExcludeQualified("t", 2),
+  ])
   let retired_b = retired_raw.qualifiers[0]
   assert_eq(retired_b.allowed.length(), 0)
   match retired_b.state {
@@ -986,9 +1003,7 @@ test "wb: WB-R3-08 retired persistent slots and visible ownership expire separat
 ///|
 test "wb: WB-R3-09 self-join instances isolate TableRefId, CIDs and qualified lookup" {
   let resolver = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
-  let st = wb_resolve_state(
-    resolver, "from a = t\njoin b = t (a.id == b.id)\n",
-  )
+  let st = wb_resolve_state(resolver, "from a = t\njoin b = t (a.id == b.id)\n")
   assert_eq(st.frame.inputs.length(), 2)
   assert_eq(st.frame.inputs[0].table_id, st.frame.inputs[1].table_id)
   assert_true(
@@ -1003,38 +1018,34 @@ test "wb: WB-R3-09 self-join instances isolate TableRefId, CIDs and qualified lo
   for c in a_cids {
     assert_true(!b_cids.contains(c))
   }
-  let a_id = match resolver.lookup_qualified_with_schema(
-    st.frame, st.scope, "a", "id",
-  ) {
+  let a_id = match
+    resolver.lookup_qualified_with_schema(st.frame, st.scope, "a", "id") {
     FoundSingle(cid, _, _) => cid
     _ => abort("WB-R3-09: a.id not found")
   }
-  let b_id = match resolver.lookup_qualified_with_schema(
-    st.frame, st.scope, "b", "id",
-  ) {
+  let b_id = match
+    resolver.lookup_qualified_with_schema(st.frame, st.scope, "b", "id") {
     FoundSingle(cid, _, _) => cid
     _ => abort("WB-R3-09: b.id not found")
   }
   assert_true(a_id != b_id)
   assert_true(a_cids.contains(a_id))
   assert_true(b_cids.contains(b_id))
-  let a_amount = match resolver.lookup_qualified_with_schema(
-    st.frame, st.scope, "a", "amount",
-  ) {
+  let a_amount = match
+    resolver.lookup_qualified_with_schema(st.frame, st.scope, "a", "amount") {
     FoundSingle(cid, _, _) => cid
     _ => abort("WB-R3-09: a.amount not found")
   }
-  let b_amount = match resolver.lookup_qualified_with_schema(
-    st.frame, st.scope, "b", "amount",
-  ) {
+  let b_amount = match
+    resolver.lookup_qualified_with_schema(st.frame, st.scope, "b", "amount") {
     FoundSingle(cid, _, _) => cid
     _ => abort("WB-R3-09: b.amount not found")
   }
   assert_true(a_amount != b_amount)
   // Excluding b.amount leaves a.amount untouched in both ownership and lookup.
-  let raw = resolver.apply_exclude_actions(
-    st.scope, [ExcludeQualified("b", b_amount)],
-  )
+  let raw = resolver.apply_exclude_actions(st.scope, [
+    ExcludeQualified("b", b_amount),
+  ])
   let next_frame = Frame::empty()
   for col in st.frame.columns {
     match col {
@@ -1048,16 +1059,14 @@ test "wb: WB-R3-09 self-join instances isolate TableRefId, CIDs and qualified lo
   }
   assert_true(a_owner == a_b.id)
   assert_true(limited.owner_for(b_amount) is None)
-  let a_still = match resolver.lookup_qualified_with_schema(
-    next_frame, limited, "a", "amount",
-  ) {
+  let a_still = match
+    resolver.lookup_qualified_with_schema(next_frame, limited, "a", "amount") {
     FoundSingle(cid, _, _) => cid
     _ => abort("WB-R3-09: a.amount lookup lost")
   }
   assert_eq(a_still, a_amount)
-  match resolver.lookup_qualified_with_schema(
-    next_frame, limited, "b", "amount",
-  ) {
+  match
+    resolver.lookup_qualified_with_schema(next_frame, limited, "b", "amount") {
     NotFound => ()
     _ => fail("WB-R3-09: excluded b.amount still resolves")
   }
@@ -1070,19 +1079,20 @@ test "wb: WB-R3-09 self-join instances isolate TableRefId, CIDs and qualified lo
 
 ///|
 test "wb: WB-R3-10 multi-source logical output keeps per-field physical origins" {
-  let resolver = wb_make_resolver(
-    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+  ])
   let joined = wb_resolve_state(
-    resolver,
-    "from e = t\njoin d = u (e.id == d.k)\nderive { total = e.amount + d.amount }\n",
+    resolver, "from e = t\njoin d = u (e.id == d.k)\nderive { total = e.amount + d.amount }\n",
   )
   assert_eq(joined.frame.inputs.length(), 2)
   let e_input = joined.frame.inputs[0]
   let d_input = joined.frame.inputs[1]
   assert_true(e_input.table_ref_id != d_input.table_ref_id)
   let (w_scope, _w_qid) = resolver.bind_current_relation_as_alias(
-    "w", joined.frame.columns,
+    "w",
+    joined.frame.columns,
   )
   let w_b = w_scope.qualifiers[0]
   assert_eq(w_b.alias_name, Some("w"))
@@ -1091,13 +1101,12 @@ test "wb: WB-R3-10 multi-source logical output keeps per-field physical origins"
   let mut computed_seen = 0
   for slot in w_b.original {
     match slot {
-      SourceField(_, _, tid, tref) => {
+      SourceField(_, _, tid, tref) =>
         if tid == -1 && tref == -1 {
           computed_seen += 1
         } else {
           physical_seen += 1
         }
-      }
       _ => fail("WB-R3-10: expected closed SourceField slots")
     }
   }
@@ -1109,14 +1118,13 @@ test "wb: WB-R3-10 multi-source logical output keeps per-field physical origins"
   let mut computed_fields = 0
   for idx, slot in w_b.original {
     match slot {
-      SourceField(name, _, tid, tref) => {
+      SourceField(name, _, tid, tref) =>
         if tid == -1 && tref == -1 {
           computed_fields += 1
         } else if tid == e_input.table_id && tref == e_input.table_ref_id {
           e_fields += 1
           assert_true(
-            name == Some("id") || name == Some("amount") ||
-            name == Some("dept"),
+            name == Some("id") || name == Some("amount") || name == Some("dept"),
           )
         } else if tid == d_input.table_id && tref == d_input.table_ref_id {
           d_fields += 1
@@ -1124,7 +1132,6 @@ test "wb: WB-R3-10 multi-source logical output keeps per-field physical origins"
         } else {
           fail("WB-R3-10: unexpected physical origin for slot")
         }
-      }
       _ => fail("WB-R3-10: expected SourceField")
     }
     let _ = idx
@@ -1139,9 +1146,7 @@ test "wb: WB-R3-11 dedup of repeated direct, qualified wildcard and mixed projec
   // Each sub-case uses a fresh resolver so physical CID allocation starts at 0.
   let r1 = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   // Direct repeats: same CID keeps first position and dedups.
-  let direct = wb_resolve_state(
-    r1, "from t\nselect {id, id, amount}\n",
-  )
+  let direct = wb_resolve_state(r1, "from t\nselect {id, id, amount}\n")
   assert_eq(wb_frame_cids(direct.frame), [0, 1])
   assert_eq(direct.scope.qualifiers.length(), 1)
   let d_b = direct.scope.qualifiers[0]
@@ -1163,9 +1168,7 @@ test "wb: WB-R3-11 dedup of repeated direct, qualified wildcard and mixed projec
 
   // Qualified wildcard plus overlapping direct columns dedups on closed schema.
   let r2 = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
-  let qual = wb_resolve_state(
-    r2, "from t\nselect {t.*, t.id, t.amount}\n",
-  )
+  let qual = wb_resolve_state(r2, "from t\nselect {t.*, t.id, t.amount}\n")
   assert_eq(wb_frame_cids(qual.frame), [0, 1, 2])
   let q_b = qual.scope.qualifiers[0]
   assert_eq(q_b.allowed, [0, 1, 2])
@@ -1178,9 +1181,7 @@ test "wb: WB-R3-11 dedup of repeated direct, qualified wildcard and mixed projec
   // Mixed unqualified/qualified projection dedups frame CIDs and records each
   // visible CID at most once in scope.visible.
   let r3 = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
-  let mixed = wb_resolve_state(
-    r3, "from t\nselect {id, t.*, amount, dept}\n",
-  )
+  let mixed = wb_resolve_state(r3, "from t\nselect {id, t.*, amount, dept}\n")
   let mixed_cids = wb_frame_cids(mixed.frame)
   assert_eq(mixed_cids.length(), 3)
   // Mixed unqualified items demote colliding persistent slots to anonymous
@@ -1208,16 +1209,12 @@ test "wb: WB-R3-11 dedup of repeated direct, qualified wildcard and mixed projec
 
 ///|
 test "wb: WB-R3-12 old alias exit does not transfer owner to a later same-name alias" {
-  let resolver = wb_make_resolver(
-    [
-      (["t"], ["id", "amount", "dept"]),
-      (["u"], ["k", "amount"]),
-      (["v"], ["id", "amount"]),
-    ],
-  )
-  let joined = wb_resolve_state(
-    resolver, "from t\njoin u (t.id == u.k)\n",
-  )
+  let resolver = wb_make_resolver([
+    (["t"], ["id", "amount", "dept"]),
+    (["u"], ["k", "amount"]),
+    (["v"], ["id", "amount"]),
+  ])
+  let joined = wb_resolve_state(resolver, "from t\njoin u (t.id == u.k)\n")
   let old_scope = joined.scope
   let old_u = old_scope.qualifiers_for_alias("u")[0]
   let old_u_qid = old_u.id
@@ -1239,9 +1236,7 @@ test "wb: WB-R3-12 old alias exit does not transfer owner to a later same-name a
   }
   // A fresh alias `u` bound to a different physical relation gets a new
   // QualifierId; it never inherits the exited owner or its CIDs.
-  let fresh = wb_resolve_state(
-    resolver, "from t\njoin u = v (t.id == u.id)\n",
-  )
+  let fresh = wb_resolve_state(resolver, "from t\njoin u = v (t.id == u.id)\n")
   let fresh_u_list = fresh.scope.qualifiers_for_alias("u")
   assert_eq(fresh_u_list.length(), 1)
   let fresh_u = fresh_u_list[0]
@@ -1308,8 +1303,7 @@ test "wb: WB-5B-01 CLOSED initial schema certainty propagates to recursive self_
   guard state.transforms[0] is From(loop_tref) else {
     fail("WB-5B-01: expected From(loop_tref)")
   }
-  guard resolver.tables[loop_tref.source].relation.kind
-    is Loop(_, self_ref, _) else {
+  guard resolver.tables[loop_tref.source].relation.kind is Loop(_, self_ref, _) else {
     fail("WB-5B-01: expected Loop relation kind")
   }
   assert_eq(self_ref.columns.length(), 3)
@@ -1331,7 +1325,8 @@ test "wb: WB-5B-02 LOOP output LoopCol registers explicit FieldBinding" {
         assert_true(binding.schema_backed)
         assert_true(binding.provenance is ExportedBinding)
       }
-      All(_, _, _, _) => fail("WB-5B-02: unexpected wildcard in closed loop output")
+      All(_, _, _, _) =>
+        fail("WB-5B-02: unexpected wildcard in closed loop output")
     }
   }
 }
@@ -1340,28 +1335,29 @@ test "wb: WB-5B-02 LOOP output LoopCol registers explicit FieldBinding" {
 test "wb: WB-5B-03 LOOP followed by new OPEN wildcard does not mark it resolved" {
   let resolver = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let state = wb_resolve_state(
-    resolver,
-    "from t\nloop (filter false)\njoin u (this.id == that.k)\n",
+    resolver, "from t\nloop (filter false)\njoin u (this.id == that.k)\n",
   )
   let lookup = resolver.lookup_unqualified_frame(state.frame, "amount")
   assert_true(lookup is Ambiguous(_))
   let res = wb_try_resolve_state(
-    resolver,
-    "from t\nloop (filter false)\njoin u (this.id == that.k)\nselect {amount}\n",
+    resolver, "from t\nloop (filter false)\njoin u (this.id == that.k)\nselect {amount}\n",
   )
   match res {
     Err(e) => assert_eq(e.code, AmbiguousColumn)
-    Ok(_) => fail("WB-5B-03: expected ambiguous_column for amount after loop + OPEN join")
+    Ok(_) =>
+      fail(
+        "WB-5B-03: expected ambiguous_column for amount after loop + OPEN join",
+      )
   }
 }
 
 ///|
 test "wb: WB-5B-04 LOOP old input qualifier exits" {
   let resolver = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
-  for src in [
-    "from t\nloop (filter false)\nselect {t.*}\n",
-    "from t\nloop (filter false)\nselect {t.amount}\n",
-  ] {
+  for
+    src in [
+      "from t\nloop (filter false)\nselect {t.*}\n", "from t\nloop (filter false)\nselect {t.amount}\n",
+    ] {
     match wb_try_resolve_state(resolver, src) {
       Err(e) => assert_eq(e.code, UndefinedIdent)
       Ok(_) => fail("WB-5B-04: expected undefined_ident for exited t qualifier")
@@ -1369,7 +1365,12 @@ test "wb: WB-5B-04 LOOP old input qualifier exits" {
   }
   let state = wb_resolve_state(resolver, "from t\nloop (filter false)\n")
   assert_true(
-    resolver.lookup_qualified_with_schema(state.frame, state.scope, "t", "amount")
+    resolver.lookup_qualified_with_schema(
+      state.frame,
+      state.scope,
+      "t",
+      "amount",
+    )
     is NotFound,
   )
 }
@@ -1395,25 +1396,26 @@ test "wb: WB-5B-06 logical re-alias after LOOP preserves field certainty" {
   let resolver = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let loop_state = wb_resolve_state(resolver, "from t\nloop (filter false)\n")
   let (realiased_scope, _) = resolver.register_output_qualifier(
-    "x", loop_state.frame.columns,
+    "x",
+    loop_state.frame.columns,
   )
   let realiased = wb_alias_frame(loop_state.frame, "x")
   guard resolver.lookup_qualified_with_schema(
-    realiased, realiased_scope, "x", "amount",
-  ) is FoundSingle(_, _, _) else {
+      realiased, realiased_scope, "x", "amount",
+    )
+    is FoundSingle(_, _, _) else {
     fail("WB-5B-06: expected x.amount after re-alias")
   }
   let res = wb_try_resolve_program(
-    resolver,
-    "let q = (from t\nloop (filter false))\nfrom x = q\njoin u (x.id == u.k)\nselect {amount}\n",
+    resolver, "let q = (from t\nloop (filter false))\nfrom x = q\njoin u (x.id == u.k)\nselect {amount}\n",
   )
   match res {
     Err(e) => assert_eq(e.code, AmbiguousColumn)
-    Ok(_) => fail("WB-5B-06: expected ambiguous amount after loop LET rebind + OPEN u")
+    Ok(_) =>
+      fail("WB-5B-06: expected ambiguous amount after loop LET rebind + OPEN u")
   }
   let ok_res = wb_try_resolve_program(
-    resolver,
-    "let q = (from t\nloop (filter false))\nfrom x = q\njoin u (x.id == u.k)\nselect {x.amount}\n",
+    resolver, "let q = (from t\nloop (filter false))\nfrom x = q\njoin u (x.id == u.k)\nselect {x.amount}\n",
   )
   assert_true(ok_res is Ok(_))
 }
@@ -1430,8 +1432,7 @@ test "wb: WB-5B-07 recursive wildcard has independent origin on new loop instanc
   guard loop_state.transforms[0] is From(loop_tref) else {
     fail("WB-5B-07: expected From(loop_tref)")
   }
-  guard resolver.tables[loop_tref.source].relation.kind
-    is Loop(_, self_ref, _) else {
+  guard resolver.tables[loop_tref.source].relation.kind is Loop(_, self_ref, _) else {
     fail("WB-5B-07: expected Loop relation")
   }
   guard loop_state.frame.columns[0] is All(_, _, _, out_wc) else {
@@ -1483,8 +1484,7 @@ test "wb: WB-5B-08 distinct relation instances never share wildcard origin" {
 test "wb: WB-5B-09 GROUP key restoration does not revive excluded sibling fields" {
   let resolver = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let state = wb_resolve_state(
-    resolver,
-    "from t\ngroup dept (\n  select !{amount}\n  select !{dept}\n)\n",
+    resolver, "from t\ngroup dept (\n  select !{amount}\n  select !{dept}\n)\n",
   )
   let names : Array[String] = []
   for col in state.frame.columns {
@@ -1502,16 +1502,25 @@ test "wb: WB-5B-09 GROUP key restoration does not revive excluded sibling fields
 test "wb: WB-5B-10 AGGREGATE does not restore old non-group row fields" {
   let resolver = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let state = wb_resolve_state(
-    resolver,
-    "from t\ngroup dept (\n  aggregate {total = sum amount}\n)\n",
+    resolver, "from t\ngroup dept (\n  aggregate {total = sum amount}\n)\n",
   )
   assert_eq(state.frame.columns.length(), 2)
   assert_true(
-    resolver.lookup_qualified_with_schema(state.frame, state.scope, "t", "amount")
+    resolver.lookup_qualified_with_schema(
+      state.frame,
+      state.scope,
+      "t",
+      "amount",
+    )
     is NotFound,
   )
   assert_true(
-    resolver.lookup_qualified_with_schema(state.frame, state.scope, "t", "total")
+    resolver.lookup_qualified_with_schema(
+      state.frame,
+      state.scope,
+      "t",
+      "total",
+    )
     is NotFound,
   )
   assert_true(
@@ -1524,8 +1533,7 @@ test "wb: WB-5B-10 AGGREGATE does not restore old non-group row fields" {
 test "wb: WB-5B-11 SET OPERATION output keeps evidence while old qualifier exits" {
   let resolver = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let state = wb_resolve_state(
-    resolver,
-    "from t\nselect {id, amount}\nappend (from t | select {id, amount})\njoin u (this.id == that.k)\n",
+    resolver, "from t\nselect {id, amount}\nappend (from t | select {id, amount})\njoin u (this.id == that.k)\n",
   )
   assert_true(
     resolver.lookup_qualified_with_schema(state.frame, state.scope, "t", "id")
@@ -1597,7 +1605,8 @@ fn wb_try_resolve_prog_state(
   for stmt in program.stmts {
     match stmt.kind {
       VarDef(name, expr, var_kind) =>
-        match resolver.register_var_def(root_env, name, expr, var_kind, stmt.span) {
+        match
+          resolver.register_var_def(root_env, name, expr, var_kind, stmt.span) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -1609,7 +1618,7 @@ fn wb_try_resolve_prog_state(
     Some(e) => e
     None => abort("wb prog expected query statement")
   }
-  let ctx : EvalCtx = { env: root_env, active_calls: [], active_vars: [] }
+  let ctx : EvalCtx = { env: root_env, active_calls: [], active_vars: [], }
   resolver.resolve_pipeline_state(expr, ctx, None)
 }
 
@@ -1697,8 +1706,7 @@ test "wb: WB-5B-R2-03 double LET does not lose applicable catalog evidence" {
   let r = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let st = match
     wb_try_resolve_prog_state(
-      r,
-      "let a = (from t)\nlet b = (from a)\nfrom b\nloop (filter false)\n",
+      r, "let a = (from t)\nlet b = (from a)\nfrom b\nloop (filter false)\n",
     ) {
     Ok(s) => s
     Err(e) => fail("WB-5B-R2-03 resolve failed: " + e.render(""))
@@ -1717,12 +1725,10 @@ test "wb: WB-5B-R2-04 first LOOP output binding is reusable by subsequent LOOPs"
   let r = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let s1 = wb_resolve_state(r, "from t\nloop (filter false)\n")
   let s2 = wb_resolve_state(
-    r,
-    "from t\nloop (filter false)\nloop (filter false)\n",
+    r, "from t\nloop (filter false)\nloop (filter false)\n",
   )
   let s3 = wb_resolve_state(
-    r,
-    "from t\nloop (filter false)\nloop (filter false)\nloop (filter false)\n",
+    r, "from t\nloop (filter false)\nloop (filter false)\nloop (filter false)\n",
   )
   for st in [s1, s2, s3] {
     let cid = wb_cid_of(st.frame, "amount")
@@ -1740,8 +1746,7 @@ test "wb: WB-5B-R2-04 first LOOP output binding is reusable by subsequent LOOPs"
 test "wb: WB-5B-R2-05 double LOOP does not resolve a newly joined OPEN wildcard" {
   let r = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let st = wb_resolve_state(
-    r,
-    "from t\nloop (filter false)\nloop (filter false)\njoin u (this.id == that.k)\n",
+    r, "from t\nloop (filter false)\nloop (filter false)\njoin u (this.id == that.k)\n",
   )
   let cid = wb_cid_of(st.frame, "amount")
   assert_true(cid >= 0)
@@ -1763,10 +1768,7 @@ test "wb: WB-5B-R2-06 APPEND output carries slot catalog evidence into LOOP" {
   let r = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let sa = wb_resolve_state(r, "from t\nappend (from t)\n")
   assert_true(r.binding_for_cid(wb_cid_of(sa.frame, "amount")).catalog_backed)
-  let sl = wb_resolve_state(
-    r,
-    "from t\nappend (from t)\nloop (filter false)\n",
-  )
+  let sl = wb_resolve_state(r, "from t\nappend (from t)\nloop (filter false)\n")
   let cid = wb_cid_of(sl.frame, "amount")
   assert_true(r.field_bindings.get(cid) is Some(_))
   let b = r.binding_for_cid(cid)
@@ -1823,8 +1825,7 @@ test "wb: WB-5B-R2-08 pure Literal keeps structure without fake catalog evidence
   assert_false(b.catalog_backed)
   let st = match
     wb_try_resolve_prog_state(
-      r,
-      "let q = (from [{id = 1, amount = 9}])\nfrom q\nloop (filter false)\n",
+      r, "let q = (from [{id = 1, amount = 9}])\nfrom q\nloop (filter false)\n",
     ) {
     Ok(s) => s
     Err(e) => fail("WB-5B-R2-08 resolve failed: " + e.render(""))
@@ -1838,8 +1839,7 @@ test "wb: WB-5B-R2-08 pure Literal keeps structure without fake catalog evidence
 test "wb: WB-5B-R2-09 Literal Computed lacks catalog evidence while schema Computed keeps it" {
   let r = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let sl = wb_resolve_state(
-    r,
-    "from [{id = 1, amount = 9}]\nderive {amount = amount + 1}\n",
+    r, "from [{id = 1, amount = 9}]\nderive {amount = amount + 1}\n",
   )
   let clid = wb_cid_of(sl.frame, "amount")
   assert_true(r.columns[clid].origin is Computed(_, _))
@@ -1858,21 +1858,24 @@ test "wb: WB-5B-R2-09 Literal Computed lacks catalog evidence while schema Compu
 ///|
 test "wb: WB-5B-R2-10 old qualifier exit coexists with preserved field certainty" {
   let r = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
-  let st = wb_resolve_state(r, "from t\nloop (filter false)\nloop (filter false)\n")
+  let st = wb_resolve_state(
+    r, "from t\nloop (filter false)\nloop (filter false)\n",
+  )
   let b = r.binding_for_cid(wb_cid_of(st.frame, "amount"))
   assert_true(b.schema_backed && b.catalog_backed)
-  assert_true(r.lookup_qualified_with_schema(st.frame, st.scope, "t", "amount") is NotFound)
+  assert_true(
+    r.lookup_qualified_with_schema(st.frame, st.scope, "t", "amount")
+    is NotFound,
+  )
   let r1 = wb_try_resolve_state(
-    r,
-    "from t\nloop (filter false)\nselect {t.amount}\n",
+    r, "from t\nloop (filter false)\nselect {t.amount}\n",
   )
   match r1 {
     Err(e) => assert_eq(e.code, UndefinedIdent)
     Ok(_) => fail("WB-5B-R2-10 expected t.amount undefined_ident after loop")
   }
   let r2 = wb_try_resolve_state(
-    r,
-    "from t\nloop (filter false)\nloop (filter false)\nselect {t.*}\n",
+    r, "from t\nloop (filter false)\nloop (filter false)\nselect {t.*}\n",
   )
   match r2 {
     Err(e) => assert_eq(e.code, UndefinedIdent)
@@ -1891,8 +1894,12 @@ test "wb: WB-5B-R2-11 unrelated schema does not change current relation evidence
     (["v"], ["id", "amount", "dept"]),
   ])
   let src = "from t\nloop (filter false)\n"
-  let b1 = r1.binding_for_cid(wb_cid_of(wb_resolve_state(r1, src).frame, "amount"))
-  let b2 = r2.binding_for_cid(wb_cid_of(wb_resolve_state(r2, src).frame, "amount"))
+  let b1 = r1.binding_for_cid(
+    wb_cid_of(wb_resolve_state(r1, src).frame, "amount"),
+  )
+  let b2 = r2.binding_for_cid(
+    wb_cid_of(wb_resolve_state(r2, src).frame, "amount"),
+  )
   assert_eq(b1.catalog_backed, b2.catalog_backed)
   assert_eq(b1.schema_backed, b2.schema_backed)
   assert_true(b1.catalog_backed)
@@ -1903,10 +1910,16 @@ test "wb: WB-5B-R2-11 unrelated schema does not change current relation evidence
     (["v"], ["id", "amount"]),
   ])
   let lb1 = l1.binding_for_cid(
-    wb_cid_of(wb_resolve_state(l1, "from [{id = 1, amount = 9}]\n").frame, "amount"),
+    wb_cid_of(
+      wb_resolve_state(l1, "from [{id = 1, amount = 9}]\n").frame,
+      "amount",
+    ),
   )
   let lb2 = l2.binding_for_cid(
-    wb_cid_of(wb_resolve_state(l2, "from [{id = 1, amount = 9}]\n").frame, "amount"),
+    wb_cid_of(
+      wb_resolve_state(l2, "from [{id = 1, amount = 9}]\n").frame,
+      "amount",
+    ),
   )
   assert_eq(lb1.schema_backed, lb2.schema_backed)
   assert_eq(lb1.catalog_backed, lb2.catalog_backed)
@@ -1917,8 +1930,7 @@ test "wb: WB-5B-R2-11 unrelated schema does not change current relation evidence
 test "wb: WB-5B-R2-12 explicit certainty resolves alone but re-checks new open source and branch states" {
   let r = wb_make_resolver([(["t"], ["id", "amount", "dept"])])
   let ok1 = wb_try_resolve_state(
-    r,
-    "from t\nloop (filter false)\nselect {amount}\n",
+    r, "from t\nloop (filter false)\nselect {amount}\n",
   )
   assert_true(ok1 is Ok(_))
   for n in [1, 2] {
@@ -1946,8 +1958,7 @@ test "wb: WB-5B-R2-12 explicit certainty resolves alone but re-checks new open s
   assert_false(open_lp.frame.is_closed())
   // 2) `select {this.*}` on CLOSED t self_ref expands to closed columns: frame is closed.
   let this_star = wb_resolve_state(
-    r,
-    "from t\nloop (filter false | select {this.*})\n",
+    r, "from t\nloop (filter false | select {this.*})\n",
   )
   assert_true(this_star.frame.is_closed())
 }
@@ -2012,12 +2023,11 @@ fn wb_table_sources_for(
   let out : Array[(Int32, Int32)] = []
   for col in frame.columns {
     match col {
-      Single(Some(n), cid, _) if n == col_name => {
+      Single(Some(n), cid, _) if n == col_name =>
         match resolver.columns[cid].origin {
           TableColumn(tid, tref, _) => out.push((tid, tref))
           _ => out.push((-1, -1))
         }
-      }
       _ => ()
     }
   }
@@ -2025,10 +2035,7 @@ fn wb_table_sources_for(
 }
 
 ///|
-fn wb_resolve_ok_prog(
-  resolver : Resolver,
-  source : String,
-) -> PipelineState {
+fn wb_resolve_ok_prog(resolver : Resolver, source : String) -> PipelineState {
   match wb_try_resolve_prog_state(resolver, source) {
     Ok(s) => s
     Err(e) => abort("wb expected ok program: " + e.render(source))
@@ -2081,8 +2088,10 @@ test "wb: WB-C02 wildcard expansion keeps both amount slots named without auto-a
   for col in wrapped.frame.columns {
     match col {
       Single(Some(_), _, _) => named_count += 1
-      Single(None, _, _) => fail("WB-C02 wildcard expansion auto-anonymized a duplicate field")
-      All(_, _, _, _) => fail("WB-C02 unexpected wildcard slot after closed schema expansion")
+      Single(None, _, _) =>
+        fail("WB-C02 wildcard expansion auto-anonymized a duplicate field")
+      All(_, _, _, _) =>
+        fail("WB-C02 unexpected wildcard slot after closed schema expansion")
     }
   }
   assert_eq(named_count, 5)
@@ -2105,7 +2114,9 @@ test "wb: WB-C03 expanded frame keeps two legal named amount candidates and uniq
   )
   assert_true(wrapped.frame.is_closed())
   assert_eq(wb_named_cids_all(wrapped.frame, "amount").length(), 2)
-  assert_true(r.lookup_unqualified_frame(wrapped.frame, "amount") is Ambiguous(_))
+  assert_true(
+    r.lookup_unqualified_frame(wrapped.frame, "amount") is Ambiguous(_),
+  )
   match r.lookup_unqualified_frame(wrapped.frame, "id") {
     FoundSingle(cid, Some("id"), _) => assert_true(cid >= 0)
     _ => fail("WB-C03 expected unique id to resolve as single candidate")
@@ -2118,8 +2129,10 @@ test "wb: WB-C04 ordinary amount and x.amount share consistent ambiguity in same
     (["t"], ["id", "amount", "dept"]),
     (["u"], ["k", "amount"]),
   ])
-  let src_unqualified = wb_wrap_x_src() + "let wrap2 = rel -> (\n  from x = rel\n  select {x.*}\n  select {amount}\n)\n\nfrom t\njoin u (t.id == u.k)\nwrap2\n"
-  let src_qualified = wb_wrap_x_src() + "let wrap2 = rel -> (\n  from x = rel\n  select {x.*}\n  select {x.amount}\n)\n\nfrom t\njoin u (t.id == u.k)\nwrap2\n"
+  let src_unqualified = wb_wrap_x_src() +
+    "let wrap2 = rel -> (\n  from x = rel\n  select {x.*}\n  select {amount}\n)\n\nfrom t\njoin u (t.id == u.k)\nwrap2\n"
+  let src_qualified = wb_wrap_x_src() +
+    "let wrap2 = rel -> (\n  from x = rel\n  select {x.*}\n  select {x.amount}\n)\n\nfrom t\njoin u (t.id == u.k)\nwrap2\n"
   match wb_try_resolve_prog_state(r, src_unqualified) {
     Err(e1) => {
       assert_eq(e1.code, AmbiguousColumn)
@@ -2142,8 +2155,7 @@ test "wb: WB-C05 explicit alias-last still anonymizes old slot and keeps explici
     (["u"], ["k", "amount"]),
   ])
   let st = wb_resolve_ok_prog(
-    r,
-    "from t\njoin u (t.id == u.k)\nselect {t.*, amount = u.amount}\n",
+    r, "from t\njoin u (t.id == u.k)\nselect {t.*, amount = u.amount}\n",
   )
   assert_eq(st.frame.columns.length(), 4)
   guard st.frame.columns[0] is Single(Some("id"), _, _) else {
@@ -2159,16 +2171,19 @@ test "wb: WB-C05 explicit alias-last still anonymizes old slot and keeps explici
     fail("WB-C05 expected final explicit amount slot")
   }
   assert_true(anon_cid != explicit_cid)
-  guard r.columns[anon_cid].origin is Computed(
-    { kind: ColumnRef(old_cid), .. },
-    Derived,
-  ) else {
-    fail("WB-C05 expected anonymous old slot to compute from original table column")
+  guard r.columns[anon_cid].origin
+    is Computed({ kind: ColumnRef(old_cid), .. }, Derived) else {
+    fail(
+      "WB-C05 expected anonymous old slot to compute from original table column",
+    )
   }
   assert_true(r.columns[old_cid].origin is TableColumn(_, _, "amount"))
   match wb_physical_source(r, explicit_cid) {
     Some((_etid, _etref, ename)) => assert_eq(ename, "amount")
-    None => fail("WB-C05 expected explicit amount to originate from a physical amount column")
+    None =>
+      fail(
+        "WB-C05 expected explicit amount to originate from a physical amount column",
+      )
   }
   assert_true(explicit_cid == wb_cid_of(st.frame, "amount"))
 }
@@ -2205,31 +2220,30 @@ test "wb: WB-C06 same CID dedup behavior is preserved" {
 ///|
 test "wb: WB-C07 strict duplicate alias policy keeps duplicate_column diagnostics" {
   let strict = wb_make_resolver_policy(
-    [
-      (["t"], ["id", "amount", "dept"]),
-      (["u"], ["k", "amount"]),
-    ],
-    {
-      ..SemanticPolicy::default(),
-      strict_duplicate_aliases: true,
-    },
+    [(["t"], ["id", "amount", "dept"]), (["u"], ["k", "amount"])],
+    { ..SemanticPolicy::default(), strict_duplicate_aliases: true, },
   )
   match wb_try_resolve_prog_state(strict, "from t\nselect {id, id}\n") {
     Err(e) => {
       assert_eq(e.code, DuplicateColumn)
       assert_true(e.message.contains("duplicate"))
     }
-    Ok(_) => fail("WB-C07 expected strict duplicate rejection for select {id, id}")
+    Ok(_) =>
+      fail("WB-C07 expected strict duplicate rejection for select {id, id}")
   }
-  match wb_try_resolve_prog_state(
-    strict,
-    wb_wrap_x_src() + "from t\njoin u (t.id == u.k)\nwrap\n",
-  ) {
+  match
+    wb_try_resolve_prog_state(
+      strict,
+      wb_wrap_x_src() + "from t\njoin u (t.id == u.k)\nwrap\n",
+    ) {
     Err(e) => {
       assert_eq(e.code, DuplicateColumn)
       assert_true(e.message.contains("duplicate"))
     }
-    Ok(_) => fail("WB-C07 expected strict duplicate rejection for wrapped duplicate amount")
+    Ok(_) =>
+      fail(
+        "WB-C07 expected strict duplicate rejection for wrapped duplicate amount",
+      )
   }
   let ok_src = "from t\nselect {id, amount}\n"
   let ok_state = wb_resolve_ok_prog(strict, ok_src)
@@ -2257,7 +2271,10 @@ test "wb: WB-C08 consecutive wildcard expansion does not pollute scope or restor
   assert_true(r.lookup_unqualified_frame(st.frame, "amount") is Ambiguous(_))
   match wb_try_resolve_prog_state(r, prog + "select {amount}\n") {
     Err(e) => assert_eq(e.code, AmbiguousColumn)
-    Ok(_) => fail("WB-C08 expected ambiguous_column after consecutive wildcard expansion")
+    Ok(_) =>
+      fail(
+        "WB-C08 expected ambiguous_column after consecutive wildcard expansion",
+      )
   }
   // Subsequent independent query on the same resolver must not see duplicated slots.
   let after = wb_resolve_ok_prog(r, "from t\n")
@@ -2273,7 +2290,8 @@ test "wb: WB-C09 explicit renamed outputs keep their real distinct value sources
   ])
   let st = wb_resolve_ok_prog(
     r,
-    wb_wrap_x_src() + "from t\njoin u (t.id == u.k)\nselect {id = t.id, left_amount = t.amount, right_amount = u.amount}\nwrap\nselect {id, left_amount, right_amount}\n",
+    wb_wrap_x_src() +
+    "from t\njoin u (t.id == u.k)\nselect {id = t.id, left_amount = t.amount, right_amount = u.amount}\nwrap\nselect {id, left_amount, right_amount}\n",
   )
   assert_eq(st.frame.columns.length(), 3)
   guard st.frame.columns[0] is Single(Some("id"), cid_id, _) else {
@@ -2288,10 +2306,12 @@ test "wb: WB-C09 explicit renamed outputs keep their real distinct value sources
   guard wb_physical_source(r, cid_id) is Some((_tid_id, tref_id, name_id)) else {
     fail("WB-C09 expected id physical origin")
   }
-  guard wb_physical_source(r, cid_left) is Some((_tid_left, tref_left, name_left)) else {
+  guard wb_physical_source(r, cid_left)
+    is Some((_tid_left, tref_left, name_left)) else {
     fail("WB-C09 expected left_amount physical origin")
   }
-  guard wb_physical_source(r, cid_right) is Some((_tid_right, tref_right, name_right)) else {
+  guard wb_physical_source(r, cid_right)
+    is Some((_tid_right, tref_right, name_right)) else {
     fail("WB-C09 expected right_amount physical origin")
   }
   assert_eq(name_id, "id")
@@ -2319,8 +2339,12 @@ test "wb: WB-C10 LET export and relation-function export agree on duplicate cand
   assert_eq(let_amounts.length(), 2)
   assert_true(fn_amounts[0] != fn_amounts[1])
   assert_true(let_amounts[0] != let_amounts[1])
-  assert_true(r.lookup_unqualified_frame(fn_state.frame, "amount") is Ambiguous(_))
-  assert_true(r.lookup_unqualified_frame(let_state.frame, "amount") is Ambiguous(_))
+  assert_true(
+    r.lookup_unqualified_frame(fn_state.frame, "amount") is Ambiguous(_),
+  )
+  assert_true(
+    r.lookup_unqualified_frame(let_state.frame, "amount") is Ambiguous(_),
+  )
   assert_true(fn_state.frame.is_closed())
   assert_true(let_state.frame.is_closed())
   match wb_try_resolve_prog_state(r, fn_prog + "select {amount}\n") {

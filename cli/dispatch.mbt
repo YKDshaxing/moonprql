@@ -1018,7 +1018,11 @@ fn run_resolve(
   }
   let result = match schema {
     Some(cat) =>
-      @moonprql.resolve_with_schema_and_options(loaded.source, resolve_opts, cat)
+      @moonprql.resolve_with_schema_and_options(
+        loaded.source,
+        resolve_opts,
+        cat,
+      )
     None => @moonprql.resolve_with_options(loaded.source, resolve_opts)
   }
   match result {
@@ -1073,7 +1077,11 @@ fn run_lineage(
   }
   let result = match schema {
     Some(cat) =>
-      @moonprql.lineage_with_schema_and_options(loaded.source, resolve_opts, cat)
+      @moonprql.lineage_with_schema_and_options(
+        loaded.source,
+        resolve_opts,
+        cat,
+      )
     None => @moonprql.lineage_with_options(loaded.source, resolve_opts)
   }
   match result {
@@ -1129,7 +1137,9 @@ fn run_lineage_detailed(
   let result = match schema {
     Some(cat) =>
       @moonprql.lineage_detailed_with_schema_and_options(
-        loaded.source, resolve_opts, cat,
+        loaded.source,
+        resolve_opts,
+        cat,
       )
     None => @moonprql.lineage_detailed_with_options(loaded.source, resolve_opts)
   }
@@ -1349,8 +1359,7 @@ pub fn run(args : Array[String], io : CliIo) -> Int32 {
     Legacy(Parse(cmd)) => run_parse(cmd, settings, ef, io)
     Legacy(Resolve(cmd)) => run_resolve(cmd, schema, settings, ef, io)
     Legacy(Lineage(cmd)) => run_lineage(cmd, schema, settings, ef, io)
-    LineageDetailed(cmd) =>
-      run_lineage_detailed(cmd, schema, settings, ef, io)
+    LineageDetailed(cmd) => run_lineage_detailed(cmd, schema, settings, ef, io)
     Legacy(Fmt(cmd)) => run_fmt(cmd, settings, ef, io)
     Legacy(Targets(json)) => run_targets(json, ef, io)
     Legacy(Version) =>

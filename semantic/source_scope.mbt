@@ -103,10 +103,7 @@ fn RelationScope::qualifiers_for_alias(
 }
 
 ///|
-fn RelationScope::owner_for(
-  self : RelationScope,
-  cid : Int32,
-) -> QualifierId? {
+fn RelationScope::owner_for(self : RelationScope, cid : Int32) -> QualifierId? {
   for v in self.visible {
     if v.cid == cid {
       return Some(v.owner)
@@ -129,7 +126,7 @@ fn RelationScope::owner_is(
 
 ///|
 fn Resolver::alloc_qualifier_id(self : Resolver) -> QualifierId {
-  let id : QualifierId = { raw: self.next_qualifier_id }
+  let id : QualifierId = { raw: self.next_qualifier_id, }
   self.next_qualifier_id += 1
   id
 }
@@ -171,11 +168,11 @@ fn Resolver::make_scope_with_qualifier(
     match col {
       Single(_, cid, _) =>
         if !visible_contains_cid(visible, cid) {
-          visible.push({ cid, owner: qid })
+          visible.push({ cid, owner: qid, })
         }
       All(_, _, _, wc_cid) =>
         if !visible_contains_cid(visible, wc_cid) {
-          visible.push({ cid: wc_cid, owner: qid })
+          visible.push({ cid: wc_cid, owner: qid, })
         }
     }
   }
@@ -263,11 +260,7 @@ fn Resolver::register_output_qualifier(
 }
 
 ///|
-fn slot_contains_cid(
-  slot : SourceSlot,
-  cid : Int32,
-  wildcard : Bool,
-) -> Bool {
+fn slot_contains_cid(slot : SourceSlot, cid : Int32, wildcard : Bool) -> Bool {
   match slot {
     SourceField(_, scid, _, _) => !wildcard && scid == cid
     SourceWildcard(wc, _, _) => wildcard && wc == cid
@@ -321,9 +314,7 @@ fn find_owner_in_scope(
   }
   for q in candidates {
     for slot in q.original {
-      if slot_matches_column_origin(
-        slot, cid, wildcard, table_id, table_ref_id,
-      ) {
+      if slot_matches_column_origin(slot, cid, wildcard, table_id, table_ref_id) {
         return Some(q.id)
       }
     }
@@ -395,7 +386,7 @@ fn Resolver::reconcile_scope(
           All(_, _, _, c) => c
         }
         if !visible_contains_cid(new_visible, cid) {
-          new_visible.push({ cid, owner: qid })
+          new_visible.push({ cid, owner: qid, })
         }
       }
       None => ()
@@ -539,7 +530,7 @@ fn Resolver::combine_join_scopes(
   for v in right.visible {
     vis.push(v)
   }
-  self.reconcile_scope(frame, { qualifiers: qs, visible: vis })
+  self.reconcile_scope(frame, { qualifiers: qs, visible: vis, })
 }
 
 ///|
@@ -611,7 +602,11 @@ fn Resolver::apply_exclude_actions(
               next_q.push({
                 ..q,
                 allowed: kept,
-                state: if kept.is_empty() { Retired } else { q.state },
+                state: if kept.is_empty() {
+                  Retired
+                } else {
+                  q.state
+                },
               })
             }
             _ => next_q.push(q)
@@ -638,7 +633,11 @@ fn Resolver::apply_exclude_actions(
           next_q.push({
             ..q,
             allowed: kept,
-            state: if kept.is_empty() { Retired } else { q.state },
+            state: if kept.is_empty() {
+              Retired
+            } else {
+              q.state
+            },
           })
         }
         cur = { qualifiers: next_q, visible: cur.visible, }

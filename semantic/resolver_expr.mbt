@@ -34,7 +34,9 @@ fn Resolver::lower_expr(
       Err(e) => return Err(e)
     }
   }
-  let res = self.lower_expr_inner(unwrapped, frame, scope, transforms, mode, ctx, span)
+  let res = self.lower_expr_inner(
+    unwrapped, frame, scope, transforms, mode, ctx, span,
+  )
   if counts_depth {
     self.leave_eval_depth()
   }
@@ -75,7 +77,14 @@ fn Resolver::lower_expr_inner(
           }
         Neg => {
           let sub = match
-            self.lower_expr(inner, frame, scope, transforms, child_mode(mode), ctx) {
+            self.lower_expr(
+              inner,
+              frame,
+              scope,
+              transforms,
+              child_mode(mode),
+              ctx,
+            ) {
             Ok(l) => l
             Err(e) => return Err(e)
           }
@@ -86,7 +95,14 @@ fn Resolver::lower_expr_inner(
         }
         Pos => {
           let sub = match
-            self.lower_expr(inner, frame, scope, transforms, child_mode(mode), ctx) {
+            self.lower_expr(
+              inner,
+              frame,
+              scope,
+              transforms,
+              child_mode(mode),
+              ctx,
+            ) {
             Ok(l) => l
             Err(e) => return Err(e)
           }
@@ -97,7 +113,14 @@ fn Resolver::lower_expr_inner(
         }
         Not => {
           let sub = match
-            self.lower_expr(inner, frame, scope, transforms, child_mode(mode), ctx) {
+            self.lower_expr(
+              inner,
+              frame,
+              scope,
+              transforms,
+              child_mode(mode),
+              ctx,
+            ) {
             Ok(l) => l
             Err(e) => return Err(e)
           }
@@ -111,11 +134,13 @@ fn Resolver::lower_expr_inner(
       let c_mode = child_mode(mode)
       match op {
         RegexSearch => {
-          let l = match self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
+          let l = match
+            self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
-          let r = match self.lower_expr(rhs, frame, scope, transforms, c_mode, ctx) {
+          let r = match
+            self.lower_expr(rhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
@@ -127,7 +152,8 @@ fn Resolver::lower_expr_inner(
         In => {
           // Canonical RQ argument order for `std.in` is `[value, container]` so that
           // `x in 1..10` and `x | in 1..10` produce identical `BuiltinCall("std.in", [x, Range(1, 10)])`.
-          let val = match self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
+          let val = match
+            self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
@@ -142,11 +168,13 @@ fn Resolver::lower_expr_inner(
           })
         }
         _ => {
-          let l = match self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
+          let l = match
+            self.lower_expr(lhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
-          let r = match self.lower_expr(rhs, frame, scope, transforms, c_mode, ctx) {
+          let r = match
+            self.lower_expr(rhs, frame, scope, transforms, c_mode, ctx) {
             Ok(v) => v.expr
             Err(e) => return Err(e)
           }
@@ -248,7 +276,14 @@ fn Resolver::lower_expr_inner(
       }
       let otherwise : @rq.Expr? = if has_else {
         match
-          self.lower_expr(branches[n - 1].value, frame, scope, transforms, c_mode, ctx) {
+          self.lower_expr(
+            branches[n - 1].value,
+            frame,
+            scope,
+            transforms,
+            c_mode,
+            ctx,
+          ) {
           Ok(v) => Some(v.expr)
           Err(e) => return Err(e)
         }
@@ -521,7 +556,14 @@ fn Resolver::eval_bound_arg(
     active_calls: bound.active_calls,
     active_vars: bound.active_vars,
   }
-  let res = self.lower_expr(bound.expr, frame, scope, transforms, mode, bound_ctx)
+  let res = self.lower_expr(
+    bound.expr,
+    frame,
+    scope,
+    transforms,
+    mode,
+    bound_ctx,
+  )
   self.leave_eval_depth()
   res
 }
@@ -1019,9 +1061,7 @@ fn Resolver::lower_ident(
   let lookup : FrameLookup = match mode {
     PureScalar => NotFound
     Join(left, right) =>
-      self.lookup_join_qualified_with_schema(
-        left, right, alias_name, col_name,
-      )
+      self.lookup_join_qualified_with_schema(left, right, alias_name, col_name)
     _ =>
       if alias_name == "this" {
         self.lookup_derive_input(
@@ -1030,9 +1070,7 @@ fn Resolver::lower_ident(
           self.lookup_unqualified_frame(frame, col_name),
         )
       } else {
-        self.lookup_qualified_with_schema(
-          frame, scope, alias_name, col_name,
-        )
+        self.lookup_qualified_with_schema(frame, scope, alias_name, col_name)
       }
   }
   let cid = match self.resolve_frame_lookup(lookup, display, span) {

@@ -319,7 +319,7 @@ pub(all) struct OpenOutputPolicy {
 ///|
 /// Default open-output policy: preserve Batch 1D Round 1 compatibility.
 pub fn OpenOutputPolicy::default() -> OpenOutputPolicy {
-  { strict_open_outputs: false }
+  { strict_open_outputs: false, }
 }
 
 ///|

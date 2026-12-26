@@ -386,12 +386,7 @@ pub fn compile_query_with_policy(
   policy : SqlPolicy,
   open_output_policy~ : OpenOutputPolicy = OpenOutputPolicy::default(),
 ) -> Result[String, SqlError] {
-  @sql.compile_query_with_policy(
-    query,
-    options,
-    policy,
-    open_output_policy~,
-  )
+  @sql.compile_query_with_policy(query, options, policy, open_output_policy~)
 }
 
 ///|
@@ -504,7 +499,12 @@ pub fn compile_with_policy(
     Err(e) => return Err(Semantic(e))
   }
   match
-    @sql.compile_query_with_policy(query, options, sql_policy, open_output_policy~) {
+    @sql.compile_query_with_policy(
+      query,
+      options,
+      sql_policy,
+      open_output_policy~,
+    ) {
     Ok(sql) => Ok(sql)
     Err(e) => Err(Sql(e))
   }
@@ -554,15 +554,21 @@ pub fn compile_with_schema_and_policy(
   open_output_policy~ : OpenOutputPolicy = OpenOutputPolicy::default(),
 ) -> Result[String, CompileError] {
   let query = match
-    @semantic.resolve_with_schema_and_options(source, {
-      limits: options.limits,
-      policy: semantic_policy,
-    }, schema) {
+    @semantic.resolve_with_schema_and_options(
+      source,
+      { limits: options.limits, policy: semantic_policy, },
+      schema,
+    ) {
     Ok(q) => q
     Err(e) => return Err(Semantic(e))
   }
   match
-    @sql.compile_query_with_policy(query, options, sql_policy, open_output_policy~) {
+    @sql.compile_query_with_policy(
+      query,
+      options,
+      sql_policy,
+      open_output_policy~,
+    ) {
     Ok(sql) => Ok(sql)
     Err(e) => Err(Sql(e))
   }
@@ -575,7 +581,11 @@ pub fn lineage_with_schema(
   source : String,
   schema : SchemaCatalog,
 ) -> Result[QueryLineage, SemanticError] {
-  lineage_with_schema_and_options(source, @semantic.ResolveOptions::default(), schema)
+  lineage_with_schema_and_options(
+    source,
+    @semantic.ResolveOptions::default(),
+    schema,
+  )
 }
 
 ///|
@@ -601,16 +611,20 @@ pub fn inspect_sql_plan_with_schema(
   options~ : CompileOptions = @sql.CompileOptions::default(),
 ) -> Result[SqlPlanSummary, CompileError] {
   let query = match
-    @semantic.resolve_with_schema_and_options(source, {
-      limits: options.limits,
-      policy: @semantic.SemanticPolicy::default(),
-    }, schema) {
+    @semantic.resolve_with_schema_and_options(
+      source,
+      { limits: options.limits, policy: @semantic.SemanticPolicy::default(), },
+      schema,
+    ) {
     Ok(q) => q
     Err(e) => return Err(Semantic(e))
   }
-  match @sql.inspect_query_plan_with_policy(
-    query, options, @sql.SqlPolicy::default(),
-  ) {
+  match
+    @sql.inspect_query_plan_with_policy(
+      query,
+      options,
+      @sql.SqlPolicy::default(),
+    ) {
     Ok(summary) => Ok(summary)
     Err(e) => Err(Sql(e))
   }
@@ -628,10 +642,11 @@ pub fn inspect_sql_plan_with_schema_and_policy(
   open_output_policy~ : OpenOutputPolicy = OpenOutputPolicy::default(),
 ) -> Result[SqlPlanSummary, CompileError] {
   let query = match
-    @semantic.resolve_with_schema_and_options(source, {
-      limits: options.limits,
-      policy: semantic_policy,
-    }, schema) {
+    @semantic.resolve_with_schema_and_options(
+      source,
+      { limits: options.limits, policy: semantic_policy, },
+      schema,
+    ) {
     Ok(q) => q
     Err(e) => return Err(Semantic(e))
   }

@@ -318,7 +318,9 @@ pub fn resolve_with_schema_and_options(
   }
   match @syntax.parse_with_limits(source, options.limits.parse) {
     Ok(program) =>
-      resolve_program_with_options_and_schema_map(program, options, schema_columns)
+      resolve_program_with_options_and_schema_map(
+        program, options, schema_columns,
+      )
     Err(err) => Err(SemanticError::from_syntax_error(err))
   }
 }
@@ -962,7 +964,9 @@ fn resolve_program_with_options_and_schema_map(
     Err(e) => return Err(e)
   }
   let resolver = Resolver::new_with_schema_map(
-    options.limits, options.policy, schema_columns,
+    options.limits,
+    options.policy,
+    schema_columns,
   )
   let query = match resolver.resolve_program_inner(program) {
     Ok(q) => q
@@ -982,7 +986,9 @@ pub fn resolve_program_with_schema(
   schema : SchemaCatalog,
 ) -> Result[@rq.Query, SemanticError] {
   resolve_program_with_schema_and_options(
-    program, ResolveOptions::default(), schema,
+    program,
+    ResolveOptions::default(),
+    schema,
   )
 }
 

@@ -48,7 +48,12 @@ fn Resolver::resolve_partition_keys(
     }
     let lowered = match
       self.lower_expr(
-        rhs, frame, scope, transforms, Row(false, false), item_ctx,
+        rhs,
+        frame,
+        scope,
+        transforms,
+        Row(false, false),
+        item_ctx,
       ) {
       Ok(l) => l
       Err(e) => return Err(e)
@@ -118,7 +123,11 @@ fn Resolver::apply_group(
   }
   let group_cids = match
     self.resolve_partition_keys(
-      args[0], state.frame, state.scope, state.transforms, ctx,
+      args[0],
+      state.frame,
+      state.scope,
+      state.transforms,
+      ctx,
     ) {
     Ok(c) => c
     Err(e) => return Err(e)
@@ -625,7 +634,11 @@ fn Resolver::apply_window(
     Some(p_expr) => {
       let part_cids = match
         self.resolve_partition_keys(
-          p_expr, state.frame, state.scope, state.transforms, ctx,
+          p_expr,
+          state.frame,
+          state.scope,
+          state.transforms,
+          ctx,
         ) {
         Ok(c) => c
         Err(e) => return Err(e)
@@ -638,8 +651,12 @@ fn Resolver::apply_window(
     Some(s_expr) => {
       let sort_keys = match
         self.resolve_sort_keys(
-        s_expr, state.frame, state.scope, state.transforms, ctx,
-      ) {
+          s_expr,
+          state.frame,
+          state.scope,
+          state.transforms,
+          ctx,
+        ) {
         Ok(s) => s
         Err(e) => return Err(e)
       }
@@ -685,7 +702,12 @@ fn Resolver::parse_window_range_spec(
   let dummy : Array[@rq.Transform] = []
   let lowered = match
     self.lower_expr(
-      expr, Frame::empty(), RelationScope::empty(), dummy, PureScalar, ctx,
+      expr,
+      Frame::empty(),
+      RelationScope::empty(),
+      dummy,
+      PureScalar,
+      ctx,
     ) {
     Ok(l) => l
     Err(e) => return Err(e)

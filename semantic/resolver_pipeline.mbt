@@ -29,7 +29,12 @@ fn Resolver::resolve_relation_expr_with_export(
   let rel_cols = state.frame.to_relation_columns()
   let rel_export = self.export_from_frame(state.frame)
   state.transforms.push(Select(select_cids))
-  Ok(({ kind: Pipeline(state.transforms), columns: rel_cols, span: expr.span, }, rel_export))
+  Ok(
+    (
+      { kind: Pipeline(state.transforms), columns: rel_cols, span: expr.span, },
+      rel_export,
+    ),
+  )
 }
 
 ///|
@@ -1925,7 +1930,8 @@ fn Resolver::apply_derive_items(
               self.open_group_keys.contains(old_cid) ||
               !(self.columns[old_cid].origin is Computed(_, _))
             FoundWildcard(_, tref, wc_cid, _) =>
-              match self.lookup_materialized_wildcard_column(tref, wc_cid, name) {
+              match
+                self.lookup_materialized_wildcard_column(tref, wc_cid, name) {
                 Some(old_cid) =>
                   match self.derive_stage {
                     Some(stage) => stage.wildcard_refs.contains(old_cid)
@@ -2023,7 +2029,8 @@ fn Resolver::demote_conflicting_select_cols(
             match local_computes.get(old_cid) {
               Some(tr_idx) => {
                 match transforms[tr_idx] {
-                  Compute(c) => transforms[tr_idx] = Compute({ ..c, name: None, })
+                  Compute(c) =>
+                    transforms[tr_idx] = Compute({ ..c, name: None, })
                   _ => ()
                 }
                 let prev_meta = self.columns[old_cid]
@@ -2153,7 +2160,9 @@ fn Resolver::apply_select(
       None => held.set(qid, [idx])
     }
   }
-  let match_bindings_for_alias = fn(alias_name : String) -> Array[QualifierBinding] {
+  let match_bindings_for_alias = fn(
+    alias_name : String,
+  ) -> Array[QualifierBinding] {
     input_scope.qualifiers_for_alias(alias_name)
   }
   let append_wildcard_col = fn(
@@ -2616,11 +2625,7 @@ fn Resolver::apply_select(
       } else {
         Active
       }
-      updated_qualifiers.push({
-        ..q,
-        allowed: new_allowed,
-        state: new_state,
-      })
+      updated_qualifiers.push({ ..q, allowed: new_allowed, state: new_state, })
     } else {
       updated_qualifiers.push(q)
     }
@@ -2818,8 +2823,13 @@ fn Resolver::resolve_sort_keys(
     }
     let lowered = match
       self.lower_expr(
-      key_expr, frame, scope, transforms, Row(true, true), item_ctx,
-    ) {
+        key_expr,
+        frame,
+        scope,
+        transforms,
+        Row(true, true),
+        item_ctx,
+      ) {
       Ok(l) => l
       Err(e) => return Err(e)
     }
@@ -2882,7 +2892,11 @@ fn Resolver::apply_sort(
   }
   let sorts = match
     self.resolve_sort_keys(
-      args[0], state.frame, state.scope, state.transforms, ctx,
+      args[0],
+      state.frame,
+      state.scope,
+      state.transforms,
+      ctx,
     ) {
     Ok(s) => s
     Err(e) => return Err(e)
@@ -2939,7 +2953,12 @@ fn Resolver::apply_take(
   let dummy : Array[@rq.Transform] = []
   let lowered = match
     self.lower_expr(
-      args[0], Frame::empty(), RelationScope::empty(), dummy, PureScalar, ctx,
+      args[0],
+      Frame::empty(),
+      RelationScope::empty(),
+      dummy,
+      PureScalar,
+      ctx,
     ) {
     Ok(l) => l
     Err(e) => return Err(e)

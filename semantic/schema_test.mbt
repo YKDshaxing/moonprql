@@ -74,10 +74,7 @@ test "schema catalog validation rejects structural violations" {
     "illegal control character",
   )
   expect_schema_invalid(
-    schema_catalog([
-      (["t"], ["id"]),
-      (["t"], ["id"]),
-    ]),
+    schema_catalog([(["t"], ["id"]), (["t"], ["id"])]),
     "duplicate schema table path",
   )
 }
@@ -86,7 +83,7 @@ test "schema catalog validation rejects structural violations" {
 test "schema catalog validation enforces resource limits" {
   let tables : Array[(Array[String], Array[String])] = []
   for i in 0..<4 {
-    tables.push(([("t" + i.to_string())], ["id"]))
+    tables.push((["t" + i.to_string()], ["id"]))
   }
   let catalog = schema_catalog(tables)
   let limits : @semantic.SchemaLimits = {
@@ -153,25 +150,23 @@ test "schema catalog validation enforces resource limits" {
 ///|
 test "schema catalog JSON parsing is strict and validated" {
   guard @semantic.SchemaCatalog::from_json(
-    "{\"tables\":[{\"path\":[\"shop\",\"orders\"],\"columns\":[\"id\",\"amount\"]}]}",
-  ) is Ok(cat) else {
+      "{\"tables\":[{\"path\":[\"shop\",\"orders\"],\"columns\":[\"id\",\"amount\"]}]}",
+    )
+    is Ok(cat) else {
     fail("expected valid schema JSON")
   }
   assert_eq(cat.tables.length(), 1)
   assert_eq(cat.tables[0].path, ["shop", "orders"])
   assert_eq(cat.tables[0].columns, ["id", "amount"])
 
-  for bad in [
-    "", "{", "{}", "[]", "{\"tables\":{}}", "{\"tables\":[],\"extra\":1}",
-    "{\"tables\":[{\"path\":[\"t\"]}]}", "{\"tables\":[{\"columns\":[\"id\"]}]}",
-    "{\"tables\":[{\"path\":[],\"columns\":[\"id\"]}]}",
-    "{\"tables\":[{\"path\":[\"t\"],\"columns\":[]}]}",
-    "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"],\"extra\":1}]}",
-    "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\",\"id\"]}]}",
-    "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"]},{\"path\":[\"t\"],\"columns\":[\"amount\"]}]}",
-    "{\"tables\":[{\"path\":[\"t\"],\"columns\":[1]}]}",
-    "{\"tables\":[{\"path\":[1],\"columns\":[\"id\"]}]}",
-  ] {
+  for
+    bad in [
+      "", "{", "{}", "[]", "{\"tables\":{}}", "{\"tables\":[],\"extra\":1}", "{\"tables\":[{\"path\":[\"t\"]}]}",
+      "{\"tables\":[{\"columns\":[\"id\"]}]}", "{\"tables\":[{\"path\":[],\"columns\":[\"id\"]}]}",
+      "{\"tables\":[{\"path\":[\"t\"],\"columns\":[]}]}", "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"],\"extra\":1}]}",
+      "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\",\"id\"]}]}", "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"]},{\"path\":[\"t\"],\"columns\":[\"amount\"]}]}",
+      "{\"tables\":[{\"path\":[\"t\"],\"columns\":[1]}]}", "{\"tables\":[{\"path\":[1],\"columns\":[\"id\"]}]}",
+    ] {
     match @semantic.SchemaCatalog::from_json(bad) {
       Ok(_) => fail("expected invalid schema JSON rejection: " + bad)
       Err(e) => assert_eq(e.code_str(), "invalid_schema")
@@ -191,7 +186,9 @@ test "schema-aware resolution closes listed tables and keeps others open" {
     fail("expected closed wildcard resolution")
   }
   assert_eq(q.relation.columns, [
-    Single(Some("id")), Single(Some("amount")), Single(Some("dept")),
+    Single(Some("id")),
+    Single(Some("amount")),
+    Single(Some("dept")),
   ])
 
   // Unknown column on a closed table is undefined, never wildcard fallback.
@@ -201,25 +198,37 @@ test "schema-aware resolution closes listed tables and keeps others open" {
   }
 
   // Unlisted table keeps OPEN wildcard behavior.
-  guard @semantic.resolve_with_schema("from u\nselect {anything}\n", cat) is Ok(q2) else {
+  guard @semantic.resolve_with_schema("from u\nselect {anything}\n", cat)
+    is Ok(q2) else {
     fail("unlisted table must remain open")
   }
   assert_eq(q2.relation.columns[0], Single(Some("anything")))
 
   // Structured paths keep ["shop","orders"] distinct from ["shop.orders"].
-  guard @semantic.resolve_with_schema("from `shop.orders`\nselect {price}\n", cat) is Ok(_) else {
+  guard @semantic.resolve_with_schema(
+      "from `shop.orders`\nselect {price}\n", cat,
+    )
+    is Ok(_) else {
     fail("single-segment dotted path must be closed by its own entry")
   }
-  match @semantic.resolve_with_schema("from `shop.orders`\nselect {qty}\n", cat) {
+  match
+    @semantic.resolve_with_schema("from `shop.orders`\nselect {qty}\n", cat) {
     Ok(_) => fail("closed single-segment table must reject unknown column")
     Err(e) => assert_eq(e.code, @semantic.UndefinedIdent)
   }
-  guard @semantic.resolve_with_schema("from shop.orders\nselect {anything}\n", cat) is Ok(_) else {
+  guard @semantic.resolve_with_schema(
+      "from shop.orders\nselect {anything}\n", cat,
+    )
+    is Ok(_) else {
     fail("multi-segment path not listed must remain open")
   }
 
   // Empty catalog behaves like schema-free resolution.
-  guard @semantic.resolve_with_schema("from t\nselect {any_col}\n", @semantic.SchemaCatalog::empty()) is Ok(_) else {
+  guard @semantic.resolve_with_schema(
+      "from t\nselect {any_col}\n",
+      @semantic.SchemaCatalog::empty(),
+    )
+    is Ok(_) else {
     fail("empty catalog must preserve open wildcard behavior")
   }
 }
@@ -245,9 +254,9 @@ test "schema-aware overwrite keeps qualified old source until explicit projectio
 test "schema-aware self-join uses distinct table refs per alias" {
   let cat = schema_catalog([(["t"], ["id", "amount"])])
   guard @semantic.resolve_with_schema(
-    "from a=t\njoin b=t (a.id == b.id)\nselect {a.amount, b.amount}\n",
-    cat,
-  ) is Ok(q) else {
+      "from a=t\njoin b=t (a.id == b.id)\nselect {a.amount, b.amount}\n", cat,
+    )
+    is Ok(q) else {
     fail("expected self-join resolution")
   }
   assert_eq(q.relation.columns.length(), 2)
@@ -257,7 +266,7 @@ test "schema-aware self-join uses distinct table refs per alias" {
   match q.relation.kind {
     Pipeline(trs) =>
       match trs.last() {
-        Some(Select(cids)) => {
+        Some(Select(cids)) =>
           for cid in cids {
             match q.columns[cid].origin {
               TableColumn(tid, tref, _) => {
@@ -268,7 +277,6 @@ test "schema-aware self-join uses distinct table refs per alias" {
               _ => fail("unexpected column origin")
             }
           }
-        }
         _ => fail("expected terminal Select transform")
       }
     _ => fail("expected pipeline relation")
@@ -280,7 +288,7 @@ test "schema-aware self-join uses distinct table refs per alias" {
 }
 
 ///|
-fn schema_repeat(text : String, count : Int) -> String {
+fn schema_repeat(text : String, count : Int32) -> String {
   if count <= 0 {
     ""
   } else {
@@ -314,17 +322,13 @@ fn expect_schema_resolve_err(
 ///|
 test "schema JSON rejects duplicate object members strictly" {
   let cases : Array[(String, String)] = [
-    (
-      "{\"tables\":[],\"tables\":[]}",
-      "duplicate key `tables`",
-    ),
+    ("{\"tables\":[],\"tables\":[]}", "duplicate key `tables`"),
     (
       "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"]}],\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"]}]}",
       "duplicate key `tables`",
     ),
     (
-      "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"]}],\"tables\":[]}",
-      "duplicate key `tables`",
+      "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"]}],\"tables\":[]}", "duplicate key `tables`",
     ),
     (
       "{\"tables\":[{\"path\":[\"t\"],\"path\":[\"u\"],\"columns\":[\"id\"]}]}",
@@ -334,10 +338,7 @@ test "schema JSON rejects duplicate object members strictly" {
       "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"],\"columns\":[\"amount\"]}]}",
       "duplicate key `columns`",
     ),
-    (
-      "{\"\\u0074ables\":[],\"tables\":[]}",
-      "duplicate key `tables`",
-    ),
+    ("{\"\\u0074ables\":[],\"tables\":[]}", "duplicate key `tables`"),
     (
       "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"],\"col\\u0075mns\":[\"amount\"]}]}",
       "duplicate key `columns`",
@@ -367,7 +368,8 @@ test "schema JSON rejects duplicate object members strictly" {
   }
   // Duplicate keys are rejected before @json.parse can silently overwrite them,
   // even when the resulting object would still be structurally valid.
-  match @semantic.SchemaCatalog::from_json(
+  match
+    @semantic.SchemaCatalog::from_json(
       "{\"tables\":[],\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\"]}]}",
     ) {
     Ok(_) => fail("duplicate tables with valid last value must be rejected")
@@ -378,8 +380,9 @@ test "schema JSON rejects duplicate object members strictly" {
 ///|
 test "schema JSON accepts escaped names and arbitrary member order" {
   guard @semantic.SchemaCatalog::from_json(
-    "{\"tables\":[{\"columns\":[\"id\",\"tables\",\"columns\",\"path\",\"a\\\"b\",\"c\\\\d\"],\"path\":[\"t\"]}]}",
-  ) is Ok(cat) else {
+      "{\"tables\":[{\"columns\":[\"id\",\"tables\",\"columns\",\"path\",\"a\\\"b\",\"c\\\\d\"],\"path\":[\"t\"]}]}",
+    )
+    is Ok(cat) else {
     fail("expected keyword-like and escaped column names to parse")
   }
   assert_eq(cat.tables.length(), 1)
@@ -389,8 +392,9 @@ test "schema JSON accepts escaped names and arbitrary member order" {
   ])
 
   guard @semantic.SchemaCatalog::from_json(
-    "{\"tables\":[{\"path\":[\"\\u0074\"],\"columns\":[\"id\",\"\\u0061mount\"]}]}",
-  ) is Ok(escaped) else {
+      "{\"tables\":[{\"path\":[\"\\u0074\"],\"columns\":[\"id\",\"\\u0061mount\"]}]}",
+    )
+    is Ok(escaped) else {
     fail("expected valid Unicode escapes to decode")
   }
   assert_eq(escaped.tables[0].path, ["t"])
@@ -402,8 +406,9 @@ test "schema JSON accepts escaped names and arbitrary member order" {
   assert_eq(empty_cat.tables.length(), 0)
 
   guard @semantic.SchemaCatalog::from_json(
-    "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\" \"]},{\"path\":[\"shop\",\"orders\"],\"columns\":[\"id\"]}]}",
-  ) is Ok(multi) else {
+      "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\" \"]},{\"path\":[\"shop\",\"orders\"],\"columns\":[\"id\"]}]}",
+    )
+    is Ok(multi) else {
     fail("expected multi-table catalog with whitespace column to parse")
   }
   assert_eq(multi.tables.length(), 2)
@@ -421,22 +426,21 @@ test "schema-aware staged derive reads stage-entry columns within one tuple" {
     trs.last() is Some(Select([_, amount_cid, other_cid])) else {
     fail("expected final select of id, amount, other")
   }
-  guard q.columns[amount_cid].origin is Computed(
-      { kind: Literal(Int("100")), .. },
-      Derived,
-    ) else {
+  guard q.columns[amount_cid].origin
+    is Computed({ kind: Literal(Int("100")), .. }, Derived) else {
     fail("expected new amount to be the literal 100")
   }
   let mut stage_cid = -1
   for col in q.columns {
-    if col.origin is Computed(
+    if col.origin
+      is Computed(
         {
           kind: Binary(
             Mul,
             { kind: ColumnRef(src), .. },
             { kind: Literal(Int("2")), .. },
           ),
-          ..,
+          ..
         },
         Derived,
       ) &&
@@ -446,7 +450,8 @@ test "schema-aware staged derive reads stage-entry columns within one tuple" {
   }
   assert_true(stage_cid >= 0)
   assert_true(stage_cid != amount_cid)
-  guard q.columns[other_cid].origin is Computed(
+  guard q.columns[other_cid].origin
+    is Computed(
       { kind: Binary(Add, { kind: ColumnRef(ref_cid), .. }, _), .. },
       Derived,
     ) else {
@@ -456,21 +461,22 @@ test "schema-aware staged derive reads stage-entry columns within one tuple" {
 
   // Within one derive tuple, a later RHS sees a brand-new local alias.
   let chained = schema_ok_resolve(
-    "from t\nderive {a = amount + 1, b = a * 2}\nselect {id, b}\n",
-    cat,
+    "from t\nderive {a = amount + 1, b = a * 2}\nselect {id, b}\n", cat,
   )
   guard chained.relation.kind is Pipeline(trs2) &&
     trs2.last() is Some(Select([_, b_cid])) else {
     fail("expected final select of id, b")
   }
-  guard chained.columns[b_cid].origin is Computed(
+  guard chained.columns[b_cid].origin
+    is Computed(
       { kind: Binary(Mul, { kind: ColumnRef(a_cid), .. }, _), .. },
       Derived,
     ) else {
     fail("expected b = a * 2 to reference the local alias a")
   }
   assert_true(a_cid != b_cid)
-  guard chained.columns[a_cid].origin is Computed(
+  guard chained.columns[a_cid].origin
+    is Computed(
       { kind: Binary(Add, { kind: ColumnRef(input_amount), .. }, _), .. },
       Derived,
     ) else {
@@ -495,18 +501,17 @@ test "schema-aware JOIN adjudicates unqualified columns across partial schemas" 
   }
   // Qualified access stays legal and binds to the requested table.
   let qt = schema_ok_resolve(
-    "from t\njoin u (t.id == u.k)\nselect {t.amount}\n",
-    t_only,
+    "from t\njoin u (t.id == u.k)\nselect {t.amount}\n", t_only,
   )
   guard qt.relation.kind is Pipeline(trs) && trs.last() is Some(Select([cid])) else {
     fail("expected qualified t.amount selection")
   }
   assert_true(qt.columns[cid].origin is TableColumn(_, _, "amount"))
   let qu = schema_ok_resolve(
-    "from t\njoin u (t.id == u.k)\nselect {u.amount}\n",
-    u_only,
+    "from t\njoin u (t.id == u.k)\nselect {u.amount}\n", u_only,
   )
-  guard qu.relation.kind is Pipeline(trs2) && trs2.last() is Some(Select([cid2])) else {
+  guard qu.relation.kind is Pipeline(trs2) &&
+    trs2.last() is Some(Select([cid2])) else {
     fail("expected qualified u.amount selection")
   }
   assert_true(qu.columns[cid2].origin is TableColumn(_, _, "amount"))
@@ -560,13 +565,12 @@ test "schema-aware JOIN adjudicates unqualified columns across partial schemas" 
     "from t\njoin u (t.id == u.k)\nderive {chosen = t.amount}\nselect {chosen}\n",
     t_only,
   )
-  guard explicit.relation.kind is Pipeline(trs5) && trs5.last() is Some(Select([chosen])) else {
+  guard explicit.relation.kind is Pipeline(trs5) &&
+    trs5.last() is Some(Select([chosen])) else {
     fail("expected explicit post-JOIN alias to resolve")
   }
-  guard explicit.columns[chosen].origin is Computed(
-      { kind: ColumnRef(source_cid), .. },
-      Derived,
-    ) else {
+  guard explicit.columns[chosen].origin
+    is Computed({ kind: ColumnRef(source_cid), .. }, Derived) else {
     fail("expected chosen to be a derived column reference")
   }
   assert_true(

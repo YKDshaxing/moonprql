@@ -7242,9 +7242,7 @@ test "Commit 7: Open-wildcard loop, B1/B2 let-inlining and set-op composition, a
   let b4_direct =
     #|from [{a = 1, A = 2}]
     #|loop (filter a < 3 | select { a = a + 1, A = A + 10 })
-  let _ = compile_prql_err(
-    b4_direct, TargetIdentifierCollision, options=s_opts,
-  )
+  let _ = compile_prql_err(b4_direct, TargetIdentifierCollision, options=s_opts)
 
   let b4_multi =
     #|from [{a = 1, A = 2}, {a = 10, A = 20}]
@@ -12818,10 +12816,7 @@ test "Batch 1C: SQLite final-output case-insensitive identifier collision diagno
   assert_true(ok.contains("x AS left_value"))
   assert_true(ok.contains("_expr_0 AS right_value"))
   // Exact same-name duplicate aliases keep the pre-existing demotion convention.
-  let dup = compile_prql_ok(
-    "from t\nselect {x = id, x = amount}",
-    options=sq,
-  )
+  let dup = compile_prql_ok("from t\nselect {x = id, x = amount}", options=sq)
   assert_true(dup.contains("AS _expr_0"))
   assert_true(dup.contains("AS x"))
   // Reserved helper names are compared case-insensitively under SQLite rules.
@@ -12846,7 +12841,7 @@ fn compile_r2_open_policy(
     query,
     @sql.CompileOptions::for_dialect(Sqlite),
     @sql.SqlPolicy::default(),
-    open_output_policy={ strict_open_outputs: strict },
+    open_output_policy={ strict_open_outputs: strict, },
   )
 }
 
@@ -12854,7 +12849,10 @@ fn compile_r2_open_policy(
 test "batch1d r2: strict open-output policy diagnostics and allowances" {
   let default_policy = @sql.OpenOutputPolicy::default()
   assert_false(default_policy.strict_open_outputs)
-  assert_eq(@sql.SqlErrorCode::UnprovenOpenOutput.as_str(), "unproven_open_output")
+  assert_eq(
+    @sql.SqlErrorCode::UnprovenOpenOutput.as_str(),
+    "unproven_open_output",
+  )
   // Default compatibility is unchanged: an open wildcard with an explicit
   // output column still compiles through the legacy path.
   assert_true(
@@ -12863,11 +12861,8 @@ test "batch1d r2: strict open-output policy diagnostics and allowances" {
   // Strict mode rejects open wildcard + explicit business column and two
   // independent open wildcards.
   let reject_cases = [
-    "from t\nderive {amount = 100}\n",
-    "from t\nselect {*, amount = id}\n",
-    "from t\nselect {amount = id, *}\n",
-    "from t\nselect {*, x = id}\n",
-    "from t\njoin u (t.id == u.k)\nselect {t.*, amount = u.amount}\n",
+    "from t\nderive {amount = 100}\n", "from t\nselect {*, amount = id}\n", "from t\nselect {amount = id, *}\n",
+    "from t\nselect {*, x = id}\n", "from t\njoin u (t.id == u.k)\nselect {t.*, amount = u.amount}\n",
     "from t\njoin u (t.id == u.k)\nselect {t.*, u.*}\n",
   ]
   for src in reject_cases {
@@ -12890,32 +12885,34 @@ test "batch1d r2: strict open-output policy diagnostics and allowances" {
   }
   // Single-wildcard diagnostics name the open relation and the business column,
   // without claiming an already-determined overwrite.
-  let single = match compile_r2_open_policy("from t\nselect {*, x = id}\n", true) {
+  let single = match
+    compile_r2_open_policy("from t\nselect {*, x = id}\n", true) {
     Ok(_) => fail("expected strict rejection")
     Err(e) => e
   }
   assert_true(single.message.contains("open wildcard output 't.*'"))
   assert_true(single.message.contains("'x'"))
-  assert_true(single.message.contains("may contain a hidden field that collides"))
+  assert_true(
+    single.message.contains("may contain a hidden field that collides"),
+  )
   let double = match
-    compile_r2_open_policy("from t\njoin u (t.id == u.k)\nselect {t.*, u.*}\n", true) {
+    compile_r2_open_policy(
+      "from t\njoin u (t.id == u.k)\nselect {t.*, u.*}\n", true,
+    ) {
     Ok(_) => fail("expected strict rejection")
     Err(e) => e
   }
   assert_true(double.message.contains("'t.*' and 'u.*'"))
-  assert_true(double.message.contains("may expose hidden columns with the same name"))
+  assert_true(
+    double.message.contains("may expose hidden columns with the same name"),
+  )
   // Strict allowances: pure passthrough, filters/sorts/takes, select {*},
   // closed projections, resolved internal conflicts, and duplicate wildcard
   // slots from the same physical relation.
   let allow_cases = [
-    "from t\n",
-    "from t\nfilter id > 0\n",
-    "from t\nsort id\ntake 10\n",
-    "from t\nselect {*}\n",
-    "from t\nselect {id, amount}\n",
-    "from t\nderive {amount = amount * 2}\nselect {id, amount}\n",
-    "from t\nderive {amount = 100}\naggregate {total = sum amount}\n",
-    "from t\nderive {x = id}\nselect {result = x}\n",
+    "from t\n", "from t\nfilter id > 0\n", "from t\nsort id\ntake 10\n", "from t\nselect {*}\n",
+    "from t\nselect {id, amount}\n", "from t\nderive {amount = amount * 2}\nselect {id, amount}\n",
+    "from t\nderive {amount = 100}\naggregate {total = sum amount}\n", "from t\nderive {x = id}\nselect {result = x}\n",
     "from t\nselect {*, *}\n",
   ]
   for src in allow_cases {
@@ -12925,7 +12922,8 @@ test "batch1d r2: strict open-output policy diagnostics and allowances" {
     }
   }
   // Existing deterministic diagnostics keep priority over strict checks.
-  let collision = match compile_r2_open_policy("from t\nselect {x = id, X = amount}\n", true) {
+  let collision = match
+    compile_r2_open_policy("from t\nselect {x = id, X = amount}\n", true) {
     Ok(_) => fail("expected sqlite identifier collision")
     Err(e) => e
   }

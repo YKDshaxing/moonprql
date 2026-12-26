@@ -781,7 +781,8 @@ fn Resolver::re_alias_piped_state(
   // are not inherited, and the caller's physical FrameInput identity fields are
   // never overwritten with a logical QualifierId.
   let (new_scope, _qid) = self.register_output_qualifier(
-    new_alias, cloned_frame.columns,
+    new_alias,
+    cloned_frame.columns,
   )
   for i in 0..<cloned_frame.columns.length() {
     match cloned_frame.columns[i] {
@@ -983,7 +984,8 @@ fn Resolver::call_user_func_relation_body(
             FuncCall(_, _, _) =>
               match self.match_from_current_relation(first_u, child_env) {
                 Ok((true, Some(new_alias))) =>
-                  match self.re_alias_piped_state(state, new_alias, first_u.span) {
+                  match
+                    self.re_alias_piped_state(state, new_alias, first_u.span) {
                     Ok(realiased) => (realiased, 1)
                     Err(e) => return Err(e)
                   }

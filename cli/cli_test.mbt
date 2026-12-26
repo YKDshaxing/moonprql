@@ -1199,31 +1199,52 @@ test "Batch 1B: --schema-json parse, execution, and rejection rules" {
 
   // Option is accepted by compile/plan/resolve/lineage, in both forms, through
   // the schema-aware parse entry point that preserves the legacy enum shape.
-  assert_true(@cli.parse_extended_args_with_schema(["compile", "--schema-json", schema]) is Ok(_))
-  assert_true(@cli.parse_extended_args_with_schema(["compile", "--schema-json=" + schema]) is Ok(_))
-  assert_true(@cli.parse_extended_args_with_schema(["plan", "--schema-json", schema]) is Ok(_))
-  assert_true(@cli.parse_extended_args_with_schema(["resolve", "--schema-json", schema]) is Ok(_))
-  assert_true(@cli.parse_extended_args_with_schema(["lineage", "--schema-json", schema]) is Ok(_))
   assert_true(
-    @cli.parse_extended_args_with_schema(["lineage", "--detailed", "--schema-json", schema]) is Ok(_),
+    @cli.parse_extended_args_with_schema(["compile", "--schema-json", schema])
+    is Ok(_),
+  )
+  assert_true(
+    @cli.parse_extended_args_with_schema(["compile", "--schema-json=" + schema])
+    is Ok(_),
+  )
+  assert_true(
+    @cli.parse_extended_args_with_schema(["plan", "--schema-json", schema])
+    is Ok(_),
+  )
+  assert_true(
+    @cli.parse_extended_args_with_schema(["resolve", "--schema-json", schema])
+    is Ok(_),
+  )
+  assert_true(
+    @cli.parse_extended_args_with_schema(["lineage", "--schema-json", schema])
+    is Ok(_),
+  )
+  assert_true(
+    @cli.parse_extended_args_with_schema([
+      "lineage", "--detailed", "--schema-json", schema,
+    ])
+    is Ok(_),
   )
   // Legacy parse_extended_args keeps its signature/shape and rejects schema input
   // explicitly instead of silently dropping the catalog.
   assert_true(@cli.parse_extended_args(["compile"]) is Ok(_))
-  assert_true(@cli.parse_extended_args(["compile", "--schema-json", schema]) is Err(_))
+  assert_true(
+    @cli.parse_extended_args(["compile", "--schema-json", schema]) is Err(_),
+  )
   assert_true(@cli.parse_args(["compile", "--schema-json", schema]) is Err(_))
 
   // Duplicate, missing value, malformed schema, and unsupported commands fail with exit 2.
-  for argv in [
-    ["compile", "--schema-json", schema, "--schema-json", schema],
-    ["compile", "--schema-json"],
-    ["compile", "--schema-json", "{"],
-    ["parse", "--schema-json", schema],
-    ["fmt", "--schema-json", schema],
-    ["targets", "--schema-json", schema],
-    ["version", "--schema-json", schema],
-    ["help", "--schema-json", schema],
-  ] {
+  for
+    argv in [
+      ["compile", "--schema-json", schema, "--schema-json", schema],
+      ["compile", "--schema-json"],
+      ["compile", "--schema-json", "{"],
+      ["parse", "--schema-json", schema],
+      ["fmt", "--schema-json", schema],
+      ["targets", "--schema-json", schema],
+      ["version", "--schema-json", schema],
+      ["help", "--schema-json", schema],
+    ] {
     let h = MockHost::new()
     assert_eq(@cli.run(argv, h.io()), @cli.EXIT_USAGE)
     assert_eq(h.read_calls, 0)
@@ -1234,23 +1255,48 @@ test "Batch 1B: --schema-json parse, execution, and rejection rules" {
   // duplicate output column that shadows the new value.
   let plain_host = MockHost::new()
   plain_host.stdin_result = Ok("from t\nderive {doubled = amount * 2}\n")
-  assert_eq(@cli.run(["compile", "--target", "sql.sqlite", "--no-signature"], plain_host.io()), @cli.EXIT_OK)
-  assert_true(plain_host.stdout_buf.to_string().contains("SELECT\n  *,\n  amount * 2 AS doubled"))
+  assert_eq(
+    @cli.run(
+      ["compile", "--target", "sql.sqlite", "--no-signature"],
+      plain_host.io(),
+    ),
+    @cli.EXIT_OK,
+  )
+  assert_true(
+    plain_host.stdout_buf
+    .to_string()
+    .contains("SELECT\n  *,\n  amount * 2 AS doubled"),
+  )
   assert_eq(plain_host.files.length(), 0)
 
   let overwrite_host = MockHost::new()
   overwrite_host.stdin_result = Ok("from t\nderive {amount = amount * 2}\n")
   assert_eq(
-    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature", "--error-format", "json"], overwrite_host.io()),
+    @cli.run(
+      [
+        "compile", "--target", "sql.sqlite", "--no-signature", "--error-format",
+        "json",
+      ],
+      overwrite_host.io(),
+    ),
     @cli.EXIT_ERROR,
   )
   assert_eq(overwrite_host.stdout_buf.to_string(), "")
-  assert_true(overwrite_host.stderr_buf.to_string().contains("schema_required_for_overwrite"))
+  assert_true(
+    overwrite_host.stderr_buf
+    .to_string()
+    .contains("schema_required_for_overwrite"),
+  )
 
   let schema_host = MockHost::new()
   schema_host.stdin_result = Ok("from t\nderive {amount = amount * 2}\n")
   assert_eq(
-    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature", "--schema-json", schema], schema_host.io()),
+    @cli.run(
+      [
+        "compile", "--target", "sql.sqlite", "--no-signature", "--schema-json", schema,
+      ],
+      schema_host.io(),
+    ),
     @cli.EXIT_OK,
   )
   let sql = schema_host.stdout_buf.to_string()
@@ -1261,7 +1307,10 @@ test "Batch 1B: --schema-json parse, execution, and rejection rules" {
   let reject_host = MockHost::new()
   reject_host.stdin_result = Ok("from t\nselect {ghost}\n")
   assert_eq(
-    @cli.run(["compile", "--target", "sql.sqlite", "--schema-json", schema], reject_host.io()),
+    @cli.run(
+      ["compile", "--target", "sql.sqlite", "--schema-json", schema],
+      reject_host.io(),
+    ),
     @cli.EXIT_ERROR,
   )
   assert_true(reject_host.stderr_buf.to_string().contains("undefined_ident"))
@@ -1271,7 +1320,12 @@ test "Batch 1B: --schema-json parse, execution, and rejection rules" {
   let injection_schema = "{\"tables\":[{\"path\":[\"t\"],\"columns\":[\"id\",\"amount\"]}]}"
   injection_host.stdin_result = Ok("from t\nselect {id}\n")
   assert_eq(
-    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature", "--schema-json", injection_schema], injection_host.io()),
+    @cli.run(
+      [
+        "compile", "--target", "sql.sqlite", "--no-signature", "--schema-json", injection_schema,
+      ],
+      injection_host.io(),
+    ),
     @cli.EXIT_OK,
   )
   assert_eq(injection_host.stdout_buf.to_string(), "SELECT\n  id\nFROM\n  t\n")
@@ -1285,7 +1339,10 @@ test "Batch 1D R2: --strict-open-outputs policy flag and CLI entry" {
   let default_host = MockHost::new()
   default_host.stdin_result = Ok(open_src)
   assert_eq(
-    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature"], default_host.io()),
+    @cli.run(
+      ["compile", "--target", "sql.sqlite", "--no-signature"],
+      default_host.io(),
+    ),
     @cli.EXIT_OK,
   )
   assert_true(default_host.stdout_buf.to_string().contains("id AS amount"))
@@ -1293,10 +1350,13 @@ test "Batch 1D R2: --strict-open-outputs policy flag and CLI entry" {
   let strict_host = MockHost::new()
   strict_host.stdin_result = Ok(open_src)
   assert_eq(
-    @cli.run([
-      "compile", "--target", "sql.sqlite", "--no-signature", "--strict-open-outputs",
-      "--error-format", "json",
-    ], strict_host.io()),
+    @cli.run(
+      [
+        "compile", "--target", "sql.sqlite", "--no-signature", "--strict-open-outputs",
+        "--error-format", "json",
+      ],
+      strict_host.io(),
+    ),
     @cli.EXIT_ERROR,
   )
   assert_eq(strict_host.stdout_buf.to_string(), "")
@@ -1308,10 +1368,13 @@ test "Batch 1D R2: --strict-open-outputs policy flag and CLI entry" {
   let schema_host = MockHost::new()
   schema_host.stdin_result = Ok(open_src)
   assert_eq(
-    @cli.run([
-      "compile", "--target", "sql.sqlite", "--no-signature", "--strict-open-outputs",
-      "--schema-json", schema,
-    ], schema_host.io()),
+    @cli.run(
+      [
+        "compile", "--target", "sql.sqlite", "--no-signature", "--strict-open-outputs",
+        "--schema-json", schema,
+      ],
+      schema_host.io(),
+    ),
     @cli.EXIT_OK,
   )
   assert_false(schema_host.stdout_buf.to_string().contains("SELECT\n  *"))
@@ -1319,7 +1382,10 @@ test "Batch 1D R2: --strict-open-outputs policy flag and CLI entry" {
   let plan_host = MockHost::new()
   plan_host.stdin_result = Ok(open_src)
   assert_eq(
-    @cli.run(["plan", "--target", "sql.sqlite", "--strict-open-outputs"], plan_host.io()),
+    @cli.run(
+      ["plan", "--target", "sql.sqlite", "--strict-open-outputs"],
+      plan_host.io(),
+    ),
     @cli.EXIT_ERROR,
   )
   assert_eq(plan_host.stdout_buf.to_string(), "")
@@ -1338,7 +1404,10 @@ test "Batch 1D R2: --strict-open-outputs policy flag and CLI entry" {
   let after_host = MockHost::new()
   after_host.stdin_result = Ok(open_src)
   assert_eq(
-    @cli.run(["compile", "--target", "sql.sqlite", "--no-signature"], after_host.io()),
+    @cli.run(
+      ["compile", "--target", "sql.sqlite", "--no-signature"],
+      after_host.io(),
+    ),
     @cli.EXIT_OK,
   )
   assert_true(after_host.stdout_buf.to_string().contains("id AS amount"))
