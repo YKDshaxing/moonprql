@@ -3843,7 +3843,7 @@ as baseline).
 - 必须拒绝（无 schema，示例）：`derive {amount = 100}`、`select {*, amount = id}`、`select {amount = id, *}`、`select {*, x = id}`、`join` 后 `select {t.*, amount = u.amount}`、LEFT JOIN 同形、`select {t.*, u.*}`、多层 LET/函数/窗口/等价传播、部分开放关系中仍开放的表；带完整 schema 时上述安全可表达形态（含 JOIN 双 wildcard、alias-first）正确编译执行。
 - 必须允许（严格模式）：普通开放透传 `from t`、`filter`、`sort`/`take`、`select {*}`、显式闭合投影 `select {id, amount}`、内部冲突已消解（`derive {amount=100}` 后 `aggregate`，或 `derive {x=id}` 后 `select {result=x}`）、完整 schema 安全查询、同一 CID 重复 wildcard。普通编译错误/不存在表等仍按原语义错误报告，不伪造成 `unproven_open_output`。
 - 诊断优先级：既有确定性诊断优先——`target_identifier_collision`、`schema_required_for_overwrite`、`duplicate_column`、`ambiguous_column`（实际实现中 `schema_required_for_overwrite` 在 `render_stage_select` 阶段先于最终严格检查产生；SQLite 大小写冲突在 `plan_query` 中先于严格检查）。严格新增稳定码 `unproven_open_output`（`SqlErrorCode::UnprovenOpenOutput`）。诊断消息只说明“无法证明唯一性”与风险来源，不表述为已确定发生的字段覆盖：单命名列为 `cannot prove output name uniqueness on target <target> in strict open-output mode: open wildcard output '<label>' may contain a hidden field that collides with explicit output column '<name>' because the relation's complete field set is unknown`；双 wildcard 为 `... open wildcard outputs '<a>' and '<b>' may expose hidden columns with the same name because their complete field sets are unknown`；hint 同时给出 `--schema-json`、显式列投影、关闭 `--strict-open-outputs` 三种解决方式；span 指向对应输出槽位/wildcard 列。
-- 默认模式保持 Round 1 兼容：155 项授权漂移不变（123 B03 `schema_required_for_overwrite` + 14 B04 `target_identifier_collision` + 13 非 SQLite 方言 A + `DIALECT-sql.sqlite-B` + 4 个 B03C 新诊断），默认模式仍有 81 项 `OPEN_UNKNOWN_DOCUMENTED` 开放未知字段风险，不得宣称已消除。严格模式为需要该风险的调用方提供显式安全入口。
+- 默认模式保持 Round 1 兼容：155 项授权漂移不变（123 B03 `schema_required_for_overwrite` + 14 B04 `target_identifier_collision` + 13 非 SQLite 方言 A + `DIALECT-sql.sqlite-B` + 4 个 B03C 新诊断），默认模式仍有 81 项 `OPEN_UNKNOWN_DOCUMENTED` 开放未知字段风险，不得宣称已消除。启用严格模式后，这 81 项均以 `unproven_open_output` 拒绝，未执行 SQL。严格模式无法推断未知字段集合。
 
 ### 24.2 B01 历史限制正向证据模型（默认模式）
 
@@ -3860,7 +3860,7 @@ as baseline).
 
 ### 25.1 原始 14 个失败稳定 ID 与新旧义务映射
 
-Release Gate 1 前，冻结编译器在原套件上精确产生 **14 个独立失败案例**（`oracle_diff` 的 `failures` 数组长度为 17，因为其中包含 3 条汇总门禁级失败信息；完整逐 ID 复现证据见 `_build/rg1-before-classification.json`）。迁移后 **14 个稳定 ID 全部保留，零删除**：
+Release Gate 1 前，冻结编译器在原套件上精确产生 **14 个独立失败案例**（`oracle_diff` 的 `failures` 数组长度为 17，因为其中包含 3 条汇总门禁级失败信息；本地运行记录为 `_build/rg1-before-classification.json`，随仓库提供的用例清单见[迁移清单](../testdata/rg1-contract-migration.json)）。迁移后 **14 个稳定 ID 全部保留，零删除**：
 
 | 类别 | 稳定 ID（14 个全部保留） | 原始义务 | 当前义务与 case kind |
 |---|---|---|---|
@@ -3939,7 +3939,7 @@ Release Gate 1 前，冻结编译器在原套件上精确产生 **14 个独立�
 - 配套子义务独立统计：4 个特殊 guardrail 共 **19** 个强制子义务（`guard_078` 6 项、`pipe_087` 4 项、`guard_079` 4 项、`core_083` 5 项），在报告 `sub_obligation_summary` 中单列，绝不累加进主案例数。主案例计数全部由 `main_outcomes` 明细重算并与报告汇总自检一致。
 - 门槛只加强不降低：`min_sqlite_dual = 328`、`min_sqlite_math = 20`、`min_dialect_matrix = 107`、`min_shared_negatives = 63`、`min_guardrails` 由 48 加强为 **50**、`min_duckdb_live = 60`、`min_duckdb_dual = 52`、`min_postgres_live = 60`、`min_postgres_dual = 52`（注意 DuckDB/PG 的 live 门槛仍为原基线 60，正式验收命令行显式传入 `--min-duckdb 64 --min-duckdb-dual 56 --min-postgres 64 --min-postgres-dual 56` 执行更强的正式运行门槛）。`oracle_diff.py` 在正式运行前强制校验 baseline 完整性与有效门槛下限，任何降低门槛、删除原 48 个 required ID、新增宽松 skip reason 或未知 case kind 的行为均非零退出。
 - 无数学扩展的 Windows SQLite（如 `3.53.2`）核心回归不带 `--require-sqlite-math` 运行，`sqlite_math_skipped = 22` 属环境缺数学函数导致的显式记录跳过，其通过数 548 不与 WSL 的 570 累加；完整数学验收以支持数学扩展的 SQLite（WSL 3.45.1）为准。
-- **Schema 与 `--strict-open-outputs` 边界**：无 schema 且发生无法证明安全的开放覆盖时，编译器确定性地报 `schema_required_for_overwrite`（`rc=1`）；该诊断优先级高于严格开放输出检查，因此同时开启 `--strict-open-outputs` 时这三项仍报 `schema_required_for_overwrite` 而非 `unproven_open_output`。提供完整 `--schema-json` 后，编译器展开完整字段集，既不触发 `schema_required_for_overwrite` 也不触发 `unproven_open_output`，查询正常编译执行。反之，`--strict-open-outputs` **不能替代 schema**：它只在输出名称唯一性无法证明时额外拒绝部分开放输出形态，无法在无 schema 时证明隐藏字段集合；默认模式（`strict_open_outputs = false`）也仍保留已记录的开放未知字段边界（81 项 `OPEN_UNKNOWN_DOCUMENTED` 历史边界案例），不能宣称开放未知字段风险已在默认模式消除。
+- **Schema 与 `--strict-open-outputs` 边界**：对本节三个已知旧字段的覆盖用例，未提供 schema 时编译器确定性地报 `schema_required_for_overwrite`（`rc=1`）；该诊断优先级高于严格开放输出检查，因此同时开启 `--strict-open-outputs` 时这三项仍报 `schema_required_for_overwrite` 而非 `unproven_open_output`。提供完整 `--schema-json` 后，编译器展开完整字段集，既不触发 `schema_required_for_overwrite` 也不触发 `unproven_open_output`，查询正常编译执行。反之，`--strict-open-outputs` **不能替代 schema**：它只在输出名称唯一性无法证明时额外拒绝部分开放输出形态，无法在无 schema 时证明隐藏字段集合；默认模式（`strict_open_outputs = false`）也仍保留已记录的开放未知字段边界（81 项 `OPEN_UNKNOWN_DOCUMENTED` 历史边界案例），不能宣称开放未知字段风险已在默认模式消除。
 - 静态迁移清单 `testdata/rg1-contract-migration.json` 保存全部 14 项原始义务身份/哈希与迁移后静态期望，不含机器绝对路径或时间戳，供仓库内永久回归与独立复核使用。
 
 ### 24.4 NB02 历史义务映射与报告隔离

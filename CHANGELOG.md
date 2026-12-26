@@ -6,11 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-## [0.3.1] - 2026-12-17
+### 0.3.1 candidate
 
-### Fixed
+The 2026-12-17 hardening work and the subsequent column-identity changes below are part of the same unreleased candidate. See the [verification record](https://github.com/YKDshaxing/moonprql/blob/main/docs/verification-0.3.1.md) for the scope of each run.
 
-- **Security & Algorithmic DoS Hardening (Zero `.mbti` Diff)**:
+#### Added
+
+- MoonBit now accepts schema catalogs through `schema_catalog_from_json`, `resolve_with_schema`, `compile_with_schema`, `inspect_sql_plan_with_schema` and `lineage_with_schema`. The CLI accepts `--schema-json` for schema-aware operations.
+- `OpenOutputPolicy` and the CLI flag `--strict-open-outputs` opt into additional checks for open projections during compilation and planning. The default remains off. The JS SDK and Studio do not expose these controls or schema input.
+- Column-identity regression tests now cover relation instances, qualified projections, derived relations and SQLite materialization. The Oracle suite retains the 14 migrated case IDs and adds two compensating dual executions, bringing the candidate total to 698 main cases.
+
+#### Changed
+
+- Name resolution follows the field bindings visible at stage entry. Qualified references and wildcard expansion track which fields remain visible for each relation instance. Previously accepted ambiguous queries may now produce diagnostics.
+- SQLite isolates internal helper columns and rejects public names that collide under ASCII case folding. Known overwrites that cannot retain an open wildcard safely can require a complete schema. If a pre-existing column is unknown to the compiler, default mode can still return the old value through a downstream name lookup. List the output columns explicitly or supply the full schema.
+- **Migration from 0.3.0.** Review exhaustive matches on `SqlErrorCode` for `TargetIdentifierCollision`, `SchemaRequiredForOverwrite` and `UnprovenOpenOutput`. Some policy-aware functions gained an optional `open_output_policy` argument. Check stored function types and use `parse_extended_args_with_schema` for CLI schema input. Public interfaces changed in the root, `cli`, `semantic` and `sql` packages.
+
+#### Fixed
+
+- **Security & Algorithmic DoS Hardening (no `.mbti` changes in this hardening step alone)**:
   - **B-1 (`syntax/lexer.mbt`)**: Replaced per-character multi-quote lookahead (`matches_quotes`) with linear quote-run scanning in plain, raw, f-string, and s-string lexers to eliminate $O(N^2)$ lexing on long near-miss quote sequences.
   - **B-2 (`sql/anchor*.mbt`, `sql/expr_{analysis,cast}.mbt`, `rq/analysis.mbt`)**: Memoized diamond DAG traversals across `TableDecl` inspections, `cid_matches_setop_wildcard` (pair-keyed by `(cid, wc_cid)`), `stage_expr_is_pure_constant`, `stage_col_provenance`, `expr_join_sides`, `expr_is_known_boolean`, `classify_oracle_static_type`, `expr_is_statically_{decimal,float}`, and `SString`/aggregate checks; replaced exponential recursive weighted counting with two-phase $O(V + E)$ reverse-post-order propagation in `count_stage_compute_uses_batch`, `count_stage_window_uses_batch`, and `propagate_stage_source_refs` with explicit illegal-cycle rejection (`InvalidIr`) and exact per-map stop boundaries.
   - **M-1 (`semantic/resolver_{pipeline,callable}.mbt`)**: Unwound pure `Var(Let)` and `Param(bound)` alias tail chains iteratively while preserving environment/cycle semantics, and added paired `enter_eval_depth`/`leave_eval_depth` guards on recursive `Pipeline` and `FuncCall` stages.

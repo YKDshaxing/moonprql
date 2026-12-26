@@ -68,7 +68,7 @@ LIMIT 10
 
 ## 快速上手
 
-编译器由 MoonBit 独立实现，核心库没有额外的 Mooncakes 依赖。你可以把它嵌入应用、接入 CI，也可以离线分析查询。当前源码版本为 **v0.3.1**，已发布的版本以 [Mooncakes](https://mooncakes.io/docs/YKDshaxing/moonprql) 和 [GitHub Releases](https://github.com/YKDshaxing/moonprql/releases) 为准。
+编译器由 MoonBit 独立实现，核心库没有额外的 Mooncakes 依赖。你可以把它嵌入应用、接入 CI，也可以离线分析查询。当前源码为 **v0.3.1 候选版**，已发布的版本以 [Mooncakes](https://mooncakes.io/docs/YKDshaxing/moonprql) 和 [GitHub Releases](https://github.com/YKDshaxing/moonprql/releases) 为准。
 
 ### MoonBit
 
@@ -120,7 +120,11 @@ moonprql fmt --check examples/analytics-suite/01_ecommerce_funnel.prql
 moonprql targets
 ```
 
-`moonprql fmt --write query.prql` 会原子替换原文件。[CLI 手册](https://github.com/YKDshaxing/moonprql/blob/main/docs/cli.md)说明了 `parse`、`resolve`、6 项策略、8 项 `--max-*` 上限、退出码和 NDJSON 诊断（`--error-format json`）。
+`moonprql fmt --write query.prql` 会原子替换原文件。[CLI 手册](https://github.com/YKDshaxing/moonprql/blob/main/docs/cli.md)说明了 `parse`、`resolve`、策略选项、8 项 `--max-*` 上限、退出码和 NDJSON 诊断（`--error-format json`）。
+
+**覆盖已有列时，请先确认输入列。** 例如，表 `t(id, price)` 中的 `price` 为 7。未提供表结构时，`from t | derive {price = 100}` 可能生成 `SELECT *, 100 AS price`。SQLite 外层查询按列名读取时可能仍得到 **7**。若只需这两列，可改用 `from t | select {id, price = 100}`。
+
+要保留其他列，请给 v0.3.1 的 CLI 提供完整的 `--schema-json`，或在 MoonBit 中使用 `compile_with_schema`。对 `compile` 和 `plan` 启用 `--strict-open-outputs` 可拒绝部分无法证明列名唯一的输出。该选项默认关闭，无法推断未知列。SDK 和 Studio 暂未提供这两项设置，建议显式列出输出列。
 
 ### Web Studio 与 JavaScript / TypeScript
 
@@ -193,7 +197,9 @@ flowchart TD
 
 ## 工程验证与性能
 
-**v0.3.1 本地验证**（Windows，`moonc 1.0.0-rc1`）通过了 `wasm-gc` 219 项、`js` 224 项、`native` 219 项测试，Web Studio 和 JS SDK 各通过 5 项。
+**v0.3.1 本地验证**（Windows，`moonc 1.0.0-rc1`）通过了 `wasm-gc` 290 项、`js` 295 项、`native` 290 项测试，Web Studio 和 JS SDK 各通过 5 项。
+
+v0.3.1 候选的分阶段验证共覆盖 **698 项 Oracle 主案例**，其中 462 项为双编译器数据库执行对拍。详见[交付证据与申报数据校订](https://github.com/YKDshaxing/moonprql/blob/main/docs/verification-0.3.1.md)。
 
 [v0.3.0 验收报告](https://github.com/YKDshaxing/moonprql/blob/main/docs/contest-acceptance.md)记录了以 `prqlc 0.13.14` 为基线的 **696 项检查**。双编译器对拍在同一数据库上执行两份 SQL 并比较结果。独立断言则直接将 MoonPRQL 的执行结果与预期值比较。
 
@@ -265,4 +271,4 @@ python scripts/run_acceptance.py --profile release --engines duckdb,postgres
 
 MoonPRQL 采用 [Apache-2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) 许可证。项目用 MoonBit 独立实现，以公开的 PRQL 0.13 规范和 [PRQL/prql](https://github.com/PRQL/prql)（Apache-2.0，基线 `0.13.14`）为[行为参考](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md)。编译器运行时无需 Rust 版 `prqlc`。
 
-分发检查覆盖 [Mooncakes 源码包](https://github.com/YKDshaxing/moonprql/blob/main/scripts/release_audit.py)（v0.3.1 共 89 个文件）、[原生 CLI 归档](https://github.com/YKDshaxing/moonprql/blob/main/scripts/package_cli.py)（每份 5 个文件）、[Web Studio 和 JS SDK](https://github.com/YKDshaxing/moonprql/blob/main/scripts/build_web_studio.py)。各分发产物均须携带仓库的 [LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE)（11,358 字节）与 [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)（19,344 字节），均使用 LF 换行，保留 MoonBit 工具链涉及的 `moonbitlang/core`、`libbacktrace`、`simdutf` 和 `mimalloc` 的归属与许可条款。
+分发检查覆盖 [Mooncakes 源码包](https://github.com/YKDshaxing/moonprql/blob/main/scripts/release_audit.py)（v0.3.1 共 93 个文件）、[原生 CLI 归档](https://github.com/YKDshaxing/moonprql/blob/main/scripts/package_cli.py)（每份 5 个文件）、[Web Studio 和 JS SDK](https://github.com/YKDshaxing/moonprql/blob/main/scripts/build_web_studio.py)。各分发产物均须携带仓库的 [LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE)（11,358 字节）与 [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE)（19,344 字节），均使用 LF 换行，保留 MoonBit 工具链涉及的 `moonbitlang/core`、`libbacktrace`、`simdutf` 和 `mimalloc` 的归属与许可条款。
