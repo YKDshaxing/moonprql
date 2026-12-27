@@ -18,8 +18,8 @@ Compiled artifacts of MoonPRQL (including native CLI binaries and compiled
 JavaScript/WebAssembly bundles) incorporate code from the MoonBit standard
 library (`moonbitlang/core`, https://github.com/moonbitlang/core), licensed
 under the Apache License, Version 2.0. The following attribution notices are
-reproduced from the upstream `moonbitlang/core` NOTICE file (`main` branch
-superset covering `1.0.0-rc1` and `1.0.0-rc2` standard library releases):
+reproduced from the upstream moonbitlang/core NOTICE distributed with
+MoonBit 1.0.0-rc3+59b6157b9.
 
 This product includes software developed at
 International Digital Economy Academy (https://www.idea.edu.cn/).
@@ -64,8 +64,6 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-File random/random.mbt is adapted from Golang's [`math/rand/v2`](https://pkg.go.dev/math/rand/v2) package.
 
 Files `random/random.mbt`, `random/pcg.mbt`, and `random/pcg_test.mbt` are
 adapted from Golang's [`math/rand/v2`](https://pkg.go.dev/math/rand/v2) package
@@ -171,12 +169,13 @@ File `float/exp.mbt`, `float/log.mbt`, `double/mod_nonjs.mbt` and `double/scalbn
 - `math/hyperbolic.mbt` is adapted from `src/math/sinh.c`, `src/math/cosh.c`,
 `src/math/tanh.c`, `src/math/asinh.c`, `src/math/acosh.c`, and `src/math/atanh.c`.
 - The scaling in `math/hypot.mbt` is adapted from `src/math/hypot.c`.
+- `builtin/double_fma_soft.mbt` is adapted from `src/math/fma.c`.
 
 `float/log.mbt` and `float/exp.mbt` files are Copyright (c) 2017-2018 Arm Limited and licensed under the MIT
 license.
 
-`math/hypot.mbt` includes code Copyright (c) 2005-2020 Rich Felker, et al.,
-licensed under the MIT license.
+`math/hypot.mbt` and `builtin/double_fma_soft.mbt` include code Copyright (c)
+2005-2020 Rich Felker, et al., licensed under the MIT license.
 
 Here is a copy of MIT license:
 
@@ -257,6 +256,13 @@ the following restrictions:
     misrepresented as being the original software.
 
  3. This notice may not be removed or altered from any source distribution.
+
+Additional attributions retained from earlier MoonBit core releases (rc1/rc2)
+
+File random/random.mbt is adapted from Golang's [`math/rand/v2`](https://pkg.go.dev/math/rand/v2) package.
+
+`math/hypot.mbt` includes code Copyright (c) 2005-2020 Rich Felker, et al.,
+licensed under the MIT license.
 
 ================================================================================
 Upstream Component: MoonBit Native Runtime (Apache License 2.0) & libbacktrace

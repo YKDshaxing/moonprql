@@ -6,9 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-### 0.3.1 candidate
+### 0.4.0 candidate
 
-The 2026-12-17 hardening work and the subsequent column-identity changes below are part of the same unreleased candidate. See the [verification record](https://github.com/YKDshaxing/moonprql/blob/main/docs/verification-0.3.1.md) for the scope of each run.
+- Builds now require MoonBit `moonc >= 1.0.0-rc3`. CI pins `1.0.0-rc3+59b6157b9` for all four CLI platforms.
+- Updated the bundled core notices for `builtin/double_fma_soft.mbt` and retained earlier third-party attributions.
+- The library, CLI, SQL signature, Studio and JS SDK now report `0.4.0`. Regenerating interfaces with rc3 changed only the header comments.
+
+This candidate includes the schema and column-identity changes below. When upgrading from 0.3.0, review the new diagnostics and open projection limits under **Changed**.
+
+### Changes carried forward from the 0.3.1 candidate
+
+The 2026-12-17 hardening work and the subsequent column-identity changes below were tested together in the v0.3.1 candidate. See the [verification record](https://github.com/YKDshaxing/moonprql/blob/main/docs/verification-0.3.1.md) for the scope of each run.
 
 #### Added
 

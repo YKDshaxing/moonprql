@@ -68,11 +68,11 @@ Switch to **SQL Server** (`sql.mssql`). The same `take 10` now produces `SELECT 
 
 ## Quick start
 
-The compiler is implemented entirely in MoonBit with no extra Mooncakes dependencies. You can embed it, run it in CI, or explore a query offline. This checkout is the **v0.3.1 release candidate**. Check [Mooncakes](https://mooncakes.io/docs/YKDshaxing/moonprql) and [GitHub Releases](https://github.com/YKDshaxing/moonprql/releases) for published versions.
+The compiler is implemented entirely in MoonBit with no extra Mooncakes dependencies. You can embed it, run it in CI, or explore a query offline. This checkout is the **v0.4.0 release candidate**. Check [Mooncakes](https://mooncakes.io/docs/YKDshaxing/moonprql) and [GitHub Releases](https://github.com/YKDshaxing/moonprql/releases) for published versions.
 
 ### MoonBit
 
-Use `moonc >= 1.0.0-rc1`. In a MoonBit module, add the published package.
+Use `moonc >= 1.0.0-rc3`. In a MoonBit module, add the published package.
 
 ```bash
 moon add YKDshaxing/moonprql
@@ -124,7 +124,7 @@ Use `moonprql fmt --write query.prql` to replace a file atomically. The [CLI ref
 
 **Check the input columns before replacing a field.** Suppose `t(id, price)` contains a price of 7. Without a schema, `from t | derive {price = 100}` can generate `SELECT *, 100 AS price`. An outer SQLite query that reads `price` by name can still return **7**. If you only need these two columns, write `from t | select {id, price = 100}`.
 
-To retain other columns, supply a complete catalog via the v0.3.1 CLI’s `--schema-json` or use MoonBit’s `compile_with_schema`. On `compile` and `plan`, opt into `--strict-open-outputs` to reject potentially ambiguous open projections. It defaults to off and cannot infer hidden columns. The SDK and Studio expose neither setting, so list output columns explicitly there.
+To retain other columns, supply a complete catalog via the v0.4.0 CLI’s `--schema-json` or use MoonBit’s `compile_with_schema`. On `compile` and `plan`, opt into `--strict-open-outputs` to reject potentially ambiguous open projections. It defaults to off and cannot infer hidden columns. The SDK and Studio expose neither setting, so list output columns explicitly there.
 
 ### Web Studio & JavaScript / TypeScript
 
@@ -196,6 +196,8 @@ Explore the [MoonBit API](https://github.com/YKDshaxing/moonprql/blob/main/pkg.g
 Use `resolve` once and pass the resulting query to `compile_query`, `lineage_query` or `inspect_query_plan` to reuse it across analyses. The SDK exposes `info()` for version and target discovery and reports compiler errors as `MoonprqlError`.
 
 ## Verification and benchmarks
+
+**The v0.4.0 candidate** uses the [pinned rc3 toolchain](https://github.com/YKDshaxing/moonprql/blob/main/scripts/toolchain-lock.json). The results below cover earlier builds.
 
 **Local v0.3.1 tests** on Windows with `moonc 1.0.0-rc1` passed on `wasm-gc` (290), `js` (295) and `native` (290). Web Studio and the JS SDK each passed five checks.
 
@@ -271,4 +273,4 @@ python scripts/run_acceptance.py --profile release --engines duckdb,postgres
 
 MoonPRQL is licensed under [Apache-2.0](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE). This independent MoonBit implementation uses the public PRQL 0.13 specification and [PRQL/prql](https://github.com/PRQL/prql) (Apache-2.0, baseline `0.13.14`) as [behavioral references](https://github.com/YKDshaxing/moonprql/blob/main/docs/upstream.md). The compiler runs without Rust `prqlc`.
 
-Distribution checks cover the [Mooncakes source package](https://github.com/YKDshaxing/moonprql/blob/main/scripts/release_audit.py) (93 files for v0.3.1), [native CLI archives](https://github.com/YKDshaxing/moonprql/blob/main/scripts/package_cli.py) (five files each), [Web Studio and the JS SDK](https://github.com/YKDshaxing/moonprql/blob/main/scripts/build_web_studio.py). Each distribution must include the repository [LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) (11,358 bytes) and [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE) (19,344 bytes), both with LF endings. These preserve the attributions and license terms for the MoonBit toolchain's `moonbitlang/core`, `libbacktrace`, `simdutf` and `mimalloc`.
+Distribution checks cover the [Mooncakes source package](https://github.com/YKDshaxing/moonprql/blob/main/scripts/release_audit.py) (93 files for v0.3.1), [native CLI archives](https://github.com/YKDshaxing/moonprql/blob/main/scripts/package_cli.py) (five files each), [Web Studio and the JS SDK](https://github.com/YKDshaxing/moonprql/blob/main/scripts/build_web_studio.py). Each distribution must include the repository [LICENSE](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) (11,358 bytes) and [NOTICE](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE) (19,581 bytes), both with LF endings. These preserve the attributions and license terms for the MoonBit toolchain's `moonbitlang/core`, `libbacktrace`, `simdutf` and `mimalloc`.

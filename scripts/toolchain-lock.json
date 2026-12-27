@@ -1,49 +1,49 @@
 {
   "schema_version": 1,
-  "version": "1.0.0-rc1+3c0520448",
-  "moon": "moon 0.1.20261126 (ccd306a 2026-11-26)",
-  "moonc": "v1.0.0-rc1+3c0520448 (2026-11-26)",
+  "version": "1.0.0-rc3+59b6157b9",
+  "moon": "moon 0.1.20261218 (6ec65ea 2026-12-18)",
+  "moonc": "v1.0.0-rc3+59b6157b9 (2026-12-22)",
   "base_url": "https://cli.moonbitlang.com",
   "platforms": {
     "windows-x86_64": {
       "archive": "moonbit-windows-x86_64.zip",
-      "relative_url": "binaries/1.0.0-rc1+3c0520448/moonbit-windows-x86_64.zip",
-      "sha256": "6f2d0b32a2327decbcee14b39bd037c831ab055b6faf5bb9d1afe5db28fda0ab",
-      "bytes": 94358539,
-      "core_archive": "core-1.0.0-rc1+3c0520448.zip",
-      "core_relative_url": "cores/core-1.0.0-rc1+3c0520448.zip",
-      "core_sha256": "77e1b9c73a9aba7bfa7a5c06687ba7ab2335305c8328e168bdc25d9f6237a08c",
-      "core_bytes": 4137000
+      "relative_url": "binaries/1.0.0-rc3+59b6157b9/moonbit-windows-x86_64.zip",
+      "sha256": "185e2d51d0e8f64fbd08b78927f5f3ef10c88b7207adcb3771ecd3222edae1b2",
+      "bytes": 95578401,
+      "core_archive": "core-1.0.0-rc3+59b6157b9.zip",
+      "core_relative_url": "cores/core-1.0.0-rc3+59b6157b9.zip",
+      "core_sha256": "c296c4cc51ad9f683c655687c7675af5aee628d781f499fe08b64330d9dc01ff",
+      "core_bytes": 4784694
     },
     "linux-x86_64": {
       "archive": "moonbit-linux-x86_64.tar.gz",
-      "relative_url": "binaries/1.0.0-rc1+3c0520448/moonbit-linux-x86_64.tar.gz",
-      "sha256": "113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0",
-      "bytes": 103051227,
-      "core_archive": "core-1.0.0-rc1+3c0520448.tar.gz",
-      "core_relative_url": "cores/core-1.0.0-rc1+3c0520448.tar.gz",
-      "core_sha256": "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751",
-      "core_bytes": 2954196
+      "relative_url": "binaries/1.0.0-rc3+59b6157b9/moonbit-linux-x86_64.tar.gz",
+      "sha256": "578dae6dfa7abb5d2a3e7c5072457daeacfeb0ae025623a987a576d43cc10e74",
+      "bytes": 104375418,
+      "core_archive": "core-1.0.0-rc3+59b6157b9.tar.gz",
+      "core_relative_url": "cores/core-1.0.0-rc3+59b6157b9.tar.gz",
+      "core_sha256": "29b5deb23d0deee17dfac59f71a68e74df41d5c6fc3a94a8029a50404c88c5e8",
+      "core_bytes": 3469808
     },
     "linux-arm64": {
       "archive": "moonbit-linux-aarch64.tar.gz",
-      "relative_url": "binaries/1.0.0-rc1+3c0520448/moonbit-linux-aarch64.tar.gz",
-      "sha256": "258cbac118ab59c45fc3b419b6984d2b25cdeab43dd821f3d4cb1d2f671c16d2",
-      "bytes": 115403602,
-      "core_archive": "core-1.0.0-rc1+3c0520448.tar.gz",
-      "core_relative_url": "cores/core-1.0.0-rc1+3c0520448.tar.gz",
-      "core_sha256": "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751",
-      "core_bytes": 2954196
+      "relative_url": "binaries/1.0.0-rc3+59b6157b9/moonbit-linux-aarch64.tar.gz",
+      "sha256": "239f401389abe4130bae7c5c9f354e2282ec5de938823ffaecc6bd3d9bec4dfc",
+      "bytes": 117001870,
+      "core_archive": "core-1.0.0-rc3+59b6157b9.tar.gz",
+      "core_relative_url": "cores/core-1.0.0-rc3+59b6157b9.tar.gz",
+      "core_sha256": "29b5deb23d0deee17dfac59f71a68e74df41d5c6fc3a94a8029a50404c88c5e8",
+      "core_bytes": 3469808
     },
     "macos-arm64": {
       "archive": "moonbit-darwin-aarch64.tar.gz",
-      "relative_url": "binaries/1.0.0-rc1+3c0520448/moonbit-darwin-aarch64.tar.gz",
-      "sha256": "c0d96efba88ba40f59c0e08fb97dd4a8a44e09c17591536817aea4873351394a",
-      "bytes": 93335331,
-      "core_archive": "core-1.0.0-rc1+3c0520448.tar.gz",
-      "core_relative_url": "cores/core-1.0.0-rc1+3c0520448.tar.gz",
-      "core_sha256": "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751",
-      "core_bytes": 2954196
+      "relative_url": "binaries/1.0.0-rc3+59b6157b9/moonbit-darwin-aarch64.tar.gz",
+      "sha256": "a9cd546ac6b2580eb84a897d47e4796089521678b9ff52c2a1f753619238bcda",
+      "bytes": 94669920,
+      "core_archive": "core-1.0.0-rc3+59b6157b9.tar.gz",
+      "core_relative_url": "cores/core-1.0.0-rc3+59b6157b9.tar.gz",
+      "core_sha256": "29b5deb23d0deee17dfac59f71a68e74df41d5c6fc3a94a8029a50404c88c5e8",
+      "core_bytes": 3469808
     }
   },
   "prqlc": {
