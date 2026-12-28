@@ -200,8 +200,6 @@ fn render_binary(
           render_infix(
             " = ",
             PREC_CMP,
-            true,
-            false,
             lhs,
             rhs,
             span,
@@ -297,8 +295,6 @@ fn render_binary(
           render_infix(
             " <> ",
             PREC_CMP,
-            true,
-            false,
             lhs,
             rhs,
             span,
@@ -328,8 +324,6 @@ fn render_binary(
         render_infix(
           " OR ",
           PREC_OR,
-          false,
-          false,
           lhs,
           rhs,
           span,
@@ -349,8 +343,6 @@ fn render_binary(
         render_infix(
           " AND ",
           PREC_AND,
-          false,
-          false,
           lhs,
           rhs,
           span,
@@ -367,16 +359,7 @@ fn render_binary(
         Err(e) => return Err(e)
       }
       match
-        render_infix(
-          " < ",
-          PREC_CMP,
-          true,
-          false,
-          lhs,
-          rhs,
-          span,
-          with_scalar_ctx(base_ctx),
-        ) {
+        render_infix(" < ", PREC_CMP, lhs, rhs, span, with_scalar_ctx(base_ctx)) {
         Ok(r) => finish_predicate_expr(r, false, span, ctx)
         Err(e) => Err(e)
       }
@@ -391,8 +374,6 @@ fn render_binary(
         render_infix(
           " <= ",
           PREC_CMP,
-          true,
-          false,
           lhs,
           rhs,
           span,
@@ -409,16 +390,7 @@ fn render_binary(
         Err(e) => return Err(e)
       }
       match
-        render_infix(
-          " > ",
-          PREC_CMP,
-          true,
-          false,
-          lhs,
-          rhs,
-          span,
-          with_scalar_ctx(base_ctx),
-        ) {
+        render_infix(" > ", PREC_CMP, lhs, rhs, span, with_scalar_ctx(base_ctx)) {
         Ok(r) => finish_predicate_expr(r, false, span, ctx)
         Err(e) => Err(e)
       }
@@ -433,8 +405,6 @@ fn render_binary(
         render_infix(
           " >= ",
           PREC_CMP,
-          true,
-          false,
           lhs,
           rhs,
           span,
@@ -518,8 +488,7 @@ fn render_binary(
           _ => ()
         }
       }
-      match
-        render_infix(" + ", PREC_ADD, false, false, lhs, rhs, span, scalar_ctx) {
+      match render_infix(" + ", PREC_ADD, lhs, rhs, span, scalar_ctx) {
         Ok(r) => finish_scalar_expr(r, span, ctx)
         Err(e) => Err(e)
       }
@@ -563,15 +532,13 @@ fn render_binary(
           _ => ()
         }
       }
-      match
-        render_infix(" - ", PREC_ADD, false, true, lhs, rhs, span, scalar_ctx) {
+      match render_infix(" - ", PREC_ADD, lhs, rhs, span, scalar_ctx) {
         Ok(r) => finish_scalar_expr(r, span, ctx)
         Err(e) => Err(e)
       }
     }
     Mul =>
-      match
-        render_infix(" * ", PREC_MUL, false, true, lhs, rhs, span, scalar_ctx) {
+      match render_infix(" * ", PREC_MUL, lhs, rhs, span, scalar_ctx) {
         Ok(r) => finish_scalar_expr(r, span, ctx)
         Err(e) => Err(e)
       }
@@ -583,17 +550,7 @@ fn render_binary(
             Err(e) => Err(e)
           }
         _ =>
-          match
-            render_infix(
-              " % ",
-              PREC_MUL,
-              false,
-              true,
-              lhs,
-              rhs,
-              span,
-              scalar_ctx,
-            ) {
+          match render_infix(" % ", PREC_MUL, lhs, rhs, span, scalar_ctx) {
             Ok(r) => finish_scalar_expr(r, span, ctx)
             Err(e) => Err(e)
           }
@@ -612,7 +569,11 @@ fn render_binary(
           if ctx.validate_only {
             return Ok(atom_expr("0"))
           }
-          let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
+          let r_sql = if needs_infix_group(PREC_MUL, r, InfixRight) {
+            "(" + r.sql + ")"
+          } else {
+            r.sql
+          }
           let cast_ty = match ctx.dialect {
             Sqlite => "REAL"
             Mssql => "FLOAT"
@@ -635,75 +596,37 @@ fn render_binary(
           }
         }
         Generic | Mysql | Duckdb | Clickhouse | Bigquery | Snowflake | Oracle =>
-          match
-            render_infix(
-              " / ",
-              PREC_MUL,
-              false,
-              true,
-              lhs,
-              rhs,
-              span,
-              scalar_ctx,
-            ) {
+          match render_infix(" / ", PREC_MUL, lhs, rhs, span, scalar_ctx) {
             Ok(r) => finish_scalar_expr(r, span, ctx)
             Err(e) => Err(e)
           }
       }
     DivInt =>
       match ctx.dialect {
-        Mysql =>
-          render_infix(
-            " DIV ",
-            PREC_MUL,
-            false,
-            true,
-            lhs,
-            rhs,
-            span,
-            scalar_ctx,
-          )
-        Duckdb =>
-          if expr_is_statically_float(lhs, ctx.bindings, ctx.known_float_cids, []) ||
-            expr_is_statically_float(rhs, ctx.bindings, ctx.known_float_cids, []) {
-            let l = match render_expr(lhs, scalar_ctx) {
-              Ok(v) => v
-              Err(e) => return Err(e)
-            }
-            let r = match render_expr(rhs, scalar_ctx) {
-              Ok(v) => v
-              Err(e) => return Err(e)
-            }
-            if ctx.validate_only {
-              return Ok(atom_expr("0"))
-            }
-            let l_sql = if l.prec < PREC_MUL {
-              "(" + l.sql + ")"
-            } else {
-              l.sql
-            }
-            let r_sql = if r.prec <= PREC_MUL {
-              "(" + r.sql + ")"
-            } else {
-              r.sql
-            }
-            let sql = "CAST(TRUNC(" + l_sql + " / " + r_sql + ") AS BIGINT)"
-            match ctx.budget.charge_bytes(32, span) {
-              Ok(_) => Ok(atom_expr(sql))
-              Err(e) => Err(e)
-            }
-          } else {
-            render_infix(
-              " // ",
-              PREC_MUL,
-              false,
-              true,
-              lhs,
-              rhs,
-              span,
-              scalar_ctx,
-            )
+        Mysql => render_infix(" DIV ", PREC_MUL, lhs, rhs, span, scalar_ctx)
+        Duckdb => {
+          // DuckDB overloads //: integer inputs keep exact division, while
+          // runtime DOUBLE/DECIMAL columns may yield a fractional quotient.
+          // Truncate before casting (DuckDB rounds casts); never force integer
+          // operands through DOUBLE. Both operands occur exactly once.
+          let quotient = match
+            render_infix(" // ", PREC_MUL, lhs, rhs, span, scalar_ctx) {
+            Ok(v) => v
+            Err(e) => return Err(e)
           }
+          if ctx.validate_only {
+            return Ok(atom_expr("0"))
+          }
+          match ctx.budget.charge_bytes(23, span) {
+            Ok(_) =>
+              finish_scalar_expr(
+                atom_expr("CAST(TRUNC(" + quotient.sql + ") AS BIGINT)"),
+                span,
+                ctx,
+              )
+            Err(e) => Err(e)
+          }
+        }
         Clickhouse => render_sql_func("intDiv", [lhs, rhs], span, scalar_ctx)
         Postgres => {
           let l = match render_expr(lhs, scalar_ctx) {
@@ -741,12 +664,12 @@ fn render_binary(
             if ctx.validate_only {
               return Ok(atom_expr("0"))
             }
-            let l_sql = if l.prec < PREC_MUL {
+            let l_sql = if needs_infix_group(PREC_MUL, l, InfixLeft) {
               "(" + l.sql + ")"
             } else {
               l.sql
             }
-            let r_sql = if r.prec <= PREC_MUL {
+            let r_sql = if needs_infix_group(PREC_MUL, r, InfixRight) {
               "(" + r.sql + ")"
             } else {
               r.sql
@@ -786,7 +709,7 @@ fn render_binary(
           if ctx.validate_only {
             return Ok(atom_expr("0"))
           }
-          let r_sql = if r.prec <= PREC_MUL ||
+          let r_sql = if needs_infix_group(PREC_MUL, r, InfixRight) ||
             r.starts_with_minus ||
             r.starts_with_plus {
             "(" + r.sql + ")"
@@ -808,7 +731,7 @@ fn render_binary(
               Err(e) => Err(e)
             }
           } else {
-            let l_sub = if l.prec < PREC_ADD {
+            let l_sub = if needs_infix_group(PREC_ADD, l, InfixLeft) {
               "(" + l.sql + ")"
             } else {
               l.sql
@@ -844,8 +767,16 @@ fn render_binary(
           if ctx.validate_only {
             return Ok(atom_expr("0"))
           }
-          let l_sql = if l.prec < PREC_MUL { "(" + l.sql + ")" } else { l.sql }
-          let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
+          let l_sql = if needs_infix_group(PREC_MUL, l, InfixLeft) {
+            "(" + l.sql + ")"
+          } else {
+            l.sql
+          }
+          let r_sql = if needs_infix_group(PREC_MUL, r, InfixRight) {
+            "(" + r.sql + ")"
+          } else {
+            r.sql
+          }
           let sql = "TRUNC(" + l_sql + " / " + r_sql + ")"
           match ctx.budget.charge_bytes(16, span) {
             Ok(_) => finish_scalar_expr(atom_expr(sql), span, ctx)
@@ -864,8 +795,16 @@ fn render_binary(
           if ctx.validate_only {
             return Ok(atom_expr("0"))
           }
-          let l_sql = if l.prec < PREC_MUL { "(" + l.sql + ")" } else { l.sql }
-          let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
+          let l_sql = if needs_infix_group(PREC_MUL, l, InfixLeft) {
+            "(" + l.sql + ")"
+          } else {
+            l.sql
+          }
+          let r_sql = if needs_infix_group(PREC_MUL, r, InfixRight) {
+            "(" + r.sql + ")"
+          } else {
+            r.sql
+          }
           let sql = "CAST(TRUNC(" + l_sql + " / " + r_sql + ") AS BIGINT)"
           match ctx.budget.charge_bytes(32, span) {
             Ok(_) => Ok(atom_expr(sql))
@@ -885,8 +824,16 @@ fn render_binary(
           if ctx.validate_only {
             return Ok(atom_expr("0"))
           }
-          let l_sql = if l.prec < PREC_MUL { "(" + l.sql + ")" } else { l.sql }
-          let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
+          let l_sql = if needs_infix_group(PREC_MUL, l, InfixLeft) {
+            "(" + l.sql + ")"
+          } else {
+            l.sql
+          }
+          let r_sql = if needs_infix_group(PREC_MUL, r, InfixRight) {
+            "(" + r.sql + ")"
+          } else {
+            r.sql
+          }
           let sql = "CAST(" + l_sql + " / " + r_sql + " AS BIGINT)"
           match ctx.budget.charge_bytes(24, span) {
             Ok(_) => finish_scalar_expr(atom_expr(sql), span, ctx)
@@ -905,8 +852,16 @@ fn render_binary(
           if ctx.validate_only {
             return Ok(atom_expr("0"))
           }
-          let l_sql = if l.prec < PREC_MUL { "(" + l.sql + ")" } else { l.sql }
-          let r_sql = if r.prec <= PREC_MUL { "(" + r.sql + ")" } else { r.sql }
+          let l_sql = if needs_infix_group(PREC_MUL, l, InfixLeft) {
+            "(" + l.sql + ")"
+          } else {
+            l.sql
+          }
+          let r_sql = if needs_infix_group(PREC_MUL, r, InfixRight) {
+            "(" + r.sql + ")"
+          } else {
+            r.sql
+          }
           let target_ty = match ctx.dialect {
             Generic => "INT"
             _ => "INTEGER"
@@ -941,12 +896,35 @@ fn render_binary(
 }
 
 ///|
-/// Render a binary infix operator with exact precedence and `--` double-minus protection.
+/// Operand position in the emitted SQL tree.
+priv enum InfixSide {
+  InfixLeft
+  InfixRight
+}
+
+///|
+/// Compare the emitted SQL forms, not the original PRQL operators. Our
+/// arithmetic and logical infixes parse left-to-right. Even a right child
+/// with the SAME operator needs protection (overflow, rounding, coercion).
+/// Comparisons may not chain, so protect either side at equal precedence.
+fn needs_infix_group(
+  parent : Int32,
+  child : RenderedExpr,
+  side : InfixSide,
+) -> Bool {
+  if child.prec != parent {
+    return child.prec < parent
+  }
+  match side {
+    InfixLeft => parent == PREC_CMP
+    InfixRight => true
+  }
+}
+
+///|
 fn render_infix(
   op_str : String,
   prec : Int32,
-  wrap_eq_left : Bool,
-  non_assoc_right : Bool,
   lhs : @rq.Expr,
   rhs : @rq.Expr,
   span : @syntax.Span,
@@ -963,12 +941,9 @@ fn render_infix(
   if ctx.validate_only {
     return Ok(atom_expr("0"))
   }
-  let wrap_l = if wrap_eq_left { l.prec <= prec } else { l.prec < prec }
-  let wrap_r = if wrap_eq_left || non_assoc_right {
-    r.prec <= prec || (op_str == " - " && r.starts_with_minus)
-  } else {
-    r.prec < prec
-  }
+  let wrap_l = needs_infix_group(prec, l, InfixLeft)
+  let wrap_r = needs_infix_group(prec, r, InfixRight) ||
+    (op_str == " - " && r.starts_with_minus)
   let l_sql = if wrap_l { "(" + l.sql + ")" } else { l.sql }
   let r_sql = if wrap_r { "(" + r.sql + ")" } else { r.sql }
   match ctx.budget.charge_bytes(utf8_byte_len(op_str) + 4, span) {
@@ -1078,16 +1053,7 @@ fn render_regex(
         ),
       )
     Generic | Postgres | Redshift | Glaredb =>
-      render_infix(
-        " ~ ",
-        PREC_CMP,
-        true,
-        false,
-        text_expr,
-        pat_expr,
-        span,
-        scalar_ctx,
-      )
+      render_infix(" ~ ", PREC_CMP, text_expr, pat_expr, span, scalar_ctx)
     Ansi => render_sql_func("REGEXP", [text_expr, pat_expr], span, scalar_ctx)
     Mysql =>
       render_sql_func("REGEXP_LIKE", [text_expr, pat_expr], span, scalar_ctx)

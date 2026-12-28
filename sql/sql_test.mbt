@@ -8321,9 +8321,9 @@ test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and bu
     (
       #|SELECT
       #|  a / b AS df,
-      #|  a // b AS di,
-      #|  2 * (a // b) AS di_mul,
-      #|  -(a // b) AS di_neg,
+      #|  CAST(TRUNC(a // b) AS BIGINT) AS di,
+      #|  2 * CAST(TRUNC(a // b) AS BIGINT) AS di_mul,
+      #|  -CAST(TRUNC(a // b) AS BIGINT) AS di_neg,
       #|  a % b AS md,
       #|  POWER(a, 2) AS pw,
       #|  REGEXP_MATCHES(name, '^foo') AS rx,
@@ -8423,7 +8423,7 @@ test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and bu
     compile_prql_ok(
       cte_float_div_src,
       options=@sql.CompileOptions::for_dialect(Duckdb),
-    ).contains("CAST(TRUNC(v / 1) AS BIGINT) AS q"),
+    ).contains("CAST(TRUNC(v // 1) AS BIGINT) AS q"),
   )
   let bi_float_div_src =
     #|from t
@@ -8457,11 +8457,11 @@ test "Commit 8: 7-dialect operators, precedence, casts, intervals, dates, and bu
     ),
     (
       #|SELECT
-      #|  CAST(TRUNC(SQRT(9.0) / 2) AS BIGINT) AS sq,
-      #|  CAST(TRUNC(CAST(5 AS FLOAT) / 2) AS BIGINT) AS cf,
-      #|  CAST(TRUNC(COALESCE(CAST(x AS FLOAT), 0) / 2) AS BIGINT) AS co,
-      #|  CAST(TRUNC(FLOOR(5) / 2) AS BIGINT) AS fl,
-      #|  9007199254740993 // 1 AS big
+      #|  CAST(TRUNC(SQRT(9.0) // 2) AS BIGINT) AS sq,
+      #|  CAST(TRUNC(CAST(5 AS FLOAT) // 2) AS BIGINT) AS cf,
+      #|  CAST(TRUNC(COALESCE(CAST(x AS FLOAT), 0) // 2) AS BIGINT) AS co,
+      #|  CAST(TRUNC(FLOOR(5) // 2) AS BIGINT) AS fl,
+      #|  CAST(TRUNC(9007199254740993 // 1) AS BIGINT) AS big
       #|FROM
       #|  t
     ),
@@ -12928,4 +12928,37 @@ test "batch1d r2: strict open-output policy diagnostics and allowances" {
     Err(e) => e
   }
   assert_eq(collision.code, @sql.SqlErrorCode::TargetIdentifierCollision)
+}
+
+///|
+test "infix grouping follows the SQL tree even for equal operators" {
+  for
+    (expr, expected) in [
+      ("a + (b - c)", "a + (b - c)"),
+      ("a + (b + c)", "a + (b + c)"),
+      ("(a + b) + c", "a + b + c"),
+      ("a - (b - c)", "a - (b - c)"),
+      ("a * (b * c)", "a * (b * c)"),
+      ("a * (b / c)", "a * (b / c)"),
+      ("a + (b + (c - d))", "a + (b + (c - d))"),
+      ("a && (b && c)", "a AND (b AND c)"),
+      ("a || (b || c)", "a OR (b OR c)"),
+      ("(a > b) == (c > d)", "(a > b) = (c > d)"),
+      ("-(-a)", "-(-a)"),
+    ] {
+    let sql = compile_prql_ok("from t | select {z = " + expr + "}")
+    assert_true(sql.contains(expected + " AS z"))
+  }
+}
+
+///|
+test "SQL interpolation preserves compound and signed PRQL operands" {
+  let sql = compile_prql_ok(
+    (
+      #|from t | select {x = s"2 * {a + b}", y = s"1-{-a}", z = s"2 * {a + b:foo}"}
+    ),
+  )
+  assert_true(sql.contains("2 * (a + b) AS x"))
+  assert_true(sql.contains("1-(-a) AS y"))
+  assert_true(sql.contains("2 * (a + b) AS z"))
 }

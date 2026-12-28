@@ -673,12 +673,12 @@ fn render_sstring_parts(
           Err(e) => return Err(e)
         }
       }
-      Expr(e, Some(fmt)) => {
-        if ctx.policy.reject_format_specifiers {
+      Expr(e, format) => {
+        if format is Some(fmt) && ctx.policy.reject_format_specifiers {
           return Err(
             SqlError::new(
               UnsupportedFeature,
-              "format specifier `:\{fmt}` in s-string interpolation is not supported",
+              "format specifier :\{fmt} in s-string interpolation is not supported",
               e.span,
             ),
           )
@@ -687,14 +687,19 @@ fn render_sstring_parts(
           Ok(v) => v
           Err(err) => return Err(err)
         }
-        sb.write_string(r.sql)
-      }
-      Expr(e, None) => {
-        let r = match render_expr(e, scalar_ctx) {
-          Ok(v) => v
-          Err(err) => return Err(err)
+        // The surrounding SQL is opaque. Each PRQL hole must bind as one
+        // operand, including signed expressions adjacent to a literal minus.
+        if r.prec < PREC_ATOM || r.starts_with_minus || r.starts_with_plus {
+          match ctx.budget.charge_bytes(2, e.span) {
+            Ok(_) => ()
+            Err(err) => return Err(err)
+          }
+          sb.write_string("(")
+          sb.write_string(r.sql)
+          sb.write_string(")")
+        } else {
+          sb.write_string(r.sql)
         }
-        sb.write_string(r.sql)
       }
     }
   }
