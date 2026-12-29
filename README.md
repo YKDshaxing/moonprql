@@ -68,7 +68,7 @@ Switch to **SQL Server** (`sql.mssql`). The same `take 10` now produces `SELECT 
 
 ## Quick start
 
-The compiler is implemented entirely in MoonBit with no extra Mooncakes dependencies. You can embed it, run it in CI, or explore a query offline. This checkout is the **v0.4.0 release candidate**. Check [Mooncakes](https://mooncakes.io/docs/YKDshaxing/moonprql) and [GitHub Releases](https://github.com/YKDshaxing/moonprql/releases) for published versions.
+The compiler is implemented entirely in MoonBit with no extra Mooncakes dependencies. You can embed it, run it in CI, or explore a query offline. This checkout is the **v0.4.1**. Check [Mooncakes](https://mooncakes.io/docs/YKDshaxing/moonprql) and [GitHub Releases](https://github.com/YKDshaxing/moonprql/releases) for published versions.
 
 ### MoonBit
 
@@ -124,7 +124,7 @@ Use `moonprql fmt --write query.prql` to replace a file atomically. The [CLI ref
 
 **Check the input columns before replacing a field.** Suppose `t(id, price)` contains a price of 7. Without a schema, `from t | derive {price = 100}` can generate `SELECT *, 100 AS price`. An outer SQLite query that reads `price` by name can still return **7**. If you only need these two columns, write `from t | select {id, price = 100}`.
 
-To retain other columns, supply a complete catalog via the v0.4.0 CLI’s `--schema-json` or use MoonBit’s `compile_with_schema`. On `compile` and `plan`, opt into `--strict-open-outputs` to reject potentially ambiguous open projections. It defaults to off and cannot infer hidden columns. The SDK and Studio expose neither setting, so list output columns explicitly there.
+To retain other columns, supply a complete catalog via the v0.4.1 CLI’s `--schema-json` or use MoonBit’s `compile_with_schema`. On `compile` and `plan`, opt into `--strict-open-outputs` to reject potentially ambiguous open projections. It defaults to off and cannot infer hidden columns. The SDK and Studio expose neither setting, so list output columns explicitly there.
 
 ### Web Studio & JavaScript / TypeScript
 
@@ -197,7 +197,7 @@ Use `resolve` once and pass the resulting query to `compile_query`, `lineage_que
 
 ## Verification and benchmarks
 
-**The v0.4.0 candidate** uses the [pinned rc3 toolchain](https://github.com/YKDshaxing/moonprql/blob/main/scripts/toolchain-lock.json). The results below cover earlier builds.
+**MoonPRQL v0.4.1** uses the [pinned rc3 toolchain](https://github.com/YKDshaxing/moonprql/blob/main/scripts/toolchain-lock.json). The results below cover earlier builds.
 
 **Local v0.3.1 tests** on Windows with `moonc 1.0.0-rc1` passed on `wasm-gc` (290), `js` (295) and `native` (290). Web Studio and the JS SDK each passed five checks.
 

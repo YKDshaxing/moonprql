@@ -2,7 +2,7 @@
 
 MoonPRQL targets complete PRQL 0.13 language and standard-library compatibility. The baseline is the PRQL language documentation, the grammar and `std` declarations tagged `0.13.14`, and the observable behavior of `prqlc 0.13.14`. Engine-specific results and reference implementation anomalies are recorded against concrete inputs. See the repository [`LICENSE`](https://github.com/YKDshaxing/moonprql/blob/main/LICENSE) and [`NOTICE`](https://github.com/YKDshaxing/moonprql/blob/main/NOTICE) for component and data provenance.
 
-## v0.4.0 candidate
+## v0.4.1
 
 The [toolchain lock](../scripts/toolchain-lock.json) pins MoonBit `1.0.0-rc3+59b6157b9`. The repository `NOTICE` includes all 45 paragraphs of the bundled core notice, including the attribution for `builtin/double_fma_soft.mbt`, and retains earlier core attributions. The package, CLI archives, Studio and SDK must carry identical copies of `LICENSE` and `NOTICE`.
 

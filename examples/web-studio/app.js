@@ -1980,7 +1980,7 @@ function handleWorkerMessage(msgData, gen) {
     state.workerReady = true;
     state.lastBanner = null;
     renderBannerState();
-    dom.versionBadge.textContent = `v${msgData.payload.version || "0.4.0"}`;
+    dom.versionBadge.textContent = `v${msgData.payload.version || "0.4.1"}`;
     if (msgData.payload.limits_default && typeof msgData.payload.limits_default === "object") {
       state.limitsDefault = msgData.payload.limits_default;
     }

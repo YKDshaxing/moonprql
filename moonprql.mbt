@@ -194,7 +194,7 @@ pub fn CompileError::to_json(self : CompileError) -> String {
 ///|
 /// Return the semantic version of the MoonPRQL package.
 pub fn version() -> String {
-  "0.4.0"
+  "0.4.1"
 }
 
 ///|

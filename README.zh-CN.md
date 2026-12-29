@@ -68,7 +68,7 @@ LIMIT 10
 
 ## 快速上手
 
-编译器由 MoonBit 独立实现，核心库没有额外的 Mooncakes 依赖。你可以把它嵌入应用、接入 CI，也可以离线分析查询。当前源码为 **v0.4.0 候选版**，已发布的版本以 [Mooncakes](https://mooncakes.io/docs/YKDshaxing/moonprql) 和 [GitHub Releases](https://github.com/YKDshaxing/moonprql/releases) 为准。
+编译器由 MoonBit 独立实现，核心库没有额外的 Mooncakes 依赖。你可以把它嵌入应用、接入 CI，也可以离线分析查询。当前源码为 **v0.4.1**，已发布的版本以 [Mooncakes](https://mooncakes.io/docs/YKDshaxing/moonprql) 和 [GitHub Releases](https://github.com/YKDshaxing/moonprql/releases) 为准。
 
 ### MoonBit
 
@@ -124,7 +124,7 @@ moonprql targets
 
 **覆盖已有列时，请先确认输入列。** 例如，表 `t(id, price)` 中的 `price` 为 7。未提供表结构时，`from t | derive {price = 100}` 可能生成 `SELECT *, 100 AS price`。SQLite 外层查询按列名读取时可能仍得到 **7**。若只需这两列，可改用 `from t | select {id, price = 100}`。
 
-要保留其他列，请给 v0.4.0 的 CLI 提供完整的 `--schema-json`，或在 MoonBit 中使用 `compile_with_schema`。对 `compile` 和 `plan` 启用 `--strict-open-outputs` 可拒绝部分无法证明列名唯一的输出。该选项默认关闭，无法推断未知列。SDK 和 Studio 暂未提供这两项设置，建议显式列出输出列。
+要保留其他列，请给 v0.4.1 的 CLI 提供完整的 `--schema-json`，或在 MoonBit 中使用 `compile_with_schema`。对 `compile` 和 `plan` 启用 `--strict-open-outputs` 可拒绝部分无法证明列名唯一的输出。该选项默认关闭，无法推断未知列。SDK 和 Studio 暂未提供这两项设置，建议显式列出输出列。
 
 ### Web Studio 与 JavaScript / TypeScript
 
@@ -197,7 +197,7 @@ flowchart TD
 
 ## 工程验证与性能
 
-**v0.4.0 候选版**使用 [锁定的 rc3 工具链](https://github.com/YKDshaxing/moonprql/blob/main/scripts/toolchain-lock.json)。下列数据分别来自此前的候选版和正式版。
+**v0.4.1**使用 [锁定的 rc3 工具链](https://github.com/YKDshaxing/moonprql/blob/main/scripts/toolchain-lock.json)。下列数据分别来自此前的候选版和正式版。
 
 **v0.3.1 本地验证**（Windows，`moonc 1.0.0-rc1`）通过了 `wasm-gc` 290 项、`js` 295 项、`native` 290 项测试，Web Studio 和 JS SDK 各通过 5 项。
 

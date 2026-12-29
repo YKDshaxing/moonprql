@@ -6,13 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-### 0.4.0 candidate
+## [0.4.1] - 2026-12-29
+
+### Expression fixes
+
+- Preserve right-hand grouping in generated SQL, including nested additions that can change rounding, integer overflow and filter results.
+- Truncate DuckDB integer division on floating-point columns while retaining exact integer division for BIGINT inputs.
+- Group compound and signed expressions in SQL string interpolation so they bind as a single operand and adjacent minus signs cannot form a line comment.
+
+### Changes carried forward from the 0.4.0 candidate
 
 - Builds now require MoonBit `moonc >= 1.0.0-rc3`. CI pins `1.0.0-rc3+59b6157b9` for all four CLI platforms.
 - Updated the bundled core notices for `builtin/double_fma_soft.mbt` and retained earlier third-party attributions.
-- The library, CLI, SQL signature, Studio and JS SDK now report `0.4.0`. Regenerating interfaces with rc3 changed only the header comments.
+- The library, CLI, SQL signature, Studio and JS SDK now report `0.4.1`. Regenerating interfaces with rc3 changed only the header comments.
 
-This candidate includes the schema and column-identity changes below. When upgrading from 0.3.0, review the new diagnostics and open projection limits under **Changed**.
+This release includes the schema and column-identity changes below. When upgrading from 0.3.0, review the new diagnostics and open projection limits under **Changed**.
 
 ### Changes carried forward from the 0.3.1 candidate
 
