@@ -7,7 +7,6 @@ on:
       - main
     paths:
       - ".github/workflows/pages.yml"
-      - ".github/workflows/verify-reusable.yml"
       - "moon.mod"
       - "moon.pkg"
       - "moonprql.mbt"
@@ -36,14 +35,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify-same-sha:
-    uses: ./.github/workflows/verify-reusable.yml
-    with:
-      report_artifact_prefix: pages-verify
-
+  # CI and Release run the cross-platform suite independently.
   build:
-    name: build & stage Web Studio
-    needs: verify-same-sha
+    name: build, verify & stage Web Studio
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
